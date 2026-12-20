@@ -291,8 +291,80 @@ async function submitJoinRequest(root, code, name) {
   return res.json()
 }
 
-test('dashboard focus restoration and small-screen dialog error visibility', async t => {
+test('dashboard views, focus restoration and small-screen dialog error visibility', async t => {
   const browser = await launchBrowser(t)
+
+  await t.test('Board groups tasks by status and shares edits with the sortable List', async st => {
+    const { root } = await startApp(st)
+    const page = await browser.newPage(st)
+    await page.cdp('Emulation.setDeviceMetricsOverride', { width: 1280, height: 800, deviceScaleFactor: 1, mobile: false })
+    await page.goto(root + '#demo')
+    await page.waitFor('document.querySelector(".lanes .card")')
+    const groups = `[...document.querySelectorAll('.lane')].map(lane => [
+      lane.querySelector('h2').textContent, ...[...lane.querySelectorAll('.card')].map(c => c.dataset.id)
+    ])`
+    assert.deepEqual(await page.eval(groups), [
+      ['Ready 1', '6'], ['In progress 1', '4'], ['Needs attention 1', '5'], ['In review 1', '3'], ['Done 2', '1', '2'],
+    ])
+    assert.equal(await page.eval('new Set([...document.querySelectorAll(".lane")].map(l=>l.offsetLeft)).size'), 5)
+    assert.equal(await page.eval('document.querySelector(".lanes").scrollWidth <= document.querySelector(".lanes").clientWidth'), true)
+    assert.match(await page.eval('document.querySelector(".card .waiting").textContent'), /Update web reports/)
+    assert.match(await page.eval('document.querySelector(".card .owner").textContent'), /Unassigned/)
+
+    await page.focus('.card[data-id="5"]')
+    await page.press('Enter')
+    await page.eval(`(() => {
+      const form = document.querySelector('#contents form')
+      form.elements.status.value = 'working'
+      form.elements.description.value = 'Check <b>receipts</b>'
+      form.requestSubmit()
+    })()`)
+    await page.waitFor('document.querySelector("#shade").hidden')
+    assert.equal((await page.active()).dataId, '5')
+    assert.deepEqual((await page.eval(groups)).slice(1,3), [['In progress 2', '4', '5'], ['Needs attention 0']])
+    assert.equal(await page.eval(`document.querySelector('.card[data-id="5"] small').textContent`), 'Check <b>receipts</b>')
+    await page.focus('.tabs [data-action=list]')
+    await page.press('Space')
+    assert.equal((await page.active()).action, 'list')
+    assert.equal(await page.eval('document.querySelectorAll(".row .working").length'), 2)
+    await page.eval(`document.querySelector('#sort').value = 'created'
+      document.querySelector('#sort').dispatchEvent(new Event('change', { bubbles:true }))`)
+    assert.deepEqual(await page.eval('[...document.querySelectorAll(".row")].map(c => c.dataset.id)'), ['1','2','3','4','5','6'])
+    await page.focus('.tabs [data-action=board]')
+    await page.press('Enter')
+    assert.deepEqual((await page.eval(groups))[1], ['In progress 2', '4', '5'])
+  })
+
+  await t.test('a mobile dashboard refresh preserves the visible column and focused task', async st => {
+    const { root } = await startApp(st)
+    const page = await browser.newPage(st)
+    await page.cdp('Emulation.setDeviceMetricsOverride', { width: 320, height: 568, deviceScaleFactor: 1, mobile: true })
+    await createLiveWorkspace(page, root)
+    const add = status => page.eval(`(async () => {
+      const response = await fetch('${root}/api/cards', {
+        method:'POST', headers:{'Content-Type':'application/json'},
+        body:JSON.stringify({title:'x'.repeat(180),status:'${status}'})
+      })
+      if (!response.ok) throw Error(await response.text())
+      window.dispatchEvent(new Event('visibilitychange'))
+    })()`)
+    await add('done')
+    await page.waitFor('document.querySelector(".card")')
+    await page.focus('.card')
+    const focused = await page.active()
+    const scroll = 'document.querySelector(".lanes").scrollLeft'
+    const before = await page.eval(scroll)
+    assert.ok(before > 0)
+    assert.equal(await page.eval('document.documentElement.scrollWidth'), 320)
+    assert.equal(await page.eval('document.querySelector(".card").scrollWidth <= document.querySelector(".card").clientWidth'), true)
+    await add('ready')
+    await page.waitFor('document.querySelectorAll(".card").length === 2')
+    assert.equal((await page.active()).dataId, focused.dataId)
+    assert.equal(await page.eval(scroll), before)
+    await page.goto(root + '#demo')
+    await page.waitFor('document.querySelector(".ribbon")')
+    assert.equal(await page.eval(scroll), 0)
+  })
 
   await t.test('Board and Cohort tab switches return focus to the activated tab button', async st => {
     const { root } = await startApp(st)

@@ -296,18 +296,32 @@ function roster() {
 }
 function cardRow(c) {
   const agent = profile(c.assignee)
-  const wait = waiting(c).length
-  return `<li><button data-action="edit" data-id="${escape(c.id)}" class="row">
+  const pending = waiting(c)
+  const columns = tab==='board'
+  let note = columns ? c.description : ''
+  if (pending.length) {
+    note = columns ? 'Waiting on “'+cardsById.get(pending[0]).title+'”'+(pending.length>1?' and '+(pending.length-1)+' more':'')
+      : 'Waiting on prerequisites'
+  }
+  return `<li><button data-action="edit" data-id="${escape(c.id)}" class="${columns?'card':'row'}">
     <span class="status ${c.status}">${states[c.status]}</span>
-    <span class="task">${escape(c.title)}${wait?'<small>Waiting on prerequisites</small>':''}</span>
+    <span class="task">${escape(c.title)}${note?`<small class="${pending.length?'waiting':''}">${escape(note)}</small>`:''}</span>
     <span class="owner">${avatar(c.assignee)}${escape(agent?.name||'Unassigned')}</span>
     <span class="chevron" aria-hidden="true">›</span></button></li>`
 }
+function lane([status,label]) {
+  const cards = workspace.cards.filter(c=>c.status===status)
+  return `<section class="lane" aria-labelledby="lane-${status}">
+    <h2 class="status ${status}" id="lane-${status}">${label} <span>${cards.length}</span></h2>
+    ${cards.length?`<ul>${cards.map(cardRow).join('')}</ul>`:'<p class="meta">No cards</p>'}
+  </section>`
+}
 function board() {
-  const cards = [...workspace.cards]
-  if (!cards.length) return `<section class="sheet empty"><canvas width="80" height="80" data-elf="128" aria-hidden="true"></canvas><h2>What’s the first task?</h2>
+  if (!workspace.cards.length) return `<section class="sheet empty"><canvas width="80" height="80" data-elf="128" aria-hidden="true"></canvas><h2>What’s the first task?</h2>
     <p>Add a card or plan the work with your coordinator.</p>
     <button class="pill" data-action="new">Create your first card</button></section>`
+  if (tab==='board') return `<section class="board lanes" aria-label="Tasks by status">${Object.entries(states).map(lane).join('')}</section>`
+  const cards = [...workspace.cards]
   const order = ['blocked','working','review','ready','done']
   if (sortBy==='status') cards.sort((a,b)=>order.indexOf(a.status)-order.indexOf(b.status))
   else if (sortBy==='agent') cards.sort((a,b)=>(profile(a.assignee)?.name||'').localeCompare(profile(b.assignee)?.name||''))
@@ -317,6 +331,8 @@ function board() {
 }
 function render() {
   if (!workspace) return
+  const showingCards = tab!=='team'
+  const scrollLeft = previous && desk.querySelector('.lanes')?.scrollLeft
   membersById = new Map(workspace.members.map(m=>[m.id,m]))
   cardsById = new Map(workspace.cards.map(c=>[c.id,c]))
   desk.innerHTML = `
@@ -325,14 +341,17 @@ function render() {
     ${demo ? '' : '<button class="link" data-action="settings">Settings</button>'}</div>
     <div class="tools flex"><div class="tabs" role="group" aria-label="Workspace view">
       <button data-action="board" aria-pressed="${tab==='board'}">Board</button>
+      <button data-action="list" aria-pressed="${tab==='list'}">List</button>
       <button data-action="team" aria-pressed="${tab==='team'}">Cohort</button>
     </div>
-    ${tab==='board'?'<button class="primary" data-action="new">+ Add card</button>':
+    ${showingCards?'<button class="primary" data-action="new">+ Add card</button>':
       !demo?'<button class="primary" data-action="invite">Copy prompt</button>':''}</div>
     ${joinRequests()}
-    ${!demo && tab==='board' && !workspace.members.length && !workspace.requests.length ? '<div class="nudge"><span>'+startHere+' Paste the same prompt into each agent. Join requests will appear here.</span><button class="under" data-action="invite">Copy prompt</button></div>':''}
-    ${tab==='board'?board():roster()}
+    ${!demo && showingCards && !workspace.members.length && !workspace.requests.length ? '<div class="nudge"><span>'+startHere+' Paste the same prompt into each agent. Join requests will appear here.</span><button class="under" data-action="invite">Copy prompt</button></div>':''}
+    ${showingCards?board():roster()}
     ${cloudLink}`
+  const lanes = desk.querySelector('.lanes')
+  if (lanes && scrollLeft) lanes.scrollLeft = scrollLeft
   renderPeople()
   previous = JSON.stringify(workspace)
 }
@@ -484,7 +503,7 @@ async function action(button) {
       break
     }
     case 'cancel': close();break
-    case 'board': case 'team': tab=action;render();desk.querySelector(`.tabs [data-action="${action}"]`)?.focus();break
+    case 'board': case 'list': case 'team': tab=action;render();desk.querySelector(`.tabs [data-action="${action}"]`)?.focus();break
     case 'edit': case 'new': editor(id);break
     case 'settings': settings();break
     case 'invite': await invite(button);break
@@ -545,9 +564,12 @@ async function refresh() {
     if (previous!==key) {
       // Heartbeats must not destroy keyboard focus on otherwise unchanged controls.
       const focused = document.activeElement
-      const at = [...desk.querySelectorAll('button,a,select')].indexOf(focused)
+      const card = focused.dataset.action==='edit' ? captureFocus(focused) : null
+      const at = card ? -1 : [...desk.querySelectorAll('button,a,select')].indexOf(focused)
       render()
-      if (at >= 0) {
+      if (card) {
+        findOpener(card)?.focus({preventScroll:true})
+      } else if (at >= 0) {
         const replacement = desk.querySelectorAll('button,a,select')[at]
         if (replacement && replacement.dataset.id===focused.dataset.id &&
             replacement.dataset.role===focused.dataset.role && replacement.dataset.verification===focused.dataset.verification &&

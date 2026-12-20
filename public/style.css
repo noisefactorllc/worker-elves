@@ -167,6 +167,24 @@ ul{padding:0;margin:0;list-style:none}
 .status.review{background:#fce7ac;color:#684309}
 .status.blocked{background:#ffdfd5;color:#893324}
 .status.done{background:#cdf1dd;color:#16503d}
+#desk:has(.lanes){max-width:1780px}
+.lanes{display:grid;grid-auto-flow:column;grid-auto-columns:minmax(0,1fr);gap:clamp(12px,1.2vw,22px)}
+.lane h2.status{position:sticky;top:0;z-index:1;display:flex;width:100%;justify-content:space-between;gap:6px;padding:11px 14px;font-size:16px;font-weight:920;letter-spacing:-.012em;white-space:normal}
+.lane h2 span{font-size:15px;font-weight:760;font-variant-numeric:tabular-nums}
+.lane p{padding:16px 14px}
+.lane li{margin-top:9px;padding-bottom:3px;contain-intrinsic-block-size:auto 170px}
+.card{display:grid;grid-template-columns:1fr auto;align-items:center;gap:16px 8px;text-align:left;width:100%;padding:16px;background:var(--paper);border:1px solid var(--line);border-radius:16px;box-shadow:0 3px 0 #e2e7df;scroll-margin-top:60px}
+.card:is(:hover,:focus-visible){border-color:var(--green)}
+.card:focus-visible{outline-offset:-3px}
+.card .status{position:absolute;width:1px;height:1px;overflow:hidden;clip-path:inset(50%)}
+.card .task{grid-column:1/-1;font-weight:900}
+.card small{display:-webkit-box;-webkit-box-orient:vertical;-webkit-line-clamp:3;overflow:hidden;margin-top:7px;line-height:1.4}
+.card .waiting{color:var(--red);font-weight:760}
+@media(max-width:1179px){
+  .lanes{grid-auto-columns:min(80vw,275px);overflow-x:auto;scroll-snap-type:x proximity;padding-bottom:12px}
+  .lane{scroll-snap-align:start}
+  .lane h2.status{position:static}
+}
 #shade{position:fixed;inset:0;z-index:5;background:#102d346e;display:grid;place-items:center;padding:16px}
 .modal{overflow:hidden}
 #shade{grid-template-columns:minmax(0,1fr)}
@@ -191,13 +209,13 @@ input[type=checkbox]{width:18px;height:18px;accent-color:var(--green);flex:none}
   #desk{padding-inline:13px}
   .tabs button{font-size:14px;padding:7px 11px}
   .tools .primary{padding:8px 13px;font-size:14px}
-  .board li{contain-intrinsic-block-size:auto 94px}
+  .sheet.board li{contain-intrinsic-block-size:auto 94px}
   .row{grid-template-columns:1fr auto;gap:9px;padding:15px 16px}
-  .task{grid-area:1/1/2/3}
-  .status{grid-area:2/1;font-size:12px}
-  .owner{grid-area:2/2;font-size:14px;max-width:40vw}
-  .owner img,.blank{width:30px;height:30px}
-  .chevron{display:none}
+  .row .task{grid-area:1/1/2/3}
+  .row .status{grid-area:2/1;font-size:12px}
+  .row .owner{grid-area:2/2;font-size:14px;max-width:40vw}
+  .row .owner img,.row .blank{width:30px;height:30px}
+  .row .chevron{display:none}
   .sort{padding:12px 16px}
   .sheet{border-radius:16px}
   #dialog{padding:21px 18px}
@@ -206,6 +224,12 @@ input[type=checkbox]{width:18px;height:18px;accent-color:var(--green);flex:none}
   .requests strong{font-size:16px}
   .requests .flex{grid-column:1/-1}
   .requests .primary{font-size:14px;padding:8px 12px}
+}
+@media(max-width:380px){
+  .tools{gap:6px}
+  .tabs{gap:2px}
+  .tabs button{padding-inline:8px}
+  .tools .primary{padding-inline:10px}
 }
 @media(prefers-reduced-motion:reduce){*{transition:none!important}}
 
