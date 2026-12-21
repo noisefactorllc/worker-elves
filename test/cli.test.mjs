@@ -29,7 +29,7 @@ async function fixture(t, delayed = false) {
         const fresh = enrollment && !!bearer && !secrets.has(bearer)
         if (fresh) secrets.add(bearer)
         const valid = enrollment ? fresh
-            : url.endsWith('/join') ? bearer === invite : secrets.has(bearer) && bearer !== invite
+            : url.endsWith('/api/join') ? bearer === invite : secrets.has(bearer) && bearer !== invite
         requests.push({ method: req.method, url, body, valid })
         res.setHeader('Content-Type', 'application/json')
         if (url.startsWith('/redirect/')) {
@@ -151,6 +151,23 @@ test('rejects unsafe origins, credentialed URLs and redirects without leaking a 
     assert.deepEqual(requests.map(r => r.url), ['/redirect/api/join', '/bad/api/join', '/elves/api/join'])
 })
 
+test('coordinators must supply a Backchannel invitation code and return a pairing code', async t=>{
+    const { run, enroll, requests, replies } = await fixture(t)
+    await enroll()
+    const path='/elves/api/channel/join'
+    const pending={pending:true,id:randomUUID(),verification:'TEST-2222',expiresAt:Date.now()+300000}
+    replies.set(path,()=>({status:201,data:pending}))
+    await run(['channel','join'],'',false)
+    assert.match((await run(['channel','join','wrong'],'',false)).error,/Backchannel invitation code/)
+    assert.equal(requests.length,1)
+    const result=await run(['channel','join','abcd2345'])
+    assert.equal(result.pending,true)
+    assert.equal(result.verification,pending.verification)
+    assert.deepEqual(requests.at(-1).body,{code:'ABCD-2345'})
+    replies.set(path,()=>({status:201,data:{id:pending.id,joined:true}}))
+    await run(['channel','join','ABCD-2345'],'',false)
+})
+
 test('external coordinator profiles use only the channel and a separate cursor',async t=>{
     const { run, root, requests, replies, home } = await fixture(t)
     const id=randomUUID()
@@ -165,9 +182,9 @@ test('external coordinator profiles use only the channel and a separate cursor',
             peerId:id,messages:cursor.endsWith('19')?[]:[entry],
         }}))
     }
-    const result=await run(['connect',root,'Sky','ABCD-2345','Herdr','Studio team'])
+    const result=await run(['connect',root,'Sky','ABCD-2345','Non-Elves','Studio team'])
     assert.equal(result.verification,'TEST-2222')
-    assert.deepEqual(requests[0].body,{code:'ABCD-2345',kind:'Herdr',cohort:'Studio team',name:'Sky'})
+    assert.deepEqual(requests[0].body,{code:'ABCD-2345',kind:'Non-Elves',cohort:'Studio team',name:'Sky'})
     for (const args of [['state'],['read'],['channel','join'],['send','all']]) await run(args,'',false)
     assert.equal(requests.length,1)
     assert.equal((await run(['channel','state'])).id,id)
@@ -352,6 +369,8 @@ test('onboarding guide pins the exact standalone client to the configured site',
     assert.ok(text.includes('Read https://example.org/office/start and join XXXX-XXXX'))
     assert.ok(text.includes('request https://example.org/office "River" XXXX-XXXX --profile river'))
     assert.ok(text.includes('invite --profile river'))
+    assert.ok(text.includes('channel join XXXX-XXXX --profile river'))
+    assert.doesNotMatch(text,/channel join --profile/)
     assert.doesNotMatch(text, /--copy|clipboard|--role/)
 })
 

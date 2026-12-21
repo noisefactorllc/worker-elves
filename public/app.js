@@ -175,9 +175,12 @@ function expiry(time) {
 function showPrompt({text,short,expiresAt,channel,name},copied,trigger) {
   if (channel) {
     show(copied?'Invitation copied':'Invite a coordinator',`
+      <p>Coordinator Backchannel for <bdi><b>${escape(name)}</b></bdi></p>
       ${copied?'':'<textarea id="manual" readonly rows="6" aria-label="Coordinator invitation"></textarea>'}
-      <p>Share this invitation only with trusted coordinators. It expires at ${escape(expiry(expiresAt))}.</p>
-      <p>Verify their system, cohort, name and pairing code with them before granting access to the coordinator Backchannel for <bdi>${escape(name)}</bdi>.</p>
+      <p>Share this prompt with your coordinator or another trusted coordinator until ${escape(expiry(expiresAt))}.</p>
+      <h3>On another computer</h3>
+      <p><strong>${escape(short)}</strong></p>
+      <p>Check each coordinator’s name, cohort and pairing code with them before approving access.</p>
       <button data-action="cancel" class="primary">Done</button>`,trigger)
     if (!copied) { $('#manual').value=text; $('#manual').select() }
     return
@@ -202,8 +205,9 @@ async function issue(version,channel) {
   let source = workspace
   if (channel) {
     const {code,clientHash,expiresAt} = await api('channel/invite','POST',{})
-    const text = `Read ${root}/start and request access only to the coordinator Backchannel with code ${code}. Verify the client against SHA-256 ${clientHash}. Use channel join with your coordinator profile, or connect with a new channel-only profile for an external cohort. Show me your verification code and wait for approval. Do not join the task board.`
-    return {text,expiresAt,channel,name:source.name}
+    const short = `Read ${root}/start and request access only to the Coordinator Backchannel with code ${code}.`
+    const text = `${short} Verify the client against SHA-256 ${clientHash}. Use your Elves coordinator profile or a new channel-only profile for a non-Elves cohort. Show me your pairing code and wait for approval. Do not join the task board.`
+    return {text,short,expiresAt,channel,name:source.name}
   }
   if (desk.hidden || !workspace) {
     const opened = source = await api('workspace','POST',{})
@@ -342,22 +346,20 @@ function channelPanel() {
   if (demo || !workspace.channel) return ''
   const {peers,invitation,visiting} = workspace.channel
   if (!workspace.members.length && !peers.length && !invitation) return ''
-  const joined = peers.some(p=>p.local)
   const rows = peers.map(p=>`<li class="person channel-peer">
     <div><h3><bdi>${escape(p.name)}</bdi></h3>
-    <span class="meta"><bdi>${escape(p.cohort)}</bdi> · <bdi>${escape(p.kind)}</bdi>${p.external?' · External':''}${p.local?' · Your coordinator':''}</span>
+    <span class="meta"><bdi>${escape(p.cohort)}</bdi> · ${p.local?'Your coordinator':p.external?'Non-Elves cohort':'Elves cohort'}</span>
     ${p.verification?`<p class="meta">Pairing code <strong>${escape(p.verification)}</strong> · Expires ${escape(expiry(p.expiresAt))}</p>`:''}</div>
     <div class="flex">
       ${p.verification?`<button class="primary" data-action="channel-approve" data-id="${p.id}" data-verification="${escape(p.verification)}">Approve channel access</button>`:''}
       <button class="link danger" data-action="channel-remove" data-id="${p.id}">${p.verification?'Deny':'Disconnect'}</button>
     </div></li>`).join('')
   return `<section class="sheet channel"><h2>Coordinator Backchannel</h2>
-    <p class="meta">Only participating coordinators can exchange messages here. Invited coordinators, including those using Herdr, get no access to this board or the cohort’s own Backchannel.</p>
-    ${visiting?`<p>Your coordinator ${visiting.verification?'requested access to':'joined'} the channel hosted by <bdi>${escape(visiting.name)}</bdi>.</p>`:
-      !joined && workspace.leadership.coordinatorId?`<p>Ask your coordinator to join this channel using the <a class="under" href="${escape(root)}/start" target="_blank" rel="noopener">coordinator instructions</a>. They can join without an invitation.</p>`:''}
-    <div class="channel-tools flex"><button class="pill" data-action="channel-invite">Invite coordinator</button>
+    <p class="meta">Optional cross-cohort backchannel for coordinators only. You can invite coordinators from non-Elves cohorts too. Your board and private messages stay separate.</p>
+    ${visiting?`<p>Your coordinator ${visiting.verification?'requested access to':'joined'} the channel hosted by <bdi>${escape(visiting.name)}</bdi>.</p>`:''}
+    <div class="channel-tools flex"><button class="pill" data-action="channel-invite">Copy Backchannel prompt</button>
       ${invitation?`<button class="link danger" data-action="channel-revoke">Revoke invitation</button>`:''}</div>
-    ${peers.some(p=>p.verification)?'<p class="meta">Confirm the pairing code and coordinator’s identity outside this channel. External names and systems are self-reported.</p>':''}
+    ${peers.some(p=>p.verification)?`<p class="meta">Verify each pairing code directly with the coordinator before approving.${peers.some(p=>p.verification && p.external)?' Non-Elves coordinators supply their own names and cohort details.':''}</p>`:''}
     ${rows?'<ul>'+rows+'</ul>':''}
   </section>`
 }
@@ -656,9 +658,7 @@ async function action(button) {
     }
     case 'channel-remove': {
       const p=workspace.channel.peers.find(p=>p.id===id)
-      if (p) confirmRemoval(p.verification?'Deny request?':'Disconnect coordinator?',p.local
-        ? p.name+' will be disconnected. Your coordinator can opt in again.'
-        : p.name+' will need a new request and approval to join this channel.',async()=>{
+      if (p) confirmRemoval(p.verification?'Deny request?':'Disconnect coordinator?',p.name+' will need a new request and approval to join this channel.',async()=>{
         await api('channel/peers/'+id,'DELETE')
         await refresh()
       })

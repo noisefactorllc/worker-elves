@@ -21,7 +21,7 @@ const help = `Worker Elves — node elf.mjs COMMAND [--profile NAME]
   read                                       Print new messages and save the cursor
   read --guard                               Reopen outstanding coordinator messages without moving the cursor
   watch [SECONDS]                            Wait 1–300 seconds for messages or a new coordinator
-  channel join [CODE]                        Join your own coordinator channel or request access to another
+  channel join CODE                          Request Backchannel access and show your pairing code
   connect URL NAME CODE TYPE COHORT          Request channel-only access with a new external profile
   channel state                              Check approval, your channel ID and participating coordinators
   channel send ID                            Send text from stdin using your current channel membership ID
@@ -117,8 +117,8 @@ async function request({ root, token }, path, method = 'GET', data, expectedStat
     let result
     try { result = await response.json() } catch { throw new ClientError('Expected a JSON response.') }
     requireThat(result && typeof result === 'object' && !JSON.stringify(result).includes(token), 'Invalid server response.')
-    if (path === 'pairing' || path === 'requests' || path === 'channel/connect' ||
-        (['state','channel','channel/join'].includes(path) && result.pending)) {
+    if (path === 'pairing' || path === 'requests' || path === 'channel/connect' || path === 'channel/join' ||
+        (['state','channel'].includes(path) && result.pending)) {
         // Compare times from the same clock even if a teammate's laptop is behind.
         const serverTime = Date.parse(response.headers.get('date'))
         const now = Number.isFinite(serverTime) ? serverTime : Date.now()
@@ -155,8 +155,9 @@ const codePattern = /^[A-HJ-NP-Z2-9]{4}-[A-HJ-NP-Z2-9]{4}$/
 const validCode = value => typeof value === 'string' && codePattern.test(value)
 
 
-function cohortCode(input) {
-    requireThat(/^[A-HJ-NP-Z2-9]{4}-?[A-HJ-NP-Z2-9]{4}$/i.test(input), 'Use the cohort code from the prompt.')
+function cohortCode(input, channel = false) {
+    requireThat(/^[A-HJ-NP-Z2-9]{4}-?[A-HJ-NP-Z2-9]{4}$/i.test(input),
+        channel ? 'Use the Backchannel invitation code.' : 'Use the cohort code from the prompt.')
     return (input.slice(0, 4) + '-' + input.slice(-4)).toUpperCase()
 }
 
@@ -186,7 +187,7 @@ async function enroll(command, args, file) {
         inputName.trim() && inputName.length <= 64, 'Usage: join URL NAME --role coordinator|member')
     const root = baseUrl(url)
     const name = pairing ? displayName(inputName) : inputName
-    const code = pairing ? cohortCode(option) : undefined
+    const code = pairing ? cohortCode(option, external) : undefined
     const exists = 'This profile already exists. Run state or choose another --profile.'
     requireThat(!lstatSync(file, { throwIfNoEntry: false }), exists)
     const token = pairing ? randomBytes(32).toString('base64url') : await stdin(true)
@@ -364,10 +365,11 @@ async function main(args) {
     requireThat(!session.channelOnly || command === 'channel', 'This profile only has coordinator channel access.')
     if (command === 'channel') {
         const [,value] = args
-        if (target === 'join' && args.length <= 2 && !session.channelOnly) {
-            const code = value === undefined ? undefined : cohortCode(value)
+        if (target === 'join' && !session.channelOnly) {
+            requireThat(args.length === 2, 'Usage: channel join CODE. Use the Backchannel invitation code.')
+            const code = cohortCode(value, true)
             const result = await request(session,'channel/join','POST',{code},201)
-            return print(code ? pendingStatus(result, session.name, code) : result)
+            return print(pendingStatus(result, session.name, code))
         }
         if (target === 'state' && args.length === 1) return print(await request(session,'channel'))
         if (target === 'leave' && args.length === 1) return print(await request(session,'channel','DELETE'))

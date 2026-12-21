@@ -280,8 +280,7 @@ async function createLiveWorkspace(page, root) {
   return code
 }
 
-async function submitJoinRequest(root, code, name) {
-  const bearer = randomBytes(32).toString('base64url')
+async function submitJoinRequest(root, code, name, bearer = randomBytes(32).toString('base64url')) {
   const res = await fetch(root + '/api/requests', {
     method: 'POST',
     headers: { Authorization: 'Bearer ' + bearer, 'Content-Type': 'application/json' },
@@ -737,16 +736,35 @@ test('dashboard views, focus restoration and small-screen dialog error visibilit
     const second=await prompt()
     assert.ok(!second.includes(original))
     const [,code]=second.match(/join ([A-Z0-9]{4}-[A-Z0-9]{4})/)
-    const person=await submitJoinRequest(root,code,'Studio')
+    const token=randomBytes(32).toString('base64url')
+    const person=await submitJoinRequest(root,code,'Studio',token)
     await page.eval('location.reload()').catch(()=>{})
     await page.waitFor(`document.querySelector('[data-id="${person.id}"]')`)
     await press('.requests [data-action=approve]')
     await page.waitFor('!document.querySelector(".requests")')
     await press('.tabs [data-action=team]')
+    assert.match(await page.eval('document.querySelector(".channel .meta").textContent'),/^Optional cross-cohort backchannel for coordinators only\./)
+    assert.equal(await page.eval('document.querySelector(".channel a")'),null)
     await press('[data-action=channel-invite]')
-    await page.waitFor('document.querySelector("#contents").textContent.includes("coordinator Backchannel")')
+    await page.waitFor('document.querySelector("#contents strong")')
+    const short=await page.eval('document.querySelector("#contents strong").textContent')
+    const [,invitation]=short.match(/Coordinator Backchannel with code ([A-Z0-9]{4}-[A-Z0-9]{4})/)
+    assert.notEqual(invitation,code)
     await page.press('Escape')
     await page.waitFor('document.querySelector("[data-action=channel-revoke]")')
+    const headers={Authorization:'Bearer '+token,'Content-Type':'application/json'}
+    const request=await fetch(root+'/api/channel/join',{method:'POST',headers,body:JSON.stringify({code:invitation})})
+    assert.equal(request.status,201)
+    const {verification}=await request.json()
+    await page.goto(root+'#home')
+    await page.goto(root+'#dashboard')
+    await page.waitFor('document.querySelector("#desk h1")?.textContent==="Research"')
+    await press('.tabs [data-action=team]')
+    assert.equal(await page.eval('document.querySelector(".channel-peer strong").textContent'),verification)
+    await press('.channel-peer [data-action=channel-approve]')
+    await press('#contents form .primary')
+    await page.waitFor('document.querySelector("#shade").hidden && !document.querySelector(".channel-peer strong")')
+    assert.equal((await fetch(root+'/api/channel/messages',{headers})).status,200)
     await press('#desk [data-action=cohorts]')
     await press('#contents [data-action=switch][aria-current=false]')
     await page.waitFor('document.querySelector("#desk h1")?.textContent==="My cohort"')

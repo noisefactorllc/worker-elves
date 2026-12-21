@@ -735,26 +735,23 @@ export function createApi({ dbPath, origin, basePath, trustProxy = false, client
 
     // An invitation identifies the room. Only a matching verification approved
     // by its owner grants access. A guest credential is never a board identity.
-    function joinChannel(member, digest, cohort, kind, name, local = null) {
-      let host = local
-      if (!host) {
-        check(typeof input.code === 'string',400,'Enter the coordinator invitation code')
-        host = query(`SELECT w.id,w.expires FROM channels c JOIN workspaces w ON w.id=c.workspace
-          WHERE c.code=? AND c.expiresAt>? AND w.expires>?`, input.code, now, now)
-        check(host,401,unavailable)
-        workspaceRequests(host.id)
-      }
+    function joinChannel(member, digest, cohort, kind, name) {
+      check(typeof input.code === 'string' && input.code,400,'Enter the Backchannel invitation code')
+      const host = query(`SELECT w.id,w.expires FROM channels c JOIN workspaces w ON w.id=c.workspace
+        WHERE c.code=? AND c.expiresAt>? AND w.expires>?`, input.code, now, now)
+      check(host,401,unavailable)
+      workspaceRequests(host.id)
       run('DELETE FROM channel_peers WHERE expiresAt<=?',now)
       if (member) check(!query('SELECT 1 FROM channel_peers WHERE member=?',member),409,'Leave the current channel first')
       check(query('SELECT count(*) AS n FROM channel_peers WHERE workspace=?',host.id).n < 64,409,'Channel full')
       const id = randomUUID()
-      const verification = local ? null : newCode()
-      const expiresAt = local ? null : Math.min(now + 10 * minute,host.expires)
+      const verification = newCode()
+      const expiresAt = Math.min(now + 10 * minute,host.expires)
       if (digest) remember(host.id,digest)
-      run(`INSERT INTO channel_peers(id,workspace,member,digest,cohort,kind,name,verification,expiresAt,joinedAfter)
-        VALUES(?,?,?,?,?,?,?,?,?,?)`,id,host.id,member,digest,cohort,kind,name,verification,expiresAt,local ? channelTail(host.id) : null)
+      run(`INSERT INTO channel_peers(id,workspace,member,digest,cohort,kind,name,verification,expiresAt)
+        VALUES(?,?,?,?,?,?,?,?,?)`,id,host.id,member,digest,cohort,kind,name,verification,expiresAt)
       reply.status = 201
-      return local ? { id, joined:true } : { pending:true,id,verification,expiresAt }
+      return { pending:true,id,verification,expiresAt }
     }
     function channelTail(id) {
       return query('SELECT coalesce(max(id),0) AS cursor FROM channel_messages WHERE workspace=?',id).cursor
@@ -927,12 +924,10 @@ export function createApi({ dbPath, origin, basePath, trustProxy = false, client
     }
     if (post && path === '/channel/join') {
       check(leader,403,'Coordinator only')
+      requestLimit(ip)
       fields(input,['code'])
       const { name, cohort } = query('SELECT m.name,w.name AS cohort FROM workspaces w JOIN members m ON m.workspace=w.id WHERE m.id=?',actor.id)
-      const local = input.code === undefined
-      if (local) run('INSERT OR IGNORE INTO channels(workspace) VALUES(?)',workspace)
-      else requestLimit(ip)
-      return joinChannel(actor.id,null,cohort,'Worker Elves',name,local ? {id:workspace} : null)
+      return joinChannel(actor.id,null,cohort,'Worker Elves',name)
     }
     const peerId = path.match(/^\/channel\/peers\/([a-f0-9-]+)$/)?.[1]
     if (peerId && (post || method === 'DELETE')) {

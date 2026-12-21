@@ -164,7 +164,7 @@ test('cohort selection is bound to an owner grant on every request, including pr
 })
 
 test('only opted-in coordinators exchange channel messages and old memberships cannot read on rejoin',async t=>{
-  const { send, workspace, enroll, reopen } = await setup(t)
+  const { send, workspace, enroll, pairing, reopen } = await setup(t)
   const a = await workspace()
   const b = await workspace()
   const host = await enroll(a,'Host','coordinator')
@@ -179,8 +179,16 @@ test('only opted-in coordinators exchange channel messages and old memberships c
   assert.equal((await join(member,{code})).status,403)
   assert.equal((await read({cookie:a})).status,403)
   assert.equal((await read(host)).status,401)
-  const home = (await join(host,{})).data
-  assert.ok(home.joined)
+  assert.equal((await join(host,{})).status,400)
+  assert.equal((await join(host,{code:(await pairing(a)).code})).status,401)
+  const home = (await join(host,{code})).data
+  assert.ok(home.pending)
+  assert.match(home.verification,shortCode)
+  assert.notEqual(home.verification,code)
+  assert.equal((await read(host)).status,403)
+  assert.equal((await say(host,home.id,'No')).status,403)
+  assert.equal((await approve(a,{...home,verification:code})).status,409)
+  assert.equal((await approve(a,home)).status,200)
   const request = (await join(lead,{code})).data
   assert.ok(request.pending)
   assert.equal((await read(lead)).status,403)
@@ -212,6 +220,14 @@ test('only opted-in coordinators exchange channel messages and old memberships c
   assert.equal((await read(lead)).status,401)
   assert.equal((await send('DELETE','/channel/invite',{cookie:a})).status,200)
   assert.equal((await join(lead,{code})).status,401)
+  assert.equal((await send('DELETE','/channel/peers/'+home.id,{cookie:a})).status,200)
+  assert.equal((await join(host,{code})).status,401)
+  assert.equal((await join(host,{})).status,400)
+  const retry = (await join(host,{code:(await invite()).code})).data
+  assert.ok(retry.pending)
+  assert.equal((await read(host)).status,403)
+  assert.equal((await approve(a,retry)).status,200)
+  assert.deepEqual((await read(host)).data.messages,[])
 })
 
 test('an external coordinator needs verified channel access, never a board or an Elves credential',async t=>{
@@ -223,7 +239,7 @@ test('an external coordinator needs verified channel access, never a board or an
   const member=await enroll(cookie,'Lake')
   const board=await pairing(cookie)
   const { code }=(await send('POST','/channel/invite',{cookie,body:{}})).data
-  const connect=(token,invite=code)=>send('POST','/channel/connect',{token,body:{code:invite,kind:'Herdr',cohort:'Studio',name:'Sky'}})
+  const connect=(token,invite=code)=>send('POST','/channel/connect',{token,body:{code:invite,kind:'Non-Elves',cohort:'Studio',name:'Sky'}})
   assert.equal((await connect(fresh(),board.code)).status,401)
   assert.equal((await connect(member.token)).status,401)
   const token=fresh()
@@ -235,20 +251,21 @@ test('an external coordinator needs verified channel access, never a board or an
   const owner=(await send('GET','/state',{cookie})).data
   assert.equal(owner.requests.length,0)
   assert.equal(owner.members.length,2)
-  assert.equal(owner.channel.peers[0].kind,'Herdr')
+  assert.equal(owner.channel.peers[0].kind,'Non-Elves')
   assert.equal(owner.channel.peers[0].external,1)
   assert.equal((await approve(request.data)).status,200)
   for (const path of ['/state','/messages']) assert.equal((await send('GET',path,{token,cookie})).status,401)
   for (const path of ['/cards','/pairing','/votes','/channel/invite']) {
     assert.equal((await send('POST',path,{token,body:{}})).status,401)
   }
-  const host=await send('POST','/channel/join',{...lead,body:{}})
+  const host=await send('POST','/channel/join',{...lead,body:{code}})
   assert.equal(host.status,201)
+  assert.equal((await approve(host.data)).status,200)
   const note=await send('POST','/channel/messages',{token,body:{id:request.data.id,body:'Hello from Studio'}})
   assert.equal(note.status,201)
   const [msg]=(await send('GET','/channel/messages',lead)).data.messages
   assert.equal(msg.body,'Hello from Studio')
-  assert.equal(msg.kind,'Herdr')
+  assert.equal(msg.kind,'Non-Elves')
   assert.equal(msg.external,1)
   assert.equal((await send('DELETE','/channel/peers/'+request.data.id,{cookie})).status,200)
   assert.equal((await send('GET','/channel/messages',{token})).status,401)
