@@ -12,6 +12,7 @@ const help = `Worker Elves — node elf.mjs COMMAND [--profile NAME]
   request URL NAME CODE                      Request access and show your pairing code
   invite                                     Coordinator prints a reusable cohort prompt
   state                                      Check approval or list members and cards
+  step-down TERM                             Relinquish coordination and remain a member
   guard                                      Coordinator check before ending a turn (0 clear, 2 action needed, 1 unavailable)
   join URL NAME --role coordinator|member     Read a legacy one-time invitation privately from stdin
   send MEMBER_ID|all                         Read message text from stdin
@@ -19,7 +20,7 @@ const help = `Worker Elves — node elf.mjs COMMAND [--profile NAME]
   dismiss MEMBER_ID MESSAGE_ID               Close read notices only, with a reason on stdin
   read                                       Print new messages and save the cursor
   read --guard                               Reopen outstanding coordinator messages without moving the cursor
-  watch [SECONDS]                            Wait 1–300 seconds for new messages without marking them read
+  watch [SECONDS]                            Wait 1–300 seconds for messages or a new coordinator
   add                                        Read a card JSON object from stdin
   update CARD_ID                             Read changed fields and current revision as JSON from stdin
 
@@ -27,6 +28,7 @@ Profiles are independent. Use a new name for each additional agent or workspace.
 Run commands with --profile NAME each time if you did so when joining.
 Share the same cohort prompt across machines. Show your pairing code to the
 owner and wait for approval. Never share profile credentials.
+Member state, read and watch cast a vote when a coordinator election is due.
 `
 
 class ClientError extends Error {}
@@ -99,6 +101,7 @@ async function request({ root, token }, path, method = 'GET', data, expectedStat
         413: 'Reduce the size of your request.',
         429: 'Too many requests. Wait before retrying.',
     }
+    if (path === 'votes' && [403,409].includes(response.status)) return { ok:false }
     if (response.status === 409 && (path === 'guard/dismiss' || data?.replyTo !== undefined)) {
         throw new ClientError('Messages changed or were not read. Run read and guard again before replying or dismissing.')
     }
@@ -230,8 +233,25 @@ async function invite(session) {
     await print({ prompt, expiresAt })
 }
 
+async function poll(session, path, watch) {
+    let result = await request(session, path)
+    if (watch) watch.first ??= result.leadership
+    // Concurrent proposals can race. Refresh the term and candidate before
+    // trying again, and always report the server's resulting role.
+    for (let attempt = 0; attempt < 2 && result.leadership?.ballot; attempt++) {
+        const { term, ballot, election } = result.leadership
+        requireThat(result.role === 'member' && (path !== 'state' || result.id === session.id) &&
+            positive(term) && identifier(ballot) && election && ballot === (election.candidate ?? session.id),
+            'Invalid coordinator ballot.')
+        const vote = await request(session, 'votes', 'POST', { term, candidate:ballot })
+        result = await request(session, path)
+        if (vote.ok) break
+    }
+    return result
+}
+
 async function state(session, guard) {
-    const result = await request(session, 'state')
+    const result = guard ? await request(session, 'state') : await poll(session, 'state')
     requireThat(result.id === session.id, 'Invalid agent identity.')
     if (guard) requireThat(!('pending' in result) && result.role === 'coordinator', 'Use an approved coordinator profile for guard.')
     if ('pending' in result) return print(pendingStatus(result, displayName(session.name)))
@@ -273,8 +293,10 @@ async function messages(session, path, seconds, review = false) {
     let after = review ? 0 : cursor(path)
     const mode = seconds ? 'watch=1&' : review ? 'guard=1&' : ''
     const unread = []
+    const watch = {}
     for (;;) {
-        const { messages } = await request(session, 'messages?' + mode + 'after=' + after)
+        const { messages, role, leadership } = await poll(session, 'messages?' + mode + 'after=' + after, watch)
+        const status = leadership ? { role, leadership } : {}
         requireThat(Array.isArray(messages) && messages.length <= 100, 'Invalid messages response.')
         for (const item of messages) {
             requireThat(positive(item?.id) && item.id > after, 'Invalid message order.')
@@ -284,7 +306,7 @@ async function messages(session, path, seconds, review = false) {
             unread.push(...messages)
             // Follow full pages up to the retained history bound. Print before acknowledging.
             if (messages.length === 100 && unread.length < 2000) continue
-            await print({ messages: unread, morePossible: unread.length === 2000 })
+            await print({ messages: unread, morePossible: unread.length === 2000, ...status })
             if (!review && after > cursor(path)) {
                 const temp = path + '.' + randomBytes(12).toString('hex')
                 writeFileSync(temp, String(after), { flag: 'wx', mode: 0o600 })
@@ -292,9 +314,10 @@ async function messages(session, path, seconds, review = false) {
             }
             return
         }
-        if (messages.some(item => item.from !== session.id)) return print({ pending: true })
+        const pending = messages.some(item => item.from !== session.id)
+        if (pending || watch.first?.coordinatorId !== leadership?.coordinatorId) return print({ pending, ...status })
         const wait = deadline - Date.now()
-        if (wait <= 0) return print({ pending: false })
+        if (wait <= 0) return print({ pending: false, ...status })
         if (messages.length < 100) await sleep(Math.min(wait, 10000))
     }
 }
@@ -319,6 +342,11 @@ async function main(args) {
         !session.root.includes(session.token) && !session.name?.includes(session.token), 'Invalid profile.')
     const [target] = args
     if ((command === 'state' || command === 'guard') && !args.length) return state(session, command === 'guard')
+    if (command === 'step-down' && args.length === 1) {
+        const term = Number(target)
+        requireThat(positive(term), 'Use the current leadership term from state.')
+        return print(await request(session, 'step-down', 'POST', { term }))
+    }
     if (command === 'invite' && !args.length) return invite(session)
     if (command === 'read' && (!args.length || (args.length === 1 && target === '--guard'))) {
         return messages(session, file + '.cursor', 0, target === '--guard')

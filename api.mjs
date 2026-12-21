@@ -7,6 +7,9 @@ const minute = 60_000
 const hour = 60 * minute
 const day = 24 * hour
 const retention = 30 * day
+const coordinatorTimeout = 2 * minute
+const unattendedTimeout = 5 * minute
+const votingWindow = 30_000
 // Members can keep a board active while its owner is away. Keep the
 // existing browser credential lifetime independent of server-side expiry.
 const ownerLifetime = 365 * day
@@ -170,6 +173,22 @@ const schema = `
     joinedAfter INTEGER NOT NULL DEFAULT 0, digest TEXT NOT NULL UNIQUE, UNIQUE(workspace, name)
   );
   CREATE UNIQUE INDEX IF NOT EXISTS one_coordinator ON members(workspace) WHERE role = 'coordinator';
+  CREATE TABLE IF NOT EXISTS leadership (
+    workspace TEXT PRIMARY KEY REFERENCES workspaces(id) ON DELETE CASCADE,
+    term INTEGER NOT NULL, activeAt INTEGER NOT NULL, retired TEXT,
+    candidate TEXT, deadline INTEGER
+  );
+  INSERT OR IGNORE INTO leadership(workspace,term,activeAt)
+    SELECT workspace,1,lastSeen FROM members WHERE role='coordinator';
+  INSERT OR IGNORE INTO leadership(workspace,term,activeAt)
+    SELECT DISTINCT workspace,1,0 FROM members;
+  CREATE TABLE IF NOT EXISTS votes (
+    workspace TEXT NOT NULL REFERENCES leadership(workspace) ON DELETE CASCADE,
+    voter TEXT NOT NULL REFERENCES members(id) ON DELETE CASCADE, PRIMARY KEY(workspace,voter)
+  );
+  CREATE TABLE IF NOT EXISTS resend (
+    member TEXT PRIMARY KEY REFERENCES members(id) ON DELETE CASCADE
+  );
   CREATE TABLE IF NOT EXISTS coordination (
     member TEXT PRIMARY KEY REFERENCES members(id) ON DELETE CASCADE,
     coordinator TEXT NOT NULL REFERENCES members(id) ON DELETE CASCADE,
@@ -414,10 +433,67 @@ export function createApi({ dbPath, origin, basePath, trustProxy = false, client
       if (record) return { ...record, token }
     }
   }
+
+  // One candidate per term. Membership changes, recovery and timeouts retire
+  // the entire ballot in the same transaction as the operation that caused them.
+  function nextTerm(workspace) {
+    db.prepare('DELETE FROM votes WHERE workspace=?').run(workspace)
+    db.prepare(`INSERT INTO leadership(workspace,term,activeAt) VALUES(?,1,0)
+      ON CONFLICT(workspace) DO UPDATE SET term=term+1,candidate=NULL,deadline=NULL`).run(workspace)
+  }
+  function handoff(workspace, successor, now, retired = null) {
+    const previous = db.prepare("SELECT id FROM members WHERE workspace=? AND role='coordinator'").get(workspace)
+    if (previous) {
+      // Ask senders to resend outstanding requests. Never redirect private history.
+      db.prepare('INSERT OR IGNORE INTO resend SELECT member FROM coordination WHERE coordinator=? AND pending IS NOT NULL').run(previous.id)
+      db.prepare('DELETE FROM coordination WHERE coordinator=?').run(previous.id)
+      db.prepare("UPDATE members SET role='member' WHERE id=?").run(previous.id)
+    }
+    if (successor) {
+      const promoted = db.prepare("UPDATE members SET role='coordinator' WHERE workspace=? AND id=? AND role='member'").run(workspace, successor)
+      check(promoted.changes && previous?.id !== successor, 409, 'Choose a current member')
+      db.prepare('DELETE FROM resend WHERE member=?').run(successor)
+      db.prepare("DELETE FROM invites WHERE workspace=? AND role='coordinator'").run(workspace)
+    }
+    nextTerm(workspace)
+    db.prepare('UPDATE leadership SET activeAt=?,retired=? WHERE workspace=?').run(now, retired, workspace)
+  }
+
+  function leadership(workspace, actor, now) {
+    const record = db.prepare(`SELECT l.*,m.id,m.lastSeen,m.lastWatch,m.lastRead FROM leadership l
+      LEFT JOIN current_members m ON m.workspace=l.workspace AND m.role='coordinator'
+      WHERE l.workspace=?`).get(workspace)
+    if (!record) return { term:0, coordinatorId:null }
+    const { id, activeAt, lastSeen, lastWatch, lastRead, retired } = record
+    const result = { term:record.term, coordinatorId:id }
+    if (actor.role === 'member' && db.prepare('SELECT 1 FROM resend WHERE member=?').get(actor.id)) result.resend = true
+    // A watch process can still be polling while nobody is handling the inbox.
+    let reason
+    if (!id) reason = 'vacant'
+    else if (now - Math.max(activeAt, lastSeen, lastWatch, lastRead) >= coordinatorTimeout) reason = 'offline'
+    else if (now - Math.max(activeAt, lastRead) >= unattendedTimeout &&
+      db.prepare('SELECT 1 FROM coordination WHERE coordinator=? AND opened<=?').get(id, now - unattendedTimeout)) reason = 'unattended'
+    let { candidate, deadline } = record
+    if (candidate && (!reason || now >= deadline)) {
+      nextTerm(workspace)
+      result.term++
+      candidate = deadline = null
+    }
+    if (!reason) return result
+    // The outgoing coordinator has no vote. Offline members remain in the denominator.
+    const { size } = db.prepare("SELECT count(*) AS size FROM members WHERE workspace=? AND role='member' AND id IS NOT ?")
+      .get(workspace, retired)
+    if (!size) return result
+    const { votes, voted } = db.prepare('SELECT count(*) AS votes,max(voter=?) AS voted FROM votes WHERE workspace=?')
+      .get(actor.id, workspace)
+    result.election = { reason, candidate, deadline, votes, required:Math.floor(size / 2) + 1 }
+    if (actor.role === 'member' && actor.id !== retired && !voted) result.ballot = candidate || actor.id
+    return result
+  }
   function inspect(workspace, actor, now) {
     const { name } = db.prepare('SELECT name FROM workspaces WHERE id=?').get(workspace)
     return {
-      name, role: actor.role,
+      name, role: actor.role, leadership: leadership(workspace, actor, now),
       ...(actor.role === 'owner' ? {
         requests: db.prepare('SELECT id,name,verification,expiresAt FROM requests WHERE workspace=? AND expiresAt>? ORDER BY rowid')
           .all(workspace, now)
@@ -465,10 +541,11 @@ export function createApi({ dbPath, origin, basePath, trustProxy = false, client
       joins(workspace)
       if (role === 'coordinator') {
         check(!query("SELECT 1 FROM members WHERE workspace=? AND role='coordinator'", workspace), 409, 'Coordinator already joined')
-        run("DELETE FROM invites WHERE workspace=? AND role='coordinator'", workspace)
       }
       const joinedAfter = query('SELECT coalesce(max(id),0) AS cursor FROM messages WHERE workspace=?', workspace).cursor
-      run('INSERT INTO members(id,workspace,name,role,lastSeen,digest,joinedAfter) VALUES(?,?,?,?,?,?,?)', id, workspace, name, role, now, digest, joinedAfter)
+      run("INSERT INTO members(id,workspace,name,role,lastSeen,digest,joinedAfter) VALUES(?,?,?,'member',?,?,?)", id, workspace, name, now, digest, joinedAfter)
+      if (role === 'coordinator') handoff(workspace, id, now)
+      else nextTerm(workspace)
     }
 
     if (post && path === '/join') {
@@ -615,6 +692,10 @@ export function createApi({ dbPath, origin, basePath, trustProxy = false, client
       actorWrites(actor.id)
       workspaceWrites(workspace)
       renew(workspace)
+      if (leader && path !== '/step-down') {
+        run('UPDATE leadership SET activeAt=? WHERE workspace=?', now, workspace)
+        if (query('SELECT 1 FROM leadership WHERE workspace=? AND candidate IS NOT NULL', workspace)) nextTerm(workspace)
+      }
     } else if (path === '/state' || path === '/messages') {
       // Persist a returning member's first poll immediately. Only recent
       // activity may be coalesced, even if this process exits abruptly.
@@ -622,7 +703,8 @@ export function createApi({ dbPath, origin, basePath, trustProxy = false, client
       else run('INSERT OR REPLACE INTO activity(workspace,deadline) VALUES(?,?)', workspace, now + retention)
       const poll = path === '/messages'
       const watch = poll && url.searchParams.get('watch') === '1'
-      const seen = now - actor.lastSeen >= 15_000 ? now : actor.lastSeen
+      // Watch and read have exact timestamps. State is also a coordinator heartbeat.
+      const seen = (leader && !poll) || now - actor.lastSeen >= 15_000 ? now : actor.lastSeen
       if (poll || seen !== actor.lastSeen) {
         run(`INSERT INTO pending_seen(id,lastSeen,lastRead,lastWatch) VALUES(?,?,?,?)
           ON CONFLICT(id) DO UPDATE SET lastSeen=excluded.lastSeen,
@@ -632,6 +714,34 @@ export function createApi({ dbPath, origin, basePath, trustProxy = false, client
     }
 
     if (method === 'GET' && path === '/state') return inspect(workspace, actor, now)
+    if (post && path === '/coordinator') {
+      check(isOwner, 403, 'Owner only')
+      fields(input, ['term','memberId'])
+      check(typeof input.memberId === 'string' && input.memberId, 400, 'Choose a member')
+      const current = leadership(workspace, actor, now)
+      check(input.term === current.term, 409, 'The cohort changed. Check the current coordinator and choose again.')
+      handoff(workspace, input.memberId, now)
+      return leadership(workspace, actor, now)
+    }
+    if (post && path === '/step-down') {
+      check(leader, 403, 'Coordinator only')
+      fields(input, ['term'])
+      check(input.term === query('SELECT term FROM leadership WHERE workspace=?', workspace).term, 409, 'Check the current term')
+      handoff(workspace, null, now, actor.id)
+      return leadership(workspace, { ...actor, role:'member' }, now)
+    }
+    if (post && path === '/votes') {
+      check(actor.role === 'member', 403, 'Members only')
+      fields(input, ['term','candidate'])
+      const { term, election, ballot } = leadership(workspace, actor, now)
+      check(ballot && input.term === term && input.candidate === ballot, 409, 'Election changed. Check state again.')
+      if (!election.candidate) {
+        run('UPDATE leadership SET candidate=?,deadline=? WHERE workspace=?', ballot, now + votingWindow, workspace)
+      }
+      run('INSERT INTO votes(workspace,voter) VALUES(?,?)', workspace, actor.id)
+      if (election.votes + 1 >= election.required) handoff(workspace, ballot, now)
+      return { ok:true }
+    }
     if (method === 'PATCH' && path === '/workspace') {
       check(isOwner, 403, 'Owner only')
       fields(input, ['name', 'previousName'])
@@ -709,6 +819,9 @@ export function createApi({ dbPath, origin, basePath, trustProxy = false, client
     const memberId = path.match(/^\/members\/([a-f0-9-]+)$/)?.[1]
     if (method === 'DELETE' && memberId) {
       check(isOwner, 403, 'Owner only')
+      if (query("SELECT 1 FROM members WHERE workspace=? AND id=? AND role='coordinator'", workspace, memberId)) {
+        handoff(workspace, null, now)
+      } else nextTerm(workspace)
       const removed = query('DELETE FROM members WHERE workspace=? AND id=? RETURNING digest', workspace, memberId)
       check(removed, 404, 'Member not found')
       remember(workspace, removed.digest)
@@ -763,6 +876,7 @@ export function createApi({ dbPath, origin, basePath, trustProxy = false, client
         }
         const { lastInsertRowid: id } = run('INSERT INTO messages(workspace,sender,recipient,body,createdAt) VALUES(?,?,?,?,?)', workspace, actor.id, to, body, now)
         if (!leader && recipient?.role === 'coordinator') {
+          run('DELETE FROM resend WHERE member=?', actor.id)
           run(`INSERT INTO coordination(member,coordinator,pending,firstId,opened) VALUES(?,?,?,?,?)
             ON CONFLICT(member) DO UPDATE SET pending=excluded.pending,firstId=coalesce(firstId,excluded.firstId),
               opened=coalesce(opened,excluded.opened),seen=NULL`, actor.id, to, id, id, now)
@@ -806,7 +920,7 @@ export function createApi({ dbPath, origin, basePath, trustProxy = false, client
           if (delivered.length) run(`UPDATE coordination SET seen=pending WHERE coordinator=? AND seen IS NULL
             AND pending IN (SELECT value FROM json_each(?))`, actor.id, JSON.stringify(delivered))
         }
-        return { messages }
+        return { messages, role:actor.role, leadership:leadership(workspace, actor, now) }
       }
     }
     throw new Problem(404, 'Unknown route')

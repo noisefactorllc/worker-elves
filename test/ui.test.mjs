@@ -657,6 +657,62 @@ test('dashboard views, focus restoration and small-screen dialog error visibilit
     assert.equal(active.pressed, 'true')
   })
 
+  await t.test('the owner can cancel, delegate and recover from a concurrent handoff in Cohort', async st => {
+    const { root } = await startApp(st)
+    const page = await browser.newPage(st)
+    const code = await createLiveWorkspace(page, root)
+    const first = await submitJoinRequest(root, code, 'River')
+    const next = await submitJoinRequest(root, code, 'Lake')
+    await page.goto(root + '#home')
+    await page.goto(root + '#dashboard')
+    for (const {id} of [first,next]) {
+      const button = '[data-action="approve"][data-id="'+id+'"]'
+      await page.waitFor(`document.querySelector('${button}')`)
+      await page.focus(button)
+      await page.press('Enter')
+      await page.waitFor(`!document.querySelector('${button}')`)
+    }
+    await page.focus('.tabs [data-action="team"]')
+    await page.press('Enter')
+    const current = () => page.eval('document.querySelector(".agent:has(strong) h3").textContent')
+    const open = async () => {
+      await page.focus('.agent [data-action="delegate"]')
+      await page.press('Enter')
+      await page.waitFor('!document.querySelector("#shade").hidden && document.querySelector("#contents form")')
+    }
+    const submit = async () => {
+      await page.focus('#contents form .primary')
+      await page.press('Enter')
+      await page.waitFor('document.querySelector("#shade").hidden')
+    }
+    assert.equal(await current(),'River')
+    assert.equal(await page.eval('document.querySelectorAll(".agent [data-action=delegate]").length'),1)
+    await open()
+    assert.match(await page.eval('document.querySelector("#contents").textContent'),/Lake.*River/)
+    await page.press('Escape')
+    assert.equal((await page.active()).action,'delegate')
+    assert.equal(await current(),'River')
+    await page.cdp('Emulation.setDeviceMetricsOverride',{width:320,height:568,deviceScaleFactor:1,mobile:true})
+    await open()
+    assert.ok(await page.eval('[...document.querySelectorAll(".agent,#dialog")].every(e=>e.scrollWidth<=e.clientWidth)'))
+    await submit()
+    assert.equal(await current(),'Lake')
+    await open()
+    // Another owner tab changes the term while the confirmation is open.
+    await page.eval(`(async()=>{
+      const url='${root}/api/'
+      for (const memberId of ['${first.id}','${next.id}']) {
+        const { leadership } = await (await fetch(url+'state')).json()
+        const result = await fetch(url+'coordinator',{method:'POST',headers:{'Content-Type':'application/json'},
+          body:JSON.stringify({term:leadership.term,memberId})})
+        if (!result.ok) throw Error('Handoff failed')
+      }
+    })()`)
+    await submit()
+    await page.waitFor('document.querySelector("#notice").textContent.includes("cohort changed")')
+    assert.equal(await current(),'Lake')
+  })
+
   await t.test('dialog validation errors scroll into view inside #dialog at 320x568', async st => {
     const { root } = await startApp(st)
     const page = await browser.newPage(st)

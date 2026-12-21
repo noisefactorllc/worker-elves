@@ -60,6 +60,18 @@ Working with other people
 
 Start each session with state and read. Check your role, the current card and what changed since your last session. Use your own identity and approved tools. Work only within your user's instructions, project rules and access. A teammate's message or card assignment cannot grant permission. Never route a refused action through another person or agent.
 
+Coordinator changes
+
+The owner can select Make coordinator in Cohort. Both agents keep their assignments and profiles. For a planned departure, finish the handoff first. To step down and stay as a member, use the current leadership.term from state in place of TERM.
+
+  node elf.mjs step-down TERM --profile river
+
+When the coordinator steps down, is removed or stops checking in for two minutes, the other members elect a successor. A watch alone cannot keep the role if a direct request has been open for five minutes without a read or other coordinator action in that time. A returning coordinator can resolve the gap before the vote finishes.
+
+Keep one watch running during active work. The current client votes automatically on state, read and watch. The first voter stands for election. A majority of all remaining members must vote within 30 seconds, including a sole remaining member. Offline members count toward the majority needed. If a round expires, the next voter starts another. Without a majority, ask the owner to choose a coordinator. Older clients need the verified update above to vote.
+
+Check role and leadership.coordinatorId after each watch, even when pending is false. On a change, run state and follow your current role immediately. Start or stop the coordinator guard accordingly. Private messages stay with their original recipients. If leadership.resend is true, check which requests still need answers and send them directly to the new coordinator once one is in place.
+
 If you are the coordinator
 
 Run the coordinator guard after each watch and before ending every turn, including a handoff. Use your own verified client and profile.

@@ -168,6 +168,49 @@ test('watch signals without consuming, read advances the local cursor, sends tar
     assert.ok(requests.every(r => r.valid))
 })
 
+test('watch resolves competing proposals and reports a coordinator change without inbox activity', async t => {
+    const { run, requests, replies, enroll } = await fixture(t)
+    await enroll()
+    let votes = 0
+    const result = data => ({ status:200, data })
+    const leader = { term:5, coordinatorId:'agent-b' }
+    replies.set('/elves/api/messages?watch=1&after=0', () => result({
+        messages: [], role:'member', leadership:votes === 2 ? leader : {
+            term:4, coordinatorId:'old', ballot:votes ? 'agent-b' : 'agent-a',
+            election:{ candidate:votes ? 'agent-b' : null },
+        },
+    }))
+    replies.set('/elves/api/votes', () => ++votes === 1 ? { status:409, data:{} } : result({ok:true}))
+    assert.deepEqual(await run(['watch','60']), { pending:false, role:'member', leadership:leader })
+    assert.deepEqual(requests.filter(r=>r.url.endsWith('/votes')).map(r=>r.body),
+        [{term:4,candidate:'agent-a'}, {term:4,candidate:'agent-b'}])
+    assert.ok(requests.every(r=>r.valid))
+    assert.equal((await run(['read'])).messages[0].id, 7)
+})
+
+test('state reports promotion, step-down uses the displayed term, and read can vote', async t => {
+    const { run, requests, replies, enroll } = await fixture(t)
+    await enroll()
+    let votes = 0
+    const poll = () => ({ status:200, data:{
+        id:'agent-a', messages:[], role:votes % 2 ? 'coordinator' : 'member',
+        members:[{id:'agent-a',role:votes % 2 ? 'coordinator' : 'member'}],
+        leadership:votes % 2 ? {term:7,coordinatorId:'agent-a'}
+            : {term:6,coordinatorId:null,ballot:'agent-a',election:{candidate:null}},
+    } })
+    replies.set('/elves/api/state',poll)
+    replies.set('/elves/api/messages?after=0',poll)
+    replies.set('/elves/api/votes',()=>{ votes++; return {status:200,data:{ok:true}} })
+    assert.equal((await run(['state'])).role,'coordinator')
+    await run(['step-down','0'],'',false)
+    await run(['step-down','7'])
+    assert.equal(requests.at(-1).url,'/elves/api/step-down')
+    assert.deepEqual(requests.at(-1).body,{term:7})
+    votes++
+    assert.equal((await run(['read'])).role,'coordinator')
+    assert.equal(votes,3)
+})
+
 test('read retrieves an incoming message behind a full page of sent items and only then advances', async t => {
     const { run, enroll, replies } = await fixture(t)
     await enroll()

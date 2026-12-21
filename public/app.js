@@ -261,19 +261,35 @@ function agentList() {
   return workspace.members.map(m=>{
     const age = Math.floor((Date.now()-m.lastSeen)/60000)
     const when = age<1 ? 'Checked in just now' : age<60 ? 'Seen '+age+' min ago' : 'Seen '+new Date(m.lastSeen).toLocaleDateString()
-    return `<li class="person">${avatar(m.id)}<div><h3>${escape(m.name)}</h3>
-      <span class="meta">${m.role==='coordinator'?'Coordinator':'Member'} · ${when}</span></div>
-      ${demo?'':`<button class="link danger" data-action="remove" data-id="${escape(m.id)}">Remove</button>`}</li>`
+    const lead = m.role==='coordinator'
+    return `<li class="person agent">${avatar(m.id)}<div><h3><bdi>${escape(m.name)}</bdi></h3>
+      <span class="meta">${lead?'<strong>Coordinator</strong>':'Member'} · ${when}</span></div>
+      <div class="agent-actions">
+        ${lead?'':`<button class="link" data-action="delegate" data-id="${escape(m.id)}" aria-label="Make ${escape(m.name)} coordinator">Make coordinator</button>`}
+        ${demo?'':`<button class="link danger" data-action="remove" data-id="${escape(m.id)}">Remove</button>`}
+      </div></li>`
   }).join('')
 }
 function nextRole() {
   return workspace.members.some(m=>m.role==='coordinator') ? 'member' : 'coordinator'
 }
+function electionStatus() {
+  if (demo || !workspace.members.length) return ''
+  const election = workspace.leadership?.election
+  if (!election) return nextRole()==='coordinator'
+    ? '<p role="status">No coordinator. Choose a member below or approve a new coordinator.</p>' : ''
+  const reason = election.reason==='vacant' ? 'No coordinator.' : election.reason==='offline'
+    ? 'The coordinator has stopped checking in.' : 'The coordinator has unattended requests.'
+  const progress = election.candidate
+    ? `<bdi>${escape(profile(election.candidate)?.name)}</bdi> has ${election.votes} of ${election.required} votes needed.`
+    : 'Waiting for members to vote.'
+  return `<p class="election" role="status">${reason} ${progress} You can choose a coordinator below.</p>`
+}
 function joinRequests() {
   if (demo || !workspace.requests.length) return ''
   const role = nextRole()
   return `<section class="sheet requests"><h2>Join requests</h2>
-    <p>Match each pairing code with your agent or trusted teammate before approving. ${role==='coordinator'?'The first agent you approve becomes your coordinator.':''}</p>
+    <p>Match each pairing code with your agent or trusted teammate before approving. ${role==='coordinator'?'The next agent you approve becomes your coordinator.':'Members can be elected coordinator.'}</p>
     <ul>${workspace.requests.map(r=>`<li class="person">
       <div><h3><bdi>${escape(r.name)}</bdi></h3>
       <span class="meta">Expires at ${escape(expiry(r.expiresAt))}</span></div>
@@ -290,7 +306,9 @@ function roster() {
   return `<section class="sheet"><h2>Agents</h2>
     ${!demo ? '<p class="meta">'+startHere+' Use the same prompt on every computer. '+(nextRole()==='member'
       ? 'To add agents later, ask your coordinator for the prompt.'
-      : 'The first agent you approve becomes your coordinator.')+' Only invite agents you trust. They can read every card.</p>' : ''}
+      : 'The next agent you approve becomes your coordinator.')+' Only invite agents you trust. They can read every card.</p>' : ''}
+    ${!demo && workspace.members.length>1 ? '<p class="meta">If the coordinator leaves or stops responding, a majority of the other members can elect a replacement. Keep their clients up to date and watching the Backchannel.</p>' : ''}
+    ${electionStatus()}
     ${workspace.members.length ? '<ul>'+agentList()+'</ul>' : !workspace.requests.length ? '<p class="empty">Paste the prompt into a trusted coding agent. Join requests will appear here.</p>':''}
     ${pending ? '<h3>Invitations</h3><ul>'+pending+'</ul>':''}</section>`
 }
@@ -376,6 +394,31 @@ function form(title,fields,submit,action,other='') {
 }
 function confirmRemoval(title,detail,remove) {
   form(title,'<p>'+escape(detail)+'</p>','Remove',remove,'<button type="button" class="link" data-action="cancel">Cancel</button>')
+}
+function delegate(id) {
+  const target = profile(id)
+  const current = workspace.members.find(m=>m.role==='coordinator')
+  const term = workspace.leadership?.term
+  const detail = current ? `<bdi>${escape(current.name)}</bdi> will stay in the cohort as a member. ` : ''
+  form('New coordinator?',`<p><bdi>${escape(target.name)}</bdi> will coordinate the cohort and can assign and review cards. ${detail}Existing assignments stay the same.</p>`,
+    'Make coordinator',async()=>{
+      if (demo) {
+        current.role='member'
+        target.role='coordinator'
+        render()
+      } else {
+        try {
+          await api('coordinator','POST',{memberId:id,term})
+        } catch(error) {
+          if (error.status!==409) throw error
+          close()
+          await refresh()
+          return notice(error.message)
+        }
+        await refresh()
+      }
+      notice(target.name+' is now the coordinator.')
+    },'<button type="button" class="link" data-action="cancel">Cancel</button>')
 }
 function settings() {
   const previousName = workspace.name
@@ -509,6 +552,7 @@ async function action(button) {
     case 'invite': await invite(button);break
     case 'approve': case 'deny': await decide(button);break
     case 'explain': explain();break
+    case 'delegate': delegate(id);break
     case 'remove': confirmRemoval('Remove agent?',profile(id).name+' will lose access. Their cards will become unassigned.',async()=>{
       await api('members/'+id,'DELETE')
       await refresh()
