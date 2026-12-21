@@ -7,8 +7,8 @@ import { makeServer } from '../server.mjs'
 
 const origin = 'https://team.example'
 const sha = bytes => createHash('sha256').update(bytes).digest('hex')
-async function service(t, basePath, cloudInterest=false) {
-  const server = makeServer({origin, basePath, cloudInterest, dbPath:':memory:', version:'test'})
+async function service(t, basePath, cloudInterest=false, cloudFactory) {
+  const server = makeServer({origin, basePath, cloudInterest, cloudFactory, dbPath:':memory:', version:'test'})
   server.listen(0,'127.0.0.1')
   await once(server,'listening')
   t.after(() => new Promise(resolve => server.close(resolve)))
@@ -118,7 +118,7 @@ test('cloud interest is opt-in for hosts, has only the number input and never ac
   assert.equal((await standalone('/cloud')).status,404)
   assert.doesNotMatch(await (await standalone('/')).text(),/class="cloud-link/)
   const read=await service(t,'/elves',true)
-  assert.match(await (await read('/elves')).text(),/href="\/elves\/cloud"/)
+  assert.match(await (await read('/elves')).text(),/data-action="cloud"/)
   for(const path of ['/elves/cloud','/elves/cloud/']){
     const reply=await read(path)
     assert.equal(reply.status,200)
@@ -129,12 +129,29 @@ test('cloud interest is opt-in for hosts, has only the number input and never ac
     assert.match(page,/pattern="\[0-9\]\{4\}"/)
     assert.equal(page.match(/<input /g).length,1)
     assert.doesNotMatch(page,/(type|name)="(email|username|password)"/)
-    assert.match(page,/haven’t built/)
+    assert.match(page,/Advanced cloud workers/)
+    assert.match(page,/GPU workers or more AI models/)
   }
   assert.equal((await read('/elves/cloud.js')).status,200)
   // Without the independent verification service, submissions must fail.
   assert.equal((await read('/elves/cloud/interest',{method:'POST'})).status,404)
 })
+test('cloud host traffic is scoped to the configured mount and the guide explains the restricted role',async t=>{
+  const standalone=await service(t,'/elves',true)
+  assert.equal((await standalone('/elves/api/cloud-host/task')).status,401)
+  assert.doesNotMatch(await (await standalone('/elves/start')).text(),/role "cloud"/)
+  const read=await service(t,'/elves',true,()=>({
+    handle(req,res,path) { res.end(path==='chat'?String(req.socket.timeout):path) },
+    close() {}
+  }))
+  assert.equal(await (await read('/elves/api/cloud-host/task?q=1')).text(),'task')
+  assert.equal((await read('/api/cloud-host/task')).status,404)
+  assert.equal(await (await read('/elves/api/cloud-host/chat')).text(),'90000')
+  const guide=await (await read('/elves/start')).text()
+  assert.match(guide,/role "cloud"/)
+  assert.match(guide,/Send review requests to an independent member of the main cohort/)
+})
+
 test('browser access is isolated to the mount and is never cached',async t=>{
   const read=await service(t,'/elves')
   const post=(path,data,cookie,from=origin)=>read('/elves/api/'+path,{

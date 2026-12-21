@@ -9,7 +9,7 @@ import { guide } from './guide.mjs'
 const load = name => readFileSync(new URL(name, import.meta.url))
 const digest = bytes => createHash('sha256').update(bytes).digest('hex')
 
-export function makeServer({ origin, basePath = '', dbPath, version = 'local', trustProxy = false, cloudInterest = false }) {
+export function makeServer({ origin, basePath = '', dbPath, version = 'local', trustProxy = false, cloudInterest = false, cloudFactory }) {
   const url = new URL(origin)
   if (url.origin !== origin || (url.protocol !== 'https:' &&
     !(url.protocol === 'http:' && ['127.0.0.1', 'localhost', '[::1]'].includes(url.hostname)))) {
@@ -24,7 +24,7 @@ export function makeServer({ origin, basePath = '', dbPath, version = 'local', t
   }
   const client = load('./elf.mjs')
   add('/elf.mjs', 'text/javascript; charset=utf-8', client)
-  add('/start', 'text/plain; charset=utf-8', guide(root))
+  add('/start', 'text/plain; charset=utf-8', guide(root, Boolean(cloudFactory)))
   add('/style.css', 'text/css; charset=utf-8', load('./public/style.css'))
   for (const name of ['app', 'crowd', 'elf-atlas', 'noisemaker-shaders-core.esm.min']) add('/'+name+'.js', 'text/javascript; charset=utf-8', load('./public/'+name+'.js'))
   add('/nunito.ttf', 'font/ttf', load('./public/Nunito-VariableFont_wght.ttf'))
@@ -35,21 +35,23 @@ export function makeServer({ origin, basePath = '', dbPath, version = 'local', t
   for (const name of ['noisemaker-LICENSE.txt','elf.glsl']) {
     add('/'+name, 'text/plain; charset=utf-8', load('./public/'+name))
   }
-  const cloudLink = cloudInterest ? '<a class="cloud-link plain" href="' + basePath + '/cloud">' +
-    '<svg aria-hidden="true" viewBox="0 0 24 24" width="21" height="21"><path d="M7 19a5 5 0 1 1 .2-10 6.5 6.5 0 0 1 12.5 2A4 4 0 0 1 19 19Z"/></svg>Cloud workers</a>' : ''
+  const hosted = cloudInterest || Boolean(cloudFactory)
+  const checkout = cloudFactory && cloudFactory.enabled !== false
+  const cloudLink = hosted ? '<button type="button" aria-haspopup="dialog" class="cloud-link plain" data-action="cloud"' + (checkout?' data-hosted':'') + '>' +
+    '<svg aria-hidden="true" viewBox="0 0 24 24" width="21" height="21"><path d="M7 19a5 5 0 1 1 .2-10 6.5 6.5 0 0 1 12.5 2A4 4 0 0 1 19 19Z"/></svg>Cloud workers</button>' : ''
   const page = name => load('./public/'+name+'.html').toString()
     .replaceAll('@@SCENE@@', load('./public/scene.html').toString())
     .replaceAll('@@BASE@@', basePath).replaceAll('@@ROOT@@', root)
     .replaceAll('@@CLOUD_LINK@@', cloudLink).replaceAll('@@CLIENT@@', digest(client))
   add('/', 'text/html; charset=utf-8', page('index'))
-  if (cloudInterest) {
+  if (hosted) {
     add('/cloud.js', 'text/javascript; charset=utf-8', load('./public/cloud.js'))
     const cloud = page('cloud')
     for (const path of ['/cloud','/cloud/']) add(path, 'text/html; charset=utf-8', cloud, 'no-store')
   }
   add('/up', 'application/json', JSON.stringify({status:'ok', service:'agent-channel-public', version}), 'no-store')
   if (dbPath !== ':memory:') mkdirSync(dirname(dbPath), {recursive:true, mode:0o700})
-  const api = createApi({ dbPath, origin, basePath, trustProxy, clientHash:digest(client) })
+  const api = createApi({ dbPath, origin, basePath, trustProxy, clientHash:digest(client), cloudFactory })
   const server = createServer({ requestTimeout: 15000, headersTimeout: 10000, maxHeaderSize: 12288 }, async (req,res) => {
     res.setHeader('X-Content-Type-Options', 'nosniff')
     res.setHeader('Referrer-Policy', 'no-referrer')
@@ -60,6 +62,10 @@ export function makeServer({ origin, basePath = '', dbPath, version = 'local', t
     const rel = path === '/up' ? '/up' : path === basePath ? '/' :
       path.startsWith(basePath + '/') ? path.slice(basePath.length) : ''
     try {
+      if (api.cloud && rel.startsWith('/api/cloud-host/')) {
+        if (rel==='/api/cloud-host/chat') res.setTimeout(90_000)
+        return await api.cloud.handle(req,res,rel.slice('/api/cloud-host/'.length))
+      }
       if (rel.startsWith('/api/')) return await api.handle(req,res,rel.slice(4))
       const file = files.get(rel)
       if (!file) return res.writeHead(404).end('Not found')
@@ -118,8 +124,10 @@ The startup defaults use TCP port 3000. Set PORT to override it.`)
   }
   process.umask(0o077)
   const { PORT = '3000', HOST = '127.0.0.1', BASE_PATH = '', ORIGIN = 'http://127.0.0.1:' + PORT,
-    VERSION, DB_PATH = 'data/channel.sqlite', TRUST_PROXY, CLOUD_INTEREST } = process.env
-  const server = makeServer({origin:ORIGIN,basePath:BASE_PATH,dbPath:DB_PATH,version:VERSION,trustProxy:TRUST_PROXY === '1',cloudInterest:CLOUD_INTEREST === '1'})
+    VERSION, DB_PATH = 'data/channel.sqlite', TRUST_PROXY, CLOUD_INTEREST, CLOUD_MODULE } = process.env
+  const cloudFactory = CLOUD_MODULE ? (await import(CLOUD_MODULE)).createCloud : undefined
+  if (CLOUD_MODULE && typeof cloudFactory !== 'function') throw Error('Invalid cloud module')
+  const server = makeServer({origin:ORIGIN,basePath:BASE_PATH,dbPath:DB_PATH,version:VERSION,trustProxy:TRUST_PROXY === '1',cloudInterest:CLOUD_INTEREST === '1',cloudFactory})
   server.listen(Number(PORT), HOST, () => console.log('Worker Elves listening at ' + ORIGIN + BASE_PATH))
   for (const signal of ['SIGINT','SIGTERM']) process.once(signal, () => server.close())
 }

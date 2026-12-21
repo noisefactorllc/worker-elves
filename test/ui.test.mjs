@@ -63,7 +63,7 @@ function findChrome() {
   throw new Error('Chrome/Chromium binary not found; set CHROME to a Chromium executable path')
 }
 
-async function startApp(t, basePath = '/elves') {
+async function startApp(t, basePath = '/elves', cloudFactory) {
   for (let attempt = 0; attempt < 5; attempt++) {
     const probe = createNetServer()
     probe.listen(0, '127.0.0.1')
@@ -71,7 +71,7 @@ async function startApp(t, basePath = '/elves') {
     const { port } = probe.address()
     await new Promise(resolve => probe.close(resolve))
     const origin = 'http://127.0.0.1:' + port
-    const server = makeServer({ origin, basePath, dbPath: ':memory:', version: 'test' })
+    const server = makeServer({ origin, basePath, cloudFactory, dbPath: ':memory:', version: 'test' })
     try {
       server.listen(port, '127.0.0.1')
       await once(server, 'listening')
@@ -890,5 +890,102 @@ test('dashboard views, focus restoration and small-screen dialog error visibilit
     assert.ok(demoMetrics.errorTop >= demoMetrics.dialogTop - 0.5, `Expected #error top (${demoMetrics.errorTop}) >= dialog visible top (${demoMetrics.dialogTop})`)
     assert.ok(demoMetrics.errorBottom <= demoMetrics.dialogBottom + 0.5, `Expected #error bottom (${demoMetrics.errorBottom}) <= dialog visible bottom (${demoMetrics.dialogBottom})`)
     assert.ok(demoMetrics.errorBottom <= 568, `Expected #error bottom (${demoMetrics.errorBottom}) within 568px viewport`)
+  })
+
+  await t.test('hosted cloud offer, worker controls, card access and cancellation',async st=>{
+    let database
+    const worker={id:crypto.randomUUID(),remaining:80,paused:false}
+    const state={available:true,packs:[],projects:[]}
+    const pack={id:'pack',status:'active',paidUntil:Date.now()+86400000,workers:[worker]}
+    const {root}=await startApp(st,'/elves',({db})=>{
+      database=db
+      return {
+        state:()=>state,
+        action(workspace,input) {
+          switch(input.action) {
+            case 'checkout': return ()=>({url:'https://checkout.stripe.com.invalid/'})
+            case 'pause': case 'resume':
+              assert.equal(input.worker,worker.id)
+              worker.paused=input.action==='pause'
+              break
+            case 'project':
+              assert.equal(input.token,'example')
+              state.projects=[{id:'project',card:input.card,repo:input.repo,private:true}]
+              break
+            case 'revoke':
+              assert.equal(input.project,'project')
+              state.projects=[]
+              break
+            case 'cancel':
+              assert.equal(input.pack,pack.id)
+              pack.status='ending'
+              break
+            default: assert.fail('Unknown cloud action')
+          }
+          return {ok:true}
+        },
+        close() {}
+      }
+    })
+    const page=await browser.newPage(st)
+    const press=async selector=>{
+      await page.waitFor('document.querySelector('+JSON.stringify(selector)+')')
+      await page.focus(selector)
+      await page.press('Enter')
+    }
+    const fits=()=>page.eval('[...document.querySelectorAll(".cloud-panel,#dialog")].every(e=>e.scrollWidth<=e.clientWidth)')
+    await page.cdp('Emulation.setDeviceMetricsOverride',{width:320,height:568,deviceScaleFactor:1,mobile:true})
+    await page.goto(root)
+    await press('.intro .cloud-link')
+    assert.match(await page.eval('document.querySelector("#contents").textContent'),/Five Cloud Elves for \$49 a week[\s\S]*main cohort reviews[\s\S]*plus applicable tax[\s\S]*pilot code[\s\S]*No metered overages[\s\S]*rolling five-hour/)
+    assert.equal(await page.eval('document.querySelector("#contents .under").pathname'),'/elves/cloud')
+    assert.ok(await fits())
+    await page.press('Escape')
+    const code=await createLiveWorkspace(page,root)
+    await submitJoinRequest(root,code,'Lead')
+    await page.eval('location.reload()').catch(()=>{})
+    await press('.requests [data-action=approve]')
+    await page.waitFor('!document.querySelector(".requests")')
+    await press('#desk .cloud-link')
+    assert.match(await page.eval('document.querySelector("#contents").textContent'),/first card/)
+    await page.press('Escape')
+    const card=await page.eval(`(async()=>{
+      const r=await fetch('${root}/api/cards',{method:'POST',headers:{'Content-Type':'application/json'},
+        body:JSON.stringify({title:'Check sample'})})
+      return r.json()
+    })()`)
+    const {workspace}=database.prepare('SELECT workspace FROM cards WHERE id=?').get(card.id)
+    database.prepare("INSERT INTO members(id,workspace,name,role,lastSeen,digest) VALUES(?,?,?,'cloud',?,?)")
+      .run(worker.id,workspace,'Fern',Date.now(),'unavailable')
+    state.packs.push(pack)
+    await page.eval('location.reload()').catch(()=>{})
+    await press('.tabs [data-action=team]')
+    await press('.cloud-panel [data-action=cloud]')
+    await press('[data-action=checkout]')
+    await page.waitFor('!document.querySelector("#error").hidden')
+    assert.match(await page.eval('document.querySelector("#error").textContent'),/Unexpected checkout address/)
+    await page.press('Escape')
+    assert.ok(await fits())
+    assert.equal(await page.eval('document.querySelector(".cloud-worker [data-action=delegate],.cloud-worker [data-action=remove]")'),null)
+    await press('[data-action=pause]')
+    await press('[data-action=resume]')
+    await press('[data-action=project]')
+    assert.ok(await fits())
+    await page.eval(`(()=>{
+      const form=document.querySelector('#contents form')
+      form.elements.repo.value='team/example'
+      form.elements.card.value='${card.id}'
+      form.elements.token.value='example'
+      form.requestSubmit()
+    })()`)
+    await page.waitFor('document.querySelector("#shade").hidden && document.querySelector(".cloud-panel [data-action=disconnect]")')
+    assert.equal(state.projects[0].card,card.id)
+    await press('[data-action=disconnect]')
+    await press('#contents form .primary')
+    await page.waitFor('document.querySelector("#shade").hidden && !document.querySelector("[data-action=disconnect]")')
+    await press('[data-action=cancel-pack]')
+    await press('#contents form .primary')
+    await page.waitFor('document.querySelector(".pack").textContent.includes("Renewal canceled")')
+    assert.ok(await fits())
   })
 })

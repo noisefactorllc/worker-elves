@@ -14,7 +14,7 @@ const clientHash = 'a'.repeat(64)
 const fresh = () => randomBytes(32).toString('base64url')
 const shortCode = /^[A-HJ-NP-Z2-9]{4}-[A-HJ-NP-Z2-9]{4}$/
 
-async function setup(t, { secure = false, trustProxy = false } = {}) {
+async function setup(t, { secure = false, trustProxy = false, cloudFactory } = {}) {
   const dir = mkdtempSync(join(tmpdir(), 'channel-api-'))
   const dbPath = join(dir, 'store.db')
   const basePath = '/elves'
@@ -31,7 +31,7 @@ async function setup(t, { secure = false, trustProxy = false } = {}) {
   function reopen(beforeOpen) {
     api?.close()
     beforeOpen?.()
-    api = createApi({ dbPath, origin, basePath, trustProxy, clientHash })
+    api = createApi({ dbPath, origin, basePath, trustProxy, clientHash, cloudFactory })
   }
   reopen()
   t.after(async () => {
@@ -1643,4 +1643,74 @@ test('related IPv6 networks share an allocation ceiling that releases on expiry'
   assert.equal((await open('2001:db8:a:ffff::1')).status, 201)
   assert.equal((await open('2001:db8:a:fffe::1')).status, 429)
   assert.equal((await send('GET', '/state', { cookie: owner.cookie })).status, 200)
+})
+
+test('cloud subscriptions are owner-only and workers can submit only their assignments for cohort review', async t => {
+  let host, actions = 0, closed = false
+  const { send, workspace, enroll, reopen } = await setup(t, { cloudFactory(ctx) {
+    host = ctx
+    return {
+      state: id => ({ available:true, packs:[], projects:[], id }),
+      action(id,input) {
+        assert.equal(host.db.isTransaction,true)
+        actions++
+        return async () => {
+          assert.equal(host.db.isTransaction,false)
+          if (input.action==='fail') throw new ctx.Problem(409,'Payment unavailable')
+          return { id }
+        }
+      },
+      close() { closed = true }
+    }
+  } })
+  const cookie=await workspace()
+  const state=async auth=>(await send('GET','/state',auth)).data
+  const { workspaceId:id }=await state({cookie})
+  const headers={'x-cohort-id':id}
+  const buy = auth => send('POST','/cloud',{body:{action:'checkout'},...auth})
+  assert.equal((await buy({cookie,headers})).status,409)
+  const lead=await enroll(cookie,'Lead','coordinator')
+  assert.equal((await buy({cookie,headers})).status,409)
+  const helper=await enroll(cookie,'Peer')
+  const cloud={id:crypto.randomUUID(),role:'cloud'}
+  const secret=fresh()
+  const { db,notify,changeCard }=host
+  db.prepare("INSERT INTO members(id,workspace,name,role,lastSeen,digest) VALUES (?,?,?,'cloud',?,?)")
+    .run(cloud.id,id,'Worker',Date.now(),createHash('sha256').update(secret).digest('hex'))
+  const card=(await send('POST','/cards',{cookie,body:{title:'Run checks',assignee:cloud.id}})).data
+  assert.equal(card.assignee,cloud.id)
+  assert.equal((await buy({cookie})).status,403)
+  assert.equal((await buy({cookie,headers:{...headers,origin:'https://other.example'}})).status,403)
+  assert.equal((await buy({cookie,headers:{'x-cohort-id':'unknown'}})).status,401)
+  assert.equal((await buy(lead)).status,403)
+  assert.equal((await buy(helper)).status,403)
+  assert.equal(actions,0)
+  assert.deepEqual((await buy({cookie,headers})).data,{id})
+  assert.equal(actions,1)
+  const failed=await send('POST','/cloud',{cookie,headers,body:{action:'fail'}})
+  assert.equal(failed.status,409)
+  assert.equal(failed.data.error,'Payment unavailable')
+  assert.equal((await state({cookie})).cloud.id,id)
+  assert.ok(!('cloud' in await state(lead)))
+  assert.ok(!('cloud' in await state(helper)))
+  assert.equal((await send('GET','/state',{token:secret})).status,401)
+  assert.equal((await send('DELETE','/members/'+cloud.id,{cookie})).status,404)
+  const term=(await state(lead)).leadership.term
+  assert.equal((await send('POST','/coordinator',{cookie,body:{memberId:cloud.id,term}})).status,409)
+  assert.equal((await send('POST','/messages',{token:lead.token,body:{to:cloud.id,body:'Hi'}})).status,400)
+  const update=(actor,patch)=>changeCard(db,id,actor,'PATCH',card.id,{revision:1,...patch})
+  assert.throws(()=>update(cloud,{status:'done'}),/cohort reviews/)
+  assert.throws(()=>update(cloud,{status:'review',title:'New'}),/Unexpected field/)
+  assert.throws(()=>update({...cloud,id:helper.id},{status:'working'}),/own assignments/)
+  assert.equal(update(cloud,{status:'review',evidence:'Ready to review'}).status,'review')
+  assert.equal(notify(id,cloud.id,'Review my checks'),true)
+  assert.throws(()=>notify(id,helper.id,'Test'),/Unknown cloud worker/)
+  assert.equal((await send('GET','/messages',lead)).data.messages[0].from,cloud.id)
+  assert.deepEqual((await send('GET','/messages',helper)).data.messages,[])
+  assert.deepEqual((await state(lead)).guard.issues,[{memberId:helper.id,action:'restartWatch'}])
+  assert.equal((await send('POST','/step-down',{token:lead.token,body:{term}})).status,200)
+  assert.equal(notify(id,cloud.id,'No coordinator'),false)
+  assert.equal((await state(helper)).leadership.election.required,1)
+  reopen()
+  assert.ok(closed)
 })

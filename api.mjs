@@ -273,9 +273,10 @@ function changeCard(db, workspace, actor, method, id, input, url) {
   const existing = id && byId.get(id)
   if (id) check(existing, 404, 'Card not found')
   const patch = method === 'PATCH'
-  if (actor.role === 'member') {
+  if (actor.role === 'member' || actor.role === 'cloud') {
     check(patch && existing.assignee === actor.id, 403, 'Only update your own assignments')
     fields(input, ['revision', 'status', 'evidence', 'commit'])
+    if (actor.role === 'cloud') check(['working','blocked','review'].includes(input.status), 403, 'The cohort reviews cloud assignments')
   }
   if (method === 'DELETE') {
     check(url.searchParams.get('revision') === String(existing.revision), 409, 'Reload this card before deleting')
@@ -335,7 +336,7 @@ function changeCard(db, workspace, actor, method, id, input, url) {
   return card
 }
 
-export function createApi({ dbPath, origin, basePath, trustProxy = false, clientHash }) {
+export function createApi({ dbPath, origin, basePath, trustProxy = false, clientHash, cloudFactory }) {
   const secure = new URL(origin).protocol === 'https:'
   const root = basePath || '/'
   const cookieName = (secure ? (root === '/' ? '__Host-' : '__Secure-') : '') + 'channel_owner'
@@ -437,6 +438,17 @@ export function createApi({ dbPath, origin, basePath, trustProxy = false, client
       throw error
     }
   }
+  function notify(workspace, memberId, body) {
+    check(db.prepare("SELECT 1 FROM members WHERE workspace=? AND id=? AND role='cloud'").get(workspace, memberId),
+      403, 'Unknown cloud worker')
+    const coordinator = db.prepare("SELECT id FROM members WHERE workspace=? AND role='coordinator'").get(workspace)
+    if (!coordinator) return false
+    db.prepare('INSERT INTO messages(workspace,sender,recipient,body,createdAt) VALUES(?,?,?,?,?)')
+      .run(workspace, memberId, coordinator.id, text(body, 'message', 4000, true), Date.now())
+    prune('messages', workspace, messageOverhead)
+    return true
+  }
+  const cloud = cloudFactory?.({ db, root:origin + basePath, maintain, changeCard, notify, Problem })
   maintain(opened)
 
   // Renewals from another tab may arrive late. Each grant has its own cookie
@@ -573,7 +585,7 @@ export function createApi({ dbPath, origin, basePath, trustProxy = false, client
       const invitation = query('SELECT expiresAt FROM channels WHERE workspace=? AND expiresAt>?',id,now)
       const visiting = query(`SELECT w.name,p.id,p.verification FROM channel_peers p JOIN workspaces w ON p.workspace=w.id
         WHERE p.member=? AND p.workspace<>? AND (p.expiresAt IS NULL OR p.expiresAt>?)`,result.leadership.coordinatorId,id,now)
-      return { ...result, workspaceId:id, cohorts, channel:{ peers, invitation, visiting } }
+      return { ...result, workspaceId:id, cohorts, channel:{ peers, invitation, visiting }, cloud:cloud?.state(id) }
     }
 
     function checkCapacity() {
@@ -767,7 +779,7 @@ export function createApi({ dbPath, origin, basePath, trustProxy = false, client
 
     const actor = bearer
       ? query(`SELECT m.id,m.workspace,m.role,m.lastSeen,m.joinedAfter,w.expires FROM current_members m JOIN workspaces w
-          ON m.workspace=w.id WHERE m.digest=? AND w.expires>?`, hash(bearer), now)
+          ON m.workspace=w.id WHERE m.digest=? AND m.role IN ('member','coordinator') AND w.expires>?`, hash(bearer), now)
       : ownerRecord && { ...ownerActor, workspace: ownerRecord.id }
     const requestId = path.match(/^\/requests\/([a-f0-9-]+)$/)?.[1]
     if (!actor && bearer && method === 'DELETE' && requestId) {
@@ -855,6 +867,16 @@ export function createApi({ dbPath, origin, basePath, trustProxy = false, client
     }
 
     if (method === 'GET' && path === '/state') return isOwner ? dashboard(workspace) : inspect(workspace, actor, now)
+    if (cloud && post && path === '/cloud') {
+      check(isOwner && selected === workspace, 403, 'Select a cohort as its owner')
+      check(!ownerRecord.pending, 409, 'Approve your coordinator first')
+      if (input.action === 'checkout') {
+        check(query("SELECT 1 FROM members WHERE workspace=? AND role='coordinator'", workspace),
+          409, 'Choose a coordinator first')
+        check(query('SELECT 1 FROM cards WHERE workspace=?', workspace), 409, 'Add a card first')
+      }
+      return cloud.action(workspace, input)
+    }
     if (post && path === '/workspace/delete') {
       check(isOwner && selected === workspace, 403, 'Select a cohort as its owner')
       fields(input, ['name'])
@@ -1012,7 +1034,7 @@ export function createApi({ dbPath, origin, basePath, trustProxy = false, client
       if (query("SELECT 1 FROM members WHERE workspace=? AND id=? AND role='coordinator'", workspace, memberId)) {
         handoff(workspace, null, now)
       } else nextTerm(workspace)
-      const removed = query('DELETE FROM members WHERE workspace=? AND id=? RETURNING digest', workspace, memberId)
+      const removed = query("DELETE FROM members WHERE workspace=? AND id=? AND role<>'cloud' RETURNING digest", workspace, memberId)
       check(removed, 404, 'Member not found')
       remember(workspace, removed.digest)
       run('DELETE FROM invites WHERE workspace=? AND issuer=?', workspace, memberId)
@@ -1054,7 +1076,7 @@ export function createApi({ dbPath, origin, basePath, trustProxy = false, client
         fields(input, ['to', 'body', 'replyTo'])
         const body = text(input.body, 'message', 4000, true)
         const { to, replyTo } = input
-        const recipient = typeof to === 'string' && to !== 'all' && query('SELECT role FROM members WHERE workspace=? AND id=?', workspace, to)
+        const recipient = typeof to === 'string' && to !== 'all' && query("SELECT role FROM members WHERE workspace=? AND id=? AND role<>'cloud'", workspace, to)
         check(to === 'all' || recipient, 400, 'Unknown recipient')
         if (replyTo !== undefined) {
           check(leader, 403, 'Coordinator only')
@@ -1158,6 +1180,8 @@ export function createApi({ dbPath, origin, basePath, trustProxy = false, client
         if (db.isTransaction) db.exec('ROLLBACK')
         throw error
       }
+      // A host may defer work that depends on a committed request, such as opening checkout.
+      if (typeof result === 'function') result = await result()
       if (reply.cookie) res.setHeader('Set-Cookie', reply.cookie)
     } catch (error) {
       if (!req.complete) {
@@ -1179,7 +1203,7 @@ export function createApi({ dbPath, origin, basePath, trustProxy = false, client
   }
 
   function close() {
-    try { maintain(Date.now(), true) } finally { db.close() }
+    try { cloud?.close(); maintain(Date.now(), true) } finally { db.close() }
   }
-  return { handle, close }
+  return { handle, close, cloud }
 }
