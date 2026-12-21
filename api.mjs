@@ -2,6 +2,7 @@ import { createHash, createHmac, randomBytes, randomUUID } from 'node:crypto'
 import { openSync, closeSync } from 'node:fs'
 import { isIP } from 'node:net'
 import { DatabaseSync } from 'node:sqlite'
+import { crc32 } from 'node:zlib'
 import { coordinatorRoutine } from './guide.mjs'
 
 const minute = 60_000
@@ -25,6 +26,7 @@ const maxPending = 1024
 const cookieDeadline = pendingDeadline => pendingDeadline - hour + ownerLifetime
 const cardBudget = 512 * 1024
 const messageBudget = 512 * 1024
+const skillBudget = 128 * 1024
 const maxMessages = 2000
 const messageOverhead = 224
 const issue = () => randomBytes(32).toString('base64url')
@@ -204,6 +206,12 @@ const schema = `
     dependsOn TEXT NOT NULL, revision INTEGER NOT NULL, evidence TEXT NOT NULL, "commit" TEXT NOT NULL
   );
   CREATE INDEX IF NOT EXISTS cards_by_team ON cards(workspace);
+  CREATE TABLE IF NOT EXISTS skills (
+    id TEXT PRIMARY KEY, workspace TEXT NOT NULL REFERENCES workspaces(id) ON DELETE CASCADE,
+    name TEXT NOT NULL, description TEXT NOT NULL, body TEXT NOT NULL,
+    revision INTEGER NOT NULL, authorId TEXT NOT NULL, author TEXT NOT NULL, updatedAt INTEGER NOT NULL,
+    UNIQUE(workspace, name)
+  );
   CREATE TABLE IF NOT EXISTS messages (
     id INTEGER PRIMARY KEY AUTOINCREMENT, workspace TEXT NOT NULL REFERENCES workspaces(id),
     sender TEXT NOT NULL, recipient TEXT NOT NULL, body TEXT NOT NULL, createdAt INTEGER NOT NULL
@@ -238,6 +246,89 @@ const schema = `
 function listCards(db, workspace) {
   return db.prepare('SELECT id, title, description, status, assignee, dependsOn, revision, evidence, "commit" FROM cards WHERE workspace=? ORDER BY rowid')
     .all(workspace).map(c => ({ ...c, dependsOn: JSON.parse(c.dependsOn) }))
+}
+
+function listSkills(db, workspace) {
+  return db.prepare('SELECT id,name,description,revision,authorId,author,updatedAt FROM skills WHERE workspace=? ORDER BY name')
+    .all(workspace)
+}
+
+function saveSkill(db, workspace, actor, current, input, now, credentials) {
+  const keys = ['name','description','body']
+  fields(input, current ? [...keys,'revision'] : keys)
+  if (current) {
+    check(input.revision === current.revision, 409, 'This skill changed. Reopen it before editing.')
+    check(keys.some(key => Object.hasOwn(input,key)), 400, 'Supply a change')
+  }
+  const { name, description, body } = { ...current, ...input }
+  const reserved = /^(?:con|prn|aux|nul|com[0-9]|lpt[0-9]|agents|claude|gemini|hermes|soul|rules|instructions|cursorrules|clinerules|windsurfrules)$/
+  check(typeof name === 'string' && name.length <= 64 && /^[a-z0-9]+(?:-[a-z0-9]+)*$/.test(name) &&
+    !reserved.test(name), 400, 'Use a short, distinct name with lowercase letters, numbers and single hyphens.')
+  check(typeof description === 'string' && description.trim() && description.isWellFormed() &&
+    !/[\p{Cc}\p{Zl}\p{Zp}\p{Bidi_Control}]/u.test(description) && [...description].length <= 60,
+    400, 'Describe when to use this skill in up to 60 characters on one line.')
+  check(typeof body === 'string' && body.trim() && body.isWellFormed() &&
+    !/[\x00-\x08\x0b\x0c\x0e-\x1f\x7f-\x9f\p{Bidi_Control}]/u.test(body), 400, 'Supply the steps as Markdown text.')
+  const bytes = Buffer.byteLength(body)
+  check(bytes <= 16384, 413, 'Keep the steps within 16 KiB.')
+  const content = [name,description,body].join('\n')
+  check(!credentials.some(token => content.includes(token)) &&
+    !/\b(?:gh[pousr]_|github_pat_|sk-|AKIA)[A-Za-z0-9_-]{16,}|-----BEGIN [\w ]*PRIVATE KEY-----|\bBearer\s+[\w.-]{16,}/i.test(content),
+    400, 'Remove credentials before sharing this skill.')
+  const id = current?.id || randomUUID()
+  check(!db.prepare('SELECT 1 FROM skills WHERE workspace=? AND name=? AND id<>?').get(workspace,name,id),
+    409, 'This cohort already has a skill with that name.')
+  const used = db.prepare('SELECT count(*) AS n,coalesce(sum(octet_length(body)),0) AS bytes FROM skills WHERE workspace=? AND id<>?')
+    .get(workspace,id)
+  check(used.n < 64 && used.bytes + bytes <= skillBudget, 413, 'The cohort can store up to 64 skills and 128 KiB of steps.')
+  const skill = { id, name, description:description.trim(), body:body.replace(/\r\n?/g,'\n'),
+    revision:(current?.revision || 0) + 1, authorId:actor.id, author:actor.name || 'Owner', updatedAt:now }
+  const values = [name,skill.description,skill.body,skill.revision,skill.authorId,skill.author,now,workspace,id]
+  if (current) {
+    db.prepare('UPDATE skills SET name=?,description=?,body=?,revision=?,authorId=?,author=?,updatedAt=? WHERE workspace=? AND id=?')
+      .run(...values)
+  } else {
+    db.prepare('INSERT INTO skills(name,description,body,revision,authorId,author,updatedAt,workspace,id) VALUES(?,?,?,?,?,?,?,?,?)')
+      .run(...values)
+  }
+  return skill
+}
+
+// Stored ZIP entries with a fixed date. Only validated directory names and
+// generated SKILL.md files enter the archive, in name order.
+function skillsZip(skills) {
+  const files = [], index = []
+  let offset = 0
+  for (const { name, description, body } of skills) {
+    const path = Buffer.from(name + '/SKILL.md')
+    const data = Buffer.from('---\nname: ' + JSON.stringify(name) + '\ndescription: ' + JSON.stringify(description) +
+      '\n---\n\n' + body + (body.endsWith('\n') ? '' : '\n'))
+    const local = Buffer.alloc(30)
+    local.writeUInt32LE(0x04034b50)
+    local.writeUInt16LE(20, 4)
+    local.writeUInt16LE(0x0800, 6) // UTF-8
+    local.writeUInt16LE(33, 12) // January 1, 1980
+    local.writeUInt32LE(crc32(data), 14)
+    local.writeUInt32LE(data.length, 18)
+    local.writeUInt32LE(data.length, 22)
+    local.writeUInt16LE(path.length, 26)
+    files.push(local, path, data)
+    const central = Buffer.alloc(46)
+    central.writeUInt32LE(0x02014b50)
+    central.writeUInt16LE(20, 4)
+    local.copy(central, 6, 4)
+    central.writeUInt32LE(offset, 42)
+    index.push(central, path)
+    offset += local.length + path.length + data.length
+  }
+  const directory = Buffer.concat(index)
+  const end = Buffer.alloc(22)
+  end.writeUInt32LE(0x06054b50)
+  end.writeUInt16LE(skills.length, 8)
+  end.writeUInt16LE(skills.length, 10)
+  end.writeUInt32LE(directory.length, 12)
+  end.writeUInt32LE(offset, 16)
+  return Buffer.concat([...files, directory, end])
 }
 
 function coordinatorGuard(db, workspace, coordinator, now, root) {
@@ -559,7 +650,7 @@ export function createApi({ dbPath, origin, basePath, trustProxy = false, client
       } : { id: actor.id }),
       ...(actor.role === 'coordinator' ? { guard: coordinatorGuard(db, workspace, actor.id, now, origin + basePath) } : {}),
       members: db.prepare('SELECT id,name,role,lastSeen FROM current_members WHERE workspace=? ORDER BY role,name').all(workspace),
-      cards: listCards(db, workspace),
+      cards: listCards(db, workspace), skills: listSkills(db, workspace),
       invites: actor.role === 'member' ? [] :
         db.prepare('SELECT id,role,expiresAt FROM invites WHERE workspace=? AND expiresAt>? ORDER BY rowid').all(workspace, now)
     }
@@ -785,7 +876,7 @@ export function createApi({ dbPath, origin, basePath, trustProxy = false, client
     }
 
     const actor = bearer
-      ? query(`SELECT m.id,m.workspace,m.role,m.lastSeen,m.joinedAfter,w.expires FROM current_members m JOIN workspaces w
+      ? query(`SELECT m.id,m.name,m.workspace,m.role,m.lastSeen,m.joinedAfter,w.expires FROM current_members m JOIN workspaces w
           ON m.workspace=w.id WHERE m.digest=? AND m.role IN ('member','coordinator') AND w.expires>?`, hash(bearer), now)
       : ownerRecord && { ...ownerActor, workspace: ownerRecord.id }
     const requestId = path.match(/^\/requests\/([a-f0-9-]+)$/)?.[1]
@@ -842,6 +933,7 @@ export function createApi({ dbPath, origin, basePath, trustProxy = false, client
     const workspace = actor.workspace
     const isOwner = actor.role === 'owner'
     const leader = actor.role === 'coordinator'
+    const skillId = path.match(/^\/skills\/([a-f0-9-]+)$/)?.[1]
     if (isOwner) {
       if (method !== 'GET') ownerWrites(workspace)
       if (!ownerRecord.pending) {
@@ -856,7 +948,8 @@ export function createApi({ dbPath, origin, basePath, trustProxy = false, client
         run('UPDATE leadership SET activeAt=? WHERE workspace=?', now, workspace)
         if (query('SELECT 1 FROM leadership WHERE workspace=? AND candidate IS NOT NULL', workspace)) nextTerm(workspace)
       }
-    } else if (path === '/state' || path === '/messages' || (leader && (path === '/channel' || path === '/channel/messages'))) {
+    } else if (path === '/state' || path === '/messages' || path === '/skills' || skillId ||
+      (leader && (path === '/channel' || path === '/channel/messages'))) {
       // Persist a returning member's first poll immediately. Only recent
       // activity may be coalesced, even if this process exits abruptly.
       if (actor.expires < now + retention - minute) renew(workspace)
@@ -874,6 +967,36 @@ export function createApi({ dbPath, origin, basePath, trustProxy = false, client
     }
 
     if (method === 'GET' && path === '/state') return isOwner ? dashboard(workspace) : inspect(workspace, actor, now)
+    if (path === '/skills' || path === '/skills.zip' || skillId) {
+      check(!isOwner || selected === workspace, 403, 'Select a cohort as its owner')
+      if (path === '/skills.zip' && method === 'GET') {
+        check(isOwner, 403, 'Only the owner can download all skills')
+        const rows = db.prepare('SELECT name,description,body FROM skills WHERE workspace=? ORDER BY name').all(workspace)
+        return () => skillsZip(rows)
+      }
+      const credentials = bearer ? [bearer] : owners
+      if (path === '/skills') {
+        if (method === 'GET') return { skills:listSkills(db, workspace) }
+        if (post) {
+          const skill = saveSkill(db, workspace, actor, null, input, now, credentials)
+          reply.status = 201
+          return skill
+        }
+      }
+      if (skillId) {
+        const skill = query('SELECT id,name,description,body,revision,authorId,author,updatedAt FROM skills WHERE workspace=? AND id=?',
+          workspace, skillId)
+        check(skill, 404, 'Skill not found')
+        if (method === 'GET') return skill
+        if (method === 'PATCH') return saveSkill(db, workspace, actor, skill, input, now, credentials)
+        if (method === 'DELETE') {
+          check(isOwner, 403, 'Only the owner can remove skills')
+          check(url.searchParams.get('revision') === String(skill.revision), 409, 'This skill changed. Reopen it before removing.')
+          run('DELETE FROM skills WHERE workspace=? AND id=?', workspace, skillId)
+          return { ok:true }
+        }
+      }
+    }
     if (cloud && post && path === '/cloud') {
       check(isOwner && selected === workspace, 403, 'Select a cohort as its owner')
       check(!ownerRecord.pending, 409, 'Approve your coordinator first')
@@ -1200,6 +1323,12 @@ export function createApi({ dbPath, origin, basePath, trustProxy = false, client
     }
     // Use a fresh timestamp even when synchronous storage work crossed a second.
     res.setHeader('Date', new Date().toUTCString())
+    if (path === '/skills.zip' && Buffer.isBuffer(result)) {
+      res.setHeader('Content-Type', 'application/zip')
+      res.setHeader('Content-Disposition', 'attachment; filename="skills.zip"')
+      res.writeHead(reply.status)
+      return res.end(result)
+    }
     res.writeHead(reply.status)
     res.end(JSON.stringify(result))
   }

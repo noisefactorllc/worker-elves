@@ -192,6 +192,12 @@ ul{padding:0;margin:0;list-style:none}
 .row{display:grid;align-items:center;grid-template-columns:152px 1fr 24% 18px;gap:12px}
 .board li{content-visibility:auto;contain-intrinsic-block-size:auto 71px}
 .row:hover{background:var(--fog)}
+.skills .row{grid-template-columns:minmax(0,1fr) minmax(0,28%) 18px;padding-inline:5px;overflow-wrap:anywhere}
+.skills ul,#no-skills{margin-top:16px}
+#skill-search{margin-top:18px}
+.skill-body{white-space:pre-wrap;overflow-wrap:anywhere;background:var(--fog);padding:14px;border-radius:12px;font-size:15px;line-height:1.55}
+#dialog:has(.skill-body,#contents textarea[name=body]){width:min(100%,680px)}
+#dialog:has(.skill-body) h2{overflow-wrap:anywhere}
 .task,.owner{overflow-wrap:anywhere;min-width:0;font-weight:820;font-size:17px;line-height:1.32}
 .task small{display:block;margin-top:4px}
 .owner{font-size:15px;font-weight:730;gap:8px}
@@ -232,6 +238,7 @@ ul{padding:0;margin:0;list-style:none}
 #dialog h3+p{margin-top:4px}
 #dialog p{overflow-wrap:anywhere;font-weight:620}
 #dialog .primary{width:fit-content}
+#dialog #edit-skill{margin-top:0}
 #dialog label,#dialog summary{font-weight:860}
 #dialog summary{cursor:pointer}
 #dialog summary::marker{color:var(--hf-accent)}
@@ -258,7 +265,7 @@ input[type=checkbox]{width:18px;height:18px;margin:5px 0 0;flex:none;accent-colo
   .tabs button{font-size:14px;padding:7px 11px}
   .tools .primary{padding:8px 13px;font-size:14px}
   .cohort-tools{gap:14px}
-  .tools .cohort-tools:has([data-action=invite]):has([data-action=new]){width:100%;justify-content:space-between}
+  .tools .cohort-tools:has([data-action=new],[data-action=new-skill]){width:100%;justify-content:space-between}
   .tools .cohort-tools:empty{display:none}
   .switch svg{width:26px;height:26px}
   .sheet.board li{contain-intrinsic-block-size:auto 94px}
@@ -268,6 +275,8 @@ input[type=checkbox]{width:18px;height:18px;margin:5px 0 0;flex:none;accent-colo
   .row .owner{grid-area:2/2;font-size:14px;max-width:40vw}
   .row .owner img,.row .blank{width:30px;height:30px}
   .row .chevron{display:none}
+  .skills .row{grid-template-columns:minmax(0,1fr);gap:5px}
+  .skills .row .task{grid-area:auto}
   .sort{padding:12px 16px}
   .sheet{border-radius:16px}
   #dialog{padding:21px 18px}

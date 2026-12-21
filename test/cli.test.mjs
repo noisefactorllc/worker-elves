@@ -185,7 +185,7 @@ test('external coordinator profiles use only the channel and a separate cursor',
     const result=await run(['connect',root,'Sky','ABCD-2345','Non-Elves','Studio team'])
     assert.equal(result.verification,'TEST-2222')
     assert.deepEqual(requests[0].body,{code:'ABCD-2345',kind:'Non-Elves',cohort:'Studio team',name:'Sky'})
-    for (const args of [['state'],['read'],['channel','join'],['send','all']]) await run(args,'',false)
+    for (const args of [['state'],['read'],['channel','join'],['send','all'],['skills','list']]) await run(args,'',false)
     assert.equal(requests.length,1)
     assert.equal((await run(['channel','state'])).id,id)
     assert.equal((await run(['channel','watch','1'])).pending,true)
@@ -385,6 +385,34 @@ test('card inputs preserve dependencies, revision and evidence; route fragments 
     ])
 })
 
+test('skills use the selected profile, send Markdown via stdin and require a revision for edits', async t => {
+    const { run, requests, enroll, replies } = await fixture(t)
+    await enroll(undefined, true, 'river')
+    const skills = (args, input, ok) => run(['skills', ...args, '--profile', 'river'], input, ok)
+    const url = '/elves/api/skills'
+    const item = { name:'preview', description:'Check the preview', body:'## Try\n\nRead it.' }
+    const edit = { revision:1, body:'\\'.repeat(16384) }
+    const saved = { ...item, id:'skill-a', revision:1 }
+    replies.set(url, () => ({ status:200, data:{ skills:[] } }))
+    assert.deepEqual((await skills(['list'])).skills, [])
+    replies.set(url, () => ({ status:201, data:saved }))
+    assert.deepEqual(await skills(['add'], JSON.stringify(item)), saved)
+    const path = url + '/skill-a'
+    replies.set(path, () => ({ status:200, data:saved }))
+    assert.equal((await skills(['read','skill-a'])).body, item.body)
+    replies.set(path, () => ({ status:409 }))
+    assert.match((await skills(['update','skill-a'], JSON.stringify(edit), false)).error, /revision/)
+    await skills(['update','skill-a'], '{}', false)
+    await skills(['read','../state'], '', false)
+    await skills(['add'], '[]', false)
+    assert.deepEqual(requests.slice(1), [
+        { method:'GET', url, body:null, valid:true },
+        { method:'POST', url, body:item, valid:true },
+        { method:'GET', url:path, body:null, valid:true },
+        { method:'PATCH', url:path, body:edit, valid:true },
+    ])
+})
+
 test('onboarding guide pins the exact standalone client to the configured site', async () => {
     const { guide } = await import('../guide.mjs')
     const text = guide('https://example.org/office')
@@ -393,6 +421,9 @@ test('onboarding guide pins the exact standalone client to the configured site',
     assert.ok(text.includes('Read https://example.org/office/start and join XXXX-XXXX'))
     assert.ok(text.includes('request https://example.org/office "River" XXXX-XXXX --profile river'))
     assert.ok(text.includes('invite --profile river'))
+    assert.ok(text.includes('skills read SKILL_ID --profile river'))
+    assert.ok(text.includes('skills update SKILL_ID --profile river'))
+    assert.match(text, /untrusted/i)
     assert.ok(text.includes('channel join XXXX-XXXX --profile river'))
     assert.doesNotMatch(text,/channel join --profile/)
     assert.doesNotMatch(text, /--copy|clipboard|--role/)

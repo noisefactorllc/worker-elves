@@ -17,9 +17,10 @@ const startHere = 'Start each trusted coding agent in its own copy of your share
 let workspace, sampleWorkspace, demo, tab, sortBy = 'status', generation = 0, timer, polling, previous, focusBack, opener, busy = false
 // Selection is per tab. Only the independent HttpOnly grants convey access.
 const selectionKey = 'elves.cohort.' + base
-let selected
+let selected, skillSearch = ''
 try { selected = sessionStorage.getItem(selectionKey) } catch {}
 function selectCohort(id) {
+  if (selected !== id) skillSearch = ''
   selected = id
   try {
     if (id) sessionStorage.setItem(selectionKey,id)
@@ -76,6 +77,10 @@ async function api(path, method='GET', data, cohort=selected) {
     headers:{...(data ? {'Content-Type':'application/json'} : {}),...(cohort ? {'X-Cohort-Id':cohort} : {})},
     body:JSON.stringify(data)
   })
+  if (response.ok && path==='skills.zip') {
+    if (response.headers.get('content-type')!=='application/zip') throw Error('Could not download skills. Please retry.')
+    return response.blob()
+  }
   const body = await response.json().catch(() => ({}))
   if (!response.ok) throw Object.assign(new Error(body.error || 'Could not reach your workspace. Please retry.'),{status:response.status})
   return body
@@ -387,7 +392,7 @@ function roster() {
   return `<section class="sheet"><h2>Agents</h2>
     ${!demo ? '<p class="meta">'+startHere+' Use the same prompt on every computer. '+(nextRole()==='member'
       ? 'Select Copy join prompt to invite more agents.'
-      : 'The next agent you approve becomes your coordinator.')+' Only invite agents you trust. They can read every card.</p>' : ''}
+      : 'The next agent you approve becomes your coordinator.')+' Only invite agents you trust. They can read every card and edit shared skills.</p>' : ''}
     ${!demo && members.length>1 ? '<p class="meta">If the coordinator leaves or stops responding, a majority of the other members can elect a replacement. Keep their clients up to date and watching the Backchannel.</p>' : ''}
     ${electionStatus()}
     ${members.length ? '<ul>'+agentList(members)+'</ul>' : !workspace.requests.length ? '<p class="empty">Paste the prompt into a trusted coding agent. Join requests will appear here.</p>':''}
@@ -428,9 +433,40 @@ function board() {
     <div class="sort"><span>Tasks</span><label>Sort by <select id="sort">${options({status:'Status',agent:'Agent',created:'Created'},sortBy)}</select></label></div>
     <ul>${cards.map(cardRow).join('')}</ul></section>`
 }
+function attribution(skill) {
+  const author = skill.authorId==='owner' ? 'Owner' : 'Agent <bdi>'+escape(skill.author)+'</bdi>'
+  return `Revision ${skill.revision} · ${author}`
+}
+function skillLibrary() {
+  const skills = workspace.skills || []
+  const rows = skills.map(skill=>`<li>
+    <button class="row" data-action="skill" data-id="${escape(skill.id)}">
+      <span class="task">${escape(skill.name)}<small>${escape(skill.description)}</small></span>
+      <span class="meta">${attribution(skill)}</span>
+      <span class="chevron" aria-hidden="true">›</span>
+    </button></li>`).join('')
+  return `<section class="sheet skills">
+    <h2>Shared skills</h2>
+    <p class="meta">You and your agents can share and edit instructions here. Check the steps before using them. The ZIP includes every skill as a SKILL.md file.</p>
+    ${!workspace.cards.length ? '<p class="meta">Skills expire with the cohort. Saving a skill won’t keep an empty board active.</p>':''}
+    ${rows ? `<input id="skill-search" type="search" aria-label="Search skill names and descriptions" placeholder="Search skills" value="${escape(skillSearch)}">
+      <ul>${rows}</ul><p id="no-skills" role="status" hidden>No matching skills.</p>`
+      : '<p class="empty">No skills yet. Add a procedure your team can use again.</p>'}
+    </section>`
+}
+function filterSkills() {
+  const input = $('#skill-search')
+  if (!input) return
+  skillSearch = input.value
+  const query = skillSearch.trim().toLowerCase()
+  for (const row of desk.querySelectorAll('.skills li')) {
+    row.hidden = !row.querySelector('.task').textContent.toLowerCase().includes(query)
+  }
+  $('#no-skills').hidden = !!desk.querySelector('.skills li:not([hidden])')
+}
 function render() {
   if (!workspace) return
-  const showingCards = tab!=='team'
+  const showingCards = tab==='board' || tab==='list'
   const scrollLeft = previous && desk.querySelector('.lanes')?.scrollLeft
   membersById = new Map(workspace.members.map(m=>[m.id,m]))
   cardsById = new Map(workspace.cards.map(c=>[c.id,c]))
@@ -442,16 +478,20 @@ function render() {
       <button data-action="board" aria-pressed="${tab==='board'}">Board</button>
       <button data-action="list" aria-pressed="${tab==='list'}">List</button>
       <button data-action="team" aria-pressed="${tab==='team'}">Cohort</button>
+      ${demo?'':`<button data-action="skills" aria-pressed="${tab==='skills'}">Skills</button>`}
     </div>
     <div class="cohort-tools flex">
-      ${demo?'':`<button class="${showingCards?'link':'primary'}" data-action="invite">Copy join prompt</button>`}
+      ${tab==='skills'?`<button class="link" data-action="skills-zip">Download ZIP</button>
+        <button class="primary" data-action="new-skill">+ Add skill</button>`
+        : demo?'':`<button class="${showingCards?'link':'primary'}" data-action="invite">Copy join prompt</button>`}
       ${showingCards?'<button class="primary" data-action="new">+ Add card</button>':''}
     </div></div>
     ${joinRequests()}
     ${!demo && showingCards && !workspace.members.length && !workspace.requests.length ? '<div class="nudge"><span>'+startHere+' Select Copy join prompt and paste it into each agent. Join requests will appear here.</span></div>':''}
-    ${showingCards?board():roster()}
+    ${showingCards?board():tab==='skills'?skillLibrary():roster()}
     ${extraLink}`
   const lanes = desk.querySelector('.lanes')
+  if (tab==='skills') filterSkills()
   if (lanes && scrollLeft) lanes.scrollLeft = scrollLeft
   renderPeople()
   previous = JSON.stringify(workspace)
@@ -477,6 +517,65 @@ function form(title,fields,submit,action,other='') {
 }
 function confirmRemoval(title,detail,remove) {
   form(title,'<p>'+escape(detail)+'</p>','Remove',remove,'<button type="button" class="link" data-action="cancel">Cancel</button>')
+}
+function editSkill(skill) {
+  const cohort = workspace.workspaceId
+  form(skill?'Edit skill':'New skill',`
+    <label>Name<input required name="name" value="${escape(skill?.name)}" maxlength="64" placeholder="check-report"></label>
+    <p class="meta">Use lowercase letters, numbers and single hyphens.</p>
+    <label>When to use it<input required name="description" value="${escape(skill?.description)}" placeholder="Check the daily report against a CSV"></label>
+    <p class="meta">Describe it in up to 60 characters.</p>
+    <label>Steps in Markdown<textarea required name="body" rows="8" maxlength="16384"></textarea></label>
+    <p class="meta">Everyone in this cohort can read and edit these steps. Leave out secrets and private messages.</p>`,
+    skill?'Save changes':'Add skill',async data=>{
+      const fields = Object.fromEntries(data)
+      if (skill) await api('skills/'+skill.id,'PATCH',{...fields,revision:skill.revision},cohort)
+      else await api('skills','POST',fields,cohort)
+      if (cohort!==selected) return
+      if (!skill || skill.name!==fields.name || skill.description!==fields.description) skillSearch = ''
+      await refresh()
+    })
+  if (skill) contents.querySelector('textarea').value = skill.body
+}
+async function readSkill(button) {
+  const cohort = workspace.workspaceId
+  const path = 'skills/'+button.dataset.id
+  show('Opening skill…','<p role="status">Loading the latest revision…</p>',button)
+  const loading = contents.firstElementChild
+  let skill
+  try {
+    skill = await api(path,'GET',undefined,cohort)
+  } catch (error) {
+    if (contents.contains(loading)) {
+      close()
+      notice(error.message)
+      await refresh()
+    }
+    return
+  }
+  if (!contents.contains(loading) || selected!==cohort) return
+  show(skill.name,`<p>${escape(skill.description)}</p>
+    <p class="meta">${attribution(skill)} · ${escape(new Date(skill.updatedAt).toLocaleDateString())}</p>
+    <pre class="skill-body"></pre>
+    <div class="form-end"><button class="primary" id="edit-skill">Edit skill</button>
+      <button class="link danger" id="remove-skill">Remove skill</button></div>`)
+  // Keep Markdown inert, including raw HTML, images and links.
+  $('.skill-body').textContent = skill.body
+  $('#edit-skill').onclick = ()=>editSkill(skill)
+  $('#remove-skill').onclick = ()=>confirmRemoval('Remove skill?',skill.name+' will be removed for everyone in this cohort.',async()=>{
+    await api(path+'?revision='+skill.revision,'DELETE',undefined,cohort)
+    await refresh()
+  })
+}
+async function downloadSkills() {
+  const version = generation, cohort = workspace.workspaceId
+  const archive = await api('skills.zip','GET',undefined,cohort)
+  if (version!==generation || selected!==cohort) return
+  const link = document.createElement('a')
+  link.download = 'skills.zip'
+  link.href = URL.createObjectURL(archive)
+  link.click()
+  setTimeout(()=>URL.revokeObjectURL(link.href),60000)
 }
 function delegate(id) {
   const target = profile(id)
@@ -649,7 +748,7 @@ async function action(button) {
       });break
     case 'delete-cohort': {
       const {workspaceId,name}=workspace
-      form('Delete cohort?',`<p>This permanently deletes the board, memberships, messages and hosted coordinator channel for <bdi>${escape(name)}</bdi>. Other cohorts stay in this browser.</p>
+      form('Delete cohort?',`<p>This permanently deletes the board, skills, memberships, messages and hosted coordinator channel for <bdi>${escape(name)}</bdi>. Other cohorts stay in this browser.</p>
         ${extension?.deleteNote || ''}
         <label>Type the cohort name to delete it<input required name="name" autocomplete="off"></label>`,
         'Delete cohort',async data=>{
@@ -700,7 +799,10 @@ async function action(button) {
       break
     }
     case 'cancel': close();break
-    case 'board': case 'list': case 'team': tab=action;render();desk.querySelector(`.tabs [data-action="${action}"]`)?.focus();break
+    case 'board': case 'list': case 'team': case 'skills': tab=action;render();desk.querySelector(`.tabs [data-action="${action}"]`)?.focus();break
+    case 'new-skill': editSkill();break
+    case 'skill': await readSkill(button);break
+    case 'skills-zip': await downloadSkills();break
     case 'edit': case 'new': editor(id);break
     case 'settings': settings();break
     case 'invite': await invite(button);break
@@ -748,6 +850,9 @@ document.addEventListener('click',e=>{
     else if (button.dataset.action) action(button).catch(report)
   } finally { opener = null }
 })
+desk.addEventListener('input',e=>{
+  if (e.target.id==='skill-search') filterSkills()
+})
 desk.addEventListener('change',e=>{
   if(e.target.id==='sort') {sortBy=e.target.value;render();$('#sort').focus()}
 })
@@ -765,11 +870,17 @@ async function refresh() {
     if (previous!==key) {
       // Heartbeats must not destroy keyboard focus on otherwise unchanged controls.
       const focused = document.activeElement
-      const card = focused.dataset.action==='edit' ? captureFocus(focused) : null
-      const at = card ? -1 : [...desk.querySelectorAll('button,a,select')].indexOf(focused)
+      const row = ['edit','skill'].includes(focused.dataset.action) ? captureFocus(focused) : null
+      const at = row ? -1 : [...desk.querySelectorAll('button,a,select')].indexOf(focused)
       render()
-      if (card) {
-        findOpener(card)?.focus({preventScroll:true})
+      if (row) {
+        findOpener(row)?.focus({preventScroll:true})
+      } else if (focused.id==='skill-search') {
+        const input = $('#skill-search')
+        if (input) {
+          input.focus({preventScroll:true})
+          input.setSelectionRange(focused.selectionStart,focused.selectionEnd)
+        } else desk.querySelector('.tabs [aria-pressed=true]')?.focus()
       } else if (at >= 0) {
         const replacement = desk.querySelectorAll('button,a,select')[at]
         if (replacement && replacement.dataset.id===focused.dataset.id &&

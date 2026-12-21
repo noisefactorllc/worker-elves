@@ -52,6 +52,10 @@ async function setup(t, { secure = false, trustProxy = false, cloudFactory } = {
       method, headers: requestHeaders, body: body !== undefined ? JSON.stringify(body) : raw
     })
     assert.match(r.headers.get('cache-control'), /no-store/)
+    if (r.headers.get('content-type') === 'application/zip') {
+      assert.equal(r.headers.get('content-disposition'), 'attachment; filename="skills.zip"')
+      return { status:r.status, archive:Buffer.from(await r.arrayBuffer()) }
+    }
     const data = await r.json()
     const setCookie = r.headers.get('set-cookie')
     return { status: r.status, data, setCookie, cookie: setCookie?.split(';')[0] }
@@ -1748,4 +1752,120 @@ test('only a cloud worker can start its assignment and editing it queues a fresh
   const { data: returned } = await edit(reassigned.revision, { assignee: worker.id }, { cookie })
   assert.equal(returned.status, 'ready')
   assert.equal(workerUpdate(returned.revision, 'working').status, 'working')
+})
+
+test('skills belong to one cohort, survive restart and reject stale edits and cross-cohort exports', async t => {
+  const {send,workspace,enroll,reopen,request,pairing}=await setup(t)
+  const cookie=await workspace(), other=await workspace()
+  const owner=async cookie=>{
+    const {data}=await send('GET','/state',{cookie})
+    return {cookie,headers:{'x-cohort-id':data.workspaceId}}
+  }
+  const first=await owner(cookie), second=await owner(other)
+  const lead=await enroll(cookie,'Lead','coordinator')
+  const writer=await enroll(cookie,'Writer')
+  const guest=await request((await pairing(other)).code,'Pending')
+  const body={name:'check-copy',description:'Check "quoted" copy: café',body:'## Check\n\nUse the preview. 🪴'}
+  const create=async (auth,fields=body)=>send('POST','/skills',{...auth,body:fields})
+  assert.equal((await create(guest)).status,401)
+  assert.equal((await create({cookie})).status,403)
+  const made=await create(writer)
+  assert.equal(made.status,201)
+  const {id,revision}=made.data
+  const path='/skills/'+id
+  assert.equal(revision,1)
+  assert.equal(made.data.author,'Writer')
+  assert.equal((await create(lead)).status,409)
+  assert.equal((await send('GET',path,second)).status,404)
+  assert.equal((await send('GET','/skills.zip',lead)).status,403)
+  assert.equal((await send('GET','/skills.zip',{cookie})).status,403)
+  assert.equal((await send('GET','/skills.zip',{...second,cookie})).status,401)
+  assert.deepEqual((await send('GET','/skills',second)).data.skills,[])
+  const edit={revision,body:'Updated 🪴'}
+  assert.equal((await send('PATCH',path,{...second,body:edit})).status,404)
+  assert.equal((await send('PATCH',path,{...lead,body:edit})).status,200)
+  assert.equal((await send('PATCH',path,{...first,body:edit})).status,409)
+  reopen()
+  const saved=(await send('GET',path,first)).data
+  assert.equal(saved.body,edit.body)
+  assert.equal(saved.revision,2)
+  assert.equal(saved.author,'Lead')
+  const list=(await send('GET','/skills',writer)).data.skills
+  assert.equal(list.length,1)
+  assert.equal(list[0].body,undefined)
+  assert.deepEqual((await send('GET','/state',first)).data.skills,list)
+  assert.equal((await create(second)).status,201)
+  const {archive}=await send('GET','/skills.zip',{...first,cookie:other+'; '+cookie})
+  assert.equal(archive.readUInt32LE(0),0x04034b50)
+  assert.equal(archive.readUInt32LE(archive.length-22),0x06054b50)
+  assert.equal(archive.readUInt16LE(archive.length-12),1)
+  assert.ok(archive.includes('check-copy/SKILL.md'))
+  assert.ok(archive.includes('---\nname: "check-copy"\ndescription: '+JSON.stringify(body.description)+'\n---\n\n'+edit.body+'\n'))
+  assert.ok(!archive.includes(body.body))
+  assert.deepEqual((await send('GET','/skills.zip',first)).archive,archive)
+  assert.equal((await send('DELETE',path+'?revision=2',writer)).status,403)
+  assert.equal((await send('DELETE',path+'?revision=1',first)).status,409)
+  assert.equal((await send('DELETE',path+'?revision=2',first)).status,200)
+  assert.equal((await send('GET',path,writer)).status,404)
+  assert.equal((await send('GET','/skills',second)).data.skills.length,1)
+  assert.equal((await send('DELETE','/members/'+writer.id,first)).status,200)
+  assert.equal((await send('GET','/skills',writer)).status,401)
+  assert.equal((await create(writer)).status,401)
+})
+
+test('skill files have portable paths, bounded content, trusted attribution and no credentials', async t=>{
+  const {send,workspace,enroll}=await setup(t)
+  const lead=await enroll(await workspace(),'Lead','coordinator')
+  const create=fields=>send('POST','/skills',{...lead,body:{name:'safe',description:'Simple',body:'do it',...fields}})
+  for(const name of ['../x','nul','coN','lpt2','a--b','end-','-first','a/b','UP','a'.repeat(65),'agents']) {
+    assert.equal((await create({name})).status,400,name)
+  }
+  for(const changes of [{description:'a\nb'},{description:'ü'.repeat(61)},{body:' '},{body:'x\0y'},
+    {body:lead.token},{body:'ghp_'+'x'.repeat(32)},{author:'Owner'},{workspace:'wrong'}]) {
+    assert.equal((await create(changes)).status,400)
+  }
+  assert.equal((await create({body:'a'.repeat(16385)})).status,413)
+  assert.equal((await create({body:'🪴'.repeat(4097)})).status,413)
+  assert.equal((await create({})).status,201)
+})
+
+test('skills expire with an empty board, including skills saved before anyone joins', async t => {
+  const { send, cookie, advance, dbPath, workspace, enroll } = await retentionSetup(t)
+  const db = new DatabaseSync(dbPath, { readOnly:true })
+  t.after(() => db.close())
+  const count = db.prepare('SELECT count(*) AS n FROM skills')
+  const body = { name:'test', description:'Save before joining', body:'Write the steps.' }
+  const { data } = await send('GET','/state',{cookie})
+  const owner = {cookie,headers:{'x-cohort-id':data.workspaceId}}
+  const empty = await send('GET','/skills.zip',owner)
+  assert.equal(empty.archive.length,22)
+  advance(59 * 60_000)
+  const created = await send('POST','/skills',{...owner,body})
+  assert.equal(created.data.authorId,'owner')
+  assert.equal(count.get().n,1)
+  advance(60_000)
+  assert.equal((await send('GET','/skills.zip',owner)).status,401)
+  assert.equal(count.get().n,0)
+  const agent = await enroll(await workspace(),'Agent')
+  advance(retentionDay - 60_000)
+  const saved = await send('POST','/skills',{...agent,body})
+  assert.equal(saved.status,201)
+  assert.equal(saved.data.authorId,agent.id)
+  advance(60_000)
+  assert.equal((await send('GET','/skills',agent)).status,401)
+  assert.equal(count.get().n,0)
+})
+
+test('cohort skill budget accounts for replacements and rejected changes are atomic', async t => {
+  const { send, workspace, enroll } = await setup(t)
+  const member = await enroll(await workspace(),'Writer')
+  const add = name => send('POST','/skills',{...member,body:{name,description:'Preview',body:'x'.repeat(16384)}})
+  const first = (await add('one')).data
+  for (let n=2; n<=8; n++) assert.equal((await add('skill-'+n)).status,201)
+  assert.equal((await add('ninth')).status,413)
+  const update = body => send('PATCH','/skills/'+first.id,{...member,body:{revision:first.revision,...body}})
+  assert.equal((await update({name:'skill-2'})).status,409)
+  assert.equal((await update({authorId:'owner'})).status,400)
+  assert.equal((await update({body:'🪴'.repeat(4096)})).status,200)
+  assert.equal((await send('GET','/skills',member)).data.skills.length,8)
 })

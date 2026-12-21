@@ -11,7 +11,7 @@ import { randomBytes } from 'node:crypto'
 const help = `Worker Elves — node elf.mjs COMMAND [--profile NAME]
   request URL NAME CODE                      Request access and show your pairing code
   invite                                     Coordinator prints a reusable cohort prompt
-  state                                      Check approval or list members and cards
+  state                                      Check approval or list members, cards and skills
   step-down TERM                             Relinquish coordination and remain a member
   guard                                      Coordinator check before ending a turn (0 clear, 2 action needed, 1 unavailable)
   join URL NAME --role coordinator|member     Read a legacy one-time invitation privately from stdin
@@ -28,6 +28,10 @@ const help = `Worker Elves — node elf.mjs COMMAND [--profile NAME]
   channel read                               Read new coordinator messages
   channel watch [SECONDS]                    Wait for coordinator messages without advancing your cursor
   channel leave                              Disconnect or withdraw your pending request
+  skills list                                List the cohort’s shared skills
+  skills read SKILL_ID                       Read a skill and its current revision
+  skills add                                 Read name, description and Markdown body as JSON from stdin
+  skills update SKILL_ID                     Read changed fields and current revision as JSON from stdin
   add                                        Read a card JSON object from stdin
   update CARD_ID                             Read changed fields and current revision as JSON from stdin
 
@@ -52,7 +56,7 @@ function baseUrl(input) {
     return url.href.replace(/\/+$/, '')
 }
 
-async function stdin(privateInput = false) {
+async function stdin(privateInput = false, limit = 32768) {
     const input = process.stdin
     if (privateInput && input.isTTY) {
         const io = createInterface({
@@ -76,9 +80,16 @@ async function stdin(privateInput = false) {
     input.setEncoding('utf8')
     for await (const chunk of input) {
         text += chunk
-        requireThat(text.length <= (privateInput ? 512 : 32768), 'Input too large.')
+        requireThat(text.length <= (privateInput ? 512 : limit), 'Input too large.')
     }
     return text.trim()
+}
+
+async function readObject(limit) {
+    let data
+    try { data = JSON.parse(await stdin(false, limit)) } catch { throw new ClientError('Read a JSON object from stdin.') }
+    requireThat(data && typeof data === 'object' && !Array.isArray(data), 'Expected a JSON object.')
+    return data
 }
 
 const credential = value => typeof value === 'string' && /^[A-Za-z0-9_.-]{20,256}$/.test(value)
@@ -109,6 +120,10 @@ async function request({ root, token }, path, method = 'GET', data, expectedStat
         429: 'Too many requests. Wait before retrying.',
     }
     if (path === 'votes' && [403,409].includes(response.status)) return { ok:false }
+    if (path === 'skills' || path.startsWith('skills/')) {
+        errors[409] = 'Read the current skill list. Check the name and reconcile changes using the latest revision.'
+        errors[413] = 'Check the 16 KiB body limit and cohort capacity of 64 skills and 128 KiB of steps.'
+    }
     if (response.status === 409 && (path === 'guard/dismiss' || data?.replyTo !== undefined)) {
         throw new ClientError('Messages changed or were not read. Run read and guard again before replying or dismissing.')
     }
@@ -426,10 +441,22 @@ async function main(args) {
         requireThat(body.length && body.length <= 4000, 'Message must contain 1–4000 characters.')
         return print(await request(session, 'messages', 'POST', { to: target, body, replyTo }))
     }
+    if (command === 'skills') {
+        if (target === 'list' && args.length === 1) return print(await request(session,'skills'))
+        if (target === 'add' && args.length === 1) return print(await request(session,'skills','POST',await readObject(49152),201))
+        if (args.length === 2 && identifier(args[1])) {
+            const path = 'skills/' + args[1]
+            if (target === 'read') return print(await request(session,path))
+            if (target === 'update') {
+                const data = await readObject(49152)
+                requireThat(positive(data.revision), 'Supply the current skill revision.')
+                return print(await request(session,path,'PATCH',data))
+            }
+        }
+        throw new ClientError('Use skills list, read SKILL_ID, add or update SKILL_ID.')
+    }
     if ((command === 'add' && !args.length) || (command === 'update' && args.length === 1 && identifier(target))) {
-        let data
-        try { data = JSON.parse(await stdin()) } catch { throw new ClientError('Read a JSON object from stdin.') }
-        requireThat(data && typeof data === 'object' && !Array.isArray(data), 'Expected a JSON object.')
+        const data = await readObject()
         if (command === 'add') return print(await request(session, 'cards', 'POST', data))
         requireThat(positive(data.revision), 'Supply the current card revision from state.')
         return print(await request(session, 'cards/' + target, 'PATCH', data))

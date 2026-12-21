@@ -99,6 +99,69 @@ test('dashboard views, focus restoration and small-screen dialog error visibilit
     assert.equal(await page.eval(scroll), 0)
   })
 
+  await t.test('Skills supports mobile editing, search, safe reading and a scoped ZIP download', async st => {
+    const {root} = await startApp(st)
+    const page = await browser.newPage(st)
+    await page.cdp('Emulation.setDeviceMetricsOverride', { width:320, height:568, deviceScaleFactor:1, mobile:true })
+    await createLiveWorkspace(page, root)
+    const press = async selector => {
+      await page.focus(selector)
+      await page.press('Enter')
+    }
+    await press('.tabs [data-action=skills]')
+    assert.equal((await page.active()).action, 'skills')
+    await press('[data-action=new-skill]')
+    const body = '\n## Compare\n\n</textarea><img src=x><a href="/">run</a>\n' + 'x'.repeat(200)
+    await page.eval(`(() => {
+      const form = document.querySelector('#contents form')
+      form.elements.name.value = 'a'.repeat(64)
+      form.elements.description.value = 'Review <b>copy</b>'
+      form.elements.body.value = ${JSON.stringify(body)}
+      form.requestSubmit()
+    })()`)
+    await page.waitFor('document.querySelector("#shade").hidden && document.querySelector("[data-action=skill]")')
+    assert.equal((await page.active()).action, 'new-skill')
+    assert.equal(await page.eval('document.documentElement.scrollWidth'), 320)
+    assert.match(await page.eval('document.querySelector(".skills").textContent'), /Review <b>copy<\/b>/)
+    const search = value => page.eval(`(() => {
+      const input = document.querySelector('#skill-search')
+      input.value = ${JSON.stringify(value)}
+      input.dispatchEvent(new Event('input', {bubbles:true}))
+    })()`)
+    await search('unmatched')
+    assert.equal(await page.eval('document.querySelector("[data-action=skill]").offsetWidth'), 0)
+    await search('COPY')
+    await press('[data-action=skill]')
+    await page.waitFor('document.querySelector(".skill-body")')
+    assert.equal(await page.eval('document.querySelector(".skill-body").textContent'), body)
+    assert.equal(await page.eval('document.querySelectorAll("#contents img,#contents a,#contents b").length'), 0)
+    assert.equal(await page.eval('document.querySelector("#dialog").scrollWidth <= document.querySelector("#dialog").clientWidth'), true)
+    await press('#edit-skill')
+    assert.equal(await page.eval('document.querySelector("#contents textarea").value'), body)
+    await page.eval(`document.querySelector('#contents textarea').value = 'Second version'
+      document.querySelector('#contents form').requestSubmit()`)
+    await page.waitFor('document.querySelector("#shade").hidden && document.querySelector(".skills").textContent.includes("Revision 2")')
+    assert.equal((await page.active()).action, 'skill')
+    await page.eval(`(() => {
+      const make = URL.createObjectURL
+      URL.createObjectURL = blob => {
+        blob.arrayBuffer().then(data => window.archive = new TextDecoder().decode(data))
+        return make.call(URL,blob)
+      }
+      HTMLAnchorElement.prototype.click = function () { window.filename = this.download }
+    })()`)
+    await press('[data-action=skills-zip]')
+    await page.waitFor('window.filename && window.archive')
+    assert.equal(await page.eval('window.filename'), 'skills.zip')
+    assert.match(await page.eval('window.archive'), /^PK.*SKILL\.md.*Second version/s)
+    await press('[data-action=skill]')
+    await page.waitFor('document.querySelector("#remove-skill")')
+    await press('#remove-skill')
+    await press('#contents form .primary')
+    await page.waitFor('document.querySelector("#shade").hidden && !document.querySelector("[data-action=skill]")')
+    assert.equal((await page.active()).action, 'skills')
+  })
+
   await t.test('Board and Cohort tab switches return focus to the activated tab button', async st => {
     const { root } = await startApp(st)
     const page = await browser.newPage(st)
