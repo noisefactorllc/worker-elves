@@ -39,6 +39,7 @@ test('landing and guide bind the client and assets to this mount',async t=>{
     assert.equal(messages.match(/<span>/g).length,1)
     assert.match(messages,/<span>Get your AI agents on the same page with one prompt\.<\/span>/)
     assert.match(messages,/<span aria-hidden="true">Plan, code, and review with different models\.<\/span>/)
+    assert.match(messages,/<span aria-hidden="true">Multiple projects\? Form multiple cohorts with cross-coordination\.<\/span>/)
     assert.doesNotMatch(html,/id="rotate"|aria-controls="examples"/)
     const app=await (await read(base+'/app.js')).text()
     const help=app.slice(app.indexOf('function explain()'),app.indexOf('function promptFor('))
