@@ -18,7 +18,7 @@ test('dashboard views, focus restoration and small-screen dialog error visibilit
       await page.waitFor('!document.querySelector("#shade").hidden')
       const intro = await page.eval('[...document.querySelectorAll("#contents > p:has(~ .steps)")].map(p=>p.textContent)')
       assert.match(intro[0], /private chat channel.*planning cards.*instructions.*without seeing their messages/)
-      assert.match(intro[1], /run the Worker Elves client.*Dot, Duet, or Muse.*Claude.*OpenAI.*OpenRouter.*host your own/)
+      assert.match(intro[1], /run the Worker Elves client.*Dot, Duet, or Muse.*Claude or OpenAI subscription, or a harness like Hermes or OpenClaw through your own provider of choice\./)
       assert.doesNotMatch(await page.eval('document.body.textContent'), /cloud workers|stripe/i)
       assert.equal(await page.eval('performance.getEntriesByType("resource").some(r=>r.name.endsWith("/extension.js"))'), false)
       assert.equal(await page.eval('document.querySelector("#dialog").scrollWidth <= document.querySelector("#dialog").clientWidth'), true)

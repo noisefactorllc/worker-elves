@@ -2,17 +2,29 @@
 :root{
   --ink:#152f2e;--green:#096752;--paper:#fffdf6;--gold:#ffc444;
   --line:#cedad1;--fog:#eff4ec;--muted:#506561;--red:#a32925;
-  font:16px/1.5 Nunito,ui-rounded,system-ui,sans-serif;color:var(--ink);
-  background:var(--paper);font-synthesis:none;
+  /* Keep the Handfish theme local for self-hosted installations. */
+  --hf-font-family:Nunito,ui-rounded,system-ui,sans-serif;
+  --hf-text-normal:var(--ink);--hf-text-dim:var(--muted);--hf-accent:var(--green);
+  --hf-bg-base:var(--paper);--hf-bg-surface:white;--hf-bg-muted:var(--fog);
+  --hf-border:#9cafaa;--hf-border-subtle:var(--line);--hf-radius-sm:.25rem;--hf-radius-pill:999px;
+  --hf-focus-ring-color:#2169c9;--hf-focus-ring-width:3px;--hf-focus-ring-offset:4px;
+  font:16px/1.5 var(--hf-font-family);color:var(--hf-text-normal);
+  background:var(--hf-bg-base);font-synthesis:none;accent-color:var(--hf-accent);
 }
 *{box-sizing:border-box}
+:where(html,body *){scrollbar-width:thin;scrollbar-color:color-mix(in srgb,var(--hf-accent) 30%,transparent) transparent}
+:where(html,body *)::-webkit-scrollbar{width:.5rem;height:.5rem}
+:where(html,body *)::-webkit-scrollbar-track{background:transparent}
+:where(html,body *)::-webkit-scrollbar-thumb{background:color-mix(in srgb,var(--hf-accent) 30%,transparent);border-radius:var(--hf-radius-pill)}
+:where(html,body *)::-webkit-scrollbar-thumb:hover{background:color-mix(in srgb,var(--hf-accent) 50%,transparent)}
+::selection{color:var(--hf-bg-base);background:var(--hf-accent)}
 body,h1,h2,h3,p{margin:0}
 [hidden]{display:none!important}
 a,button,input,textarea,select{font:inherit;color:inherit}
 a{text-decoration:none}
 button{background:transparent;border:0;padding:0;cursor:pointer}
 button,a{touch-action:manipulation}
-button:focus-visible,a:focus-visible,input:focus-visible,textarea:focus-visible,select:focus-visible{outline:3px solid #2169c9;outline-offset:4px}
+:is(button,a,input,textarea,select,summary):focus-visible{outline:var(--hf-focus-ring-width) solid var(--hf-focus-ring-color);outline-offset:var(--hf-focus-ring-offset)}
 button:disabled{opacity:.6;cursor:progress}
 svg{vertical-align:middle;fill:none;stroke:currentColor;stroke-width:2;stroke-linecap:round;stroke-linejoin:round;flex:none}
 #page{min-height:100svh}
@@ -222,10 +234,21 @@ ul{padding:0;margin:0;list-style:none}
 #dialog .primary{width:fit-content}
 #dialog label,#dialog summary{font-weight:860}
 #dialog summary{cursor:pointer}
+#dialog summary::marker{color:var(--hf-accent)}
 #dialog .choice{display:flex;gap:9px;align-items:start;font-weight:670;overflow-wrap:anywhere}
-input,textarea,#dialog select{margin-top:5px;display:block;width:100%;min-width:0;border-radius:10px;border:1px solid #9cafaa;background:white;font-size:16px;padding:10px 12px;font-weight:600}
+input:not([type=checkbox]),textarea,#dialog select{margin-top:5px;display:block;width:100%;min-width:0;border-radius:10px;border:1px solid var(--hf-border);background:var(--hf-bg-surface);font-size:16px;padding:10px 12px;font-weight:600}
+input,textarea{caret-color:var(--hf-accent)}
+::placeholder{color:var(--hf-text-dim);opacity:1}
+option{color:var(--hf-text-normal);background:var(--hf-bg-surface)}
 textarea{resize:vertical}
-input[type=checkbox]{width:18px;height:18px;accent-color:var(--green);flex:none}
+textarea[readonly]{background:var(--hf-bg-muted);border-color:var(--hf-border-subtle)}
+input[type=checkbox]{width:18px;height:18px;margin:5px 0 0;flex:none;accent-color:var(--hf-accent)}
+@media(forced-colors:none){
+  input[type=checkbox]{appearance:none;display:inline-grid;place-items:center;cursor:pointer;border:1px solid var(--hf-text-dim);border-radius:var(--hf-radius-sm);background:var(--hf-bg-surface)}
+  input[type=checkbox]:hover{border-color:var(--hf-text-normal)}
+  input[type=checkbox]:checked{border-color:var(--hf-accent)}
+  input[type=checkbox]:checked::after{content:"";width:8px;height:8px;background:var(--hf-accent);border-radius:var(--hf-radius-sm)}
+}
 .fields{display:grid;grid-template-columns:1fr 1fr;gap:12px}
 .fields label{min-width:0}
 .form-end{margin:22px 0 6px;flex-wrap:wrap}
