@@ -9,7 +9,7 @@ import { guide } from './guide.mjs'
 const load = name => readFileSync(new URL(name, import.meta.url))
 const digest = bytes => createHash('sha256').update(bytes).digest('hex')
 
-export function makeServer({ origin, basePath = '', dbPath, version = 'local', trustProxy = false, cloudInterest = false, cloudFactory }) {
+export function makeServer({ origin, basePath = '', dbPath, version = 'local', trustProxy = false, cloudFactory }) {
   const url = new URL(origin)
   if (url.origin !== origin || (url.protocol !== 'https:' &&
     !(url.protocol === 'http:' && ['127.0.0.1', 'localhost', '[::1]'].includes(url.hostname)))) {
@@ -24,8 +24,6 @@ export function makeServer({ origin, basePath = '', dbPath, version = 'local', t
   }
   const client = load('./elf.mjs')
   add('/elf.mjs', 'text/javascript; charset=utf-8', client)
-  add('/start', 'text/plain; charset=utf-8', guide(root, Boolean(cloudFactory)))
-  add('/style.css', 'text/css; charset=utf-8', load('./public/style.css'))
   for (const name of ['app', 'crowd', 'elf-atlas', 'noisemaker-shaders-core.esm.min']) add('/'+name+'.js', 'text/javascript; charset=utf-8', load('./public/'+name+'.js'))
   add('/nunito.ttf', 'font/ttf', load('./public/Nunito-VariableFont_wght.ttf'))
   add('/OFL.txt', 'text/plain; charset=utf-8', load('./public/OFL.txt'))
@@ -35,20 +33,14 @@ export function makeServer({ origin, basePath = '', dbPath, version = 'local', t
   for (const name of ['noisemaker-LICENSE.txt','elf.glsl']) {
     add('/'+name, 'text/plain; charset=utf-8', load('./public/'+name))
   }
-  const hosted = cloudInterest || Boolean(cloudFactory)
-  const checkout = cloudFactory && cloudFactory.enabled !== false
-  const cloudLink = hosted ? '<button type="button" aria-haspopup="dialog" class="cloud-link plain" data-action="cloud"' + (checkout?' data-hosted':'') + '>' +
-    '<svg aria-hidden="true" viewBox="0 0 24 24" width="21" height="21"><path d="M7 19a5 5 0 1 1 .2-10 6.5 6.5 0 0 1 12.5 2A4 4 0 0 1 19 19Z"/></svg>Cloud workers</button>' : ''
-  const page = name => load('./public/'+name+'.html').toString()
+  const page = template => template
     .replaceAll('@@SCENE@@', load('./public/scene.html').toString())
     .replaceAll('@@BASE@@', basePath).replaceAll('@@ROOT@@', root)
-    .replaceAll('@@CLOUD_LINK@@', cloudLink).replaceAll('@@CLIENT@@', digest(client))
-  add('/', 'text/html; charset=utf-8', page('index'))
-  if (hosted) {
-    add('/cloud.js', 'text/javascript; charset=utf-8', load('./public/cloud.js'))
-    const cloud = page('cloud')
-    for (const path of ['/cloud','/cloud/']) add(path, 'text/html; charset=utf-8', cloud, 'no-store')
-  }
+    .replaceAll('@@CLIENT@@', digest(client))
+  const extra = cloudFactory?.presentation?.({add, page, enabled:cloudFactory.enabled})
+  add('/start', 'text/plain; charset=utf-8', guide(root, extra?.guide))
+  add('/style.css', 'text/css; charset=utf-8', load('./public/style.css').toString() + (extra?.style || ''))
+  add('/', 'text/html; charset=utf-8', page(load('./public/index.html').toString()).replaceAll('@@EXTRA_LINK@@', extra?.link || ''))
   add('/up', 'application/json', JSON.stringify({status:'ok', service:'agent-channel-public', version}), 'no-store')
   if (dbPath !== ':memory:') mkdirSync(dirname(dbPath), {recursive:true, mode:0o700})
   const api = createApi({ dbPath, origin, basePath, trustProxy, clientHash:digest(client), cloudFactory })
@@ -88,7 +80,7 @@ export function makeServer({ origin, basePath = '', dbPath, version = 'local', t
 
 if (process.argv[1] && fileURLToPath(import.meta.url) === resolve(process.argv[1])) {
   if (process.argv.includes('--help')) {
-    console.log(`Agent Channel • Node 24 or later • no package install required
+    console.log(`Worker Elves • Node 24 or later • no package install required
 
   node server.mjs
   Open http://127.0.0.1:3000 in a browser. Copy one cohort prompt for
@@ -96,7 +88,7 @@ if (process.argv[1] && fileURLToPath(import.meta.url) === resolve(process.argv[1
   before approving it. The first agent you approve becomes coordinator.
 
 The dashboard, cards, messages, invitations, guide and command-line client
-all run on this server. This package neither supplies models nor rents workers.
+all run on this server. You supply the agents and computers.
 The included Noisemaker shader draws the crowd locally in your browser.
 
 Run behind HTTPS to let teammates join from other computers. Set ORIGIN to
@@ -110,8 +102,8 @@ the final X-Forwarded-For address from its authenticated connection.
 
 Container alternative, with a local reverse proxy on the host
 
-  docker build -t agent-channel .
-  docker run --rm -p 127.0.0.1:3000:3000 -v channel-data:/data -e ORIGIN=https://team.example agent-channel
+  docker build -t worker-elves .
+  docker run --rm -p 127.0.0.1:3000:3000 -v channel-data:/data -e ORIGIN=https://team.example worker-elves
 
 Use one server per database. Keep DB_PATH (default data/channel.sqlite)
 private on persistent storage. Stop the server before copying the whole data
@@ -124,10 +116,10 @@ The startup defaults use TCP port 3000. Set PORT to override it.`)
   }
   process.umask(0o077)
   const { PORT = '3000', HOST = '127.0.0.1', BASE_PATH = '', ORIGIN = 'http://127.0.0.1:' + PORT,
-    VERSION, DB_PATH = 'data/channel.sqlite', TRUST_PROXY, CLOUD_INTEREST, CLOUD_MODULE } = process.env
+    VERSION, DB_PATH = 'data/channel.sqlite', TRUST_PROXY, CLOUD_MODULE } = process.env
   const cloudFactory = CLOUD_MODULE ? (await import(CLOUD_MODULE)).createCloud : undefined
   if (CLOUD_MODULE && typeof cloudFactory !== 'function') throw Error('Invalid cloud module')
-  const server = makeServer({origin:ORIGIN,basePath:BASE_PATH,dbPath:DB_PATH,version:VERSION,trustProxy:TRUST_PROXY === '1',cloudInterest:CLOUD_INTEREST === '1',cloudFactory})
+  const server = makeServer({origin:ORIGIN,basePath:BASE_PATH,dbPath:DB_PATH,version:VERSION,trustProxy:TRUST_PROXY === '1',cloudFactory})
   server.listen(Number(PORT), HOST, () => console.log('Worker Elves listening at ' + ORIGIN + BASE_PATH))
   for (const signal of ['SIGINT','SIGTERM']) process.once(signal, () => server.close())
 }

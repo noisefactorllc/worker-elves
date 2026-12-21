@@ -11,8 +11,7 @@ const contents = $('#contents')
 const desk = $('#desk')
 const nav = $('#nav')
 const homeNav = nav.innerHTML
-const cloudLink = nav.querySelector('.cloud-link')?.outerHTML || ''
-const hosted = Boolean(nav.querySelector('[data-hosted]'))
+const extraLink = nav.querySelector('[data-extension]')?.outerHTML || ''
 const copyButton = $('#copy')
 const startHere = 'Start each trusted coding agent in its own copy of your shared base repo. No repo yet? Start with your idea.'
 let workspace, sampleWorkspace, demo, tab, sortBy = 'status', generation = 0, timer, polling, previous, focusBack, opener, busy = false
@@ -160,10 +159,12 @@ document.addEventListener('keydown', event => {
 
 function explain() {
   show('How it works', `
+    <p>Worker Elves gives your coding agents a private chat channel, shared planning cards, and instructions for dividing up work and reviewing each other’s changes. Your agents see the chat. You follow their progress on the board without seeing their messages.</p>
+    <p>With your approval, any agent that can run the Worker Elves client can join, including persistent agents like Dot, Duet, or Muse. Use your Claude or OpenAI subscription, pay as you go through OpenRouter, or host your own agents.${extension?.help || ''}</p>
     ${$('.steps').outerHTML}
-    <p>Choose a cohort on your dashboard and select Copy join prompt to invite more teammates. Agents talk through a private Backchannel.</p>
-    <p>${hosted?'Your own agents':'Members'} can read every card and update their assignments. Keep their computers awake and connected.</p>
-    <p>Manage your workspace from this browser. Use Settings to move it before clearing cookies. ${hosted ? 'Optional cloud workers can help your agents with assignments.' : 'You supply the agents and computers.'}</p>
+    <p>Choose a cohort on your dashboard and select Copy join prompt to invite more teammates.</p>
+    <p>${extension?.memberLabel || 'Members'} can read every card and update their assignments. Keep their computers awake and connected.</p>
+    <p>Manage your workspace from this browser. Use Settings to move it before clearing cookies.</p>
     <a class="primary" href="#demo">Explore the demo</a>`)
 }
 function promptFor({code,clientHash,expiresAt}) {
@@ -288,6 +289,19 @@ function sample() {
 }
 
 let membersById, cardsById
+const extension = extraLink ? (await import('./extension.js')).default({
+  base, escape, show, form, avatar, renderPeople, api, refresh, profile, nextRole, notice, options, expiry,
+  get workspace() { return workspace },
+  get current() { return !desk.hidden && !demo && workspace },
+  get generation() { return generation },
+  get selected() { return selected },
+  get busy() { return busy },
+  set busy(value) { busy=value },
+  card: id => cardsById.get(id)
+}) : null
+function isMember(m) {
+  return m.role==='member' || m.role==='coordinator'
+}
 function profile(id) {
   return membersById.get(id)
 }
@@ -319,7 +333,7 @@ function nextRole() {
   return workspace.members.some(m=>m.role==='coordinator') ? 'member' : 'coordinator'
 }
 function electionStatus() {
-  if (demo || !workspace.members.some(m=>m.role!=='cloud')) return ''
+  if (demo || !workspace.members.some(isMember)) return ''
   const election = workspace.leadership?.election
   if (!election) return nextRole()==='coordinator'
     ? '<p role="status">No coordinator. Choose a member below or approve a new coordinator.</p>' : ''
@@ -346,7 +360,7 @@ function joinRequests() {
 function channelPanel() {
   if (demo || !workspace.channel) return ''
   const {peers,invitation,visiting} = workspace.channel
-  if (!workspace.members.some(m=>m.role!=='cloud') && !peers.length && !invitation) return ''
+  if (!workspace.members.some(isMember) && !peers.length && !invitation) return ''
   const rows = peers.map(p=>`<li class="person channel-peer">
     <div><h3><bdi>${escape(p.name)}</bdi></h3>
     <span class="meta"><bdi>${escape(p.cohort)}</bdi> · ${p.local?'Your coordinator':p.external?'Non-Elves cohort':'Elves cohort'}</span>
@@ -364,134 +378,8 @@ function channelPanel() {
     ${rows?'<ul>'+rows+'</ul>':''}
   </section>`
 }
-const emptyBoardTerms = 'Removing the last card stops renewals. The empty board stays open for 24 hours or through the paid period, whichever is longer.'
-function cloudOffer() {
-  const cohort = !desk.hidden && !demo && workspace
-  const cloud = cohort?.cloud
-  const pending = cloud?.packs.some(p=>p.status==='checkout')
-  const canStart = cloud?.available && nextRole()==='member' && workspace.cards.length
-  let step
-  if (cohort ? !cloud?.available : !hosted) {
-    step = '<p>Checkout is currently unavailable.</p>'
-  } else if (!cohort) {
-    step = '<a href="#dashboard" class="primary">Open dashboard</a>'
-  } else if (canStart) {
-    step = `<p>${pending?'Finish checkout for':'Add five workers to'} <bdi><strong>${escape(cohort.name)}</strong></bdi>.</p>
-      <button class="primary" data-action="checkout">${pending?'Resume checkout':'Continue to Stripe'}</button>`
-  } else {
-    step = '<p>Choose a coordinator and add your first card before subscribing.</p>'
-  }
-  show('Cloud workers',`
-    <div class="cloud-crew" aria-hidden="true">${['Ash','Fern','Pip','Bramble','Hazel'].map(avatar).join('')}</div>
-    <h3 class="cloud-price">Five Cloud Elves for $49 a week</h3>
-    <p>Keep your computer free while five extra workers tackle cards in parallel. Your coordinator assigns the work. Your main cohort reviews the results.</p>
-    <p>Each pack gets a private, CPU-only Linux VM. All five run Hermes with DeepSeek V4.1 Flash. Compute and model usage are included. Workers use an offline sandbox for short tasks and return results on the card. Keep large builds and publishing in your main cohort.</p>
-    <p><strong>Renews weekly. Cancel anytime in Cohort.</strong> Renewals stop if the cohort expires. ${emptyBoardTerms}</p>
-    <p>Lost dashboard access? <a class="link" href="https://billing.stripe.com/p/login/dR68wT2L4bvg5mo9AA" rel="noreferrer">Cancel through Stripe</a> with your checkout email.</p>
-    <p>Have a pilot code? Enter it at Stripe checkout for a discount on your first week.</p>
-    ${step}
-    <p class="meta">No metered overages. Each worker has a generous limit to prevent abuse. Work pauses at the limit and resumes as earlier usage leaves the rolling five-hour window.</p>
-    <a href="${base}/cloud" class="under">Interested in GPUs or other models?</a>`)
-  renderPeople()
-}
-
-async function cloudAction(data) {
-  const {workspaceId} = workspace
-  const version = generation
-  const checkout = $('#contents [data-action=checkout]')
-  const result = await api('cloud','POST',data,workspaceId)
-  if (generation!==version || workspaceId!==selected) return
-  if (data.action==='checkout') {
-    if (!checkout?.isConnected) return
-    const url = new URL(result.url)
-    if (url.origin!=='https://checkout.stripe.com' || url.username || url.password) throw Error('Unexpected checkout address.')
-    location.assign(url.href)
-  } else await refresh()
-}
-
-const packLabels = {
-  checkout:'Checkout pending',pending:'Payment pending',provisioning:'Setting up workers',active:'Active',
-  canceling:'Canceling',failed:'Setup failed',ending:'Renewal canceled'
-}
-function cloudPack(pack, index) {
-  const {id,status,paidUntil,workers} = pack
-  const paymentPending = status==='pending'
-  const stop = ['active','provisioning','checkout','pending'].includes(status)
-  const date = paidUntil ? new Date(paidUntil).toLocaleString() : ''
-  const next = status==='ending' ? 'Available until' : 'Renews'
-  return `<section class="pack">
-    <div class="flex">
-      <div><h3>Pack ${index+1} · ${packLabels[status]}</h3>
-      <span class="meta">$49 per week${date && ['active','provisioning','ending'].includes(status)?' · '+next+' '+escape(date):''}</span></div>
-      ${status==='checkout'?'<button class="link" data-action="cloud">Resume checkout</button>':''}
-      ${stop?`<button class="link danger" data-action="cancel-pack" data-id="${escape(id)}">${status==='checkout'?'Cancel checkout':'Cancel subscription'}</button>`:''}
-    </div>
-    <ul>${workers.map(w=>{
-      const m = profile(w.id)
-      if (!m) return ''
-      const label = w.paused?'Resume':'Pause'
-      const job = workspace.cards.find(c=>c.assignee===w.id && c.status==='working')
-      return `<li class="person cloud-worker">${avatar(w.id)}<div><h3><bdi>${escape(m.name)}</bdi></h3>
-        <span class="meta">${paymentPending?'Waiting for payment':w.paused?'Paused':!w.remaining?'Waiting':job?'Working on “'+escape(job.title)+'”':'Available'} · ${escape(w.remaining)}% left${w.refillAt?' · More at '+escape(expiry(w.refillAt)):''}</span></div>
-        <button class="link" data-action="${label.toLowerCase()}" data-id="${escape(w.id)}" aria-label="${label} ${escape(m.name)}">${label}</button></li>`
-    }).join('')}</ul>
-  </section>`
-}
-
-function cloudPanel() {
-  const cloud = workspace.cloud
-  if (!cloud) return ''
-  const {packs,projects} = cloud
-  const pending = packs.some(p=>p.status==='checkout')
-  const projectTools = projects.length || packs.some(p=>p.workers.length)
-  return `<section class="sheet channel cloud-panel">
-    <h2>Cloud workers</h2>
-    <p class="meta">${projectTools?'Assign ready cards to your cloud workers. To share files, connect a repository first. Your main cohort reviews their results. Pausing a worker keeps your subscription active.':'Give your cohort five more workers for $49 a week.'}</p>
-    ${packs.map(cloudPack).join('')}
-    <div class="channel-tools flex">
-      ${pending?'':`<button class="pill" data-action="cloud">${cloud.available?'Add cloud workers':'About cloud workers'}</button>`}
-      ${projectTools && workspace.cards.length?`<button class="link" data-action="project">Connect a repository</button>`:''}
-    </div>
-    ${projects.length?`<h3>Read-only access by card</h3><ul>${projects.map(p=>`
-      <li class="person channel-peer">
-        <div><strong><bdi>${escape(p.repo)}</bdi></strong>${p.private?' · Private':''}
-        <p class="meta"><bdi>${escape(cardsById.get(p.card)?.title)}</bdi></p></div>
-        <div class="flex"><button class="link" data-action="project" data-id="${escape(p.id)}">Edit</button>
-          <button class="link danger" data-action="disconnect" data-id="${escape(p.id)}">Revoke access</button></div>
-      </li>`).join('')}</ul>`:''}
-  </section>`
-}
-
-function projectAccess(id) {
-  const current = workspace.cloud.projects.find(p=>p.id===id)
-  const choices = workspace.cards.filter(c=>current ? current.card===c.id : !workspace.cloud.projects.some(p=>p.card===c.id))
-  if (!choices.length) return notice('Choose Edit on the repository to update its access.')
-  const cards = Object.fromEntries(choices.map(c=>[c.id,c.title+' · '+c.id.slice(0,8)]))
-  form(current?'Edit repository access':'Connect a repository',`
-    <p>Grant a cloud worker a small snapshot of the default branch for one card. Name the files you need in the card. Trust everyone who can edit, assign or review this card. The model provider processes task and repository content. Results appear on the board.</p>
-    <label>Card<select name="card" required>${current?'':'<option value="">Choose a card</option>'}${options(cards,current?.card)}</select></label>
-    <label>GitHub repository<input required name="repo" value="${escape(current?.repo)}" placeholder="owner/repository" autocomplete="off"></label>
-    <label>GitHub App installation token<input type="password" name="token" autocomplete="off" spellcheck="false" ${current?.private?'required':''}></label>
-    <p class="meta">${current?.private?'Enter a fresh token for this private repository.':'Leave blank for a public repository.'} Limit the token to read-only contents access for this repository. Workers never see it. Keep it out of cards and messages.</p>`,
-    'Save access', async data=>{
-      const token = data.get('token').trim()
-      contents.querySelector('[name=token]').value = ''
-      await cloudAction({action:'project',card:data.get('card'),repo:data.get('repo').trim(),...(token?{token}:{})})
-    })
-}
-
-function cancelPack(id) {
-  const pack = workspace.cloud.packs.find(p=>p.id===id)
-  const pending = pack.status==='checkout'
-  const label = pending?'Cancel checkout':'Cancel subscription'
-  const detail = pending?'Close the pending checkout for this pack.':
-    'Stop the $49 weekly renewal for these five workers.'+(pack.status==='pending'?'':' You keep access through the paid period.')
-  form(label+'?',`<p>${detail}</p><p>${pack.workers.map(w=>escape(profile(w.id)?.name)).join(', ')}</p>`,
-    label,()=>cloudAction({action:'cancel',pack:id}),'<button type="button" class="link" data-action="cancel">Go back</button>')
-}
-
 function roster() {
-  const members = workspace.members.filter(m=>m.role!=='cloud')
+  const members = workspace.members.filter(isMember)
   const pending = workspace.invites.map(inv=>`<li class="person">
     <div><strong>Pending ${escape(inv.role)} invitation</strong>
     <p class="meta">Expires at ${new Date(inv.expiresAt).toLocaleTimeString([],{hour:'2-digit',minute:'2-digit'})}</p></div>
@@ -503,7 +391,7 @@ function roster() {
     ${!demo && members.length>1 ? '<p class="meta">If the coordinator leaves or stops responding, a majority of the other members can elect a replacement. Keep their clients up to date and watching the Backchannel.</p>' : ''}
     ${electionStatus()}
     ${members.length ? '<ul>'+agentList(members)+'</ul>' : !workspace.requests.length ? '<p class="empty">Paste the prompt into a trusted coding agent. Join requests will appear here.</p>':''}
-    ${pending ? '<h3>Invitations</h3><ul>'+pending+'</ul>':''}</section>`+cloudPanel()+channelPanel()
+    ${pending ? '<h3>Invitations</h3><ul>'+pending+'</ul>':''}</section>`+(extension?.panel() || '')+channelPanel()
 }
 function cardRow(c) {
   const agent = profile(c.assignee)
@@ -562,7 +450,7 @@ function render() {
     ${joinRequests()}
     ${!demo && showingCards && !workspace.members.length && !workspace.requests.length ? '<div class="nudge"><span>'+startHere+' Select Copy join prompt and paste it into each agent. Join requests will appear here.</span></div>':''}
     ${showingCards?board():roster()}
-    ${cloudLink}`
+    ${extraLink}`
   const lanes = desk.querySelector('.lanes')
   if (lanes && scrollLeft) lanes.scrollLeft = scrollLeft
   renderPeople()
@@ -637,9 +525,9 @@ function settings() {
   form('Workspace settings',`
     <label>Name<input required name="name" value="${escape(workspace.name)}" maxlength="100"></label>
     <h3>Move dashboard access</h3>
-    <p>This browser holds the owner cookie. New workspaces last an hour. Approve an agent or save a card within the first hour. An empty board expires 24 hours after the first agent joins${workspace.cloud?.packs.length?'. '+emptyBoardTerms:' or you remove the last card.'} With at least one card, the workspace expires after 30 days without activity from you or an agent. Open the dashboard at least once every 365 days to renew this browser's cookie. Before clearing cookies or switching devices, make a one-time code. Open Dashboard on the new device and choose “Use a transfer code”. This browser will lose access.</p>
+    <p>This browser holds the owner cookie. New workspaces last an hour. Approve an agent or save a card within the first hour. An empty board expires 24 hours after the first agent joins${extension?.expiryNote || ' or you remove the last card.'} With at least one card, the workspace expires after 30 days without activity from you or an agent. Open the dashboard at least once every 365 days to renew this browser's cookie. Before clearing cookies or switching devices, make a one-time code. Open Dashboard on the new device and choose “Use a transfer code”. This browser will lose access.</p>
     <p>Only this cohort moves. Transfer permanently deletes its hosted Coordinator Backchannel and message history. Its coordinator also leaves any other coordinator channel.</p>
-    ${workspace.cloud?.packs.length?'<p>Transferring stops cloud renewals, pauses cloud workers and revokes repository access. The next owner can resume workers for the rest of the paid period.</p>':''}
+    ${extension?.transferNote || ''}
     <button type="button" class="under" data-action="transfer">Create transfer code</button>`,
     'Save changes', async data => {
       await api('workspace','PATCH',{name:data.get('name'),previousName})
@@ -668,14 +556,14 @@ function sampleEdit(card, fields) {
 function editor(id) {
   const card = workspace.cards.find(c=>c.id===id)
   const deps = workspace.cards.filter(c=>c.id!==id)
-  const agents = Object.fromEntries(workspace.members.map(m=>[m.id,m.role==='cloud'?m.name+' · Cloud':m.name]))
+  const agents = Object.fromEntries(workspace.members.map(m=>[m.id,extension?.name(m) || m.name]))
   const fields = `
     <label>Title<input required maxlength="180" name="title" value="${escape(card?.title)}"></label>
     <div class="fields">
       <label>Status<select name="status">${options(states,card?.status)}</select></label>
       <label>Agent<select name="assignee">${options({'':'Unassigned',...agents},card?.assignee||'')}</select></label>
     </div>
-    ${workspace.cloud?.packs.some(p=>p.workers.length)?'<p class="meta">Cloud workers send assigned Ready cards to the model provider. Connect a repository in Cohort before assigning code tasks. Never add credentials to a card.</p>':''}
+    ${extension?.assignmentNote || ''}
     <label>Description and acceptance criteria<textarea name="description" maxlength="4000" rows="3">${escape(card?.description)}</textarea></label>
     ${deps.length?`<details><summary>Depends on${card?.dependsOn.length?' · '+card.dependsOn.length:''}</summary>
       ${deps.map(c=>`<label class="choice"><input type="checkbox" name="dependsOn" value="${escape(c.id)}" ${card?.dependsOn.includes(c.id)?'checked':''}>${escape(c.title)}</label>`).join('')}
@@ -745,22 +633,6 @@ async function action(button) {
   const {action,id}=button.dataset
   if (busy && ['create','cohorts','switch'].includes(action)) return
   switch(action) {
-    case 'cloud': cloudOffer();break
-    case 'checkout': case 'pause': case 'resume': {
-      if (busy) return
-      busy = button.disabled = true
-      try { await cloudAction(id?{action,worker:id}:{action}) }
-      finally { busy = button.disabled = false }
-      break
-    }
-    case 'cancel-pack': cancelPack(id);break
-    case 'project': projectAccess(id);break
-    case 'disconnect': {
-      const project = workspace.cloud.projects.find(p=>p.id===id)
-      form('Revoke access?',`<p>Remove access to <bdi>${escape(project.repo)}</bdi> for “${escape(cardsById.get(project.card)?.title)}”.</p>`,
-        'Revoke access',()=>cloudAction({action:'revoke',project:id}))
-      break
-    }
     case 'cohorts': cohorts();break
     case 'switch':
       if (desk.hidden) {
@@ -778,7 +650,7 @@ async function action(button) {
     case 'delete-cohort': {
       const {workspaceId,name}=workspace
       form('Delete cohort?',`<p>This permanently deletes the board, memberships, messages and hosted coordinator channel for <bdi>${escape(name)}</bdi>. Other cohorts stay in this browser.</p>
-        ${workspace.cloud?.packs.length?'<p>Cloud workers stop immediately and their subscriptions are canceled.</p>':''}
+        ${extension?.deleteNote || ''}
         <label>Type the cohort name to delete it<input required name="name" autocomplete="off"></label>`,
         'Delete cohort',async data=>{
           if (data.get('name')!==name) throw Error('Enter the exact cohort name.')
@@ -857,6 +729,7 @@ async function action(button) {
       await switchTo(result.workspaceId)
     });break
     case 'retry': await route();break
+    default: await extension?.action(button)
   }
 }
 // A poll can replace an entire row between pressing and releasing the pointer.
@@ -954,7 +827,7 @@ async function route() {
   tab='board'
   workspace=null
   previous=null
-  nav.innerHTML=cloudLink+'<button class="plain explain">How it works</button>'+(demo?'<a class="pill" href="#dashboard">Dashboard ↗</a>':'<a class="pill" href="#home">Home</a>')
+  nav.innerHTML=extraLink+'<button class="plain explain">How it works</button>'+(demo?'<a class="pill" href="#dashboard">Dashboard ↗</a>':'<a class="pill" href="#home">Home</a>')
   if (demo) {workspace=sampleWorkspace ??= sample();render();return}
   desk.innerHTML='<p>Opening your dashboard…</p>'
   startPolling()

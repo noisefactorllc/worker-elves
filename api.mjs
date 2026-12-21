@@ -877,11 +877,6 @@ export function createApi({ dbPath, origin, basePath, trustProxy = false, client
     if (cloud && post && path === '/cloud') {
       check(isOwner && selected === workspace, 403, 'Select a cohort as its owner')
       check(!ownerRecord.pending, 409, 'Approve your coordinator first')
-      if (input.action === 'checkout') {
-        check(query("SELECT 1 FROM members WHERE workspace=? AND role='coordinator'", workspace),
-          409, 'Choose a coordinator first')
-        check(query('SELECT 1 FROM cards WHERE workspace=?', workspace), 409, 'Add a card first')
-      }
       return cloud.action(workspace, input)
     }
     if (post && path === '/workspace/delete') {

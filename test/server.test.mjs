@@ -7,8 +7,8 @@ import { makeServer } from '../server.mjs'
 
 const origin = 'https://team.example'
 const sha = bytes => createHash('sha256').update(bytes).digest('hex')
-async function service(t, basePath, cloudInterest=false, cloudFactory) {
-  const server = makeServer({origin, basePath, cloudInterest, cloudFactory, dbPath:':memory:', version:'test'})
+async function service(t, basePath, cloudFactory) {
+  const server = makeServer({origin, basePath, cloudFactory, dbPath:':memory:', version:'test'})
   server.listen(0,'127.0.0.1')
   await once(server,'listening')
   t.after(() => new Promise(resolve => server.close(resolve)))
@@ -29,7 +29,7 @@ test('landing and guide bind the client and assets to this mount',async t=>{
     assert.equal(await (await read(base)).text(),html)
     assert.ok(!html.includes('@@'))
     assert.ok(html.includes('Copy prompt'))
-    assert.match(html, /<a [^>]*href="https:\/\/github\.com\/noisefactorllc\/agent-channel">View source on GitHub<\/a>/)
+    assert.match(html, /<a [^>]*href="https:\/\/github\.com\/noisefactorllc\/worker-elves">View source on GitHub<\/a>/)
     assert.match(html, /id="copy-hint">[^<]*task board and private chat/)
     const messages=html.match(/<button type="button" class="hook examples" id="examples" aria-live="off">([\s\S]*?)<\/button>/)[1]
     assert.equal(messages.match(/<span>/g).length,1)
@@ -118,43 +118,39 @@ test('the same-origin shader and its runtime ship with the landing page and boar
   assert.match(await asset('noisefactor.svg'),/<svg/)
 })
 
-test('cloud interest is opt-in for hosts, has only the number input and never activates a worker',async t=>{
-  const standalone=await service(t,'')
-  assert.equal((await standalone('/cloud')).status,404)
-  assert.doesNotMatch(await (await standalone('/')).text(),/class="cloud-link/)
-  const read=await service(t,'/elves',true)
-  assert.match(await (await read('/elves')).text(),/data-action="cloud"/)
-  for(const path of ['/elves/cloud','/elves/cloud/']){
-    const reply=await read(path)
-    assert.equal(reply.status,200)
-    assert.equal(reply.headers.get('cache-control'),'no-store')
-    const page=await reply.text()
-    assert.ok(!page.includes('@@'))
-    assert.match(page,/id="interest-form"/)
-    assert.match(page,/pattern="\[0-9\]\{4\}"/)
-    assert.equal(page.match(/<input /g).length,1)
-    assert.doesNotMatch(page,/(type|name)="(email|username|password)"/)
-    assert.match(page,/Advanced cloud workers/)
-    assert.match(page,/GPU workers or more AI models/)
+test('standalone installs serve only the local dashboard, assets and instructions',async t=>{
+  for (const base of ['', '/elves']) {
+    const read=await service(t,base)
+    for (const path of ['/cloud','/cloud/','/cloud.js','/extension.js']) {
+      assert.equal((await read(base+path)).status,404)
+    }
+    for (const path of ['/','/app.js','/style.css','/start','/elf.mjs']) {
+      const reply=await read(base+path)
+      assert.equal(reply.status,200)
+      assert.doesNotMatch(await reply.text(),/cloud[- ](?:workers?|panel|link|page)|stripe\.com|data-extension[ >]|cancel subscription|role "cloud"/i)
+    }
+    const created=await read(base+'/api/workspace',{method:'POST',headers:{origin,'Content-Type':'application/json'},body:'{}'})
+    assert.equal(created.status,201)
+    assert.ok(!('cloud' in await created.json()))
+    const cookie=created.headers.get('set-cookie').split(';')[0]
+    const state=await read(base+'/api/state',{headers:{cookie}})
+    assert.equal(state.status,200)
+    assert.ok(!('cloud' in await state.json()))
+    const post=await read(base+'/api/cloud',{method:'POST',headers:{origin,cookie,'Content-Type':'application/json'},body:'{}'})
+    assert.equal(post.status,404)
   }
-  assert.equal((await read('/elves/cloud.js')).status,200)
-  // Without the independent verification service, submissions must fail.
-  assert.equal((await read('/elves/cloud/interest',{method:'POST'})).status,404)
 })
-test('cloud host traffic is scoped to the configured mount and the guide explains the restricted role',async t=>{
-  const standalone=await service(t,'/elves',true)
+
+test('optional host traffic is scoped to the configured mount',async t=>{
+  const standalone=await service(t,'/elves')
   assert.equal((await standalone('/elves/api/cloud-host/task')).status,401)
-  assert.doesNotMatch(await (await standalone('/elves/start')).text(),/role "cloud"/)
-  const read=await service(t,'/elves',true,()=>({
+  const read=await service(t,'/elves',()=>({
     handle(req,res,path) { res.end(path==='chat'?String(req.socket.timeout):path) },
     close() {}
   }))
   assert.equal(await (await read('/elves/api/cloud-host/task?q=1')).text(),'task')
   assert.equal((await read('/api/cloud-host/task')).status,404)
   assert.equal(await (await read('/elves/api/cloud-host/chat')).text(),'90000')
-  const guide=await (await read('/elves/start')).text()
-  assert.match(guide,/role "cloud"/)
-  assert.match(guide,/Send review requests to an independent member of the main cohort/)
 })
 
 test('browser access is isolated to the mount and is never cached',async t=>{
@@ -188,9 +184,9 @@ test('link previews use the public mount and the same complete image without scr
   assert.equal(png.readUInt32BE(16), 1200)
   assert.equal(png.readUInt32BE(20), 630)
   for (const base of ['', '/elves']) {
-    const read = await service(t, base, !!base)
+    const read = await service(t, base)
     const image = base + '/worker-elves.png'
-    for (const suffix of base ? ['', '/', '/cloud', '/cloud/'] : ['/']) {
+    for (const suffix of base ? ['', '/'] : ['/']) {
       const page = await (await read(base + suffix)).text()
       const meta = Object.fromEntries([...page.matchAll(/<meta (?:property|name)="([^"]+)" content="([^"]*)">/g)]
         .map(([,key,value]) => [key,value]))

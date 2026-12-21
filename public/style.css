@@ -104,11 +104,11 @@ h1 svg{width:.72em;position:absolute;right:4%;bottom:18%;stroke-width:8;stroke:#
   #home{padding-top:24px}
 }
 @media(min-width:851px){
-  body:not(.cloud-page) #home{min-height:auto}
+  body:has(#desk) #home{min-height:auto}
 }
 @media(min-width:851px) and (min-aspect-ratio:35/19){
   #page #home{padding-bottom:max(249px,19vw)}
-  body:not(.cloud-page) #home{padding-top:clamp(6px,15svh - 6vw,4.3svh)}
+  body:has(#desk) #home{padding-top:clamp(6px,15svh - 6vw,4.3svh)}
 }
 /* Dashboard */
 #desk{max-width:1140px;padding:clamp(24px,4vw,56px) 5% 80px;margin:auto}
@@ -264,60 +264,6 @@ input[type=checkbox]{width:18px;height:18px;accent-color:var(--green);flex:none}
   .tools .primary{padding-inline:10px}
 }
 @media(prefers-reduced-motion:reduce){*{transition:none!important}}
-
-/* Hosted workers */
-.cloud-crew{display:flex;justify-content:center;align-items:end;padding:8px 0}
-.cloud-crew .elf{width:min(19vw,80px);height:auto;aspect-ratio:1}
-.cloud-crew .elf+.elf{margin-left:-5%}
-.cloud-crew .elf:nth-child(2n){transform:translateY(-8px)}
-#dialog .cloud-price{font-size:clamp(20px,4.6vw,24px);line-height:1.15;color:var(--green)}
-.cloud-panel .channel-tools:last-child{margin-bottom:0}
-.pack{margin:20px 0}
-.pack>.flex{gap:16px;justify-content:space-between;flex-wrap:wrap;padding:12px 16px;background:var(--fog);border-radius:12px 12px 0 0}
-.cloud-worker div{flex:1}
-.cloud-worker h3{font-size:16px}
-.cloud-worker .link{flex:none}
-@media(max-width:690px){
-  .cloud-worker .elf{width:32px;height:32px}
-  .cloud-worker{gap:8px}
-}
-
-.cloud-link{display:inline-flex;gap:7px;align-items:center}
-.intro .cloud-link,#desk .cloud-link,.motion-note{display:none}
-.cloud-page #home{padding-top:clamp(15px,3vh,48px);padding-bottom:max(245px,36svh)}
-.cloud-page h1{font-size:clamp(42px,6.7vw,92px);line-height:1.05}
-.cloud-page .hook{margin-top:12px}
-.cloud-copy{font-size:17px;font-weight:690;margin:6px auto 20px;text-wrap:balance}
-.interest{margin:0 auto;width:min(416px,96%);border:2px solid var(--ink);border-radius:26px;box-shadow:0 5px var(--ink);padding:20px 26px;background:var(--paper)}
-.interest label{font-size:17px;font-weight:870}
-.challenge{display:flex;align-items:center;justify-content:center;gap:15px;margin:12px auto 5px}
-.puzzle{border-radius:11px;overflow:hidden;background:#e3eadf;flex:0 1 200px;aspect-ratio:10/3}
-.puzzle img{vertical-align:middle;width:100%;height:auto}
-#digits{margin:0;text-align:center;font-size:24px;font-weight:850;letter-spacing:.08em;padding:8px 4px;width:108px;height:56px}
-#another{padding:3px 8px;font-size:14px}
-.interest .primary{margin:12px auto;font-size:18px;padding-inline:29px}
-#feedback:not(:empty),.motion-note{font-size:14px;margin-top:8px;font-weight:750}
-#thanks{padding:22px 0;outline:none}
-#thanks p{margin:14px auto}
-@media(prefers-reduced-motion:reduce){.motion-note{display:block}}
-@media(max-width:850px){
-  nav .cloud-link{display:none}
-  .intro .cloud-link,#desk .cloud-link{display:inline-flex;vertical-align:middle;font-size:14px;font-weight:800;text-decoration:underline;text-underline-offset:3px}
-  .mobile-help{vertical-align:middle}
-  .intro .cloud-link{margin-right:14px}
-  #desk .cloud-link{margin:20px 12px}
-  .cloud-page #home{padding-top:6svh}
-  .cloud-page h1{font-size:clamp(37px,10.9vw,70px)}
-  .cloud-copy{font-size:15px;max-width:400px}
-  .interest{padding:18px 14px}
-  .challenge{gap:9px}
-  #digits{width:90px;height:50px;font-size:21px}
-}
-@media(max-width:360px){
-  .cloud-page #home{padding-top:15px}
-  .interest{width:100%;padding:16px 10px}
-  #digits{width:80px;height:46px;font-size:19px}
-}
 
 body:has(#home[hidden]) #home-details{display:none}
 #home-details{border-top:2px solid var(--ink)}
