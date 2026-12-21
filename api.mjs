@@ -302,8 +302,9 @@ function changeCard(db, workspace, actor, method, id, input, url) {
   check(typeof card.commit === 'string' && /^(?:[a-f0-9]{7,64})?$/i.test(card.commit), 400, 'Invalid commit')
   if (existing && existing.commit !== card.commit && !Object.hasOwn(input, 'evidence')) card.evidence = ''
   check(statuses.has(card.status), 400, 'Invalid status')
-  check(typeof card.assignee === 'string' && (!card.assignee ||
-    db.prepare('SELECT 1 FROM members WHERE workspace=? AND id=?').get(workspace, card.assignee)), 400, 'Invalid assignee')
+  check(typeof card.assignee === 'string', 400, 'Invalid assignee')
+  const assignee = card.assignee && db.prepare('SELECT role FROM members WHERE workspace=? AND id=?').get(workspace, card.assignee)
+  check(!card.assignee || assignee, 400, 'Invalid assignee')
   check(Array.isArray(card.dependsOn) && card.dependsOn.length <= 32 &&
     new Set(card.dependsOn).size === card.dependsOn.length && card.dependsOn.every(key => byId.has(key)),
     400, 'Invalid dependencies')
@@ -322,6 +323,11 @@ function changeCard(db, workspace, actor, method, id, input, url) {
   }
   if (existing?.status === 'done' && card.status !== 'done') {
     check(!cards.some(c => c.dependsOn.includes(id) && needsDependencies(c.status)), 409, 'Reopen dependent cards first')
+  }
+  // A cloud worker can only hold a lease on the revision it claimed.
+  if (card.status === 'working' && assignee?.role === 'cloud' && actor.role !== 'cloud') {
+    card.status = 'ready'
+    card.evidence = ''
   }
   const used = cards.reduce((bytes, entry) => bytes + cardBytes(entry), 0)
   const delta = cardBytes(card) - (existing ? cardBytes(existing) : 0)

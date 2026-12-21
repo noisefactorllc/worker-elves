@@ -1714,3 +1714,38 @@ test('cloud subscriptions are owner-only and workers can submit only their assig
   reopen()
   assert.ok(closed)
 })
+
+test('only a cloud worker can start its assignment and editing it queues a fresh revision', async t => {
+  let host
+  const { send, workspace, enroll } = await setup(t, { cloudFactory(ctx) {
+    host = ctx
+    return { state: () => ({ available:true, packs:[], projects:[] }), close() {} }
+  } })
+  const cookie = await workspace()
+  const lead = await enroll(cookie, 'Lead', 'coordinator')
+  const { workspaceId } = (await send('GET', '/state', { cookie })).data
+  const worker = { id: crypto.randomUUID(), role: 'cloud' }
+  const { db, changeCard } = host
+  db.prepare("INSERT INTO members(id,workspace,name,role,lastSeen,digest) VALUES (?,?,?,'cloud',?,?)")
+    .run(worker.id, workspaceId, 'Worker', Date.now(), fresh())
+  const create = body => send('POST', '/cards', { cookie, body })
+  const assignment = { title: 'Check draft', assignee: worker.id, status: 'working', evidence: 'Old checks' }
+  const { data: card } = await create(assignment)
+  assert.equal(card.status, 'ready')
+  assert.equal(card.evidence, '')
+  assert.equal((await create({ ...assignment, dependsOn: [card.id] })).status, 409)
+  const workerUpdate = (revision, status) => changeCard(db, workspaceId, worker, 'PATCH', card.id, { revision, status })
+  const started = workerUpdate(card.revision, 'working')
+  assert.equal(started.status, 'working')
+  const edit = (revision, fields, auth) => send('PATCH', '/cards/' + card.id, { ...auth, body: { revision, ...fields } })
+  const { data: edited } = await edit(started.revision, { title: 'Check revised draft', evidence: 'Old checks' }, lead)
+  assert.equal(edited.status, 'ready')
+  assert.equal(edited.evidence, '')
+  assert.throws(() => workerUpdate(started.revision, 'review'), /Reload this card/)
+  const restarted = workerUpdate(edited.revision, 'working')
+  const { data: reassigned } = await edit(restarted.revision, { assignee: lead.id }, { cookie })
+  assert.equal(reassigned.status, 'working')
+  const { data: returned } = await edit(reassigned.revision, { assignee: worker.id }, { cookie })
+  assert.equal(returned.status, 'ready')
+  assert.equal(workerUpdate(returned.revision, 'working').status, 'working')
+})

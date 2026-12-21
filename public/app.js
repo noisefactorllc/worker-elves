@@ -364,6 +364,7 @@ function channelPanel() {
     ${rows?'<ul>'+rows+'</ul>':''}
   </section>`
 }
+const emptyBoardTerms = 'Removing the last card stops renewals. The empty board stays open for 24 hours or through the paid period, whichever is longer.'
 function cloudOffer() {
   const cohort = !desk.hidden && !demo && workspace
   const cloud = cohort?.cloud
@@ -385,7 +386,8 @@ function cloudOffer() {
     <h3 class="cloud-price">Five Cloud Elves for $49 a week</h3>
     <p>Keep your computer free while five extra workers tackle cards in parallel. Your coordinator assigns the work. Your main cohort reviews the results.</p>
     <p>Each pack gets a private, CPU-only Linux VM. All five run Hermes with DeepSeek V4.1 Flash. Compute and model usage are included. Workers use an offline sandbox for short tasks and return results on the card. Keep large builds and publishing in your main cohort.</p>
-    <p><strong>Renews weekly, plus applicable tax. Cancel anytime in Cohort.</strong> Renewal stops automatically if the cohort expires.</p>
+    <p><strong>Renews weekly. Cancel anytime in Cohort.</strong> Renewals stop if the cohort expires. ${emptyBoardTerms}</p>
+    <p>Lost dashboard access? <a class="link" href="https://billing.stripe.com/p/login/dR68wT2L4bvg5mo9AA" rel="noreferrer">Cancel through Stripe</a> with your checkout email.</p>
     <p>Have a pilot code? Enter it at Stripe checkout for a discount on your first week.</p>
     ${step}
     <p class="meta">No metered overages. Each worker has a generous limit to prevent abuse. Work pauses at the limit and resumes as earlier usage leaves the rolling five-hour window.</p>
@@ -408,21 +410,21 @@ async function cloudAction(data) {
 }
 
 const packLabels = {
-  checkout:'Checkout pending',provisioning:'Setting up workers',active:'Active',
+  checkout:'Checkout pending',pending:'Payment pending',provisioning:'Setting up workers',active:'Active',
   canceling:'Canceling',failed:'Setup failed',ending:'Renewal canceled'
 }
 function cloudPack(pack, index) {
   const {id,status,paidUntil,workers} = pack
-  const pending = status==='checkout'
-  const stop = ['active','provisioning','checkout'].includes(status)
+  const paymentPending = status==='pending'
+  const stop = ['active','provisioning','checkout','pending'].includes(status)
   const date = paidUntil ? new Date(paidUntil).toLocaleString() : ''
   const next = status==='ending' ? 'Available until' : 'Renews'
   return `<section class="pack">
     <div class="flex">
       <div><h3>Pack ${index+1} · ${packLabels[status]}</h3>
-      <span class="meta">$49 per week plus applicable tax${date && ['active','provisioning','ending'].includes(status)?' · '+next+' '+escape(date):''}</span></div>
-      ${pending?'<button class="link" data-action="cloud">Resume checkout</button>':''}
-      ${stop?`<button class="link danger" data-action="cancel-pack" data-id="${escape(id)}">${pending?'Cancel checkout':'Cancel subscription'}</button>`:''}
+      <span class="meta">$49 per week${date && ['active','provisioning','ending'].includes(status)?' · '+next+' '+escape(date):''}</span></div>
+      ${status==='checkout'?'<button class="link" data-action="cloud">Resume checkout</button>':''}
+      ${stop?`<button class="link danger" data-action="cancel-pack" data-id="${escape(id)}">${status==='checkout'?'Cancel checkout':'Cancel subscription'}</button>`:''}
     </div>
     <ul>${workers.map(w=>{
       const m = profile(w.id)
@@ -430,7 +432,7 @@ function cloudPack(pack, index) {
       const label = w.paused?'Resume':'Pause'
       const job = workspace.cards.find(c=>c.assignee===w.id && c.status==='working')
       return `<li class="person cloud-worker">${avatar(w.id)}<div><h3><bdi>${escape(m.name)}</bdi></h3>
-        <span class="meta">${w.paused?'Paused':!w.remaining?'Waiting':job?'Working on “'+escape(job.title)+'”':w.remaining?'Available':'Waiting'} · ${escape(w.remaining)}% left${w.refillAt?' · More at '+escape(expiry(w.refillAt)):''}</span></div>
+        <span class="meta">${paymentPending?'Waiting for payment':w.paused?'Paused':!w.remaining?'Waiting':job?'Working on “'+escape(job.title)+'”':'Available'} · ${escape(w.remaining)}% left${w.refillAt?' · More at '+escape(expiry(w.refillAt)):''}</span></div>
         <button class="link" data-action="${label.toLowerCase()}" data-id="${escape(w.id)}" aria-label="${label} ${escape(m.name)}">${label}</button></li>`
     }).join('')}</ul>
   </section>`
@@ -444,7 +446,7 @@ function cloudPanel() {
   const projectTools = projects.length || packs.some(p=>p.workers.length)
   return `<section class="sheet channel cloud-panel">
     <h2>Cloud workers</h2>
-    <p class="meta">${projectTools?'Assign ready cards to your cloud workers. To share files, connect a repository first. Your main cohort reviews their results. Pausing a worker keeps your subscription active.':'Give your cohort five more workers for $49 a week plus applicable tax.'}</p>
+    <p class="meta">${projectTools?'Assign ready cards to your cloud workers. To share files, connect a repository first. Your main cohort reviews their results. Pausing a worker keeps your subscription active.':'Give your cohort five more workers for $49 a week.'}</p>
     ${packs.map(cloudPack).join('')}
     <div class="channel-tools flex">
       ${pending?'':`<button class="pill" data-action="cloud">${cloud.available?'Add cloud workers':'About cloud workers'}</button>`}
@@ -483,7 +485,7 @@ function cancelPack(id) {
   const pending = pack.status==='checkout'
   const label = pending?'Cancel checkout':'Cancel subscription'
   const detail = pending?'Close the pending checkout for this pack.':
-    'Stop the $49 weekly renewal and applicable tax for these five workers. You keep access through the paid period.'
+    'Stop the $49 weekly renewal for these five workers.'+(pack.status==='pending'?'':' You keep access through the paid period.')
   form(label+'?',`<p>${detail}</p><p>${pack.workers.map(w=>escape(profile(w.id)?.name)).join(', ')}</p>`,
     label,()=>cloudAction({action:'cancel',pack:id}),'<button type="button" class="link" data-action="cancel">Go back</button>')
 }
@@ -635,7 +637,7 @@ function settings() {
   form('Workspace settings',`
     <label>Name<input required name="name" value="${escape(workspace.name)}" maxlength="100"></label>
     <h3>Move dashboard access</h3>
-    <p>This browser holds the owner cookie. New workspaces last an hour. Approve an agent or save a card within the first hour. An empty board expires 24 hours after the first agent joins or you remove the last card. With at least one card, the workspace expires after 30 days without activity from you or an agent. Open the dashboard at least once every 365 days to renew this browser's cookie. Before clearing cookies or switching devices, make a one-time code. Open Dashboard on the new device and choose “Use a transfer code”. This browser will lose access.</p>
+    <p>This browser holds the owner cookie. New workspaces last an hour. Approve an agent or save a card within the first hour. An empty board expires 24 hours after the first agent joins${workspace.cloud?.packs.length?'. '+emptyBoardTerms:' or you remove the last card.'} With at least one card, the workspace expires after 30 days without activity from you or an agent. Open the dashboard at least once every 365 days to renew this browser's cookie. Before clearing cookies or switching devices, make a one-time code. Open Dashboard on the new device and choose “Use a transfer code”. This browser will lose access.</p>
     <p>Only this cohort moves. Transfer permanently deletes its hosted Coordinator Backchannel and message history. Its coordinator also leaves any other coordinator channel.</p>
     ${workspace.cloud?.packs.length?'<p>Transferring stops cloud renewals, pauses cloud workers and revokes repository access. The next owner can resume workers for the rest of the paid period.</p>':''}
     <button type="button" class="under" data-action="transfer">Create transfer code</button>`,
