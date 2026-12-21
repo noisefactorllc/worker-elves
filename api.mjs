@@ -2,6 +2,7 @@ import { createHash, createHmac, randomBytes, randomUUID } from 'node:crypto'
 import { openSync, closeSync } from 'node:fs'
 import { isIP } from 'node:net'
 import { DatabaseSync } from 'node:sqlite'
+import { coordinatorRoutine } from './guide.mjs'
 
 const minute = 60_000
 const hour = 60 * minute
@@ -257,7 +258,7 @@ function coordinatorGuard(db, workspace, coordinator, now, root) {
     }
   }
   return {
-    instruction: `Before ending each turn, run node elf.mjs guard with your coordinator profile. See ${root}/start for the verified client and how to resolve issues.`,
+    instruction: `${coordinatorRoutine} Before ending each turn, run node elf.mjs guard with your coordinator profile. See ${root}/start for the verified client and how to resolve issues.`,
     issues,
   }
 }

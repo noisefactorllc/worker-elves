@@ -286,8 +286,17 @@ async function state(session, guard) {
         requireThat(action === 'checkIn' || action === 'restartWatch', 'Invalid guard action.')
         return { memberId, action }
     })
-    if (!actions.length) return print({ clear:true })
-    console.error(JSON.stringify({ clear:false, issues:actions }))
+    // Card reminders must not keep the stop hook open while people are busy.
+    // Only print identifiers from the authenticated state, never task text.
+    const cards = result.cards ?? []
+    requireThat(Array.isArray(cards) && cards.every(c => identifier(c?.id)), 'Invalid guard cards.')
+    const done = new Set(cards.filter(c => c.status === 'done').map(c => c.id))
+    const unassignedReady = cards.filter(c => c.status === 'ready' && c.assignee === '' &&
+        Array.isArray(c.dependsOn) && c.dependsOn.every(id => done.has(id))).map(c => c.id)
+    const inReview = cards.filter(c => c.status === 'review').map(c => c.id)
+    const reminders = { ...(unassignedReady.length ? {unassignedReady} : {}), ...(inReview.length ? {inReview} : {}) }
+    if (!actions.length) return print({ clear:true, ...reminders })
+    console.error(JSON.stringify({ clear:false, issues:actions, ...reminders }))
     process.exitCode = 2
 }
 

@@ -486,6 +486,7 @@ test('only the owner delegates a current member, preserving assignments and priv
   assert.equal((await add(first)).status,403)
   assert.equal((await add(next)).status,201)
   assert.equal((await state(first)).guard,undefined)
+  assert.match((await state(next)).guard.instruction,/Assign approved work.*different model family.*fresh subsession of the same model/)
   assert.equal((await state(sender)).leadership.resend,true)
   assert.equal((await state(next)).leadership.resend,undefined)
   assert.deepEqual((await send('GET','/messages',next)).data.messages,[])

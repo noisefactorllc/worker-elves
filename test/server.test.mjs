@@ -46,7 +46,8 @@ test('landing and guide bind the client and assets to this mount',async t=>{
     assert.match(items[0],/same prompt/)
     assert.match(items[1],/pairing code/)
     assert.ok(items[1].includes('The first agent you approve becomes your coordinator.'))
-    assert.match(items[2],/coordinator[\s\S]*review[\s\S]*board/)
+    assert.match(items[2],/coordinator assigns work.*independent review.*different model when available/)
+    assert.match(items[2],/Track progress on the board\. Check in with your coordinator occasionally.*architecture.*cohort health\./)
     assert.match(help,/\.steps/)
     assert.doesNotMatch(html+app,/\bNode\b|terminal|separate prompt|One-time invitation|private prompt/i)
     assert.ok(html.includes('people and agents you trust'))
@@ -60,6 +61,10 @@ test('landing and guide bind the client and assets to this mount',async t=>{
         'send MEMBER_ID --reply-to MESSAGE_ID', 'dismiss MEMBER_ID MESSAGE_ID', 'exit 2']) {
       assert.ok(guide.includes(instruction), instruction)
     }
+    assert.match(guide,/Assign approved work.*without waiting for a separate request/)
+    assert.match(guide,/different model family.*fresh subsession of the same model/)
+    assert.match(guide,/Initialize it with the goal.*exact revision.*checks/)
+    assert.match(guide,/same reviewer check the delta/)
     assert.ok(guide.includes('node elf.mjs request'))
     assert.ok(guide.includes('Node 24'))
     for (const practice of ['Working with other people', 'one active unit per agent',

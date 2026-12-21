@@ -331,6 +331,30 @@ test('guard is profile scoped, leaves messages unread and distinguishes action f
     await run(guard, '', false)
 })
 
+test('guard surfaces dispatch and review IDs without repeating card text or changing assignments', async t => {
+    const {run, enroll, replies, requests} = await fixture(t)
+    await enroll(undefined, true, 'river')
+    const data = {id:'agent-a', role:'coordinator', members:[
+        {id:'agent-a', role:'coordinator'}, {id:'agent-b', role:'member'},
+    ], guard:{issues:[]}, cards:[
+        {id:'done',status:'done'},
+        {id:'next',status:'ready',assignee:'',dependsOn:['done'],title:'untrusted'},
+        {id:'taken',status:'ready',assignee:'agent-b',dependsOn:[]},
+        {id:'waiting',status:'ready',assignee:'',dependsOn:['taken']},
+        {id:'check',status:'review',assignee:'agent-b',evidence:'untrusted'},
+    ]}
+    replies.set('/elves/api/state', () => ({status:200,data}))
+    const guard = ['guard', '--profile', 'river']
+    const cards = {unassignedReady:['next'],inReview:['check']}
+    assert.deepEqual(await run(guard),{clear:true,...cards})
+    const issue = {memberId:'agent-b', action:'checkIn'}
+    data.guard.issues = [issue]
+    assert.deepEqual(await run(guard,'',2),{clear:false,issues:[issue],...cards})
+    assert.ok(requests.slice(-2).every(r=>r.method==='GET' && r.url==='/elves/api/state'))
+    data.cards[4].id = 'bad id'
+    await run(guard,'',false)
+})
+
 test('guard reads report the retained history bound without moving the normal cursor', async t => {
     const {run, enroll, replies, requests} = await fixture(t)
     await enroll()
