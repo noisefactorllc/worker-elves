@@ -284,7 +284,7 @@ async function messages(session, path, seconds, review = false) {
             unread.push(...messages)
             // Follow full pages up to the retained history bound. Print before acknowledging.
             if (messages.length === 100 && unread.length < 2000) continue
-            await print({ messages: unread, morePossible: !review && unread.length === 2000 })
+            await print({ messages: unread, morePossible: unread.length === 2000 })
             if (!review && after > cursor(path)) {
                 const temp = path + '.' + randomBytes(12).toString('hex')
                 writeFileSync(temp, String(after), { flag: 'wx', mode: 0o600 })
@@ -334,8 +334,8 @@ async function main(args) {
         let replyTo
         if (reply || dismiss) {
             replyTo = Number(args.at(-1))
-            requireThat(target !== 'all' && positive(replyTo) && replyTo <= cursor(file + '.cursor'),
-                'Read the direct messages first and use the latest message ID.')
+            // Both read modes record delivery on the server. Only the regular read moves the cursor.
+            requireThat(target !== 'all' && positive(replyTo), 'Use a member ID and the latest message ID.')
         }
         const body = await stdin()
         if (dismiss) {

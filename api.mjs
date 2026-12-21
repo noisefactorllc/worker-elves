@@ -802,8 +802,9 @@ export function createApi({ dbPath, origin, basePath, trustProxy = false, client
           WHERE workspace=? AND id>? AND (recipient='all' OR recipient=? OR sender=?) ${open} ORDER BY id LIMIT 100`)
           .all(workspace, Math.max(Number(cursor), actor.joinedAfter), actor.id, actor.id)
         if (leader && url.searchParams.get('watch') !== '1' && messages.length) {
-          run(`UPDATE coordination SET seen=pending WHERE coordinator=? AND pending>? AND pending<=? AND seen IS NULL`,
-            actor.id, Number(cursor), messages.at(-1).id)
+          const delivered = messages.filter(m => m.to === actor.id).map(m => m.id)
+          if (delivered.length) run(`UPDATE coordination SET seen=pending WHERE coordinator=? AND seen IS NULL
+            AND pending IN (SELECT value FROM json_each(?))`, actor.id, JSON.stringify(delivered))
         }
         return { messages }
       }

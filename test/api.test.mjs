@@ -359,9 +359,22 @@ test('a guard request survives message pruning until direct follow-up', async t 
   const lead = await enroll(cookie, 'Lead', 'coordinator')
   const worker = await enroll(cookie, 'Member')
   const post = (sender,to,body) => send('POST', '/messages', {token:sender.token, body:{to,body}})
-  await post(worker,lead.id,'Need help')
+  const request = (await post(worker,lead.id,'Need help')).data
   for (let i=0; i<44; i++) await post(worker,'all','界'.repeat(4000))
   const guard = async () => (await send('GET', '/state', lead)).data.guard.issues
+  assert.equal((await guard())[0].action,'askToResend')
+  const other = await enroll(cookie, 'Other')
+  const notice = (await post(other,lead.id,'Notice')).data
+  const dismiss = (memberId,messageId) => send('POST', '/guard/dismiss', {
+    token:lead.token, body:{ memberId,messageId,reason:'Notice only' }
+  })
+  for (const path of ['/messages?guard=1','/messages']) {
+    const {messages} = (await send('GET',path,lead)).data
+    assert.equal(messages.at(-1).id,notice.id)
+    assert.ok(!messages.some(m=>m.id===request.id))
+    assert.equal((await dismiss(worker.id,request.id)).status,409)
+  }
+  assert.equal((await dismiss(other.id,notice.id)).status,200)
   assert.equal((await guard())[0].action,'askToResend')
   await post(lead,worker.id,'Please repeat the request')
   assert.deepEqual(await guard(), [])

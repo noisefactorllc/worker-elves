@@ -209,21 +209,25 @@ test('guard is profile scoped, leaves messages unread and distinguishes action f
     assert.deepEqual(await run(guard, '', 2), {clear:false, issues:[issue]})
     const answer = ['send','agent-b','--reply-to','7',...profile]
     const dismiss = ['dismiss','agent-b','7',...profile]
-    await run(answer, 'Reply', false)
-    await run(dismiss, 'Notice only', false)
     assert.equal(requests.length, 3)
-    assert.equal((await run(['read',...profile])).messages[0].id, 7)
+    for (const path of ['/elves/api/messages','/elves/api/guard/dismiss']) {
+        replies.set(path, () => ({ status:409, data:{} }))
+    }
+    assert.match((await run(answer, 'Reply', false)).error, /read and guard/)
+    assert.match((await run(dismiss, 'Notice only', false)).error, /read and guard/)
     assert.equal((await run(['read','--guard',...profile])).messages[0].id, 7)
     assert.equal(requests.at(-1).url, '/elves/api/messages?guard=1&after=0')
-    await run(['read',...profile])
-    assert.equal(requests.at(-1).url, '/elves/api/messages?after=7')
-    await run(['dismiss','agent-b','8',...profile], 'Not read', false)
+    replies.delete('/elves/api/messages')
+    replies.delete('/elves/api/guard/dismiss')
+    await run(['dismiss','agent-b','0',...profile], 'Invalid', false)
     await run(dismiss, ' ', false)
     await run(dismiss, 'Notice only')
     assert.equal(requests.at(-1).url, '/elves/api/guard/dismiss')
     assert.deepEqual(requests.at(-1).body, {memberId:'agent-b', messageId:7, reason:'Notice only'})
     await run(answer, 'Reply')
     assert.deepEqual(requests.at(-1).body, {to:'agent-b', replyTo:7, body:'Reply'})
+    assert.equal((await run(['read',...profile])).messages[0].id, 7)
+    assert.equal(requests.at(-1).url, '/elves/api/messages?after=0')
     data.guard.issues = [null]
     await run(guard, '', false)
     delete data.guard
@@ -232,6 +236,20 @@ test('guard is profile scoped, leaves messages unread and distinguishes action f
     await run(guard, '', false)
     replies.set('/elves/api/state', () => ({ status:503, data:{} }))
     await run(guard, '', false)
+})
+
+test('guard reads report the retained history bound without moving the normal cursor', async t => {
+    const {run, enroll, replies, requests} = await fixture(t)
+    await enroll()
+    for (let after = 0; after < 2000; after += 100) {
+        const messages = Array.from({length:100}, (_,i) => ({id:after+i+1, from:'agent-b'}))
+        replies.set('/elves/api/messages?guard=1&after=' + after, () => ({status:200, data:{messages}}))
+    }
+    const page = await run(['read','--guard'])
+    assert.equal(page.messages.length, 2000)
+    assert.equal(page.morePossible, true)
+    await run(['read'])
+    assert.equal(requests.at(-1).url, '/elves/api/messages?after=0')
 })
 
 test('card inputs preserve dependencies, revision and evidence; route fragments and bad input stay local', async t => {
