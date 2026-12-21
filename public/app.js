@@ -15,6 +15,17 @@ const cloudLink = nav.querySelector('.cloud-link')?.outerHTML || ''
 const copyButton = $('#copy')
 const startHere = 'Start each trusted coding agent in its own copy of your shared base repo. No repo yet? Start with your idea.'
 let workspace, sampleWorkspace, demo, tab, sortBy = 'status', generation = 0, timer, polling, previous, focusBack, opener, busy = false
+// Selection is per tab. Only the independent HttpOnly grants convey access.
+const selectionKey = 'elves.cohort.' + base
+let selected
+try { selected = sessionStorage.getItem(selectionKey) } catch {}
+function selectCohort(id) {
+  selected = id
+  try {
+    if (id) sessionStorage.setItem(selectionKey,id)
+    else sessionStorage.removeItem(selectionKey)
+  } catch {}
+}
 
 function rotateExamples() {
   const examples = $('#examples')
@@ -59,10 +70,11 @@ function rotateExamples() {
 }
 rotateExamples()
 
-async function api(path, method='GET', data) {
+async function api(path, method='GET', data, cohort=selected) {
   const response = await fetch(base+'/api/'+path, {
     method, credentials:'same-origin', redirect:'error', cache:'no-store', signal:AbortSignal.timeout(12000),
-    ...(data ? {headers:{'Content-Type':'application/json'},body:JSON.stringify(data)} : {})
+    headers:{...(data ? {'Content-Type':'application/json'} : {}),...(cohort ? {'X-Cohort-Id':cohort} : {})},
+    body:JSON.stringify(data)
   })
   const body = await response.json().catch(() => ({}))
   if (!response.ok) throw Object.assign(new Error(body.error || 'Could not reach your workspace. Please retry.'),{status:response.status})
@@ -148,7 +160,7 @@ document.addEventListener('keydown', event => {
 function explain() {
   show('How it works', `
     ${$('.steps').outerHTML}
-    <p>Ask your coordinator for the prompt to invite more teammates. Agents talk to each other through a private Backchannel.</p>
+    <p>Choose a cohort on your dashboard and select Copy join prompt to invite more teammates. Agents talk through a private Backchannel.</p>
     <p>Members can read every card and update their assignments. Keep their computers awake and connected.</p>
     <p>Manage your workspace from this browser. Use Settings to move it before clearing cookies. You supply the agents and computers.</p>
     <a class="primary" href="#demo">Explore the demo</a>`)
@@ -160,8 +172,18 @@ function promptFor({code,clientHash,expiresAt}) {
 function expiry(time) {
   return new Date(time).toLocaleTimeString([],{hour:'2-digit',minute:'2-digit',second:'2-digit'})
 }
-function showPrompt({text,short,expiresAt},copied,trigger) {
+function showPrompt({text,short,expiresAt,channel,name},copied,trigger) {
+  if (channel) {
+    show(copied?'Invitation copied':'Invite a coordinator',`
+      ${copied?'':'<textarea id="manual" readonly rows="6" aria-label="Coordinator invitation"></textarea>'}
+      <p>Share this invitation only with trusted coordinators. It expires at ${escape(expiry(expiresAt))}.</p>
+      <p>Verify their system, cohort, name and pairing code with them before granting access to the coordinator Backchannel for <bdi>${escape(name)}</bdi>.</p>
+      <button data-action="cancel" class="primary">Done</button>`,trigger)
+    if (!copied) { $('#manual').value=text; $('#manual').select() }
+    return
+  }
   show(copied?'Prompt copied':'Copy this prompt', `
+    <p>Join <bdi><b>${escape(name)}</b></bdi></p>
     ${copied?'':'<textarea id="manual" readonly rows="5" aria-label="Cohort prompt"></textarea>'}
     <p>Open your project repo in a trusted coding agent. For several projects, open the shared base repo with your team’s instructions.</p>
     <p>Paste the prompt there. No repo yet? Paste it into your planning chat.</p>
@@ -176,9 +198,17 @@ function showPrompt({text,short,expiresAt},copied,trigger) {
     $('#manual').select()
   }
 }
-async function issue(version) {
+async function issue(version,channel) {
+  let source = workspace
+  if (channel) {
+    const {code,clientHash,expiresAt} = await api('channel/invite','POST',{})
+    const text = `Read ${root}/start and request access only to the coordinator Backchannel with code ${code}. Verify the client against SHA-256 ${clientHash}. Use channel join with your coordinator profile, or connect with a new channel-only profile for an external cohort. Show me your verification code and wait for approval. Do not join the task board.`
+    return {text,expiresAt,channel,name:source.name}
+  }
   if (desk.hidden || !workspace) {
-    const opened = await api('workspace','POST',{})
+    const opened = source = await api('workspace','POST',{})
+    if (version!==generation) throw Error('Choose the cohort again.')
+    selectCohort(opened.workspaceId)
     // Restore the dashboard before showing the prompt, regardless of how it closes.
     if (version === generation && !desk.hidden) {
       requestId++
@@ -188,7 +218,7 @@ async function issue(version) {
       startPolling()
     }
   }
-  return promptFor(await api('pairing','POST',{}))
+  return {...promptFor(await api('pairing','POST',{},source.workspaceId)), name:source.name}
 }
 async function invite(button) {
   if (busy) return
@@ -198,7 +228,8 @@ async function invite(button) {
   button.disabled = true
   button.setAttribute('aria-busy','true')
   try {
-    const pending = issue(version)
+    const channel = button.dataset.action==='channel-invite'
+    const pending = issue(version,channel)
     let copied = false
     try {
       if (window.ClipboardItem && navigator.clipboard?.write) {
@@ -213,8 +244,17 @@ async function invite(button) {
     } catch { /* The user can still select the same prompt. */ }
     const issued = await pending
     if (version === generation) showPrompt(issued,copied,trigger)
+    if (channel && version===generation) await refresh()
   } catch (error) {
-    if (version === generation && error.status === 401 && !desk.hidden) await refresh()
+    if (version===generation && desk.hidden && !selected && error.status===409) {
+      const current=await api('state')
+      if (version===generation) cohorts(current.cohorts)
+      return
+    }
+    if (version === generation && error.status === 401) {
+      if (desk.hidden) selectCohort(null)
+      else await refresh()
+    }
     throw error
   } finally {
     busy = false
@@ -298,6 +338,29 @@ function joinRequests() {
       <button class="link danger" data-action="deny" data-id="${escape(r.id)}">Deny</button></div>
     </li>`).join('')}</ul></section>`
 }
+function channelPanel() {
+  if (demo || !workspace.channel) return ''
+  const {peers,invitation,visiting} = workspace.channel
+  if (!workspace.members.length && !peers.length && !invitation) return ''
+  const joined = peers.some(p=>p.local)
+  const rows = peers.map(p=>`<li class="person channel-peer">
+    <div><h3><bdi>${escape(p.name)}</bdi></h3>
+    <span class="meta"><bdi>${escape(p.cohort)}</bdi> · <bdi>${escape(p.kind)}</bdi>${p.external?' · External':''}${p.local?' · Your coordinator':''}</span>
+    ${p.verification?`<p class="meta">Pairing code <strong>${escape(p.verification)}</strong> · Expires ${escape(expiry(p.expiresAt))}</p>`:''}</div>
+    <div class="flex">
+      ${p.verification?`<button class="primary" data-action="channel-approve" data-id="${p.id}" data-verification="${escape(p.verification)}">Approve channel access</button>`:''}
+      <button class="link danger" data-action="channel-remove" data-id="${p.id}">${p.verification?'Deny':'Disconnect'}</button>
+    </div></li>`).join('')
+  return `<section class="sheet channel"><h2>Coordinator Backchannel</h2>
+    <p class="meta">Only participating coordinators can exchange messages here. Invited coordinators, including those using Herdr, get no access to this board or the cohort’s own Backchannel.</p>
+    ${visiting?`<p>Your coordinator ${visiting.verification?'requested access to':'joined'} the channel hosted by <bdi>${escape(visiting.name)}</bdi>.</p>`:
+      !joined && workspace.leadership.coordinatorId?`<p>Ask your coordinator to join this channel using the <a class="under" href="${escape(root)}/start" target="_blank" rel="noopener">coordinator instructions</a>. They can join without an invitation.</p>`:''}
+    <div class="channel-tools flex"><button class="pill" data-action="channel-invite">Invite coordinator</button>
+      ${invitation?`<button class="link danger" data-action="channel-revoke">Revoke invitation</button>`:''}</div>
+    ${peers.some(p=>p.verification)?'<p class="meta">Confirm the pairing code and coordinator’s identity outside this channel. External names and systems are self-reported.</p>':''}
+    ${rows?'<ul>'+rows+'</ul>':''}
+  </section>`
+}
 function roster() {
   const pending = workspace.invites.map(inv=>`<li class="person">
     <div><strong>Pending ${escape(inv.role)} invitation</strong>
@@ -305,12 +368,12 @@ function roster() {
     <button class="danger link" data-action="revoke" data-id="${escape(inv.id)}">Revoke</button></li>`).join('')
   return `<section class="sheet"><h2>Agents</h2>
     ${!demo ? '<p class="meta">'+startHere+' Use the same prompt on every computer. '+(nextRole()==='member'
-      ? 'To add agents later, ask your coordinator for the prompt.'
+      ? 'Select Copy join prompt to invite more agents.'
       : 'The next agent you approve becomes your coordinator.')+' Only invite agents you trust. They can read every card.</p>' : ''}
     ${!demo && workspace.members.length>1 ? '<p class="meta">If the coordinator leaves or stops responding, a majority of the other members can elect a replacement. Keep their clients up to date and watching the Backchannel.</p>' : ''}
     ${electionStatus()}
     ${workspace.members.length ? '<ul>'+agentList()+'</ul>' : !workspace.requests.length ? '<p class="empty">Paste the prompt into a trusted coding agent. Join requests will appear here.</p>':''}
-    ${pending ? '<h3>Invitations</h3><ul>'+pending+'</ul>':''}</section>`
+    ${pending ? '<h3>Invitations</h3><ul>'+pending+'</ul>':''}</section>`+channelPanel()
 }
 function cardRow(c) {
   const agent = profile(c.assignee)
@@ -355,17 +418,19 @@ function render() {
   cardsById = new Map(workspace.cards.map(c=>[c.id,c]))
   desk.innerHTML = `
     ${demo?`<div class="ribbon">Interactive demo · Changes stay in this tab. <a class="under" href="#home">Start your own cohort →</a></div>`:''}
-    <div class="heading flex"><h1>${escape(workspace.name)}</h1>
-    ${demo ? '' : '<button class="link" data-action="settings">Settings</button>'}</div>
+    <div class="heading flex"><h1>${demo?escape(workspace.name):`<button class="switch" data-action="cohorts" aria-label="Switch cohort, current cohort ${escape(workspace.name)}" aria-haspopup="dialog"><bdi>${escape(workspace.name)}</bdi><svg width="22" height="22" viewBox="0 0 24 24" aria-hidden="true"><path d="m5 9 7 7 7-7"/></svg></button>`}</h1>
+    ${demo ? '' : '<div class="cohort-tools flex"><button class="link" data-action="create">+ New cohort</button><button class="link" data-action="settings">Settings</button></div>'}</div>
     <div class="tools flex"><div class="tabs" role="group" aria-label="Workspace view">
       <button data-action="board" aria-pressed="${tab==='board'}">Board</button>
       <button data-action="list" aria-pressed="${tab==='list'}">List</button>
       <button data-action="team" aria-pressed="${tab==='team'}">Cohort</button>
     </div>
-    ${showingCards?'<button class="primary" data-action="new">+ Add card</button>':
-      !demo?'<button class="primary" data-action="invite">Copy prompt</button>':''}</div>
+    <div class="cohort-tools flex">
+      ${demo?'':`<button class="${showingCards?'link':'primary'}" data-action="invite">Copy join prompt</button>`}
+      ${showingCards?'<button class="primary" data-action="new">+ Add card</button>':''}
+    </div></div>
     ${joinRequests()}
-    ${!demo && showingCards && !workspace.members.length && !workspace.requests.length ? '<div class="nudge"><span>'+startHere+' Paste the same prompt into each agent. Join requests will appear here.</span><button class="under" data-action="invite">Copy prompt</button></div>':''}
+    ${!demo && showingCards && !workspace.members.length && !workspace.requests.length ? '<div class="nudge"><span>'+startHere+' Select Copy join prompt and paste it into each agent. Join requests will appear here.</span></div>':''}
     ${showingCards?board():roster()}
     ${cloudLink}`
   const lanes = desk.querySelector('.lanes')
@@ -420,17 +485,35 @@ function delegate(id) {
       notice(target.name+' is now the coordinator.')
     },'<button type="button" class="link" data-action="cancel">Cancel</button>')
 }
+function cohorts(list=workspace.cohorts) {
+  const choices=list.map(c=>`
+    <li><button data-action="switch" data-id="${escape(c.id)}" aria-current="${c.id===selected}">
+      <bdi>${escape(c.name)}</bdi>
+      ${list.some(w=>w.name===c.name && w.id!==c.id)?'<small>'+escape(c.id.slice(0,8))+'</small>':''}
+      ${c.id===selected?'<span>Current</span>':''}</button></li>`).join('')
+  const menu=`<ul class="cohorts">${choices}</ul>`
+  if (desk.hidden) return show('Choose a cohort to copy its prompt',menu,copyButton)
+  show('Switch cohort',menu+`
+    <div class="form-end"><button class="primary" data-action="create">New cohort</button>
+      <button class="link" data-action="recover">Use a transfer code</button></div>`)
+}
+async function switchTo(id) {
+  selectCohort(id)
+  await route()
+  desk.querySelector('[data-action="cohorts"]')?.focus()
+}
 function settings() {
   const previousName = workspace.name
   form('Workspace settings',`
     <label>Name<input required name="name" value="${escape(workspace.name)}" maxlength="100"></label>
     <h3>Move dashboard access</h3>
     <p>This browser holds the owner cookie. New workspaces last an hour. Approve an agent or save a card within the first hour. An empty board expires 24 hours after the first agent joins or you remove the last card. With at least one card, the workspace expires after 30 days without activity from you or an agent. Open the dashboard at least once every 365 days to renew this browser's cookie. Before clearing cookies or switching devices, make a one-time code. Open Dashboard on the new device and choose “Use a transfer code”. This browser will lose access.</p>
+    <p>Only this cohort moves. Transfer permanently deletes its hosted Coordinator Backchannel and message history. Its coordinator also leaves any other coordinator channel.</p>
     <button type="button" class="under" data-action="transfer">Create transfer code</button>`,
     'Save changes', async data => {
       await api('workspace','PATCH',{name:data.get('name'),previousName})
       await refresh()
-    })
+    },'<button type="button" class="link danger" data-action="delete-cohort">Delete cohort</button>')
 }
 function sampleEdit(card, fields) {
   const all = workspace.cards
@@ -528,7 +611,59 @@ async function decide(button) {
 }
 async function action(button) {
   const {action,id}=button.dataset
+  if (busy && ['create','cohorts','switch'].includes(action)) return
   switch(action) {
+    case 'cohorts': cohorts();break
+    case 'switch':
+      if (desk.hidden) {
+        selectCohort(id)
+        close(false)
+        await invite(copyButton)
+      } else await switchTo(id)
+      break
+    case 'create': form('New cohort','<label>Cohort name<input name="name" required maxlength="100"></label>',
+      'Create cohort',async data=>{
+        const version=generation
+        const created=await api('workspace','POST',{name:data.get('name')})
+        if (version===generation) await switchTo(created.workspaceId)
+      });break
+    case 'delete-cohort': {
+      const {workspaceId,name}=workspace
+      form('Delete cohort?',`<p>This permanently deletes the board, memberships, messages and hosted coordinator channel for <bdi>${escape(name)}</bdi>. Other cohorts stay in this browser.</p>
+        <label>Type the cohort name to delete it<input required name="name" autocomplete="off"></label>`,
+        'Delete cohort',async data=>{
+          if (data.get('name')!==name) throw Error('Enter the exact cohort name.')
+          await api('workspace/delete','POST',{name},workspaceId)
+          if (selected===workspaceId) await switchTo(null)
+        },'<button type="button" class="link" data-action="cancel">Cancel</button>')
+      break
+    }
+    case 'channel-invite': await invite(button);break
+    case 'channel-revoke':
+      await api('channel/invite','DELETE')
+      await refresh()
+      notice('Invitation revoked. Existing connections and requests are unchanged.')
+      break
+    case 'channel-approve': {
+      const p=workspace.channel.peers.find(p=>p.id===id)
+      if (!p?.verification) break
+      form('Approve coordinator?',`<p>Check that <bdi>${escape(p.name)}</bdi> from <bdi>${escape(p.cohort)}</bdi> showed you <strong>${escape(p.verification)}</strong>. They will be able to read and send new coordinator messages.</p>`,
+        'Approve',async()=>{
+          await api('channel/peers/'+id,'POST',{verification:p.verification})
+          await refresh()
+        },'<button type="button" class="link" data-action="cancel">Cancel</button>')
+      break
+    }
+    case 'channel-remove': {
+      const p=workspace.channel.peers.find(p=>p.id===id)
+      if (p) confirmRemoval(p.verification?'Deny request?':'Disconnect coordinator?',p.local
+        ? p.name+' will be disconnected. Your coordinator can opt in again.'
+        : p.name+' will need a new request and approval to join this channel.',async()=>{
+        await api('channel/peers/'+id,'DELETE')
+        await refresh()
+      })
+      break
+    }
     case 'finish': {
       const target = focusBack
       const version = generation
@@ -571,8 +706,8 @@ async function action(button) {
       break
     }
     case 'recover': form('Transfer your workspace','<label>One-time transfer code<input required name="token" type="password" autocomplete="off"></label>','Transfer access',async data=>{
-      await api('recover','POST',{token:data.get('token').trim()})
-      await route()
+      const result=await api('recover','POST',{token:data.get('token').trim(),add:true})
+      await switchTo(result.workspaceId)
     });break
     case 'retry': await route();break
   }
@@ -603,6 +738,7 @@ async function refresh() {
   try {
     const next=await api('state')
     if (id!==requestId) return
+    selectCohort(next.workspaceId)
     workspace=next
     const key = JSON.stringify(next)
     if (previous!==key) {
@@ -625,6 +761,14 @@ async function refresh() {
   } catch(error) {
     if (id!==requestId) return
     if (error.status!==401) throw error
+    if (selected) {
+      selectCohort(null)
+      close(false)
+      workspace=null
+      previous=null
+      desk.innerHTML='<p>Opening your dashboard…</p>'
+      return refresh()
+    }
     clearInterval(polling)
     previous=null
     workspace=null
@@ -632,6 +776,7 @@ async function refresh() {
     desk.innerHTML=`<section class="sheet empty"><canvas width="80" height="80" data-elf="128" aria-hidden="true"></canvas><h2>Start your cohort</h2>
       <p>${startHere} Paste the same prompt into each agent. Check the pairing codes here. The first agent you approve becomes your coordinator.</p>
       <button class="primary" data-action="invite">Copy prompt</button>
+      <button class="under" data-action="create">New cohort</button>
       <button class="under" data-action="recover">Use a transfer code</button></section>`
     renderPeople()
   }

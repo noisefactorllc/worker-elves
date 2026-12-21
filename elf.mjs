@@ -21,6 +21,13 @@ const help = `Worker Elves — node elf.mjs COMMAND [--profile NAME]
   read                                       Print new messages and save the cursor
   read --guard                               Reopen outstanding coordinator messages without moving the cursor
   watch [SECONDS]                            Wait 1–300 seconds for messages or a new coordinator
+  channel join [CODE]                        Join your own coordinator channel or request access to another
+  connect URL NAME CODE TYPE COHORT          Request channel-only access with a new external profile
+  channel state                              Check approval, your channel ID and participating coordinators
+  channel send ID                            Send text from stdin using your current channel membership ID
+  channel read                               Read new coordinator messages
+  channel watch [SECONDS]                    Wait for coordinator messages without advancing your cursor
+  channel leave                              Disconnect or withdraw your pending request
   add                                        Read a card JSON object from stdin
   update CARD_ID                             Read changed fields and current revision as JSON from stdin
 
@@ -110,7 +117,8 @@ async function request({ root, token }, path, method = 'GET', data, expectedStat
     let result
     try { result = await response.json() } catch { throw new ClientError('Expected a JSON response.') }
     requireThat(result && typeof result === 'object' && !JSON.stringify(result).includes(token), 'Invalid server response.')
-    if (path === 'pairing' || path === 'requests' || (path === 'state' && result.pending)) {
+    if (path === 'pairing' || path === 'requests' || path === 'channel/connect' ||
+        (['state','channel','channel/join'].includes(path) && result.pending)) {
         // Compare times from the same clock even if a teammate's laptop is behind.
         const serverTime = Date.parse(response.headers.get('date'))
         const now = Number.isFinite(serverTime) ? serverTime : Date.now()
@@ -170,8 +178,10 @@ function pendingStatus(result, name, cohort) {
 
 async function enroll(command, args, file) {
     const [url, inputName, option, role] = args
-    const pairing = command === 'request'
-    if (pairing) requireThat(args.length === 3, 'Usage: request URL NAME CODE')
+    const external = command === 'connect'
+    const pairing = command === 'request' || external
+    if (external) requireThat(args.length === 5, 'Usage: connect URL NAME CODE TYPE COHORT')
+    else if (pairing) requireThat(args.length === 3, 'Usage: request URL NAME CODE')
     else requireThat(args.length === 4 && option === '--role' && ['coordinator', 'member'].includes(role) &&
         inputName.trim() && inputName.length <= 64, 'Usage: join URL NAME --role coordinator|member')
     const root = baseUrl(url)
@@ -198,8 +208,12 @@ async function enroll(command, args, file) {
         fsyncSync(handle)
         let output
         if (pairing) {
-            const result = await request({ root, token }, 'requests', 'POST', { name, code }, 201)
+            const result = external
+                ? await request({ root, token }, 'channel/connect', 'POST',
+                    { name, code, kind:displayName(role), cohort:displayName(args[4]) }, 201)
+                : await request({ root, token }, 'requests', 'POST', { name, code }, 201)
             output = pendingStatus(result, name, code)
+            if (external) profile.channelOnly = true
             profile.id = result.id
             profile.token = token
         } else {
@@ -288,15 +302,21 @@ function cursor(path) {
     }
 }
 
-async function messages(session, path, seconds, review = false) {
+async function messages(session, path, seconds, review = false, channel = false) {
     const deadline = Date.now() + seconds * 1000
     let after = review ? 0 : cursor(path)
     const mode = seconds ? 'watch=1&' : review ? 'guard=1&' : ''
     const unread = []
     const watch = {}
     for (;;) {
-        const { messages, role, leadership } = await poll(session, 'messages?' + mode + 'after=' + after, watch)
-        const status = leadership ? { role, leadership } : {}
+        const query = 'messages?' + mode + 'after=' + after
+        const { messages, role, leadership, peerId } = channel
+            ? await request(session, 'channel/' + query) : await poll(session, query, watch)
+        if (channel) {
+            watch.peer ??= peerId
+            requireThat(identifier(peerId) && peerId === watch.peer, 'Channel membership changed. Check channel state.')
+        }
+        const status = channel ? { peerId } : leadership ? { role, leadership } : {}
         requireThat(Array.isArray(messages) && messages.length <= 100, 'Invalid messages response.')
         for (const item of messages) {
             requireThat(positive(item?.id) && item.id > after, 'Invalid message order.')
@@ -314,7 +334,7 @@ async function messages(session, path, seconds, review = false) {
             }
             return
         }
-        const pending = messages.some(item => item.from !== session.id)
+        const pending = messages.some(item => item.from !== (channel ? peerId : session.id))
         if (pending || watch.first?.coordinatorId !== leadership?.coordinatorId) return print({ pending, ...status })
         const wait = deadline - Date.now()
         if (wait <= 0) return print({ pending: false, ...status })
@@ -331,7 +351,7 @@ async function main(args) {
     const dir = process.env.WORKER_ELVES_HOME || join(homedir(), '.worker-elves')
     requireThat(isAbsolute(dir), 'WORKER_ELVES_HOME must be an absolute private directory.')
     const file = join(dir, profile + '.json')
-    const enrolling = command === 'join' || command === 'request'
+    const enrolling = command === 'join' || command === 'request' || command === 'connect'
     if (enrolling) mkdirSync(dir, { recursive: true, mode: 0o700 })
     privateFile(dir, true)
     if (enrolling) return enroll(command, args, file)
@@ -341,6 +361,28 @@ async function main(args) {
     requireThat(credential(session.token) && identifier(session.id) && baseUrl(session.root) === session.root &&
         !session.root.includes(session.token) && !session.name?.includes(session.token), 'Invalid profile.')
     const [target] = args
+    requireThat(!session.channelOnly || command === 'channel', 'This profile only has coordinator channel access.')
+    if (command === 'channel') {
+        const [,value] = args
+        if (target === 'join' && args.length <= 2 && !session.channelOnly) {
+            const code = value === undefined ? undefined : cohortCode(value)
+            const result = await request(session,'channel/join','POST',{code},201)
+            return print(code ? pendingStatus(result, session.name, code) : result)
+        }
+        if (target === 'state' && args.length === 1) return print(await request(session,'channel'))
+        if (target === 'leave' && args.length === 1) return print(await request(session,'channel','DELETE'))
+        if (target === 'send' && args.length === 2 && identifier(value)) {
+            const body = await stdin()
+            requireThat(body.length && body.length <= 4000, 'Message must contain 1–4000 characters.')
+            return print(await request(session,'channel/messages','POST',{id:value,body},201))
+        }
+        if ((target === 'watch' && args.length <= 2) || (target === 'read' && args.length === 1)) {
+            const seconds = Number(value ?? 60)
+            requireThat(positive(seconds) && seconds <= 300, 'Watch duration must be 1–300 seconds.')
+            return messages(session,file+'.channel.cursor',target === 'watch' ? seconds : 0,false,true)
+        }
+        throw new ClientError('Use channel join, state, send, read, watch or leave.')
+    }
     if ((command === 'state' || command === 'guard') && !args.length) return state(session, command === 'guard')
     if (command === 'step-down' && args.length === 1) {
         const term = Number(target)

@@ -25,9 +25,10 @@ async function fixture(t, delayed = false) {
         const body = input ? JSON.parse(input) : null
         const url = req.url
         const bearer = req.headers.authorization?.match(/^Bearer ([a-zA-Z0-9_-]{43})$/)?.[1]
-        const fresh = url.endsWith('/requests') && !!bearer && !secrets.has(bearer)
+        const enrollment = url.endsWith('/requests') || url.endsWith('/channel/connect')
+        const fresh = enrollment && !!bearer && !secrets.has(bearer)
         if (fresh) secrets.add(bearer)
-        const valid = url.endsWith('/requests') ? fresh
+        const valid = enrollment ? fresh
             : url.endsWith('/join') ? bearer === invite : secrets.has(bearer) && bearer !== invite
         requests.push({ method: req.method, url, body, valid })
         res.setHeader('Content-Type', 'application/json')
@@ -148,6 +149,38 @@ test('rejects unsafe origins, credentialed URLs and redirects without leaking a 
     await enroll(origin + '/bad', false)
     await enroll()
     assert.deepEqual(requests.map(r => r.url), ['/redirect/api/join', '/bad/api/join', '/elves/api/join'])
+})
+
+test('external coordinator profiles use only the channel and a separate cursor',async t=>{
+    const { run, root, requests, replies, home } = await fixture(t)
+    const id=randomUUID()
+    const entry={id:19,from:'other',body:'Shared note'}
+    replies.set('/elves/api/channel/connect',()=>({status:201,data:{
+        id,verification:'TEST-2222',expiresAt:Date.now()+300000,pending:true,
+    }}))
+    replies.set('/elves/api/channel',()=>({status:200,data:{id}}))
+    replies.set('/elves/api/channel/messages',()=>({status:201,data:{id:20,from:id}}))
+    for (const cursor of ['watch=1&after=0','after=0','after=19']) {
+        replies.set('/elves/api/channel/messages?'+cursor,()=>({status:200,data:{
+            peerId:id,messages:cursor.endsWith('19')?[]:[entry],
+        }}))
+    }
+    const result=await run(['connect',root,'Sky','ABCD-2345','Herdr','Studio team'])
+    assert.equal(result.verification,'TEST-2222')
+    assert.deepEqual(requests[0].body,{code:'ABCD-2345',kind:'Herdr',cohort:'Studio team',name:'Sky'})
+    for (const args of [['state'],['read'],['channel','join'],['send','all']]) await run(args,'',false)
+    assert.equal(requests.length,1)
+    assert.equal((await run(['channel','state'])).id,id)
+    assert.equal((await run(['channel','watch','1'])).pending,true)
+    assert.deepEqual((await run(['channel','read'])).messages,[entry])
+    assert.deepEqual((await run(['channel','read'])).messages,[])
+    assert.equal(readFileSync(join(home,'default.json.channel.cursor'),'utf8'),'19')
+    assert.ok(!readdirSync(home).includes('default.json.cursor'))
+    await run(['channel','send',id],'Reply')
+    assert.deepEqual(requests.at(-1).body,{id,body:'Reply'})
+    await run(['channel','leave'])
+    assert.equal(requests.at(-1).method,'DELETE')
+    assert.ok(requests.every(r=>r.url.startsWith('/elves/api/channel')))
 })
 
 test('watch signals without consuming, read advances the local cursor, sends target the requested member', async t => {

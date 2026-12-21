@@ -120,6 +120,153 @@ test('workspace creation is explicit, idempotent, private and guarded by origin'
   assert.equal((await send('GET', '/state', { cookie, headers: { origin: 'https://elsewhere.example' } })).status, 403)
 })
 
+test('cohort selection is bound to an owner grant on every request, including prompts and deletion',async t=>{
+  const { send, workspace, enroll, reopen } = await setup(t)
+  const a = await workspace()
+  const owner = async cookie=>(await send('GET','/state',{cookie})).data
+  const A = (await owner(a)).workspaceId
+  const select = id=>({'x-cohort-id':id})
+  const second = await send('POST','/workspace',{cookie:a,body:{name:'Planning'},headers:select(A)})
+  const B = second.data.workspaceId
+  assert.equal(second.status,201)
+  assert.notEqual(A,B)
+  const b = second.cookie
+  const both = b+'; '+a
+  const call = (id,method,path,body,cookie=both)=>send(method,path,{cookie,headers:select(id),body})
+  assert.equal((await send('POST','/cards',{cookie:both,body:{title:'Ambiguous'}})).status,409)
+  assert.equal((await call(A,'POST','/cards',{title:'A only'},b)).status,401)
+  assert.equal((await call(B,'GET','/state',undefined,a)).status,401)
+  assert.equal((await call(A,'POST','/cards',{title:'A only'})).status,201)
+  assert.equal((await call(B,'POST','/cards',{title:'B only'})).status,201)
+  const lead = await enroll(a,'Lead','coordinator')
+  const asAgent = await send('GET','/state',{...lead,cookie:both})
+  assert.equal(asAgent.data.cohorts,undefined)
+  assert.equal(asAgent.data.channel,undefined)
+  assert.equal((await send('GET','/state',{...lead,cookie:both,headers:select(B)})).status,401)
+  const get = async id=>(await call(id,'GET','/state')).data
+  reopen()
+  assert.deepEqual((await get(A)).cohorts.map(c=>c.name),['My cohort','Planning'])
+  assert.deepEqual((await get(A)).cards.map(c=>c.title),['A only'])
+  assert.deepEqual((await get(B)).cards.map(c=>c.title),['B only'])
+  const prompt = async id=>(await call(id,'POST','/pairing',{})).data.code
+  assert.notEqual(await prompt(A),await prompt(B))
+  assert.equal(await prompt(A),await prompt(A))
+  const transfer = (await call(B,'POST','/recovery',{})).data.token
+  const migrated = await send('POST','/recover',{cookie:await workspace(),body:{token:transfer,add:true}})
+  assert.equal(migrated.data.cohorts.length,2)
+  assert.equal(migrated.data.workspaceId,B)
+  assert.equal((await call(B,'POST','/pairing',{})).status,401)
+  assert.equal((await get(A)).cohorts.length,1)
+  assert.equal((await call(A,'POST','/workspace/delete',{name:'Wrong'})).status,409)
+  assert.equal((await call(A,'POST','/workspace/delete',{name:'My cohort'})).status,200)
+  assert.equal((await send('GET','/state',lead)).status,401)
+  assert.equal((await owner(migrated.cookie)).cards[0].title,'B only')
+})
+
+test('only opted-in coordinators exchange channel messages and old memberships cannot read on rejoin',async t=>{
+  const { send, workspace, enroll, reopen } = await setup(t)
+  const a = await workspace()
+  const b = await workspace()
+  const host = await enroll(a,'Host','coordinator')
+  const lead = await enroll(b,'Lead','coordinator')
+  const member = await enroll(b,'Member')
+  const invite = async ()=>(await send('POST','/channel/invite',{cookie:a,body:{}})).data
+  const { code } = await invite()
+  const join = (actor,body)=>send('POST','/channel/join',{...actor,body})
+  const read = actor=>send('GET','/channel/messages',actor)
+  const say = (actor,id,body)=>send('POST','/channel/messages',{...actor,body:{id,body}})
+  const approve = (cookie,r)=>send('POST','/channel/peers/'+r.id,{cookie,body:{verification:r.verification}})
+  assert.equal((await join(member,{code})).status,403)
+  assert.equal((await read({cookie:a})).status,403)
+  assert.equal((await read(host)).status,401)
+  const home = (await join(host,{})).data
+  assert.ok(home.joined)
+  const request = (await join(lead,{code})).data
+  assert.ok(request.pending)
+  assert.equal((await read(lead)).status,403)
+  assert.equal((await say(lead,request.id,'No')).status,403)
+  assert.equal((await approve(b,request)).status,404)
+  assert.equal((await approve(a,{...request,verification:'FAKE'})).status,409)
+  assert.equal((await say(host,home.id,'Before approval')).status,201)
+  assert.equal((await approve(a,request)).status,200)
+  assert.equal((await approve(a,request)).status,409)
+  assert.equal((await say(lead,home.id,'Spoofed')).status,409)
+  await say(host,home.id,'Shared note')
+  reopen()
+  assert.deepEqual((await read(lead)).data.messages.map(m=>m.body),['Shared note'])
+  assert.deepEqual((await send('GET','/messages',lead)).data.messages,[])
+  assert.equal((await read(member)).status,403)
+  const state = async cookie=>(await send('GET','/state',{cookie})).data
+  assert.ok(!JSON.stringify(await state(a)).includes('Shared note'))
+  assert.equal((await state(b)).channel.visiting.id,request.id)
+  const handoff = async who=>send('POST','/coordinator',{cookie:b,body:{memberId:who.id,term:(await state(b)).leadership.term}})
+  assert.equal((await handoff(member)).status,200)
+  assert.equal((await read(lead)).status,403)
+  assert.equal((await read(member)).status,401)
+  assert.equal((await handoff(lead)).status,200)
+  assert.equal((await read(lead)).status,401)
+  const again = (await join(lead,{code})).data
+  assert.equal((await approve(a,again)).status,200)
+  assert.deepEqual((await read(lead)).data.messages,[])
+  assert.equal((await send('DELETE','/channel',lead)).status,200)
+  assert.equal((await read(lead)).status,401)
+  assert.equal((await send('DELETE','/channel/invite',{cookie:a})).status,200)
+  assert.equal((await join(lead,{code})).status,401)
+})
+
+test('an external coordinator needs verified channel access, never a board or an Elves credential',async t=>{
+  let now=Date.now()
+  t.mock.method(Date,'now',()=>now)
+  const { send, workspace, enroll, pairing, dbPath } = await setup(t)
+  const cookie=await workspace()
+  const lead=await enroll(cookie,'River','coordinator')
+  const member=await enroll(cookie,'Lake')
+  const board=await pairing(cookie)
+  const { code }=(await send('POST','/channel/invite',{cookie,body:{}})).data
+  const connect=(token,invite=code)=>send('POST','/channel/connect',{token,body:{code:invite,kind:'Herdr',cohort:'Studio',name:'Sky'}})
+  assert.equal((await connect(fresh(),board.code)).status,401)
+  assert.equal((await connect(member.token)).status,401)
+  const token=fresh()
+  const request=await connect(token)
+  assert.equal(request.status,201)
+  const approve=r=>send('POST','/channel/peers/'+r.id,{cookie,body:{verification:r.verification}})
+  assert.deepEqual((await send('GET','/channel',{token})).data,request.data)
+  assert.equal((await send('GET','/channel/messages',{token})).status,403)
+  const owner=(await send('GET','/state',{cookie})).data
+  assert.equal(owner.requests.length,0)
+  assert.equal(owner.members.length,2)
+  assert.equal(owner.channel.peers[0].kind,'Herdr')
+  assert.equal(owner.channel.peers[0].external,1)
+  assert.equal((await approve(request.data)).status,200)
+  for (const path of ['/state','/messages']) assert.equal((await send('GET',path,{token,cookie})).status,401)
+  for (const path of ['/cards','/pairing','/votes','/channel/invite']) {
+    assert.equal((await send('POST',path,{token,body:{}})).status,401)
+  }
+  const host=await send('POST','/channel/join',{...lead,body:{}})
+  assert.equal(host.status,201)
+  const note=await send('POST','/channel/messages',{token,body:{id:request.data.id,body:'Hello from Studio'}})
+  assert.equal(note.status,201)
+  const [msg]=(await send('GET','/channel/messages',lead)).data.messages
+  assert.equal(msg.body,'Hello from Studio')
+  assert.equal(msg.kind,'Herdr')
+  assert.equal(msg.external,1)
+  assert.equal((await send('DELETE','/channel/peers/'+request.data.id,{cookie})).status,200)
+  assert.equal((await send('GET','/channel/messages',{token})).status,401)
+  const late=await connect(fresh())
+  now+=600000
+  assert.equal((await approve(late.data)).status,409)
+  const guest=fresh()
+  assert.equal((await approve((await connect(guest)).data)).status,200)
+  const recovery=(await send('POST','/recovery',{cookie,body:{}})).data.token
+  assert.equal((await send('POST','/recover',{body:{token:recovery}})).status,200)
+  assert.equal((await send('GET','/channel/messages',{token:guest})).status,401)
+  const db=new DatabaseSync(dbPath,{readOnly:true})
+  try {
+    assert.equal(db.prepare('SELECT count(*) AS n FROM channel_messages').get().n,0)
+    assert.deepEqual(db.prepare('PRAGMA foreign_key_check').all(),[])
+  } finally { db.close() }
+})
+
 test('invites are role-bound, single use under contention, expiring, and hashed at rest', async t => {
   const { send, workspace, invite, dbPath } = await setup(t)
   const cookie = await workspace()
@@ -932,6 +1079,12 @@ test('cookie lookups are bounded and legacy owners receive scoped replacement co
   const legacy = 'channel_owner=' + scoped.split('=')[1]
   const check = cookie => send('GET', '/state', { cookie })
   assert.equal((await check(Array(9).fill(scoped).join('; '))).status, 400)
+  const expired = Array.from({length:16},()=>{
+    const token=fresh()
+    return 'channel_owner_'+createHash('sha256').update(token).digest('hex').slice(0,16)+'='+token
+  })
+  assert.equal((await check([...expired.slice(0,8),scoped].join('; '))).status,200)
+  assert.equal((await check([...expired,scoped].join('; '))).status,400)
   const migrated = await check(legacy)
   assert.equal(migrated.status, 200)
   assert.equal(migrated.cookie, scoped)

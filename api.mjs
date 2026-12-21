@@ -13,6 +13,7 @@ const votingWindow = 30_000
 // Members can keep a board active while its owner is away. Keep the
 // existing browser credential lifetime independent of server-side expiry.
 const ownerLifetime = 365 * day
+const maxCohorts = 8
 // Bound text by encoded size independently of character limits. Leave space for
 // identities, indexes, page splits and transient writes under the database cap.
 const maxWorkspaces = 256
@@ -207,6 +208,24 @@ const schema = `
     sender TEXT NOT NULL, recipient TEXT NOT NULL, body TEXT NOT NULL, createdAt INTEGER NOT NULL
   );
   CREATE INDEX IF NOT EXISTS messages_by_team ON messages(workspace, id);
+  CREATE TABLE IF NOT EXISTS channels (
+    workspace TEXT PRIMARY KEY REFERENCES workspaces(id) ON DELETE CASCADE,
+    code TEXT UNIQUE, expiresAt INTEGER
+  );
+  CREATE TABLE IF NOT EXISTS channel_peers (
+    id TEXT PRIMARY KEY, workspace TEXT NOT NULL REFERENCES channels(workspace) ON DELETE CASCADE,
+    member TEXT UNIQUE REFERENCES members(id) ON DELETE CASCADE, digest TEXT UNIQUE,
+    cohort TEXT NOT NULL, kind TEXT NOT NULL, name TEXT NOT NULL,
+    verification TEXT UNIQUE, expiresAt INTEGER, joinedAfter INTEGER,
+    CHECK ((member IS NULL) <> (digest IS NULL))
+  );
+  CREATE INDEX IF NOT EXISTS channel_roster ON channel_peers(workspace);
+  CREATE TABLE IF NOT EXISTS channel_messages (
+    id INTEGER PRIMARY KEY AUTOINCREMENT, workspace TEXT NOT NULL REFERENCES channels(workspace) ON DELETE CASCADE,
+    sender TEXT NOT NULL, cohort TEXT NOT NULL, kind TEXT NOT NULL, name TEXT NOT NULL,
+    external INTEGER NOT NULL, body TEXT NOT NULL, createdAt INTEGER NOT NULL
+  );
+  CREATE INDEX IF NOT EXISTS channel_history ON channel_messages(workspace,id);
   CREATE TRIGGER IF NOT EXISTS expire_team BEFORE DELETE ON workspaces BEGIN
     DELETE FROM members WHERE workspace=OLD.id;
     DELETE FROM invites WHERE workspace=OLD.id;
@@ -427,11 +446,14 @@ export function createApi({ dbPath, origin, basePath, trustProxy = false, client
     return name + '=' + (lifetime ? token : '') + '; Path=' + root +
       '; HttpOnly; SameSite=Strict; Max-Age=' + Math.ceil(lifetime / 1000) + (secure ? '; Secure' : '')
   }
-  function ownerOf(tokens, now) {
+  function grants(tokens, now) {
+    const records = []
+    const lookup = db.prepare('SELECT id,name,expires,pending FROM workspaces WHERE owner=? AND expires>?')
     for (const token of tokens) {
-      const record = db.prepare('SELECT id,expires,pending FROM workspaces WHERE owner=? AND expires>?').get(hash(token), now)
-      if (record) return { ...record, token }
+      const record = lookup.get(hash(token), now)
+      if (record) records.push({ ...record, token })
     }
+    return records
   }
 
   // One candidate per term. Membership changes, recovery and timeouts retire
@@ -444,6 +466,7 @@ export function createApi({ dbPath, origin, basePath, trustProxy = false, client
   function handoff(workspace, successor, now, retired = null) {
     const previous = db.prepare("SELECT id FROM members WHERE workspace=? AND role='coordinator'").get(workspace)
     if (previous) {
+      db.prepare('DELETE FROM channel_peers WHERE member=?').run(previous.id)
       // Ask senders to resend outstanding requests. Never redirect private history.
       db.prepare('INSERT OR IGNORE INTO resend SELECT member FROM coordination WHERE coordinator=? AND pending IS NOT NULL').run(previous.id)
       db.prepare('DELETE FROM coordination WHERE coordinator=?').run(previous.id)
@@ -490,6 +513,23 @@ export function createApi({ dbPath, origin, basePath, trustProxy = false, client
     if (actor.role === 'member' && actor.id !== retired && !voted) result.ballot = candidate || actor.id
     return result
   }
+  function prune(table, workspace, overhead) {
+    // SQLite can read octet_length from the record header. Walk the oldest
+    // rows in index order only when the new message exceeds a limit.
+    let { n, bytes } = db.prepare(`SELECT count(*) AS n, sum(octet_length(body)) AS bytes FROM ${table} WHERE workspace=?`).get(workspace)
+    bytes += n * overhead
+    if (n > maxMessages || bytes > messageBudget) {
+      const oldest = db.prepare(`SELECT id,octet_length(body) AS size FROM ${table} WHERE workspace=? ORDER BY id`)
+      let cutoff
+      for (const row of oldest.iterate(workspace)) {
+        cutoff = row.id
+        n--
+        bytes -= row.size + overhead
+        if (n <= maxMessages && bytes <= messageBudget) break
+      }
+      db.prepare(`DELETE FROM ${table} WHERE workspace=? AND id<=?`).run(workspace, cutoff)
+    }
+  }
   function inspect(workspace, actor, now) {
     const { name } = db.prepare('SELECT name FROM workspaces WHERE id=?').get(workspace)
     return {
@@ -514,8 +554,27 @@ export function createApi({ dbPath, origin, basePath, trustProxy = false, client
     const query = (sql, ...values) => db.prepare(sql).get(...values)
     const run = (sql, ...values) => db.prepare(sql).run(...values)
     const unavailable = 'Invitation invalid or expired'
-    const ownerRecord = !bearer && ownerOf(owners, now)
+    const available = grants(new Set(owners), now)
+    const selected = req.headers['x-cohort-id']
+    const ownerRecord = selected === undefined ? available[0] : available.find(w => w.id === selected)
+    if (selected !== undefined) check(ownerRecord, 401, 'This cohort is no longer accessible')
+    if (available.length > 1 && method !== 'GET' && selected === undefined) {
+      throw new Problem(409, 'Choose a cohort on the dashboard first.')
+    }
     const ownerActor = { id: 'owner', role: 'owner' }
+    function dashboard(id) {
+      const result = inspect(id, ownerActor, now)
+      const cohorts = available.filter(w=>w.id!==id).map(({id,name})=>({id,name}))
+      cohorts.push({id,name:result.name})
+      cohorts.sort((a,b)=>a.name.localeCompare(b.name) || a.id.localeCompare(b.id))
+      const peers = db.prepare(`SELECT id,cohort,kind,name,member IS NULL AS external,verification,expiresAt,
+          member=? AS local FROM channel_peers WHERE workspace=? AND (expiresAt IS NULL OR expiresAt>?) ORDER BY rowid`)
+        .all(result.leadership.coordinatorId,id,now)
+      const invitation = query('SELECT expiresAt FROM channels WHERE workspace=? AND expiresAt>?',id,now)
+      const visiting = query(`SELECT w.name,p.id,p.verification FROM channel_peers p JOIN workspaces w ON p.workspace=w.id
+        WHERE p.member=? AND p.workspace<>? AND (p.expiresAt IS NULL OR p.expiresAt>?)`,result.leadership.coordinatorId,id,now)
+      return { ...result, workspaceId:id, cohorts, channel:{ peers, invitation, visiting } }
+    }
 
     function checkCapacity() {
       check(query('SELECT count(*) AS n FROM workspaces WHERE pending=0').n < maxWorkspaces, 503, 'Active workspace capacity reached')
@@ -569,7 +628,8 @@ export function createApi({ dbPath, origin, basePath, trustProxy = false, client
       let code
       do {
         code = shortCode()
-      } while (query('SELECT 1 FROM pairing WHERE code=? UNION ALL SELECT 1 FROM requests WHERE verification=?', code, code))
+      } while (query(`SELECT 1 FROM pairing WHERE code=? UNION ALL SELECT 1 FROM requests WHERE verification=?
+        UNION ALL SELECT 1 FROM channels WHERE code=? UNION ALL SELECT 1 FROM channel_peers WHERE verification=?`,code,code,code,code))
       return code
     }
     // Remember rejected, expired and revoked keys through the prompt lifetime.
@@ -577,17 +637,8 @@ export function createApi({ dbPath, origin, basePath, trustProxy = false, client
       run('DELETE FROM recent_keys WHERE expiresAt<=?', now)
       run('INSERT OR REPLACE INTO recent_keys(digest,workspace,expiresAt) VALUES(?,?,?)', digest, workspace, now + hour)
     }
-    if (post && path === '/requests') {
-      const invalid = 'Invalid pairing code or request'
-      requestLimit(ip)
+    function newCredential(invalid) {
       check(bearer && Buffer.from(bearer, 'base64url').toString('base64url') === bearer, 401, invalid)
-      fields(input, ['name', 'code'])
-      const name = displayName(input.name, 'name', 64)
-      check(!name.includes(bearer) && typeof input.code === 'string', 401, invalid)
-      const target = query(`SELECT p.workspace,w.expires FROM pairing p JOIN workspaces w ON w.id=p.workspace
-        WHERE p.code=? AND p.expiresAt>? AND w.expires>?`, input.code, now, now)
-      check(target, 401, invalid)
-      const { workspace } = target
       const digest = hash(bearer)
       // A client-supplied token must never alias an existing credential, even in a different workspace.
       run('DELETE FROM requests WHERE expiresAt<=?', now)
@@ -595,7 +646,21 @@ export function createApi({ dbPath, origin, basePath, trustProxy = false, client
         UNION ALL SELECT 1 FROM invites WHERE digest=$digest
         UNION ALL SELECT 1 FROM members WHERE digest=$digest
         UNION ALL SELECT 1 FROM requests WHERE digest=$digest
+        UNION ALL SELECT 1 FROM channel_peers WHERE digest=$digest
         UNION ALL SELECT 1 FROM recent_keys WHERE digest=$digest AND expiresAt>$now`, { digest, now }), 401, invalid)
+      return digest
+    }
+    if (post && path === '/requests') {
+      const invalid = 'Invalid pairing code or request'
+      requestLimit(ip)
+      const digest = newCredential(invalid)
+      fields(input, ['name', 'code'])
+      const name = displayName(input.name, 'name', 64)
+      check(!name.includes(bearer) && typeof input.code === 'string', 401, invalid)
+      const target = query(`SELECT p.workspace,w.expires FROM pairing p JOIN workspaces w ON w.id=p.workspace
+        WHERE p.code=? AND p.expiresAt>? AND w.expires>?`, input.code, now, now)
+      check(target, 401, invalid)
+      const { workspace } = target
       check(query('SELECT count(*) AS n FROM requests WHERE workspace=?', workspace).n < 32, 429, 'Too many requests. Please try later.')
       workspaceRequests(workspace)
       const id = randomUUID()
@@ -614,7 +679,7 @@ export function createApi({ dbPath, origin, basePath, trustProxy = false, client
       let workspace
       let lifetime = ownerLifetime
       if (path === '/recover') {
-        fields(input, ['token'])
+        fields(input, ['token','add'])
         check(validToken(input.token), 400, 'Invalid recovery code')
         const target = query('SELECT id,pending,expires FROM workspaces WHERE recovery=? AND recoveryExpires>? AND expires>?', hash(input.token), now, now)
         check(target, 401, 'Invalid or expired recovery code')
@@ -623,16 +688,22 @@ export function createApi({ dbPath, origin, basePath, trustProxy = false, client
           const invited = query('SELECT 1 FROM invites WHERE workspace=? AND expiresAt>?', workspace, now)
           lifetime = (invited ? cookieDeadline(target.expires) : target.expires) - now
         }
-        check(!ownerRecord || ownerRecord.id === workspace, 409, 'This browser already owns a different workspace')
+        check(!ownerRecord || ownerRecord.id === workspace || input.add === true, 409, 'This browser already owns a different workspace')
+        check(available.length < maxCohorts || available.some(w=>w.id===workspace), 409, 'Browser cohort limit reached')
+        run('DELETE FROM channels WHERE workspace=?', workspace)
+        run('DELETE FROM channel_peers WHERE member IN (SELECT id FROM members WHERE workspace=?)', workspace)
         run('UPDATE workspaces SET recovery=NULL,recoveryExpires=NULL,owner=? WHERE id=?', hash(freshOwner), workspace)
         renew(workspace)
       } else {
-        fields(input, [])
-        if (ownerRecord) {
+        fields(input, ['name'])
+        if (ownerRecord && input.name === undefined) {
           renew(ownerRecord.id)
           if (!ownerRecord.pending) reply.cookie = ownerCookie(ownerRecord.token, ownerLifetime)
-          return inspect(ownerRecord.id, ownerActor, now)
+          return dashboard(ownerRecord.id)
         }
+        const name = input.name === undefined ? 'My cohort' : displayName(input.name,'cohort name',100)
+        check(available.length < maxCohorts, 409, 'Browser cohort limit reached')
+        check(!available.some(w=>w.name.toLowerCase()===name.toLowerCase()), 409, 'Choose a different cohort name')
         createLimit(ip)
         lifetime = hour
         checkCapacity()
@@ -651,15 +722,50 @@ export function createApi({ dbPath, origin, basePath, trustProxy = false, client
             429, 'Too many requests. Please try later.')
         }
         workspace = randomUUID()
-        run('INSERT INTO workspaces(id,name,owner,expires,pending) VALUES(?,?,?,?,1)', workspace, 'My cohort', hash(freshOwner), now + lifetime)
+        run('INSERT INTO workspaces(id,name,owner,expires,pending) VALUES(?,?,?,?,1)', workspace, name, hash(freshOwner), now + lifetime)
         run('INSERT INTO admissions(workspace,network,prefix) VALUES(?,?,?)', workspace, network, prefix)
         reply.status = 201
       }
       reply.cookie = [ownerCookie(freshOwner, lifetime)]
       for (const token of new Set(owners)) {
-        if (!ownerOf([token], now)) reply.cookie.push(ownerCookie(token, 0))
+        if (!grants([token], now).length) reply.cookie.push(ownerCookie(token, 0))
       }
-      return inspect(workspace, ownerActor, now)
+      return dashboard(workspace)
+    }
+
+    // An invitation identifies the room. Only a matching verification approved
+    // by its owner grants access. A guest credential is never a board identity.
+    function joinChannel(member, digest, cohort, kind, name, local = null) {
+      let host = local
+      if (!host) {
+        check(typeof input.code === 'string',400,'Enter the coordinator invitation code')
+        host = query(`SELECT w.id,w.expires FROM channels c JOIN workspaces w ON w.id=c.workspace
+          WHERE c.code=? AND c.expiresAt>? AND w.expires>?`, input.code, now, now)
+        check(host,401,unavailable)
+        workspaceRequests(host.id)
+      }
+      run('DELETE FROM channel_peers WHERE expiresAt<=?',now)
+      if (member) check(!query('SELECT 1 FROM channel_peers WHERE member=?',member),409,'Leave the current channel first')
+      check(query('SELECT count(*) AS n FROM channel_peers WHERE workspace=?',host.id).n < 64,409,'Channel full')
+      const id = randomUUID()
+      const verification = local ? null : newCode()
+      const expiresAt = local ? null : Math.min(now + 10 * minute,host.expires)
+      if (digest) remember(host.id,digest)
+      run(`INSERT INTO channel_peers(id,workspace,member,digest,cohort,kind,name,verification,expiresAt,joinedAfter)
+        VALUES(?,?,?,?,?,?,?,?,?,?)`,id,host.id,member,digest,cohort,kind,name,verification,expiresAt,local ? channelTail(host.id) : null)
+      reply.status = 201
+      return local ? { id, joined:true } : { pending:true,id,verification,expiresAt }
+    }
+    function channelTail(id) {
+      return query('SELECT coalesce(max(id),0) AS cursor FROM channel_messages WHERE workspace=?',id).cursor
+    }
+    if (post && path === '/channel/connect') {
+      requestLimit(ip)
+      fields(input,['code','cohort','kind','name'])
+      const digest = newCredential(unavailable)
+      const labels = ['cohort','kind','name'].map(k=>displayName(input[k],k,64))
+      check(!labels.some(v=>v.includes(bearer)),400,'Invalid guest identity')
+      return joinChannel(null,digest,...labels)
     }
 
     const actor = bearer
@@ -677,6 +783,44 @@ export function createApi({ dbPath, origin, basePath, trustProxy = false, client
       const pending = query(`SELECT r.id,r.verification,r.expiresAt FROM requests r JOIN workspaces w ON w.id=r.workspace
         WHERE r.digest=? AND r.expiresAt>? AND w.expires>?`, hash(bearer), now, now)
       if (pending) return { pending: true, ...pending }
+    }
+    function channelAccess(peer) {
+      check(peer && (peer.expiresAt === null || peer.expiresAt > now),401,'No current channel membership')
+      const host = peer.workspace
+      if (method === 'DELETE' && path === '/channel') {
+        run('DELETE FROM channel_peers WHERE id=?',peer.id)
+        return { ok:true }
+      }
+      if (method === 'GET' && path === '/channel') {
+        const { id,verification,expiresAt } = peer
+        if (verification) return { pending:true,id,verification,expiresAt }
+        const participants = db.prepare(`SELECT id,cohort,kind,name,member IS NULL AS external FROM channel_peers
+          WHERE workspace=? AND verification IS NULL ORDER BY rowid`).all(host)
+        return { id, host:query('SELECT name FROM workspaces WHERE id=?',host).name, participants }
+      }
+      check(peer.verification === null,403,'Wait for channel approval')
+      check(path === '/channel/messages',404,'Unknown route')
+      if (post) {
+        fields(input,['id','body'])
+        check(input.id === peer.id,409,'Check your current channel membership')
+        const body = text(input.body,'message',4000,true)
+        if (!peer.member) actorWrites(peer.id)
+        if (actor?.workspace !== host) workspaceWrites(host)
+        const { lastInsertRowid:id } = run(`INSERT INTO channel_messages(workspace,sender,cohort,kind,name,external,body,createdAt)
+          VALUES(?,?,?,?,?,?,?,?)`,host,peer.id,peer.cohort,peer.kind,peer.name,+(peer.member===null),body,now)
+        prune('channel_messages',host,1024)
+        reply.status = 201
+        return { id, from:peer.id, createdAt:now }
+      }
+      check(method === 'GET',404,'Unknown route')
+      const cursor = url.searchParams.get('after') ?? '0'
+      check(/^\d+$/.test(cursor) && Number.isSafeInteger(Number(cursor)),400,'Invalid cursor')
+      const messages = db.prepare(`SELECT id,sender AS "from",cohort,kind,name,external,body,createdAt FROM channel_messages
+        WHERE workspace=? AND id>? ORDER BY id LIMIT 100`).all(host,Math.max(Number(cursor),peer.joinedAfter))
+      return { messages, peerId:peer.id }
+    }
+    if (!actor && bearer && (path === '/channel' || path === '/channel/messages')) {
+      return channelAccess(query('SELECT * FROM channel_peers WHERE digest=?',hash(bearer)))
     }
     check(actor, 401, 'Sign in to this workspace')
     const workspace = actor.workspace
@@ -696,7 +840,7 @@ export function createApi({ dbPath, origin, basePath, trustProxy = false, client
         run('UPDATE leadership SET activeAt=? WHERE workspace=?', now, workspace)
         if (query('SELECT 1 FROM leadership WHERE workspace=? AND candidate IS NOT NULL', workspace)) nextTerm(workspace)
       }
-    } else if (path === '/state' || path === '/messages') {
+    } else if (path === '/state' || path === '/messages' || (leader && (path === '/channel' || path === '/channel/messages'))) {
       // Persist a returning member's first poll immediately. Only recent
       // activity may be coalesced, even if this process exits abruptly.
       if (actor.expires < now + retention - minute) renew(workspace)
@@ -713,7 +857,15 @@ export function createApi({ dbPath, origin, basePath, trustProxy = false, client
       }
     }
 
-    if (method === 'GET' && path === '/state') return inspect(workspace, actor, now)
+    if (method === 'GET' && path === '/state') return isOwner ? dashboard(workspace) : inspect(workspace, actor, now)
+    if (post && path === '/workspace/delete') {
+      check(isOwner && selected === workspace, 403, 'Select a cohort as its owner')
+      fields(input, ['name'])
+      check(input.name === ownerRecord.name, 409, 'Enter the current cohort name')
+      run('DELETE FROM workspaces WHERE id=?', workspace)
+      reply.cookie = ownerCookie(ownerRecord.token, 0)
+      return { ok:true }
+    }
     if (post && path === '/coordinator') {
       check(isOwner, 403, 'Owner only')
       fields(input, ['term','memberId'])
@@ -749,11 +901,54 @@ export function createApi({ dbPath, origin, basePath, trustProxy = false, client
         check(query('SELECT name FROM workspaces WHERE id=?', workspace).name === input.previousName, 409, 'Reload before renaming')
       }
       const name = displayName(input.name, 'workspace name', 100)
+      check(!available.some(w=>w.id!==workspace && w.name.toLowerCase()===name.toLowerCase()),409,'Choose a different cohort name')
       run('UPDATE workspaces SET name=? WHERE id=?', name, workspace)
       return { name }
     }
     function grantDeadline(duration = 15 * minute) {
       return Math.min(now + duration, query('SELECT expires FROM workspaces WHERE id=?', workspace).expires)
+    }
+    if (path === '/channel/invite') {
+      check(isOwner,403,'Owner only')
+      if (method === 'DELETE') {
+        run('UPDATE channels SET code=NULL,expiresAt=NULL WHERE workspace=?',workspace)
+        return { ok:true }
+      }
+      check(post,404,'Unknown route')
+      fields(input,[])
+      check(!ownerRecord.pending,409,'Approve your coordinator first')
+      const active = query('SELECT code,expiresAt FROM channels WHERE workspace=? AND expiresAt>?',workspace,now)
+      if (active) return { ...active,clientHash }
+      const code = newCode()
+      const expiresAt = grantDeadline(hour)
+      run(`INSERT INTO channels(workspace,code,expiresAt) VALUES(?,?,?)
+        ON CONFLICT(workspace) DO UPDATE SET code=excluded.code,expiresAt=excluded.expiresAt`,workspace,code,expiresAt)
+      return { code,clientHash,expiresAt }
+    }
+    if (post && path === '/channel/join') {
+      check(leader,403,'Coordinator only')
+      fields(input,['code'])
+      const { name, cohort } = query('SELECT m.name,w.name AS cohort FROM workspaces w JOIN members m ON m.workspace=w.id WHERE m.id=?',actor.id)
+      const local = input.code === undefined
+      if (local) run('INSERT OR IGNORE INTO channels(workspace) VALUES(?)',workspace)
+      else requestLimit(ip)
+      return joinChannel(actor.id,null,cohort,'Worker Elves',name,local ? {id:workspace} : null)
+    }
+    const peerId = path.match(/^\/channel\/peers\/([a-f0-9-]+)$/)?.[1]
+    if (peerId && (post || method === 'DELETE')) {
+      check(isOwner,403,'Owner only')
+      const peer = query('SELECT * FROM channel_peers WHERE id=? AND workspace=?',peerId,workspace)
+      check(peer,404,'Coordinator not found')
+      if (post) {
+        fields(input,['verification'])
+        check(peer.expiresAt > now && input.verification === peer.verification,409,'Verify the current pairing code')
+        run('UPDATE channel_peers SET verification=NULL,expiresAt=NULL,joinedAfter=? WHERE id=?',channelTail(workspace),peer.id)
+      } else run('DELETE FROM channel_peers WHERE id=?',peer.id)
+      return { ok:true }
+    }
+    if (path === '/channel' || path === '/channel/messages') {
+      check(leader,403,'Coordinator only')
+      return channelAccess(query('SELECT * FROM channel_peers WHERE member=?',actor.id))
     }
     if (post && path === '/pairing') {
       check(isOwner || leader, 403, 'Cannot create a pairing code')
@@ -887,21 +1082,7 @@ export function createApi({ dbPath, origin, basePath, trustProxy = false, client
           run(`UPDATE coordination SET pending=NULL,firstId=NULL,opened=NULL,seen=NULL WHERE coordinator=? AND member=?
             AND pending IS NOT NULL AND NOT EXISTS (SELECT 1 FROM messages WHERE id=pending)`, actor.id, to)
         }
-        // SQLite can read octet_length from the record header. Walk the oldest
-        // rows in index order only when the new message exceeds a limit.
-        let { n, bytes } = query('SELECT count(*) AS n, sum(octet_length(body)) AS bytes FROM messages WHERE workspace=?', workspace)
-        bytes += n * messageOverhead
-        if (n > maxMessages || bytes > messageBudget) {
-          const oldest = db.prepare('SELECT id,octet_length(body) AS size FROM messages WHERE workspace=? ORDER BY id')
-          let cutoff
-          for (const row of oldest.iterate(workspace)) {
-            cutoff = row.id
-            n--
-            bytes -= row.size + messageOverhead
-            if (n <= maxMessages && bytes <= messageBudget) break
-          }
-          run('DELETE FROM messages WHERE workspace=? AND id<=?', workspace, cutoff)
-        }
+        prune('messages',workspace,messageOverhead)
         reply.status = 201
         return { id, from: actor.id, to, body, createdAt: now }
       }
@@ -940,18 +1121,21 @@ export function createApi({ dbPath, origin, basePath, trustProxy = false, client
       const owners = []
       let legacy
       if (auth === undefined && req.headers.cookie) {
+        const names = new Set()
         for (const item of req.headers.cookie.split(';')) {
           const [name, value] = item.trim().split('=', 2)
           if (!validToken(value)) continue
           if (name === cookieName) legacy = value
           else if (!name.startsWith(cookieName + '_') || name !== cookieName + '_' + hash(value).slice(0, 16)) continue
-          check(owners.length < 8, 400, 'Too many workspace cookies')
+          // Leave room for expired grants and overlapping responses from other tabs.
+          check(!names.has(name) && owners.length < maxCohorts * 2, 400, 'Too many workspace cookies')
+          names.add(name)
           owners.push(value)
         }
       }
       // Bound lookups before reading storage, separately from agent traffic.
       if (owners.length) cookieLimit(ip)
-      const owner = owners.length && ownerOf(owners, Date.now())
+      const owner = owners.length && grants(owners, Date.now()).length
       const rate = owner ? ownerTraffic : traffic
       rate(ip)
       if (method !== 'GET') (owner ? ownerMutations : mutations)(ip)
@@ -967,9 +1151,9 @@ export function createApi({ dbPath, origin, basePath, trustProxy = false, client
         result = route({ req, path, url, ip, input, bearer, owners, reply })
         if (legacy) {
           const cookies = [reply.cookie || []].flat()
-          const record = ownerOf(owners, Date.now())
-          if (record?.token === legacy && !cookies.length) {
-            cookies.push(ownerCookie(legacy, Math.max(1, record.expires - Date.now())))
+          const [record] = grants([legacy], Date.now())
+          if (record && !cookies.some(cookie=>cookie.startsWith(ownerCookie(legacy,0).split('=')[0]+'='))) {
+            cookies.push(ownerCookie(legacy, record.pending ? Math.max(1, record.expires-Date.now()) : ownerLifetime))
           }
           cookies.push(ownerCookie('', 0, true))
           reply.cookie = cookies
