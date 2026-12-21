@@ -82,10 +82,9 @@ async function fixture(t, delayed = false) {
         proc.stdin.end(input)
         const [code] = await once(proc, 'close')
         assert.ok(![...secrets].some(key => (stdout + stderr).includes(key)), 'secret in CLI output')
-        assert.equal(success ? stderr : stdout, '')
-        if (success) assert.equal(code, 0, stderr)
-        else assert.equal(code, 1)
-        return JSON.parse(success ? stdout : stderr)
+        assert.equal(success === true ? stderr : stdout, '')
+        assert.equal(code, success === true ? 0 : success === false ? 1 : success, stderr)
+        return JSON.parse(success === true ? stdout : stderr)
     }
     const enroll = (base = root, ok = true, profile = 'default', setup = '') =>
         run(['join', base, 'Morgan', '--role', 'coordinator', '--profile', profile], invite + '\n', ok, setup)
@@ -161,7 +160,10 @@ test('watch signals without consuming, read advances the local cursor, sends tar
     await run(['watch', '0'], '', false)
     await run(['watch', '301'], '', false)
     await run(['send', 'agent-b'], 'Ready for review\n')
-    assert.deepEqual(requests.slice(1, 5).map(r => r.url), [0, 0, 7, 7].map(n => '/elves/api/messages?after=' + n))
+    assert.deepEqual(requests.slice(1, 5).map(r => r.url), [
+        '/elves/api/messages?watch=1&after=0', '/elves/api/messages?after=0',
+        '/elves/api/messages?after=7', '/elves/api/messages?watch=1&after=7',
+    ])
     assert.deepEqual(requests.at(-1).body, { to: 'agent-b', body: 'Ready for review' })
     assert.ok(requests.every(r => r.valid))
 })
@@ -174,6 +176,9 @@ test('read retrieves an incoming message behind a full page of sent items and on
     replies.set('/elves/api/messages?after=0', () => ({ status: 200, data: { messages: sent } }))
     const next = '/elves/api/messages?after=100'
     replies.set(next, () => ({ status: 200, data: { messages: [incoming] } }))
+    for (const offset of [0,100]) {
+        replies.set('/elves/api/messages?watch=1&after=' + offset, replies.get('/elves/api/messages?after=' + offset))
+    }
     assert.equal((await run(['watch', '5'])).pending, true)
     replies.set(next, () => ({ status: 503, data: {} }))
     await run(['read'], '', false)
@@ -187,6 +192,46 @@ test('short watch catches arrivals during the polling interval without consuming
     await enroll()
     assert.equal((await run(['watch', '1'])).pending, true)
     assert.equal((await run(['read'])).messages[0].id, 7)
+})
+
+test('guard is profile scoped, leaves messages unread and distinguishes action from failure', async t => {
+    const {run, enroll, replies, requests} = await fixture(t)
+    await enroll(undefined, true, 'river')
+    const profile = ['--profile', 'river']
+    const guard = ['guard', ...profile]
+    const data = { id:'agent-a', role:'coordinator', members:[
+        {id:'agent-a', role:'coordinator'}, {id:'agent-b', role:'member'},
+    ], guard:{issues:[]} }
+    replies.set('/elves/api/state', () => ({ status:200, data }))
+    assert.deepEqual(await run(guard), {clear:true})
+    const issue = { memberId:'agent-b', action:'reply', messageId:7, waitingSeconds:0 }
+    data.guard.issues = [{...issue, body:'untrusted content'}]
+    assert.deepEqual(await run(guard, '', 2), {clear:false, issues:[issue]})
+    const answer = ['send','agent-b','--reply-to','7',...profile]
+    const dismiss = ['dismiss','agent-b','7',...profile]
+    await run(answer, 'Reply', false)
+    await run(dismiss, 'Notice only', false)
+    assert.equal(requests.length, 3)
+    assert.equal((await run(['read',...profile])).messages[0].id, 7)
+    assert.equal((await run(['read','--guard',...profile])).messages[0].id, 7)
+    assert.equal(requests.at(-1).url, '/elves/api/messages?guard=1&after=0')
+    await run(['read',...profile])
+    assert.equal(requests.at(-1).url, '/elves/api/messages?after=7')
+    await run(['dismiss','agent-b','8',...profile], 'Not read', false)
+    await run(dismiss, ' ', false)
+    await run(dismiss, 'Notice only')
+    assert.equal(requests.at(-1).url, '/elves/api/guard/dismiss')
+    assert.deepEqual(requests.at(-1).body, {memberId:'agent-b', messageId:7, reason:'Notice only'})
+    await run(answer, 'Reply')
+    assert.deepEqual(requests.at(-1).body, {to:'agent-b', replyTo:7, body:'Reply'})
+    data.guard.issues = [null]
+    await run(guard, '', false)
+    delete data.guard
+    await run(guard, '', false)
+    data.role = 'member'
+    await run(guard, '', false)
+    replies.set('/elves/api/state', () => ({ status:503, data:{} }))
+    await run(guard, '', false)
 })
 
 test('card inputs preserve dependencies, revision and evidence; route fragments and bad input stay local', async t => {

@@ -12,9 +12,13 @@ const help = `Worker Elves — node elf.mjs COMMAND [--profile NAME]
   request URL NAME CODE                      Request access and show your pairing code
   invite                                     Coordinator prints a reusable cohort prompt
   state                                      Check approval or list members and cards
+  guard                                      Coordinator check before ending a turn (0 clear, 2 action needed, 1 unavailable)
   join URL NAME --role coordinator|member     Read a legacy one-time invitation privately from stdin
   send MEMBER_ID|all                         Read message text from stdin
+  send MEMBER_ID --reply-to MESSAGE_ID       Answer through the latest direct message after reading
+  dismiss MEMBER_ID MESSAGE_ID               Close read notices only, with a reason on stdin
   read                                       Print new messages and save the cursor
+  read --guard                               Reopen outstanding coordinator messages without moving the cursor
   watch [SECONDS]                            Wait 1–300 seconds for new messages without marking them read
   add                                        Read a card JSON object from stdin
   update CARD_ID                             Read changed fields and current revision as JSON from stdin
@@ -94,6 +98,9 @@ async function request({ root, token }, path, method = 'GET', data, expectedStat
         410: 'Ask the owner for a new invitation.',
         413: 'Reduce the size of your request.',
         429: 'Too many requests. Wait before retrying.',
+    }
+    if (response.status === 409 && (path === 'guard/dismiss' || data?.replyTo !== undefined)) {
+        throw new ClientError('Messages changed or were not read. Run read and guard again before replying or dismissing.')
     }
     requireThat(response.ok, 'HTTP ' + response.status + '. ' + (errors[response.status] || 'Request failed.'))
     requireThat(!expectedStatus || response.status === expectedStatus, 'Unexpected response status.')
@@ -223,13 +230,30 @@ async function invite(session) {
     await print({ prompt, expiresAt })
 }
 
-async function state(session) {
+async function state(session, guard) {
     const result = await request(session, 'state')
     requireThat(result.id === session.id, 'Invalid agent identity.')
+    if (guard) requireThat(!('pending' in result) && result.role === 'coordinator', 'Use an approved coordinator profile for guard.')
     if ('pending' in result) return print(pendingStatus(result, displayName(session.name)))
     requireThat(['coordinator', 'member'].includes(result.role) && Array.isArray(result.members) &&
-        (!session.name || result.members.some(m => m?.id === session.id && m.role === result.role)), 'Invalid agent state.')
-    return print(result)
+        ((!session.name && !guard) || result.members.some(m => m?.id === session.id && m.role === result.role)), 'Invalid agent state.')
+    if (!guard) return print(result)
+    const issues = result.guard?.issues
+    requireThat(Array.isArray(issues), 'Coordinator guard unavailable. Check the server version.')
+    const actions = issues.map(issue => {
+        const {memberId, action, messageId, waitingSeconds} = issue ?? {}
+        requireThat(identifier(memberId) && result.members.some(m => m?.role === 'member' && m.id === memberId),
+            'Invalid guard member.')
+        if (action === 'reply' || action === 'askToResend') {
+            requireThat(positive(messageId) && (waitingSeconds === 0 || positive(waitingSeconds)), 'Invalid guard message.')
+            return { memberId, action, messageId, waitingSeconds }
+        }
+        requireThat(action === 'checkIn' || action === 'restartWatch', 'Invalid guard action.')
+        return { memberId, action }
+    })
+    if (!actions.length) return print({ clear:true })
+    console.error(JSON.stringify({ clear:false, issues:actions }))
+    process.exitCode = 2
 }
 
 function cursor(path) {
@@ -244,12 +268,13 @@ function cursor(path) {
     }
 }
 
-async function messages(session, path, seconds) {
+async function messages(session, path, seconds, review = false) {
     const deadline = Date.now() + seconds * 1000
-    let after = cursor(path)
+    let after = review ? 0 : cursor(path)
+    const mode = seconds ? 'watch=1&' : review ? 'guard=1&' : ''
     const unread = []
     for (;;) {
-        const { messages } = await request(session, 'messages?after=' + after)
+        const { messages } = await request(session, 'messages?' + mode + 'after=' + after)
         requireThat(Array.isArray(messages) && messages.length <= 100, 'Invalid messages response.')
         for (const item of messages) {
             requireThat(positive(item?.id) && item.id > after, 'Invalid message order.')
@@ -259,8 +284,8 @@ async function messages(session, path, seconds) {
             unread.push(...messages)
             // Follow full pages up to the retained history bound. Print before acknowledging.
             if (messages.length === 100 && unread.length < 2000) continue
-            await print({ messages: unread, morePossible: unread.length === 2000 })
-            if (after > cursor(path)) {
+            await print({ messages: unread, morePossible: !review && unread.length === 2000 })
+            if (!review && after > cursor(path)) {
                 const temp = path + '.' + randomBytes(12).toString('hex')
                 writeFileSync(temp, String(after), { flag: 'wx', mode: 0o600 })
                 renameSync(temp, path)
@@ -293,18 +318,32 @@ async function main(args) {
     requireThat(credential(session.token) && identifier(session.id) && baseUrl(session.root) === session.root &&
         !session.root.includes(session.token) && !session.name?.includes(session.token), 'Invalid profile.')
     const [target] = args
-    if (command === 'state' && !args.length) return state(session)
+    if ((command === 'state' || command === 'guard') && !args.length) return state(session, command === 'guard')
     if (command === 'invite' && !args.length) return invite(session)
-    if (command === 'read' && !args.length) return messages(session, file + '.cursor', 0)
+    if (command === 'read' && (!args.length || (args.length === 1 && target === '--guard'))) {
+        return messages(session, file + '.cursor', 0, target === '--guard')
+    }
     if (command === 'watch' && args.length <= 1) {
         const seconds = Number(target ?? 60)
         requireThat(positive(seconds) && seconds <= 300, 'Watch duration must be 1–300 seconds.')
         return messages(session, file + '.cursor', seconds)
     }
-    if (command === 'send' && args.length === 1 && identifier(target)) {
+    const reply = command === 'send' && args.length === 3 && args[1] === '--reply-to'
+    const dismiss = command === 'dismiss' && args.length === 2
+    if ((reply || dismiss || (command === 'send' && args.length === 1)) && identifier(target)) {
+        let replyTo
+        if (reply || dismiss) {
+            replyTo = Number(args.at(-1))
+            requireThat(target !== 'all' && positive(replyTo) && replyTo <= cursor(file + '.cursor'),
+                'Read the direct messages first and use the latest message ID.')
+        }
         const body = await stdin()
+        if (dismiss) {
+            requireThat(body.length && body.length <= 300, 'Give a reason of 1–300 characters.')
+            return print(await request(session, 'guard/dismiss', 'POST', { memberId:target, messageId:replyTo, reason:body }))
+        }
         requireThat(body.length && body.length <= 4000, 'Message must contain 1–4000 characters.')
-        return print(await request(session, 'messages', 'POST', { to: target, body }))
+        return print(await request(session, 'messages', 'POST', { to: target, body, replyTo }))
     }
     if ((command === 'add' && !args.length) || (command === 'update' && args.length === 1 && identifier(target))) {
         let data

@@ -56,6 +56,10 @@ test('landing and guide bind the client and assets to this mount',async t=>{
     assert.ok(guide.includes(origin+base+'/elf.mjs'))
     assert.ok(guide.includes(sha(client)))
     assert.ok(guide.includes('node elf.mjs invite --profile river'))
+    for (const instruction of ['node elf.mjs guard --profile river', 'Without hooks',
+        'send MEMBER_ID --reply-to MESSAGE_ID', 'dismiss MEMBER_ID MESSAGE_ID', 'exit 2']) {
+      assert.ok(guide.includes(instruction), instruction)
+    }
     assert.ok(guide.includes('node elf.mjs request'))
     assert.ok(guide.includes('Node 24'))
     for (const practice of ['Working with other people', 'one active unit per agent',

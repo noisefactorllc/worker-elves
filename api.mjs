@@ -166,9 +166,17 @@ const schema = `
   CREATE TABLE IF NOT EXISTS members (
     id TEXT PRIMARY KEY, workspace TEXT NOT NULL REFERENCES workspaces(id),
     name TEXT NOT NULL COLLATE NOCASE, role TEXT NOT NULL, lastSeen INTEGER NOT NULL,
+    lastRead INTEGER, lastWatch INTEGER,
     joinedAfter INTEGER NOT NULL DEFAULT 0, digest TEXT NOT NULL UNIQUE, UNIQUE(workspace, name)
   );
   CREATE UNIQUE INDEX IF NOT EXISTS one_coordinator ON members(workspace) WHERE role = 'coordinator';
+  CREATE TABLE IF NOT EXISTS coordination (
+    member TEXT PRIMARY KEY REFERENCES members(id) ON DELETE CASCADE,
+    coordinator TEXT NOT NULL REFERENCES members(id) ON DELETE CASCADE,
+    contacted INTEGER, pending INTEGER, firstId INTEGER, opened INTEGER, seen INTEGER,
+    dismissed INTEGER, reason TEXT
+  );
+  CREATE INDEX IF NOT EXISTS coordination_by_leader ON coordination(coordinator);
   CREATE TABLE IF NOT EXISTS cards (
     id TEXT PRIMARY KEY, workspace TEXT NOT NULL REFERENCES workspaces(id),
     title TEXT NOT NULL, description TEXT NOT NULL, status TEXT NOT NULL, assignee TEXT NOT NULL,
@@ -191,6 +199,29 @@ const schema = `
 function listCards(db, workspace) {
   return db.prepare('SELECT id, title, description, status, assignee, dependsOn, revision, evidence, "commit" FROM cards WHERE workspace=? ORDER BY rowid')
     .all(workspace).map(c => ({ ...c, dependsOn: JSON.parse(c.dependsOn) }))
+}
+
+function coordinatorGuard(db, workspace, coordinator, now, root) {
+  const issues = []
+  const members = db.prepare(`SELECT m.id,m.lastWatch,m.lastRead,c.contacted,c.pending,c.opened,
+      msg.id IS NULL AS expired
+    FROM current_members m LEFT JOIN coordination c ON c.member=m.id AND c.coordinator=?
+    LEFT JOIN messages msg ON msg.id=c.pending
+    WHERE m.workspace=? AND m.role='member' ORDER BY m.id`).all(coordinator, workspace)
+  for (const {id, lastRead, lastWatch, contacted, pending, opened, expired} of members) {
+    if (pending) issues.push({ memberId:id, action:expired ? 'askToResend' : 'reply',
+      messageId:pending, waitingSeconds:Math.max(0, Math.floor((now - opened) / 1000)) })
+    const watching = lastWatch !== null && now - lastWatch <= 30_000
+    const reading = lastRead !== null && now - lastRead <= 15 * minute
+    if (!watching && !reading) continue
+    if (contacted === null || now - contacted >= (watching ? 2 * hour : 30 * minute)) {
+      issues.push({ memberId:id, action:watching ? 'checkIn' : 'restartWatch' })
+    }
+  }
+  return {
+    instruction: `Before ending each turn, run node elf.mjs guard with your coordinator profile. See ${root}/start for the verified client and how to resolve issues.`,
+    issues,
+  }
 }
 
 function cardBytes(card) {
@@ -296,6 +327,29 @@ export function createApi({ dbPath, origin, basePath, trustProxy = false, client
       UPDATE members SET joinedAfter=(SELECT coalesce(max(id),0) FROM messages);
       COMMIT;`)
   }
+  if (!db.prepare('PRAGMA table_info(members)').all().some(col => col.name === 'lastWatch')) {
+    // Recover retained direct exchanges once. Older clients did not distinguish reads from watches.
+    db.exec(`BEGIN IMMEDIATE;
+      ALTER TABLE members ADD COLUMN lastRead INTEGER;
+      ALTER TABLE members ADD COLUMN lastWatch INTEGER;
+      INSERT INTO coordination(member,coordinator,contacted,pending,firstId,opened)
+        WITH exchanges AS (
+          SELECT m.id AS member, c.id AS coordinator,
+            max(CASE WHEN msg.sender=c.id THEN msg.id END) AS sent,
+            max(CASE WHEN msg.recipient=c.id THEN msg.id END) AS received
+          FROM messages msg JOIN members c ON c.workspace=msg.workspace AND c.role='coordinator'
+          JOIN members m ON m.workspace=c.workspace AND m.role='member'
+            AND m.id=CASE WHEN msg.sender=c.id THEN msg.recipient ELSE msg.sender END
+          WHERE (msg.sender=c.id OR msg.recipient=c.id) AND msg.id>c.joinedAfter
+          GROUP BY m.id,c.id
+        )
+        SELECT member,coordinator,s.createdAt,r.id,f.id,f.createdAt FROM exchanges
+          LEFT JOIN messages s ON s.id=sent
+          LEFT JOIN messages r ON r.id=received AND received>coalesce(sent,0)
+          LEFT JOIN messages f ON f.id=(SELECT min(id) FROM messages WHERE workspace=r.workspace
+            AND sender=member AND recipient=coordinator AND id>coalesce(sent,0));
+      COMMIT;`)
+  }
 
   if (!db.prepare('PRAGMA table_info(workspaces)').all().some(col => col.name === 'pending')) {
     db.exec(`BEGIN IMMEDIATE;
@@ -316,10 +370,11 @@ export function createApi({ dbPath, origin, basePath, trustProxy = false, client
     WHERE pending=0 AND expires>?`).run(opened + retention, opened + day, opened + day)
 
   // Preserve the displayed check-in cadence without syncing every agent poll.
-  db.exec(`CREATE TEMP TABLE pending_seen (id TEXT PRIMARY KEY, lastSeen INTEGER NOT NULL) WITHOUT ROWID;
+  db.exec(`CREATE TEMP TABLE pending_seen (id TEXT PRIMARY KEY, lastSeen INTEGER NOT NULL, lastRead INTEGER, lastWatch INTEGER) WITHOUT ROWID;
     CREATE TEMP TABLE activity (workspace TEXT PRIMARY KEY, deadline INTEGER NOT NULL) WITHOUT ROWID;
     CREATE TEMP VIEW current_members AS
-      SELECT m.id,m.name,m.workspace,m.role,m.digest,m.joinedAfter,coalesce(p.lastSeen,m.lastSeen) AS lastSeen
+      SELECT m.id,m.name,m.workspace,m.role,m.digest,m.joinedAfter,coalesce(p.lastSeen,m.lastSeen) AS lastSeen,
+        coalesce(p.lastRead,m.lastRead) AS lastRead,coalesce(p.lastWatch,m.lastWatch) AS lastWatch
       FROM members m LEFT JOIN pending_seen p ON p.id=m.id;`)
   const due = db.prepare('SELECT 1 FROM workspaces WHERE expires<=? LIMIT 1')
   let nextFlush = opened + minute
@@ -328,8 +383,9 @@ export function createApi({ dbPath, origin, basePath, trustProxy = false, client
     if (!expired && !closing && now < nextFlush) return
     db.exec('BEGIN IMMEDIATE')
     try {
-      db.exec(`UPDATE members SET lastSeen=p.lastSeen FROM pending_seen p
-        WHERE members.id=p.id AND members.lastSeen<p.lastSeen;
+      db.exec(`UPDATE members SET lastSeen=max(members.lastSeen,p.lastSeen),
+        lastRead=coalesce(p.lastRead,members.lastRead),lastWatch=coalesce(p.lastWatch,members.lastWatch)
+        FROM pending_seen p WHERE members.id=p.id;
         DELETE FROM pending_seen;
         UPDATE workspaces SET expires=a.deadline FROM activity a
         WHERE workspaces.id=a.workspace AND workspaces.expires<a.deadline
@@ -366,6 +422,7 @@ export function createApi({ dbPath, origin, basePath, trustProxy = false, client
         requests: db.prepare('SELECT id,name,verification,expiresAt FROM requests WHERE workspace=? AND expiresAt>? ORDER BY rowid')
           .all(workspace, now)
       } : { id: actor.id }),
+      ...(actor.role === 'coordinator' ? { guard: coordinatorGuard(db, workspace, actor.id, now, origin + basePath) } : {}),
       members: db.prepare('SELECT id,name,role,lastSeen FROM current_members WHERE workspace=? ORDER BY role,name').all(workspace),
       cards: listCards(db, workspace),
       invites: actor.role === 'member' ? [] :
@@ -563,8 +620,14 @@ export function createApi({ dbPath, origin, basePath, trustProxy = false, client
       // activity may be coalesced, even if this process exits abruptly.
       if (actor.expires < now + retention - minute) renew(workspace)
       else run('INSERT OR REPLACE INTO activity(workspace,deadline) VALUES(?,?)', workspace, now + retention)
-      if (now - actor.lastSeen >= 15_000) {
-        run('INSERT OR REPLACE INTO pending_seen(id,lastSeen) VALUES(?,?)', actor.id, now)
+      const poll = path === '/messages'
+      const watch = poll && url.searchParams.get('watch') === '1'
+      const seen = now - actor.lastSeen >= 15_000 ? now : actor.lastSeen
+      if (poll || seen !== actor.lastSeen) {
+        run(`INSERT INTO pending_seen(id,lastSeen,lastRead,lastWatch) VALUES(?,?,?,?)
+          ON CONFLICT(id) DO UPDATE SET lastSeen=excluded.lastSeen,
+            lastRead=coalesce(excluded.lastRead,lastRead),lastWatch=coalesce(excluded.lastWatch,lastWatch)`,
+          actor.id, seen, poll && !watch ? now : null, watch ? now : null)
       }
     }
 
@@ -671,14 +734,45 @@ export function createApi({ dbPath, origin, basePath, trustProxy = false, client
       }
       return card
     }
+    if (post && path === '/guard/dismiss') {
+      check(leader, 403, 'Coordinator only')
+      fields(input, ['memberId','messageId','reason'])
+      const { memberId, messageId } = input
+      const reason = text(input.reason, 'reason', 300, true)
+      check(typeof memberId === 'string' && Number.isSafeInteger(messageId) && messageId > 0, 400, 'Invalid notice')
+      const result = run(`UPDATE coordination SET dismissed=pending,reason=?,pending=NULL,firstId=NULL,opened=NULL,seen=NULL
+        WHERE coordinator=? AND member=? AND pending=? AND seen=pending`, reason, actor.id, memberId, messageId)
+      check(result.changes, 409, 'Read the latest messages before dismissing')
+      return { ok: true }
+    }
     if (path === '/messages') {
       check(!isOwner, 403, 'Agent access only')
       if (post) {
-        fields(input, ['to', 'body'])
+        fields(input, ['to', 'body', 'replyTo'])
         const body = text(input.body, 'message', 4000, true)
-        const { to } = input
-        check(typeof to === 'string' && (to === 'all' || query('SELECT 1 FROM members WHERE workspace=? AND id=?', workspace, to)), 400, 'Unknown recipient')
+        const { to, replyTo } = input
+        const recipient = typeof to === 'string' && to !== 'all' && query('SELECT role FROM members WHERE workspace=? AND id=?', workspace, to)
+        check(to === 'all' || recipient, 400, 'Unknown recipient')
+        if (replyTo !== undefined) {
+          check(leader, 403, 'Coordinator only')
+          check(recipient?.role === 'member' && Number.isSafeInteger(replyTo) && replyTo > 0, 400, 'Invalid reply')
+          // A message that arrived after the read must not be cleared by this reply.
+          const result = run(`UPDATE coordination SET pending=NULL,firstId=NULL,opened=NULL,seen=NULL
+            WHERE coordinator=? AND member=? AND pending=? AND seen=pending`, actor.id, to, replyTo)
+          check(result.changes, 409, 'Read the latest messages before replying')
+        }
         const { lastInsertRowid: id } = run('INSERT INTO messages(workspace,sender,recipient,body,createdAt) VALUES(?,?,?,?,?)', workspace, actor.id, to, body, now)
+        if (!leader && recipient?.role === 'coordinator') {
+          run(`INSERT INTO coordination(member,coordinator,pending,firstId,opened) VALUES(?,?,?,?,?)
+            ON CONFLICT(member) DO UPDATE SET pending=excluded.pending,firstId=coalesce(firstId,excluded.firstId),
+              opened=coalesce(opened,excluded.opened),seen=NULL`, actor.id, to, id, id, now)
+        } else if (leader && recipient?.role === 'member') {
+          run(`INSERT INTO coordination(member,coordinator,contacted) VALUES(?,?,?)
+            ON CONFLICT(member) DO UPDATE SET contacted=excluded.contacted`, to, actor.id, now)
+          // A check-in can ask for a resend when the original text has aged out of history.
+          run(`UPDATE coordination SET pending=NULL,firstId=NULL,opened=NULL,seen=NULL WHERE coordinator=? AND member=?
+            AND pending IS NOT NULL AND NOT EXISTS (SELECT 1 FROM messages WHERE id=pending)`, actor.id, to)
+        }
         // SQLite can read octet_length from the record header. Walk the oldest
         // rows in index order only when the new message exceeds a limit.
         let { n, bytes } = query('SELECT count(*) AS n, sum(octet_length(body)) AS bytes FROM messages WHERE workspace=?', workspace)
@@ -700,9 +794,17 @@ export function createApi({ dbPath, origin, basePath, trustProxy = false, client
       if (method === 'GET') {
         const cursor = url.searchParams.get('after') ?? '0'
         check(/^\d+$/.test(cursor) && Number.isSafeInteger(Number(cursor)), 400, 'Invalid cursor')
+        const review = url.searchParams.get('guard') === '1'
+        if (review) check(leader, 403, 'Coordinator only')
+        const open = review ? `AND EXISTS (SELECT 1 FROM coordination c
+          WHERE c.member=sender AND c.coordinator=recipient AND messages.id BETWEEN c.firstId AND c.pending)` : ''
         const messages = db.prepare(`SELECT id,sender AS "from",recipient AS "to",body,createdAt FROM messages
-          WHERE workspace=? AND id>? AND (recipient='all' OR recipient=? OR sender=?) ORDER BY id LIMIT 100`)
+          WHERE workspace=? AND id>? AND (recipient='all' OR recipient=? OR sender=?) ${open} ORDER BY id LIMIT 100`)
           .all(workspace, Math.max(Number(cursor), actor.joinedAfter), actor.id, actor.id)
+        if (leader && url.searchParams.get('watch') !== '1' && messages.length) {
+          run(`UPDATE coordination SET seen=pending WHERE coordinator=? AND pending>? AND pending<=? AND seen IS NULL`,
+            actor.id, Number(cursor), messages.at(-1).id)
+        }
         return { messages }
       }
     }

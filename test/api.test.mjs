@@ -28,8 +28,9 @@ async function setup(t, { secure = false, trustProxy = false } = {}) {
   await once(server, 'listening')
   const local = 'http://127.0.0.1:' + server.address().port
   const origin = secure ? 'https://channel.example' : local
-  function reopen() {
+  function reopen(beforeOpen) {
     api?.close()
+    beforeOpen?.()
     api = createApi({ dbPath, origin, basePath, trustProxy, clientHash })
   }
   reopen()
@@ -225,6 +226,145 @@ test('agent messages respect direct recipients, cohort, cursor and access role',
   assert.equal((await send('GET', '/messages', { cookie })).status, 403)
   assert.equal((await send('GET', '/messages?after=-1', { token: writer.token })).status, 400)
   assert.equal((await send('POST', '/invites', { token: reader.token, body: { role: 'member' } })).status, 403)
+})
+
+test('guard requires a read and an exact direct reply or reasoned dismissal in the same cohort', async t => {
+  const { send, workspace, enroll, reopen } = await setup(t)
+  const cookie = await workspace()
+  const lead = await enroll(cookie, 'River', 'coordinator')
+  const worker = await enroll(cookie, 'Coordinator')
+  const other = await enroll(await workspace(), 'River', 'coordinator')
+  const state = async auth => (await send('GET', '/state', auth)).data
+  const post = (from, to, replyTo) => send('POST', '/messages', {
+    token:from.token, body:{ to, body:'Private text', replyTo }
+  })
+  const dismiss = (who, messageId, reason = 'Status update only') => send('POST', '/guard/dismiss', {
+    ...who, body:{memberId:worker.id, messageId, reason}
+  })
+  const guard = async () => (await state(lead)).guard.issues
+  assert.match((await state(lead)).guard.instruction, /node elf.mjs guard.*\/elves\/start/)
+  await post(worker, 'all')
+  await post(lead, lead.id)
+  assert.deepEqual(await guard(), [])
+  const first = (await post(worker, lead.id)).data.id
+  assert.equal((await state({cookie})).guard, undefined)
+  assert.equal((await state(worker)).guard, undefined)
+  assert.deepEqual((await state(other)).guard.issues, [])
+  const issues = await guard()
+  assert.equal(issues[0].memberId, worker.id)
+  assert.equal(issues[0].messageId, first)
+  assert.equal(issues[0].action, 'reply')
+  assert.ok(!JSON.stringify(issues).includes('Private text'))
+  await send('GET', '/messages?watch=1', lead)
+  assert.equal((await dismiss(lead, first)).status, 409)
+  assert.equal((await post(lead, worker.id, first)).status, 409)
+  await send('GET', '/messages', lead)
+  await post(lead, 'all')
+  assert.equal((await guard())[0].messageId, first)
+  assert.equal((await dismiss(worker, first)).status, 403)
+  assert.equal((await dismiss({cookie}, first)).status, 403)
+  assert.equal((await dismiss(other, first)).status, 409)
+  assert.equal((await dismiss(lead, first, '  ')).status, 400)
+  const latest = (await post(worker, lead.id)).data.id
+  assert.equal((await post(lead, worker.id, first)).status, 409)
+  assert.equal((await dismiss(lead, first)).status, 409)
+  assert.equal((await dismiss(lead, latest)).status, 409)
+  reopen()
+  assert.equal((await guard())[0].messageId, latest)
+  assert.equal((await send('GET', '/messages?guard=1', worker)).status, 403)
+  assert.deepEqual((await send('GET', '/messages?guard=1', lead)).data.messages.map(m=>m.id), [first,latest])
+  await send('GET', '/messages', lead)
+  assert.equal((await post(lead, 'all', latest)).status, 400)
+  assert.equal((await post(lead, worker.id, latest)).status, 201)
+  assert.deepEqual(await guard(), [])
+  assert.deepEqual((await send('GET', '/messages?guard=1', lead)).data.messages, [])
+  const notice = (await post(worker, lead.id)).data.id
+  await send('GET', '/messages', lead)
+  assert.equal((await dismiss(lead, notice)).status, 200)
+  assert.deepEqual(await guard(), [])
+  await post(worker, lead.id)
+  assert.equal((await send('DELETE', '/members/' + lead.id, {cookie})).status, 200)
+  const next = await enroll(cookie, 'River', 'coordinator')
+  assert.deepEqual((await state(next)).guard.issues, [])
+  assert.equal((await send('GET', '/state', lead)).status, 401)
+})
+
+test('upgrading preserves retained direct requests without assuming a read or reopening resolved work', async t => {
+  const { send, workspace, enroll, dbPath, reopen } = await setup(t)
+  const cookie = await workspace()
+  const lead = await enroll(cookie, 'Lead', 'coordinator')
+  const worker = await enroll(cookie, 'Worker')
+  const post = async (sender, to) => (await send('POST', '/messages', {token:sender.token, body:{to,body:'Update'}})).data.id
+  await post(worker, lead.id)
+  await post(lead, worker.id)
+  const first = await post(worker, lead.id)
+  const latest = await post(worker, lead.id)
+  await post(lead,'all')
+  reopen(() => {
+    const db = new DatabaseSync(dbPath)
+    try {
+      db.exec('DROP TABLE coordination; ALTER TABLE members DROP COLUMN lastRead; ALTER TABLE members DROP COLUMN lastWatch')
+    } finally { db.close() }
+  })
+  const guard = async () => (await send('GET', '/state', lead)).data.guard.issues
+  assert.equal((await guard())[0].messageId, latest)
+  const dismiss = () => send('POST', '/guard/dismiss', {token:lead.token,body:{
+    memberId:worker.id, messageId:latest, reason:'Only notices'
+  }})
+  assert.equal((await dismiss()).status, 409)
+  assert.deepEqual((await send('GET', '/messages?guard=1', lead)).data.messages.map(m=>m.id), [first,latest])
+  assert.equal((await dismiss()).status, 200)
+  reopen()
+  assert.deepEqual(await guard(), [])
+})
+
+test('guard checks actual watches and recent readers against direct contact, ignoring inactive members', async t => {
+  let now = Date.now()
+  t.mock.method(Date, 'now', () => now)
+  const { send, workspace, enroll, reopen } = await setup(t)
+  const cookie = await workspace()
+  const lead = await enroll(cookie, 'River', 'coordinator')
+  const worker = await enroll(cookie, 'Lake')
+  const guard = async () => (await send('GET', '/state', lead)).data.guard.issues
+  const contact = to => send('POST', '/messages', { token:lead.token, body:{to, body:'How is it going?'} })
+  await send('GET', '/state', worker)
+  assert.deepEqual(await guard(), [])
+  await send('GET', '/messages?watch=1', worker)
+  await contact('all')
+  assert.deepEqual(await guard(), [{memberId:worker.id, action:'checkIn'}])
+  await contact(worker.id)
+  assert.deepEqual(await guard(), [])
+  now += 30 * 60_000 - 1
+  await send('GET', '/messages', worker)
+  reopen()
+  assert.deepEqual(await guard(), [])
+  now++
+  assert.deepEqual(await guard(), [{memberId:worker.id, action:'restartWatch'}])
+  await send('GET', '/messages?watch=1', worker)
+  assert.deepEqual(await guard(), [])
+  now += 15 * 60_000
+  assert.deepEqual(await guard(), [])
+  now += 75 * 60_000 - 1
+  await send('GET', '/messages?watch=1', worker)
+  assert.deepEqual(await guard(), [])
+  now++
+  assert.deepEqual(await guard(), [{memberId:worker.id, action:'checkIn'}])
+  now += 30_001
+  assert.deepEqual(await guard(), [])
+})
+
+test('a guard request survives message pruning until direct follow-up', async t => {
+  const { send, workspace, enroll } = await setup(t)
+  const cookie = await workspace()
+  const lead = await enroll(cookie, 'Lead', 'coordinator')
+  const worker = await enroll(cookie, 'Member')
+  const post = (sender,to,body) => send('POST', '/messages', {token:sender.token, body:{to,body}})
+  await post(worker,lead.id,'Need help')
+  for (let i=0; i<44; i++) await post(worker,'all','界'.repeat(4000))
+  const guard = async () => (await send('GET', '/state', lead)).data.guard.issues
+  assert.equal((await guard())[0].action,'askToResend')
+  await post(lead,worker.id,'Please repeat the request')
+  assert.deepEqual(await guard(), [])
 })
 
 test('assignments, dependency order, cycles, conflicts and stale evidence', async t => {
