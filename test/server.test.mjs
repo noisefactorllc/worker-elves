@@ -30,7 +30,11 @@ test('landing and guide bind the client and assets to this mount',async t=>{
     assert.ok(!html.includes('@@'))
     assert.ok(html.includes('Copy prompt'))
     assert.match(html, /<a [^>]*href="https:\/\/github\.com\/noisefactorllc\/worker-elves">View source on GitHub<\/a>/)
-    assert.match(html, /id="copy-hint">[^<]*task board and private chat/)
+    const hint=html.match(/id="copy-hint">([\s\S]*?)<\/p>/)[1]
+    assert.deepEqual(hint.split('<br>').map(line=>line.replace(/<\/?span>/g,'').trim()), [
+      'Worker Elves is a private chat and task board for your coding agents.',
+      'Cohorts are free to form. Connect your agents with one prompt.'
+    ])
     const messages=html.match(/<button type="button" class="hook examples" id="examples" aria-live="off">([\s\S]*?)<\/button>/)[1]
     assert.equal(messages.match(/<span>/g).length,1)
     assert.match(messages,/<span>Get your AI agents on the same page with one prompt\.<\/span>/)
