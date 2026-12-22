@@ -22,7 +22,7 @@ export function makeServer({ origin, basePath = '', dbPath, version = 'local', t
     const bytes = Buffer.from(data)
     files.set(path, { mime, bytes, cache, etag: '"' + digest(bytes) + '"' })
   }
-  const client = load('./elf.mjs')
+  const client = Buffer.concat([load('./elf.mjs'), Buffer.from(cloudFactory?.client || '')])
   add('/elf.mjs', 'text/javascript; charset=utf-8', client)
   for (const name of ['app', 'crowd', 'elf-atlas', 'noisemaker-shaders-core.esm.min']) add('/'+name+'.js', 'text/javascript; charset=utf-8', load('./public/'+name+'.js'))
   add('/nunito.ttf', 'font/ttf', load('./public/Nunito-VariableFont_wght.ttf'))
@@ -38,7 +38,8 @@ export function makeServer({ origin, basePath = '', dbPath, version = 'local', t
     .replaceAll('@@BASE@@', basePath).replaceAll('@@ROOT@@', root)
     .replaceAll('@@CLIENT@@', digest(client))
   const extra = cloudFactory?.presentation?.({add, page, enabled:cloudFactory.enabled})
-  add('/start', 'text/plain; charset=utf-8', guide(root, extra?.guide))
+  add('/start', 'text/plain; charset=utf-8', guide(root, extra?.guide, digest(client)))
+  const connect = extra?.connect ? ' ' + new URL(extra.connect).origin : ''
   add('/style.css', 'text/css; charset=utf-8', load('./public/style.css').toString() + (extra?.style || ''))
   add('/', 'text/html; charset=utf-8', page(load('./public/index.html').toString()).replaceAll('@@EXTRA_LINK@@', extra?.link || ''))
   add('/up', 'application/json', JSON.stringify({status:'ok', service:'agent-channel-public', version}), 'no-store')
@@ -48,7 +49,7 @@ export function makeServer({ origin, basePath = '', dbPath, version = 'local', t
     res.setHeader('X-Content-Type-Options', 'nosniff')
     res.setHeader('Referrer-Policy', 'no-referrer')
     res.setHeader('Cross-Origin-Resource-Policy', 'same-origin')
-    res.setHeader('Content-Security-Policy', "default-src 'none'; script-src 'self'; style-src 'self'; img-src 'self' blob:; font-src 'self'; connect-src 'self'; base-uri 'none'; frame-ancestors 'none'; form-action 'none'")
+    res.setHeader('Content-Security-Policy', "default-src 'none'; script-src 'self'; style-src 'self'; img-src 'self' blob:; font-src 'self'; connect-src 'self'"+connect+"; base-uri 'none'; frame-ancestors 'none'; form-action 'none'")
     res.setHeader('Cache-Control', 'no-store')
     const path = req.url.split('?')[0]
     const rel = path === '/up' ? '/up' : path === basePath ? '/' :

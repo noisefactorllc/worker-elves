@@ -387,6 +387,9 @@ async function main(args) {
         !session.root.includes(session.token) && !session.name?.includes(session.token), 'Invalid profile.')
     const [target] = args
     requireThat(!session.channelOnly || command === 'channel', 'This profile only has coordinator channel access.')
+    if (command === 'service' && typeof serviceCommand === 'function') {
+        return serviceCommand(session, args)
+    }
     if (command === 'channel') {
         const [,value] = args
         if (target === 'join' && !session.channelOnly) {

@@ -1869,3 +1869,24 @@ test('cohort skill budget accounts for replacements and rejected changes are ato
   assert.equal((await update({body:'🪴'.repeat(4096)})).status,200)
   assert.equal((await send('GET','/skills',member)).data.skills.length,8)
 })
+
+test('optional services receive authenticated roles and only owner hashes for recovery',async t=>{
+  const {workspace,send,enroll} = await setup(t,{cloudFactory:()=>({
+    state:()=>({}),close(){},
+    instructions:(_,role)=>role,
+    grant:(id,role)=>({id,role}),
+    archives:hashes=>({hashes})
+  })})
+  const cookie=await workspace()
+  const id=(await send('GET','/state',{cookie})).data.workspaceId
+  const headers={'x-cohort-id':id}, body={role:'owner'}
+  assert.equal((await send('POST','/service',{cookie,headers,body})).status,403)
+  const {token}=await enroll(cookie,'Reader','coordinator')
+  assert.equal((await send('POST','/service',{cookie,body})).status,403)
+  assert.deepEqual((await send('POST','/service',{cookie,headers,body})).data,{id,role:'owner'})
+  assert.deepEqual((await send('POST','/service',{token,body})).data,{id,role:'coordinator'})
+  assert.equal((await send('GET','/state',{token})).data.services,'coordinator')
+  assert.equal((await send('POST','/archives',{token,body})).status,403)
+  assert.deepEqual((await send('POST','/archives',{cookie,body})).data.hashes,
+    [createHash('sha256').update(cookie.split('=')[1]).digest('hex')])
+})

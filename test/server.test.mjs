@@ -220,3 +220,16 @@ test('link previews use the public mount and the same complete image without scr
     assert.equal((await read(image, {headers:{'if-none-match':reply.headers.get('etag')}})).status, 304)
   }
 })
+
+test('an installed client extension is covered by both digest checks',async t=>{
+  const factory=()=>({close(){}})
+  factory.client='\nfunction serviceCommand() {}\n'
+  factory.presentation=()=>({connect:'https://service.example'})
+  const read=await service(t,'/elves',factory)
+  const body=await (await read('/elves/elf.mjs')).text()
+  assert.ok(body.endsWith(factory.client))
+  assert.ok((await (await read('/elves/start')).text()).includes(sha(body)))
+  const landing=await read('/elves/')
+  assert.match(landing.headers.get('content-security-policy'),/connect-src 'self' https:\/\/service.example;/)
+  assert.ok((await landing.text()).includes(sha(body)))
+})

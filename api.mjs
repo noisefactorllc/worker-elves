@@ -644,6 +644,7 @@ export function createApi({ dbPath, origin, basePath, trustProxy = false, client
     const { name } = db.prepare('SELECT name FROM workspaces WHERE id=?').get(workspace)
     return {
       name, role: actor.role, leadership: leadership(workspace, actor, now),
+      ...(actor.role === 'owner' ? {} : { services: cloud?.instructions?.(workspace, actor.role) }),
       ...(actor.role === 'owner' ? {
         requests: db.prepare('SELECT id,name,verification,expiresAt FROM requests WHERE workspace=? AND expiresAt>? ORDER BY rowid')
           .all(workspace, now)
@@ -665,6 +666,10 @@ export function createApi({ dbPath, origin, basePath, trustProxy = false, client
     const run = (sql, ...values) => db.prepare(sql).run(...values)
     const unavailable = 'Invitation invalid or expired'
     const available = grants(new Set(owners), now)
+    if (post && path === '/archives' && cloud?.archives) {
+      check(!bearer, 403, 'Owner access required')
+      return cloud.archives(owners.map(hash), input)
+    }
     const selected = req.headers['x-cohort-id']
     const ownerRecord = selected === undefined ? available[0] : available.find(w => w.id === selected)
     if (selected !== undefined) check(ownerRecord, 401, 'This cohort is no longer accessible')
@@ -836,9 +841,11 @@ export function createApi({ dbPath, origin, basePath, trustProxy = false, client
         run('INSERT INTO admissions(workspace,network,prefix) VALUES(?,?,?)', workspace, network, prefix)
         reply.status = 201
       }
+      const retained = new Set(owners.filter(token => cloud?.retained?.(hash(token))))
+      check(retained.size + available.length < maxCohorts * 2, 409, 'Browser cohort limit reached')
       reply.cookie = [ownerCookie(freshOwner, lifetime)]
       for (const token of new Set(owners)) {
-        if (!grants([token], now).length) reply.cookie.push(ownerCookie(token, 0))
+        if (!grants([token], now).length && !retained.has(token)) reply.cookie.push(ownerCookie(token, 0))
       }
       return dashboard(workspace)
     }
@@ -997,6 +1004,11 @@ export function createApi({ dbPath, origin, basePath, trustProxy = false, client
         }
       }
     }
+    if (cloud?.grant && post && path === '/service') {
+      check(isOwner ? selected === workspace && !ownerRecord.pending :
+        leader || actor.role === 'member', 403, 'Select an active cohort')
+      return cloud.grant(workspace, actor.role, input)
+    }
     if (cloud && post && path === '/cloud') {
       check(isOwner && selected === workspace, 403, 'Select a cohort as its owner')
       check(!ownerRecord.pending, 409, 'Approve your coordinator first')
@@ -1006,9 +1018,10 @@ export function createApi({ dbPath, origin, basePath, trustProxy = false, client
       check(isOwner && selected === workspace, 403, 'Select a cohort as its owner')
       fields(input, ['name'])
       check(input.name === ownerRecord.name, 409, 'Enter the current cohort name')
+      const removed = cloud?.remove?.(workspace)
       run('DELETE FROM workspaces WHERE id=?', workspace)
       reply.cookie = ownerCookie(ownerRecord.token, 0)
-      return { ok:true }
+      return removed || { ok:true }
     }
     if (post && path === '/coordinator') {
       check(isOwner, 403, 'Owner only')
