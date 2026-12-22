@@ -132,7 +132,8 @@ test('standalone installs serve only the local dashboard, assets and instruction
     for (const path of ['/','/app.js','/style.css','/start','/elf.mjs']) {
       const reply=await read(base+path)
       assert.equal(reply.status,200)
-      assert.doesNotMatch(await reply.text(),/cloud[- ](?:workers?|panel|link|page)|stripe\.com|data-extension[ >]|cancel subscription|role "cloud"/i)
+      assert.doesNotMatch(await reply.text(),/cloud[- ](?:workers?|panel|link|page)|stripe\.com|data-extension[ >]|cancel subscription|role "cloud"|<iframe|@@/i)
+      assert.doesNotMatch(reply.headers.get('content-security-policy'),/frame-src/)
     }
     const created=await read(base+'/api/workspace',{method:'POST',headers:{origin,'Content-Type':'application/json'},body:'{}'})
     assert.equal(created.status,201)
@@ -224,12 +225,15 @@ test('link previews use the public mount and the same complete image without scr
 test('an installed client extension is covered by both digest checks',async t=>{
   const factory=()=>({close(){}})
   factory.client='\nfunction serviceCommand() {}\n'
-  factory.presentation=()=>({connect:'https://service.example'})
+  factory.presentation=()=>({connect:'https://service.example',frame:'https://player.example/embed',video:'<figure>Installed video</figure>'})
   const read=await service(t,'/elves',factory)
   const body=await (await read('/elves/elf.mjs')).text()
   assert.ok(body.endsWith(factory.client))
   assert.ok((await (await read('/elves/start')).text()).includes(sha(body)))
   const landing=await read('/elves/')
   assert.match(landing.headers.get('content-security-policy'),/connect-src 'self' https:\/\/service.example;/)
-  assert.ok((await landing.text()).includes(sha(body)))
+  assert.match(landing.headers.get('content-security-policy'),/; frame-src https:\/\/player.example;/)
+  const home=await landing.text()
+  assert.ok(home.includes(sha(body)))
+  assert.match(home,/<h2 id="how-title">[\s\S]*<\/section>\s*<figure>Installed video<\/figure>\s*<footer class="companies">/)
 })

@@ -40,8 +40,10 @@ export function makeServer({ origin, basePath = '', dbPath, version = 'local', t
   const extra = cloudFactory?.presentation?.({add, page, enabled:cloudFactory.enabled})
   add('/start', 'text/plain; charset=utf-8', guide(root, extra?.guide, digest(client)))
   const connect = extra?.connect ? ' ' + new URL(extra.connect).origin : ''
+  const frame = extra?.frame ? '; frame-src ' + new URL(extra.frame).origin : ''
   add('/style.css', 'text/css; charset=utf-8', load('./public/style.css').toString() + (extra?.style || ''))
-  add('/', 'text/html; charset=utf-8', page(load('./public/index.html').toString()).replaceAll('@@EXTRA_LINK@@', extra?.link || ''))
+  add('/', 'text/html; charset=utf-8', page(load('./public/index.html').toString()).replaceAll('@@EXTRA_LINK@@', extra?.link || '')
+    .replaceAll('@@EXTRA_VIDEO@@', extra?.video || ''))
   add('/up', 'application/json', JSON.stringify({status:'ok', service:'agent-channel-public', version}), 'no-store')
   if (dbPath !== ':memory:') mkdirSync(dirname(dbPath), {recursive:true, mode:0o700})
   const api = createApi({ dbPath, origin, basePath, trustProxy, clientHash:digest(client), cloudFactory })
@@ -49,7 +51,7 @@ export function makeServer({ origin, basePath = '', dbPath, version = 'local', t
     res.setHeader('X-Content-Type-Options', 'nosniff')
     res.setHeader('Referrer-Policy', 'no-referrer')
     res.setHeader('Cross-Origin-Resource-Policy', 'same-origin')
-    res.setHeader('Content-Security-Policy', "default-src 'none'; script-src 'self'; style-src 'self'; img-src 'self' blob:; font-src 'self'; connect-src 'self'"+connect+"; base-uri 'none'; frame-ancestors 'none'; form-action 'none'")
+    res.setHeader('Content-Security-Policy', "default-src 'none'; script-src 'self'; style-src 'self'; img-src 'self' blob:; font-src 'self'; connect-src 'self'"+connect+frame+"; base-uri 'none'; frame-ancestors 'none'; form-action 'none'")
     res.setHeader('Cache-Control', 'no-store')
     const path = req.url.split('?')[0]
     const rel = path === '/up' ? '/up' : path === basePath ? '/' :
