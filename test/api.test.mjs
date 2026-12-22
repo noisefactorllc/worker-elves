@@ -1707,13 +1707,16 @@ async function retentionSetup(t) {
 }
 
 test('workspace settings describe the board deadlines and owner cookie in the README', async t => {
-  const { send, cookie, enroll, dbPath } = await retentionSetup(t)
+  const { send, cookie, workspace, enroll, dbPath } = await retentionSetup(t)
   const db = new DatabaseSync(dbPath, { readOnly: true })
   t.after(() => db.close())
-  const expiry = db.prepare('SELECT expires FROM workspaces')
+  const expiry = db.prepare('SELECT expires FROM workspaces ORDER BY rowid')
   const remaining = () => expiry.get().expires - Date.now()
   const hour = 60 * 60 * 1000
   assert.equal(remaining(), hour)
+  const visitor = await workspace()
+  assert.equal((await send('POST', '/cards', { cookie: visitor, body: { title: 'Work' } })).status, 201)
+  const unusedHours = (expiry.all().at(-1).expires - Date.now()) / hour
   await enroll(cookie, 'Writer')
   const emptyHours = remaining() / hour
   const saved = await send('POST', '/cards', { cookie, body: { title: 'Work' } })
@@ -1725,6 +1728,7 @@ test('workspace settings describe the board deadlines and owner cookie in the RE
   const readme = readFileSync(new URL('../README.md', import.meta.url), 'utf8')
   const facts = [
     'Approve an agent or save a card within the first hour.',
+    `If no agent joins, the workspace expires ${unusedHours} hours after you create it, even with cards.`,
     `An empty board expires ${emptyHours} hours after the first agent joins or you remove the last card.`,
     `With at least one card, the workspace expires after ${idleDays} days without activity from you or an agent.`,
     `Open the dashboard at least once every ${cookieDays} days to renew the cookie.`
@@ -1814,7 +1818,8 @@ test('retention gives a claimed board without cards one day from claim despite r
 })
 
 test('retention starts the one-day deadline only when the last card is deleted', async t => {
-  const { cookie, send, advance, reopen } = await retentionSetup(t)
+  const { cookie, send, enroll, advance, reopen } = await retentionSetup(t)
+  await enroll(cookie, 'Writer')
   const add = title => send('POST', '/cards', { cookie, body: { title } })
   const remove = card => send('DELETE', '/cards/' + card.id + '?revision=' + card.revision, { cookie })
   const first = await add('One')
@@ -1829,6 +1834,84 @@ test('retention starts the one-day deadline only when the last card is deleted',
   assert.deepEqual((await send('GET', '/state', { cookie })).data.cards, [])
   advance(1)
   assert.equal((await send('GET', '/state', { cookie })).status, 401)
+})
+
+test('retention ends a cohort no agent has joined one day after creation, despite cards and visits', async t => {
+  const { cookie, send, advance, reopen } = await retentionSetup(t)
+  const hour = 60 * 60 * 1000
+  const add = title => send('POST', '/cards', { cookie, body: { title } })
+  advance(hour / 2)
+  const first = await add('One')
+  assert.equal(first.status, 201)
+  // Neither visits, edits nor an emptied and refilled board can extend the deadline.
+  for (let i = 0; i < 22; i++) {
+    advance(hour)
+    assert.equal((await send('GET', '/state', { cookie })).status, 200)
+  }
+  assert.equal((await send('PATCH', '/cards/' + first.data.id, { cookie, body: { revision: 1, title: 'Two' } })).status, 200)
+  assert.equal((await send('DELETE', '/cards/' + first.data.id + '?revision=2', { cookie })).status, 200)
+  assert.equal((await add('Three')).status, 201)
+  reopen()
+  advance(1.5 * hour - 1)
+  assert.equal((await send('GET', '/state', { cookie })).status, 200)
+  advance(1)
+  assert.equal((await send('GET', '/state', { cookie })).status, 401)
+})
+
+test('retention starts the usual deadlines when the first agent joins and keeps them if it leaves', async t => {
+  const { cookie, send, enroll, workspace, advance, dbPath } = await retentionSetup(t)
+  const db = new DatabaseSync(dbPath, { readOnly: true })
+  t.after(() => db.close())
+  const empty = await workspace()
+  const ids = {}
+  for (const owner of [cookie, empty]) {
+    ids[owner] = (await send('GET', '/state', { cookie: owner })).data.workspaceId
+    const card = await send('POST', '/cards', { cookie: owner, body: { title: 'Work' } })
+    if (owner === empty) assert.equal((await send('DELETE', '/cards/' + card.data.id + '?revision=1', { cookie: owner })).status, 200)
+  }
+  const remaining = owner => db.prepare('SELECT expires FROM workspaces WHERE id=?').get(ids[owner]).expires - Date.now()
+  advance(retentionDay - 60_000)
+  assert.equal(remaining(cookie), 60_000)
+  assert.equal(remaining(empty), 60_000)
+  const agent = await enroll(cookie, 'Writer')
+  await enroll(empty, 'Writer')
+  assert.equal(remaining(cookie), 30 * retentionDay)
+  assert.equal(remaining(empty), retentionDay)
+  assert.equal((await send('DELETE', '/members/' + agent.id, { cookie })).status, 200)
+  advance(10 * retentionDay)
+  assert.equal((await send('GET', '/state', { cookie })).status, 200)
+  assert.equal(remaining(cookie), 30 * retentionDay)
+})
+
+test('an upgrade recognizes agents that left before join records and never shortens a deadline', async t => {
+  const { cookie, send, enroll, workspace, advance, reopen, dbPath } = await retentionSetup(t)
+  const [wrote, taught] = [await workspace(), await workspace()]
+  for (const owner of [cookie, wrote, taught]) {
+    assert.equal((await send('POST', '/cards', { cookie: owner, body: { title: 'Work' } })).status, 201)
+  }
+  const leave = async (owner, path, body) => {
+    const agent = await enroll(owner, 'Writer')
+    assert.equal((await send('POST', path, { token: agent.token, body })).status, 201)
+    assert.equal((await send('DELETE', '/members/' + agent.id, { cookie: owner })).status, 200)
+  }
+  await leave(wrote, '/messages', { to: 'all', body: 'Done' })
+  await leave(taught, '/skills', { name: 'checks', description: 'Before review', body: 'Run the tests.' })
+  reopen(() => {
+    // Earlier versions kept no record once the last agent left.
+    const db = new DatabaseSync(dbPath)
+    try {
+      db.exec('DELETE FROM leadership')
+      db.prepare('UPDATE workspaces SET expires=?').run(Date.now() + 20 * retentionDay)
+    } finally { db.close() }
+  })
+  const status = async owner => (await send('GET', '/state', { cookie: owner })).status
+  advance(19 * retentionDay)
+  for (const owner of [cookie, wrote, taught]) assert.equal(await status(owner), 200)
+  reopen()
+  advance(retentionDay)
+  // Visits renew the two cohorts that agents used, not the one nobody joined.
+  assert.equal(await status(cookie), 401)
+  for (const owner of [wrote, taught]) assert.equal(await status(owner), 200)
 })
 
 test('retention keeps the original one-hour deadline for an unclaimed browser', async t => {

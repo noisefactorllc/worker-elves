@@ -506,6 +506,12 @@ export function createApi({ dbPath, origin, basePath, trustProxy = false, client
       COMMIT;`)
   }
 
+  // Earlier versions kept no record of a cohort whose agents had all left.
+  // Only agents write messages and skills with their own ID.
+  db.exec(`INSERT OR IGNORE INTO leadership(workspace,term,activeAt)
+    SELECT workspace,1,0 FROM messages WHERE sender<>'system'
+    UNION SELECT workspace,1,0 FROM skills WHERE authorId<>'owner'`)
+
   // Clamp legacy leases once. Reopening cannot extend an existing deadline.
   const opened = Date.now()
   db.prepare(`UPDATE workspaces SET expires=min(expires, CASE
@@ -734,9 +740,14 @@ export function createApi({ dbPath, origin, basePath, trustProxy = false, client
     }
 
     // Empty boards have a fixed deadline. Polling and messaging cannot
-    // rescue them. The first card starts the rolling inactivity window.
+    // rescue them. The first card starts the rolling inactivity window, but
+    // only once an agent has joined. The leadership record begins with the
+    // first agent and outlives every member.
+    function joined(workspace) {
+      return !!query('SELECT 1 FROM leadership WHERE workspace=?', workspace)
+    }
     function renew(workspace) {
-      run(`UPDATE workspaces SET expires=? WHERE id=? AND pending=0
+      if (joined(workspace)) run(`UPDATE workspaces SET expires=? WHERE id=? AND pending=0
         AND EXISTS (SELECT 1 FROM cards WHERE workspace=?)`, now + retention, workspace, workspace)
     }
 
@@ -745,7 +756,7 @@ export function createApi({ dbPath, origin, basePath, trustProxy = false, client
       check(!members.some(m => m.name.normalize('NFKC').toLowerCase() === name.toLowerCase()), 409, 'Name taken. Ask the agent to request access with a new name and profile.')
       check(members.length < 128, 409, 'Member limit reached')
       if (pending) claim(workspace, now + day)
-      else renew(workspace)
+      else if (!joined(workspace)) run('UPDATE workspaces SET expires=? WHERE id=?', now + day, workspace)
       joins(workspace)
       if (role === 'coordinator') {
         check(!query("SELECT 1 FROM members WHERE workspace=? AND role='coordinator'", workspace), 409, 'Coordinator already joined')
@@ -754,6 +765,7 @@ export function createApi({ dbPath, origin, basePath, trustProxy = false, client
       run("INSERT INTO members(id,workspace,name,role,lastSeen,digest,joinedAfter) VALUES(?,?,?,'member',?,?,?)", id, workspace, name, now, digest, joinedAfter)
       if (role === 'coordinator') handoff(workspace, id, now)
       else nextTerm(workspace)
+      renew(workspace)
     }
 
     if (post && path === '/join') {
@@ -1219,7 +1231,8 @@ export function createApi({ dbPath, origin, basePath, trustProxy = false, client
     if ((post && path === '/cards') || (cardId && ['PATCH', 'DELETE'].includes(method))) {
       const card = changeCard(db, workspace, actor, method, cardId, input, url)
       if (post && ownerRecord?.pending) {
-        claim(workspace, now + retention)
+        // No agent has joined yet. Count one day from creation, not from this card.
+        claim(workspace, ownerRecord.expires - hour + day)
         reply.cookie = ownerCookie(ownerRecord.token, ownerLifetime)
       }
       if (post) {
@@ -1227,7 +1240,7 @@ export function createApi({ dbPath, origin, basePath, trustProxy = false, client
         reply.status = 201
       } else if (method === 'DELETE' && !query('SELECT 1 FROM cards WHERE workspace=?', workspace)) {
         run('DELETE FROM activity WHERE workspace=?', workspace)
-        run('UPDATE workspaces SET expires=? WHERE id=?', now + day, workspace)
+        run('UPDATE workspaces SET expires=min(expires,?) WHERE id=?', now + day, workspace)
       }
       return card
     }
