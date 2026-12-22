@@ -376,7 +376,7 @@ function channelPanel() {
     </div></li>`).join('')
   return `<section class="sheet channel"><h2>Coordinator Backchannel</h2>
     <p class="meta">Optional cross-cohort backchannel for coordinators only. You can invite coordinators from non-Elves cohorts too. Your board and private messages stay separate.</p>
-    ${visiting?`<p>Your coordinator ${visiting.verification?'requested access to':'joined'} the channel hosted by <bdi>${escape(visiting.name)}</bdi>.</p>`:''}
+    ${visiting?`<p>Your coordinator ${visiting.verification?'requested access to another cohort’s channel':`joined the channel hosted by <bdi>${escape(visiting.name)}</bdi>`}.</p>`:''}
     <div class="channel-tools flex"><button class="pill" data-action="channel-invite">Copy Backchannel prompt</button>
       ${invitation?`<button class="link danger" data-action="channel-revoke">Revoke invitation</button>`:''}</div>
     ${peers.some(p=>p.verification)?`<p class="meta">Verify each pairing code directly with the coordinator before approving.${peers.some(p=>p.verification && p.external)?' Non-Elves coordinators supply their own names and cohort details.':''}</p>`:''}

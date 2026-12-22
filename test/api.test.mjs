@@ -288,6 +288,109 @@ test('an external coordinator needs verified channel access, never a board or an
   } finally { db.close() }
 })
 
+test('message numbers reveal nothing about other cohorts and keep saved cursors in order', async t => {
+  t.mock.timers.enable({ apis: ['Date'], now: Date.now() })
+  const { send, workspace, enroll, dbPath } = await setup(t)
+  const [quiet, busy] = [await workspace(), await workspace()]
+  const reader = await enroll(quiet, 'Reader', 'coordinator')
+  const writer = await enroll(busy, 'Writer', 'coordinator')
+  for (const [cookie, agent] of [[quiet, reader], [busy, writer]]) {
+    const { code } = (await send('POST', '/channel/invite', { cookie, body: {} })).data
+    agent.peer = (await send('POST', '/channel/join', { ...agent, body: { code } })).data
+    const approved = await send('POST', '/channel/peers/' + agent.peer.id, { cookie, body: { verification: agent.peer.verification } })
+    assert.equal(approved.status, 200)
+  }
+  // Rows from an earlier version keep their numbers. New ones must follow them.
+  const db = new DatabaseSync(dbPath)
+  try {
+    db.prepare(`INSERT INTO messages(id,workspace,sender,recipient,body,createdAt)
+      SELECT 7,workspace,id,'all','Earlier',0 FROM members WHERE id=?`).run(reader.id)
+  } finally { db.close() }
+  const board = who => send('POST', '/messages', { ...who, body: { to: 'all', body: 'Update' } })
+  const room = who => send('POST', '/channel/messages', { ...who, body: { id: who.peer.id, body: 'Update' } })
+  for (const [post, path] of [[board, '/messages'], [room, '/channel/messages']]) {
+    // Every message below shares one millisecond, so only a shared number could move the range.
+    for (let i = 0; i < 20; i++) assert.equal((await post(writer)).status, 201)
+    const first = (await post(reader)).data.id
+    assert.equal(Math.floor(first / 1000), Date.now())
+    for (let i = 0; i < 20; i++) assert.equal((await post(writer)).status, 201)
+    const second = (await post(reader)).data.id
+    assert.ok(second > first && second <= first + 1000)
+    const after = async cursor => (await send('GET', path + '?after=' + cursor, reader)).data.messages.map(m => m.id)
+    assert.deepEqual(await after(7), [first, second])
+    assert.deepEqual(await after(first), [second])
+    t.mock.timers.tick(60_000)
+  }
+})
+
+test('a saved channel cursor stays valid after a coordinator changes rooms', async t => {
+  const { send, workspace, enroll } = await setup(t)
+  const [a, b, home] = [await workspace(), await workspace(), await workspace()]
+  const lead = await enroll(home, 'Lead', 'coordinator')
+  let cursor = 0
+  for (const cookie of [a, b]) {
+    const host = await enroll(cookie, 'Host', 'coordinator')
+    const { code } = (await send('POST', '/channel/invite', { cookie, body: {} })).data
+    for (const who of [host, lead]) {
+      who.peer = (await send('POST', '/channel/join', { ...who, body: { code } })).data
+      const { id, verification } = who.peer
+      assert.equal((await send('POST', '/channel/peers/' + id, { cookie, body: { verification } })).status, 200)
+    }
+    for (let i = 0; i < 3; i++) await send('POST', '/channel/messages', { ...host, body: { id: host.peer.id, body: 'Update ' + i } })
+    const { messages } = (await send('GET', '/channel/messages?after=' + cursor, lead)).data
+    assert.deepEqual(messages.map(m => m.body), ['Update 0', 'Update 1', 'Update 2'])
+    cursor = messages.at(-1).id
+    assert.equal((await send('DELETE', '/channel', lead)).status, 200)
+  }
+})
+
+test('visiting coordinators cannot use up the host cohort’s write allowance', async t => {
+  t.mock.timers.enable({ apis: ['Date'], now: Date.now() })
+  const { send, workspace, enroll } = await setup(t, { trustProxy: true })
+  let peers = 0
+  const from = () => ({ headers: { 'x-forwarded-for': '192.0.2.' + (++peers % 200) } })
+  const host = await workspace()
+  const member = await enroll(host, 'Member')
+  const { code } = (await send('POST', '/channel/invite', { cookie: host, body: {} })).data
+  const approve = ({ id, verification }) => send('POST', '/channel/peers/' + id, { cookie: host, body: { verification } })
+  const visitors = []
+  for (const name of ['Sky', 'Lake', 'Moss']) {
+    const lead = await enroll(await workspace(), name, 'coordinator')
+    visitors.push({ token: lead.token, id: (await send('POST', '/channel/join', { ...lead, body: { code } })).data })
+  }
+  const token = fresh()
+  visitors.push({ token, id: (await send('POST', '/channel/connect', { token, body: { code, kind: 'Non-Elves', cohort: 'Studio', name: 'Fern' } })).data })
+  for (const visitor of visitors) {
+    assert.equal((await approve(visitor.id)).status, 200)
+    visitor.id = visitor.id.id
+  }
+  t.mock.timers.tick(60_000)
+  const post = ({ token, id }) => send('POST', '/channel/messages', { token, ...from(), body: { id, body: 'Update' } })
+  for (const visitor of visitors) {
+    for (let i = 0; i < 90; i++) assert.equal((await post(visitor)).status, 201)
+    // Each visitor still has its own limit.
+    assert.equal((await post(visitor)).status, 429)
+  }
+  const update = await send('POST', '/messages', { token: member.token, ...from(), body: { to: 'all', body: 'Update' } })
+  assert.equal(update.status, 201)
+})
+
+test('a visiting owner learns the host cohort’s name only after approval', async t => {
+  const { send, workspace, enroll } = await setup(t)
+  const [host, guest] = [await workspace(), await workspace()]
+  assert.equal((await send('PATCH', '/workspace', { cookie: host, body: { name: 'Quiet Harbor' } })).status, 200)
+  await enroll(host, 'Host', 'coordinator')
+  const lead = await enroll(guest, 'Lead', 'coordinator')
+  const { code } = (await send('POST', '/channel/invite', { cookie: host, body: {} })).data
+  const { id, verification } = (await send('POST', '/channel/join', { ...lead, body: { code } })).data
+  const state = async () => (await send('GET', '/state', { cookie: guest })).data
+  const before = await state()
+  assert.equal(before.channel.visiting.verification, verification)
+  assert.ok(!JSON.stringify(before).includes('Quiet Harbor'))
+  assert.equal((await send('POST', '/channel/peers/' + id, { cookie: host, body: { verification } })).status, 200)
+  assert.equal((await state()).channel.visiting.name, 'Quiet Harbor')
+})
+
 test('invites are role-bound, single use under contention, expiring, and hashed at rest', async t => {
   const { send, workspace, invite, dbPath } = await setup(t)
   const cookie = await workspace()

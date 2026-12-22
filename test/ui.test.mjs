@@ -27,6 +27,44 @@ test('dashboard views, focus restoration and small-screen dialog error visibilit
     }
   })
 
+  await t.test('a pending channel request does not name the host cohort', async st => {
+    const { root, origin } = await startApp(st)
+    const call = async (path, body, headers, method = 'POST') => {
+      const res = await fetch(root + '/api' + path, { method, body: JSON.stringify(body),
+        headers: { Origin: origin, 'Content-Type': 'application/json', ...headers } })
+      assert.ok(res.ok, path + ' ' + res.status)
+      return { data: await res.json(), cookie: res.headers.get('set-cookie')?.split(';')[0] }
+    }
+    const host = { Cookie: (await call('/workspace', { name: 'Quiet Harbor' })).cookie }
+    const enroll = async (code, name, owner) => {
+      const bearer = randomBytes(32).toString('base64url')
+      const { id, verification } = await submitJoinRequest(root, code, name, bearer)
+      await owner('/requests/' + id, { role: 'coordinator', verification })
+      return { Authorization: 'Bearer ' + bearer }
+    }
+    await enroll((await call('/pairing', {}, host)).data.code, 'Host', (path, body) => call(path, body, host))
+    const page = await browser.newPage(st)
+    const code = await createLiveWorkspace(page, root)
+    const lead = await enroll(code, 'Lead', async (path, body) => {
+      const init = JSON.stringify({ method: 'POST', headers: { 'Content-Type': 'application/json' }, body: JSON.stringify(body) })
+      assert.equal(await page.eval(`fetch(${JSON.stringify(root + '/api' + path)}, ${init}).then(r => r.status)`), 200)
+    })
+    const invitation = (await call('/channel/invite', {}, host)).data
+    const { id, verification } = (await call('/channel/join', { code: invitation.code }, lead)).data
+    const line = 'document.querySelector(".channel > p:not(.meta)")?.textContent'
+    const open = async () => {
+      await page.goto(root + '#home')
+      await page.goto(root + '#dashboard')
+      await page.waitFor('document.querySelector(".tabs [data-action=team]")')
+      await page.eval('document.querySelector(".tabs [data-action=team]").click()')
+      await page.waitFor(line)
+      return page.eval(line)
+    }
+    assert.equal(await open(), 'Your coordinator requested access to another cohort’s channel.')
+    await call('/channel/peers/' + id, { verification }, host)
+    assert.equal(await open(), 'Your coordinator joined the channel hosted by Quiet Harbor.')
+  })
+
   await t.test('system notices appear as plain text across the dashboard until expiry', async st => {
     let host
     const { root } = await startApp(st, '/elves', ctx => {

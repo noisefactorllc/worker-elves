@@ -1,4 +1,4 @@
-import { createHash, createHmac, randomBytes, randomUUID } from 'node:crypto'
+import { createHash, createHmac, randomBytes, randomInt, randomUUID } from 'node:crypto'
 import { openSync, closeSync } from 'node:fs'
 import { isIP } from 'node:net'
 import { DatabaseSync } from 'node:sqlite'
@@ -542,13 +542,23 @@ export function createApi({ dbPath, origin, basePath, trustProxy = false, client
       throw error
     }
   }
+  // A shared counter would show each cohort how much the others write. Number
+  // messages by time with a random offset, always after the cohort's last one.
+  // Saved cursors stay in order, including across channels and older rows.
+  function messageId(table, workspace) {
+    const { last } = db.prepare(`SELECT coalesce(max(id),0) AS last FROM ${table} WHERE workspace=?`).get(workspace)
+    const taken = db.prepare(`SELECT 1 FROM ${table} WHERE id=?`)
+    let id
+    do { id = Math.max(Date.now() * 1000, last + 1) + randomInt(1000) } while (taken.get(id))
+    return id
+  }
   function notify(workspace, memberId, body) {
     check(db.prepare("SELECT 1 FROM members WHERE workspace=? AND id=? AND role='cloud'").get(workspace, memberId),
       403, 'Unknown cloud worker')
     const coordinator = db.prepare("SELECT id FROM members WHERE workspace=? AND role='coordinator'").get(workspace)
     if (!coordinator) return false
-    db.prepare('INSERT INTO messages(workspace,sender,recipient,body,createdAt) VALUES(?,?,?,?,?)')
-      .run(workspace, memberId, coordinator.id, text(body, 'message', 4000, true), Date.now())
+    db.prepare('INSERT INTO messages(id,workspace,sender,recipient,body,createdAt) VALUES(?,?,?,?,?,?)')
+      .run(messageId('messages', workspace), workspace, memberId, coordinator.id, text(body, 'message', 4000, true), Date.now())
     prune('messages', workspace, messageOverhead)
     return true
   }
@@ -557,12 +567,13 @@ export function createApi({ dbPath, origin, basePath, trustProxy = false, client
     check(db.isTransaction, 500, 'A transaction is required')
     check(Number.isSafeInteger(expiresAt) && expiresAt > now, 400, 'Invalid notice expiry')
     check(db.prepare('SELECT 1 FROM workspaces WHERE id=? AND expires>?').get(workspace, now), 404, 'Unknown cohort')
-    const { lastInsertRowid } = db.prepare(`INSERT INTO messages(workspace,sender,recipient,body,createdAt,expiresAt)
-      VALUES(?,'system','all',?,?,?)`).run(workspace, text(body, 'notice', 4000, true), now, expiresAt)
+    const id = messageId('messages', workspace)
+    db.prepare(`INSERT INTO messages(id,workspace,sender,recipient,body,createdAt,expiresAt)
+      VALUES(?,?,'system','all',?,?,?)`).run(id, workspace, text(body, 'notice', 4000, true), now, expiresAt)
     db.prepare(`DELETE FROM messages WHERE workspace=? AND sender='system' AND id NOT IN (
       SELECT id FROM messages WHERE workspace=? AND sender='system' AND expiresAt>? ORDER BY id DESC LIMIT ?
     )`).run(workspace, workspace, now, maxNotices)
-    return lastInsertRowid
+    return id
   }
   const cloud = cloudFactory?.({ db, root:origin + basePath, maintain, changeCard, notify, announce, Problem })
   maintain(opened)
@@ -708,7 +719,7 @@ export function createApi({ dbPath, origin, basePath, trustProxy = false, client
           member=? AS local FROM channel_peers WHERE workspace=? AND (expiresAt IS NULL OR expiresAt>?) ORDER BY rowid`)
         .all(result.leadership.coordinatorId,id,now)
       const invitation = query('SELECT expiresAt FROM channels WHERE workspace=? AND expiresAt>?',id,now)
-      const visiting = query(`SELECT w.name,p.id,p.verification FROM channel_peers p JOIN workspaces w ON p.workspace=w.id
+      const visiting = query(`SELECT CASE WHEN p.verification IS NULL THEN w.name END AS name,p.id,p.verification FROM channel_peers p JOIN workspaces w ON p.workspace=w.id
         WHERE p.member=? AND p.workspace<>? AND (p.expiresAt IS NULL OR p.expiresAt>?)`,result.leadership.coordinatorId,id,now)
       return { ...result, workspaceId:id, cohorts, channel:{ peers, invitation, visiting }, cloud:cloud?.state(id) }
     }
@@ -941,9 +952,9 @@ export function createApi({ dbPath, origin, basePath, trustProxy = false, client
         check(input.id === peer.id,409,'Check your current channel membership')
         const body = text(input.body,'message',4000,true)
         if (!peer.member) actorWrites(peer.id)
-        if (actor?.workspace !== host) workspaceWrites(host)
-        const { lastInsertRowid:id } = run(`INSERT INTO channel_messages(workspace,sender,cohort,kind,name,external,body,createdAt)
-          VALUES(?,?,?,?,?,?,?,?)`,host,peer.id,peer.cohort,peer.kind,peer.name,+(peer.member===null),body,now)
+        const id = messageId('channel_messages',host)
+        run(`INSERT INTO channel_messages(id,workspace,sender,cohort,kind,name,external,body,createdAt)
+          VALUES(?,?,?,?,?,?,?,?,?)`,id,host,peer.id,peer.cohort,peer.kind,peer.name,+(peer.member===null),body,now)
         prune('channel_messages',host,1024)
         reply.status = 201
         return { id, from:peer.id, createdAt:now }
@@ -1246,7 +1257,8 @@ export function createApi({ dbPath, origin, basePath, trustProxy = false, client
             WHERE coordinator=? AND member=? AND pending=? AND seen=pending`, actor.id, to, replyTo)
           check(result.changes, 409, 'Read the latest messages before replying')
         }
-        const { lastInsertRowid: id } = run('INSERT INTO messages(workspace,sender,recipient,body,createdAt) VALUES(?,?,?,?,?)', workspace, actor.id, to, body, now)
+        const id = messageId('messages', workspace)
+        run('INSERT INTO messages(id,workspace,sender,recipient,body,createdAt) VALUES(?,?,?,?,?,?)', id, workspace, actor.id, to, body, now)
         if (!leader && recipient?.role === 'coordinator') {
           run('DELETE FROM resend WHERE member=?', actor.id)
           run(`INSERT INTO coordination(member,coordinator,pending,firstId,opened) VALUES(?,?,?,?,?)
