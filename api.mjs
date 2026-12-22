@@ -28,6 +28,7 @@ const cardBudget = 512 * 1024
 const messageBudget = 512 * 1024
 const skillBudget = 128 * 1024
 const maxMessages = 2000
+const maxNotices = 3
 const messageOverhead = 224
 const issue = () => randomBytes(32).toString('base64url')
 const hash = token => createHash('sha256').update(token).digest('hex')
@@ -214,7 +215,7 @@ const schema = `
   );
   CREATE TABLE IF NOT EXISTS messages (
     id INTEGER PRIMARY KEY AUTOINCREMENT, workspace TEXT NOT NULL REFERENCES workspaces(id),
-    sender TEXT NOT NULL, recipient TEXT NOT NULL, body TEXT NOT NULL, createdAt INTEGER NOT NULL
+    sender TEXT NOT NULL, recipient TEXT NOT NULL, body TEXT NOT NULL, createdAt INTEGER NOT NULL, expiresAt INTEGER
   );
   CREATE INDEX IF NOT EXISTS messages_by_team ON messages(workspace, id);
   CREATE TABLE IF NOT EXISTS channels (
@@ -453,6 +454,10 @@ export function createApi({ dbPath, origin, basePath, trustProxy = false, client
   if (dbPath !== ':memory:') closeSync(openSync(dbPath, 'a', 0o600))
   const db = new DatabaseSync(dbPath)
   db.exec(schema)
+  if (!db.prepare('PRAGMA table_info(messages)').all().some(col => col.name === 'expiresAt')) {
+    db.exec('ALTER TABLE messages ADD COLUMN expiresAt INTEGER')
+  }
+  db.exec("CREATE INDEX IF NOT EXISTS system_notices ON messages(workspace,id) WHERE sender='system'")
   if (!db.prepare('PRAGMA table_info(admissions)').all().some(col => col.name === 'prefix')) {
     db.exec('ALTER TABLE admissions ADD COLUMN prefix BLOB')
   }
@@ -528,6 +533,7 @@ export function createApi({ dbPath, origin, basePath, trustProxy = false, client
         WHERE workspaces.id=a.workspace AND workspaces.expires<a.deadline
           AND EXISTS (SELECT 1 FROM cards WHERE workspace=workspaces.id);
         DELETE FROM activity;`)
+      db.prepare("DELETE FROM messages WHERE sender='system' AND expiresAt<=?").run(now)
       if (expired) db.prepare('DELETE FROM workspaces WHERE expires<=?').run(now)
       db.exec('COMMIT')
       nextFlush = now + minute
@@ -546,7 +552,19 @@ export function createApi({ dbPath, origin, basePath, trustProxy = false, client
     prune('messages', workspace, messageOverhead)
     return true
   }
-  const cloud = cloudFactory?.({ db, root:origin + basePath, maintain, changeCard, notify, Problem })
+  function announce(workspace, body, expiresAt) {
+    const now = Date.now()
+    check(db.isTransaction, 500, 'A transaction is required')
+    check(Number.isSafeInteger(expiresAt) && expiresAt > now, 400, 'Invalid notice expiry')
+    check(db.prepare('SELECT 1 FROM workspaces WHERE id=? AND expires>?').get(workspace, now), 404, 'Unknown cohort')
+    const { lastInsertRowid } = db.prepare(`INSERT INTO messages(workspace,sender,recipient,body,createdAt,expiresAt)
+      VALUES(?,'system','all',?,?,?)`).run(workspace, text(body, 'notice', 4000, true), now, expiresAt)
+    db.prepare(`DELETE FROM messages WHERE workspace=? AND sender='system' AND id NOT IN (
+      SELECT id FROM messages WHERE workspace=? AND sender='system' AND expiresAt>? ORDER BY id DESC LIMIT ?
+    )`).run(workspace, workspace, now, maxNotices)
+    return lastInsertRowid
+  }
+  const cloud = cloudFactory?.({ db, root:origin + basePath, maintain, changeCard, notify, announce, Problem })
   maintain(opened)
 
   // Renewals from another tab may arrive late. Each grant has its own cookie
@@ -624,12 +642,13 @@ export function createApi({ dbPath, origin, basePath, trustProxy = false, client
     return result
   }
   function prune(table, workspace, overhead) {
+    const scope = table === 'messages' ? "workspace=? AND sender<>'system'" : 'workspace=?'
     // SQLite can read octet_length from the record header. Walk the oldest
     // rows in index order only when the new message exceeds a limit.
-    let { n, bytes } = db.prepare(`SELECT count(*) AS n, sum(octet_length(body)) AS bytes FROM ${table} WHERE workspace=?`).get(workspace)
+    let { n, bytes } = db.prepare(`SELECT count(*) AS n, sum(octet_length(body)) AS bytes FROM ${table} WHERE ${scope}`).get(workspace)
     bytes += n * overhead
     if (n > maxMessages || bytes > messageBudget) {
-      const oldest = db.prepare(`SELECT id,octet_length(body) AS size FROM ${table} WHERE workspace=? ORDER BY id`)
+      const oldest = db.prepare(`SELECT id,octet_length(body) AS size FROM ${table} WHERE ${scope} ORDER BY id`)
       let cutoff
       for (const row of oldest.iterate(workspace)) {
         cutoff = row.id
@@ -637,13 +656,16 @@ export function createApi({ dbPath, origin, basePath, trustProxy = false, client
         bytes -= row.size + overhead
         if (n <= maxMessages && bytes <= messageBudget) break
       }
-      db.prepare(`DELETE FROM ${table} WHERE workspace=? AND id<=?`).run(workspace, cutoff)
+      db.prepare(`DELETE FROM ${table} WHERE ${scope} AND id<=?`).run(workspace, cutoff)
     }
   }
   function inspect(workspace, actor, now) {
     const { name } = db.prepare('SELECT name FROM workspaces WHERE id=?').get(workspace)
+    const notices = db.prepare("SELECT body FROM messages WHERE workspace=? AND sender='system' AND expiresAt>? ORDER BY id")
+      .all(workspace, now).map(row => row.body)
     return {
       name, role: actor.role, leadership: leadership(workspace, actor, now),
+      ...(notices.length ? { notices } : {}),
       ...(actor.role === 'owner' ? {} : { services: cloud?.instructions?.(workspace, actor.role) }),
       ...(actor.role === 'owner' ? {
         requests: db.prepare('SELECT id,name,verification,expiresAt FROM requests WHERE workspace=? AND expiresAt>? ORDER BY rowid')
@@ -1249,8 +1271,10 @@ export function createApi({ dbPath, origin, basePath, trustProxy = false, client
         const open = review ? `AND EXISTS (SELECT 1 FROM coordination c
           WHERE c.member=sender AND c.coordinator=recipient AND messages.id BETWEEN c.firstId AND c.pending)` : ''
         const messages = db.prepare(`SELECT id,sender AS "from",recipient AS "to",body,createdAt FROM messages
-          WHERE workspace=? AND id>? AND (recipient='all' OR recipient=? OR sender=?) ${open} ORDER BY id LIMIT 100`)
-          .all(workspace, Math.max(Number(cursor), actor.joinedAfter), actor.id, actor.id)
+          WHERE workspace=? AND id>? AND (recipient='all' OR recipient=? OR sender=?)
+            AND (expiresAt IS NULL OR expiresAt>?) ${open} ORDER BY id LIMIT 100`)
+          .all(workspace, Math.max(Number(cursor), actor.joinedAfter), actor.id, actor.id, now)
+        for (const message of messages) if (message.from === 'system') message.system = true
         if (leader && url.searchParams.get('watch') !== '1' && messages.length) {
           const delivered = messages.filter(m => m.to === actor.id).map(m => m.id)
           if (delivered.length) run(`UPDATE coordination SET seen=pending WHERE coordinator=? AND seen IS NULL

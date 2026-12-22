@@ -159,6 +159,7 @@ h3{font-size:18px;letter-spacing:-.015em;overflow-wrap:anywhere}
 .tabs [aria-pressed=true]{color:white;background:var(--ink)}
 .sort,.person,.nudge,.ribbon,.owner,.form-end{display:flex;align-items:center}
 .ribbon,.nudge{background:#dbefe4;color:#124739;padding:14px 22px;font-weight:740;font-size:15px;margin:0 0 24px;border-radius:16px;flex-wrap:wrap}
+.ribbon bdi{overflow-wrap:anywhere;white-space:pre-wrap}
 .sheet{background:var(--paper);border:1px solid var(--line);border-radius:22px;box-shadow:0 3px 0 #e2e7df;overflow:hidden}
 .sheet:not(.board){padding:clamp(18px,3.5vw,36px)}
 .sheet h2+*,.sheet p+*,.sheet ul+h3{margin-top:13px}

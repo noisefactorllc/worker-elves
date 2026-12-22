@@ -218,6 +218,18 @@ test('watch signals without consuming, read advances the local cursor, sends tar
     assert.ok(requests.every(r => r.valid))
 })
 
+test('a system notice wakes watch and is consumed once by a normal read', async t => {
+    const { run, replies, enroll } = await fixture(t)
+    await enroll()
+    const notice = { id: 8, from: 'system', to: 'all', system: true, body: 'Maintenance at 18:00 UTC.' }
+    for (const prefix of ['watch=1&', '']) {
+        replies.set('/elves/api/messages?' + prefix + 'after=0', () => ({ status: 200, data: { messages: [notice] } }))
+    }
+    assert.equal((await run(['watch', '10'])).pending, true)
+    assert.deepEqual((await run(['read'])).messages, [notice])
+    assert.deepEqual((await run(['read'])).messages, [])
+})
+
 test('watch resolves competing proposals and reports a coordinator change without inbox activity', async t => {
     const { run, requests, replies, enroll } = await fixture(t)
     await enroll()

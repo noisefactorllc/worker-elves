@@ -396,6 +396,109 @@ test('agent messages respect direct recipients, cohort, cursor and access role',
   assert.equal((await send('POST', '/invites', { token: reader.token, body: { role: 'member' } })).status, 403)
 })
 
+test('system broadcasts stay scoped, expire and never count as guard requests', async t => {
+  let host, now = Date.now()
+  t.mock.method(Date, 'now', () => now)
+  const { send, workspace, enroll, reopen, dbPath } = await setup(t, { cloudFactory(ctx) {
+    host = ctx
+    return { state() {}, close() {} }
+  } })
+  const cookie = await workspace()
+  const owner = { cookie }
+  const state = async auth => (await send('GET', '/state', auth)).data
+  const messages = async (auth, query = '') => (await send('GET', '/messages' + query, auth)).data.messages
+  const team = (await state(owner)).workspaceId
+  const body = 'Scheduled maintenance at 18:00 UTC.'
+  const expiresAt = now + 30000
+  function announce(message = body, until = expiresAt) {
+    host.db.exec('BEGIN IMMEDIATE')
+    try {
+      const id = host.announce(team, message, until)
+      host.db.exec('COMMIT')
+      return id
+    } catch (error) {
+      host.db.exec('ROLLBACK')
+      throw error
+    }
+  }
+  const lifecycle = () => host.db.prepare('SELECT pending,expires FROM workspaces WHERE id=?').get(team)
+  const pending = lifecycle()
+  assert.equal(pending.pending, 1)
+  announce('Earlier notice', now + 1)
+  assert.deepEqual((await state(owner)).notices, ['Earlier notice'])
+  assert.deepEqual(lifecycle(), pending)
+  now++
+  const lead = await enroll(cookie, 'Lead', 'coordinator')
+  const member = await enroll(cookie, 'System')
+  const other = await enroll(await workspace(), 'Other')
+  assert.throws(() => host.announce(team, body, expiresAt), /transaction/i)
+  for (const invalid of ['', 'x'.repeat(4001), null]) assert.throws(() => announce(invalid))
+  for (const invalid of [now, -1, 'tomorrow', Infinity]) assert.throws(() => announce(body, invalid))
+  assert.equal((await send('POST', '/messages', { ...member, body: { to:'all', body, system:true } })).status, 400)
+  const ordinary = (await send('POST', '/messages', { ...member, body: { to:'all', body } })).data
+  assert.equal(ordinary.from, member.id)
+  assert.equal((await state(owner)).notices, undefined)
+  // Reopen a pre-notice database with an ordinary message already present.
+  reopen(() => {
+    const db = new DatabaseSync(dbPath)
+    try { db.exec('ALTER TABLE messages DROP COLUMN expiresAt') } finally { db.close() }
+  })
+  await messages(member, '?watch=1')
+  await messages(member)
+  const before = (await state(lead)).guard.issues
+  const id = announce()
+  assert.ok(Number.isSafeInteger(id) && id > ordinary.id)
+  const notice = { id, from:'system', to:'all', system:true, body, createdAt:now }
+  assert.deepEqual(await messages(lead, '?watch=1&after=' + ordinary.id), [notice])
+  assert.deepEqual(await messages(member, '?watch=1&after=' + ordinary.id), [notice])
+  assert.deepEqual(await messages(member), [ordinary, notice])
+  assert.deepEqual(await messages(lead, '?after=' + id), [])
+  assert.deepEqual(await messages(lead, '?guard=1'), [])
+  assert.deepEqual((await state(lead)).guard.issues, before)
+  assert.deepEqual(await messages(other), [])
+  assert.equal((await state(other)).notices, undefined)
+  assert.equal((await send('GET', '/messages', owner)).status, 403)
+  reopen()
+  const late = await enroll(cookie, 'Late')
+  assert.deepEqual(await messages(late), [])
+  for (const auth of [owner, lead, member, late]) assert.deepEqual((await state(auth)).notices, [body])
+  now = expiresAt
+  assert.equal((await state(lead)).notices, undefined)
+  assert.equal((await state(owner)).notices, undefined)
+  assert.deepEqual(await messages(lead), [ordinary])
+  assert.deepEqual(await messages(lead, '?watch=1&after=' + ordinary.id), [])
+})
+
+test('busy chat and active notices have independent retention limits', async t => {
+  let host
+  const { send, workspace, enroll } = await setup(t, { cloudFactory(ctx) {
+    host = ctx
+    return { state() {}, close() {} }
+  } })
+  const cookie = await workspace()
+  const member = await enroll(cookie, 'Reader')
+  const state = async () => (await send('GET', '/state', { cookie })).data
+  const team = (await state()).workspaceId
+  const { db, announce } = host
+  const post = async body => assert.equal((await send('POST', '/messages', { ...member, body:{ to:'all', body } })).status, 201)
+  db.exec('BEGIN IMMEDIATE')
+  announce(team, 'First', Date.now() + 60000)
+  db.prepare(`WITH RECURSIVE seq(i) AS (SELECT 1 UNION ALL SELECT i+1 FROM seq WHERE i<2000)
+    INSERT INTO messages(workspace,sender,recipient,body,createdAt)
+    SELECT ?,?,'all','Message ' || i,? FROM seq`).run(team, member.id, Date.now())
+  db.exec('COMMIT')
+  await post('New message')
+  const inbox = async () => (await send('GET', '/messages', member)).data.messages.map(m => m.body)
+  assert.deepEqual((await inbox()).slice(0, 2), ['First', 'Message 2'])
+  db.exec('BEGIN IMMEDIATE')
+  for (const body of ['Second','Third','Fourth']) announce(team, body, Date.now() + 60000)
+  db.exec('COMMIT')
+  assert.equal((await inbox())[0], 'Message 2')
+  assert.deepEqual((await state()).notices, ['Second','Third','Fourth'])
+  for (let i = 0; i < 44; i++) await post('界'.repeat(4000))
+  assert.deepEqual((await inbox()).slice(0, 3), ['Second','Third','Fourth'])
+})
+
 test('guard requires a read and an exact direct reply or reasoned dismissal in the same cohort', async t => {
   const { send, workspace, enroll, reopen } = await setup(t)
   const cookie = await workspace()

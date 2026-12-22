@@ -27,6 +27,36 @@ test('dashboard views, focus restoration and small-screen dialog error visibilit
     }
   })
 
+  await t.test('system notices appear as plain text across the dashboard until expiry', async st => {
+    let host
+    const { root } = await startApp(st, '/elves', ctx => {
+      host = ctx
+      return { state() {}, close() {} }
+    })
+    const page = await browser.newPage(st)
+    await createLiveWorkspace(page, root)
+    const banner = 'document.querySelector("#desk .ribbon[role=status]")'
+    assert.equal(await page.eval(banner), null)
+    const body = 'Maintenance at 18:00 UTC. <b>Keep this text</b> ' + 'x'.repeat(90)
+    const { id } = host.db.prepare('SELECT id FROM workspaces').get()
+    host.db.exec('BEGIN IMMEDIATE')
+    const notice = host.announce(id, body, Date.now() + 60000)
+    host.db.exec('COMMIT')
+    const refresh = () => page.eval('window.dispatchEvent(new Event("visibilitychange"))')
+    await refresh()
+    await page.waitFor(banner)
+    await page.cdp('Emulation.setDeviceMetricsOverride', { width:320, height:568, deviceScaleFactor:1, mobile:true })
+    for (const tab of ['board','list','team','skills']) {
+      await page.eval(`document.querySelector('.tabs [data-action=${tab}]').click()`)
+      assert.equal(await page.eval(banner + '.querySelector("bdi").textContent'), body)
+      assert.equal(await page.eval(banner + '.querySelector("b")'), null)
+      assert.ok(await page.eval(banner + '.scrollWidth <= ' + banner + '.clientWidth'))
+    }
+    host.db.prepare('UPDATE messages SET expiresAt=0 WHERE id=?').run(notice)
+    await refresh()
+    await page.waitFor('!' + banner)
+  })
+
   await t.test('Board groups tasks by status and shares edits with the sortable List', async st => {
     const { root } = await startApp(st)
     const page = await browser.newPage(st)
