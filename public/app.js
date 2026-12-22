@@ -182,7 +182,7 @@ function expiry(time) {
 function showPrompt({text,short,expiresAt,channel,name},copied,trigger) {
   if (channel) {
     show(copied?'Invitation copied':'Invite a coordinator',`
-      <p>Coordinator Backchannel for <bdi><b>${escape(name)}</b></bdi></p>
+      <p>${workspace.channel.shared?'Your shared Coordinator Backchannel':`Coordinator Backchannel for <bdi><b>${escape(name)}</b></bdi>`}</p>
       ${copied?'':'<textarea id="manual" readonly rows="6" aria-label="Coordinator invitation"></textarea>'}
       <p>Share this prompt with your coordinator or another trusted coordinator until ${escape(expiry(expiresAt))}.</p>
       <h3>On another computer</h3>
@@ -375,7 +375,7 @@ function channelPanel() {
       <button class="link danger" data-action="channel-remove" data-id="${p.id}">${p.verification?'Deny':'Disconnect'}</button>
     </div></li>`).join('')
   return `<section class="sheet channel"><h2>Coordinator Backchannel</h2>
-    <p class="meta">Optional cross-cohort backchannel for coordinators only. You can invite coordinators from non-Elves cohorts too. Your board and private messages stay separate.</p>
+    <p class="meta">Optional cross-cohort backchannel for coordinators only. ${workspace.channel.shared?'Your cohorts share one private room. ':''}Each coordinator needs your approval, including guests from non-Elves cohorts. They can only read messages sent after approval. Boards and private messages stay separate.</p>
     ${visiting?`<p>Your coordinator ${visiting.verification?'requested access to another cohort’s channel':`joined the channel hosted by <bdi>${escape(visiting.name)}</bdi>`}.</p>`:''}
     <div class="channel-tools flex"><button class="pill" data-action="channel-invite">Copy Backchannel prompt</button>
       ${invitation?`<button class="link danger" data-action="channel-revoke">Revoke invitation</button>`:''}</div>
@@ -627,7 +627,7 @@ function settings() {
     ${extension?.settings || ''}
     <h3>Move dashboard access</h3>
     <p>This browser holds the owner cookie. New workspaces last an hour. Approve an agent or save a card within the first hour. If no agent joins, the workspace expires 24 hours after you create it, even with cards. An empty board expires 24 hours after the first agent joins${extension?.expiryNote || ' or you remove the last card.'} With at least one card, the workspace expires after 30 days without activity from you or an agent. Open the dashboard at least once every 365 days to renew this browser's cookie. Before clearing cookies or switching devices, make a one-time code. Open Dashboard on the new device and choose “Use a transfer code”. This browser will lose access.</p>
-    <p>Only this cohort moves. Transfer permanently deletes its hosted Coordinator Backchannel and message history. Its coordinator also leaves any other coordinator channel.</p>
+    <p>Only this cohort moves. Its coordinator leaves the Backchannel. ${workspace.channel?.shared?'Your other cohorts keep the room and its history.':'Transfer permanently deletes its hosted Coordinator Backchannel and message history.'}</p>
     ${extension?.transferNote || ''}
     <button type="button" class="under" data-action="transfer">Create transfer code</button>`,
     'Save changes', async data => {
@@ -751,7 +751,7 @@ async function action(button) {
       });break
     case 'delete-cohort': {
       const {workspaceId,name}=workspace
-      form('Delete cohort?',`<p>This permanently deletes the board, skills, memberships, messages and hosted coordinator channel for <bdi>${escape(name)}</bdi>. Other cohorts stay in this browser.</p>
+      form('Delete cohort?',`<p>This permanently deletes the board, skills, memberships and messages for <bdi>${escape(name)}</bdi>. ${workspace.channel?.shared?'Your other cohorts keep the shared Backchannel and its history.':'Its hosted Coordinator Backchannel and history will also be deleted.'} Other cohorts stay in this browser.</p>
         ${extension?.deleteNote || ''}
         <label>Type the cohort name to delete it<input required name="name" autocomplete="off"></label>`,
         'Delete cohort',async data=>{

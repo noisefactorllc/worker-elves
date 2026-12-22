@@ -167,6 +167,210 @@ test('cohort selection is bound to an owner grant on every request, including pr
   assert.equal((await owner(migrated.cookie)).cards[0].title,'B only')
 })
 
+test('one owner can approve from either cohort, but identical labels never join two owners’ rooms', async t => {
+  const { send, workspace, enroll, reopen } = await setup(t)
+  const bob = await workspace()
+  const jim = await workspace()
+  const second = (await send('POST','/workspace',{cookie:bob,body:{name:'Research'}})).cookie
+  const owner = async cookie => (await send('GET','/state',{cookie})).data
+  const invite = async cookie => (await send('POST','/channel/invite',{cookie,body:{}})).data.code
+  const approve = (cookie,peer) => send('POST','/channel/peers/'+peer.id,{cookie,body:{verification:peer.verification}})
+  const guest = async code => {
+    const token = fresh()
+    const result = await send('POST','/channel/connect',{token,body:{code,name:'River',kind:'External',cohort:'Studio'}})
+    assert.equal(result.status,201)
+    return { token,...result.data }
+  }
+  const say = (who,body) => send('POST','/channel/messages',{token:who.token,body:{id:who.id,body}})
+  const read = async who => (await send('GET','/channel/messages?after=0',{token:who.token})).data.messages.map(m=>m.body)
+  const lead = await enroll(bob,'River','coordinator')
+  await enroll(second,'River','coordinator')
+  await enroll(jim,'River','coordinator')
+  const code = await invite(bob)
+  assert.equal(await invite(second),code)
+  const other = await invite(jim)
+  assert.notEqual(code,other)
+  const a = await guest(code)
+  const b = await guest(other)
+  const home = (await send('POST','/channel/join',{token:lead.token,body:{code}})).data
+  assert.equal((await approve(jim,a)).status,404)
+  assert.equal((await approve(second,b)).status,404)
+  assert.equal((await approve(second,{...a,verification:b.verification})).status,409)
+  assert.equal((await approve(bob,home)).status,200)
+  assert.equal((await approve(jim,b)).status,200)
+  assert.equal((await say({...lead,id:home.id},'Before approval')).status,201)
+  assert.equal((await say(b,'Jim only')).status,201)
+  assert.equal((await send('GET','/channel/messages?after=0',{token:a.token,cookie:bob})).status,403)
+  assert.equal((await say(a,'pending')).status,403)
+  assert.equal((await send('GET','/channel',{token:a.token})).data.participants,undefined)
+  assert.equal((await approve(second,a)).status,200)
+  assert.equal((await approve(bob,a)).status,409)
+  assert.equal((await say(a,'Bob only')).status,201)
+  reopen()
+  assert.deepEqual(await read(a),['Bob only'])
+  assert.deepEqual(await read(lead),['Before approval','Bob only'])
+  assert.deepEqual(await read(b),['Jim only'])
+  assert.equal((await say({...b,id:a.id},'Other membership')).status,409)
+  assert.equal((await send('GET','/channel/messages',{cookie:second})).status,403)
+  assert.equal((await send('DELETE','/channel/peers/'+a.id,{cookie:jim})).status,404)
+  assert.deepEqual((await owner(jim)).channel.peers.map(p=>p.id),[b.id])
+  assert.equal((await owner(second)).channel.visiting,undefined)
+  assert.equal((await owner(bob)).channel.shared,true)
+  assert.equal((await owner(jim)).channel.shared,false)
+  const roster = (await send('GET','/channel',{token:a.token})).data.participants
+  assert.deepEqual(roster.map(p=>p.id),[a.id,home.id])
+  assert.equal((await send('DELETE','/channel/peers/'+a.id,{cookie:second})).status,200)
+  assert.equal((await send('GET','/channel/messages',{token:a.token})).status,401)
+  assert.deepEqual(await read(b),['Jim only'])
+})
+
+test('moving the inviting cohort never transfers room approval or messages to the receiving owner', async t => {
+  const {send,workspace,enroll,reopen,dbPath} = await setup(t)
+  const bob = await workspace()
+  const jim = await workspace()
+  const sibling = (await send('POST','/workspace',{cookie:bob,body:{name:'Studio'}})).cookie
+  const lead = await enroll(bob,'Lead','coordinator')
+  const other = await enroll(sibling,'Other','coordinator')
+  await enroll(jim,'Lead','coordinator')
+  const invite = async cookie => (await send('POST','/channel/invite',{cookie,body:{}})).data.code
+  const code = await invite(bob)
+  const jimCode = await invite(jim)
+  const join = async who => {
+    const peer = (await send('POST','/channel/join',{token:who.token,body:{code}})).data
+    const reply = await send('POST','/channel/peers/'+peer.id,{cookie:sibling,body:{verification:peer.verification}})
+    assert.equal(reply.status,200)
+    return peer.id
+  }
+  const id = await join(lead)
+  await join(other)
+  const read = who => send('GET','/channel/messages',who)
+  await send('POST','/channel/messages',{token:lead.token,body:{id,body:'Before transfer'}})
+  const transfer = (await send('POST','/recovery',{cookie:bob,body:{}})).data.token
+  const moved = await send('POST','/recover',{cookie:jim,body:{token:transfer,add:true}})
+  assert.equal(moved.status,200)
+  assert.deepEqual(moved.data.channel.peers,[])
+  assert.equal(await invite(moved.cookie),jimCode)
+  assert.equal((await read(lead)).status,401)
+  assert.equal((await send('POST','/channel/join',{token:lead.token,body:{code}})).status,401)
+  assert.equal((await send('GET','/state',{cookie:bob})).status,401)
+  reopen()
+  assert.deepEqual((await read(other)).data.messages.map(m=>m.body),['Before transfer'])
+  const newCode = await invite(sibling)
+  assert.notEqual(newCode,code)
+  assert.notEqual(newCode,jimCode)
+  const state = (await send('GET','/state',{cookie:sibling})).data
+  assert.equal(state.channel.peers.length,1)
+  const deleted = await send('POST','/workspace/delete',{cookie:sibling,headers:{'x-cohort-id':state.workspaceId},body:{name:'Studio'}})
+  assert.equal(deleted.status,200)
+  assert.equal((await read(other)).status,401)
+  assert.equal(await invite(jim),jimCode)
+  const db = new DatabaseSync(dbPath,{readOnly:true})
+  try {
+    assert.equal(db.prepare('SELECT count(*) n FROM channel_messages').get().n,0)
+    assert.deepEqual(db.prepare('PRAGMA foreign_key_check').all(),[])
+  } finally { db.close() }
+})
+
+test('upgrading keeps each previous room isolated and preserves approval cursors and pending checks', async t => {
+  const {send,workspace,enroll,reopen,dbPath} = await setup(t)
+  const owners = [await workspace(),await workspace()]
+  const rooms = []
+  for (const cookie of owners) {
+    await enroll(cookie,'Studio','coordinator')
+    rooms.push((await send('GET','/state',{cookie})).data.workspaceId)
+  }
+  const guests = [fresh(),fresh(),fresh(),fresh()]
+  reopen(()=>{
+    const db = new DatabaseSync(dbPath)
+    try {
+      db.exec(`DROP TABLE channel_hosts; DROP TABLE channel_messages; DROP TABLE channel_peers; DROP TABLE channels;
+        CREATE TABLE channels(workspace TEXT PRIMARY KEY REFERENCES workspaces(id) ON DELETE CASCADE,code TEXT UNIQUE,expiresAt INTEGER);
+        CREATE TABLE channel_peers(id TEXT PRIMARY KEY,workspace TEXT REFERENCES channels(workspace) ON DELETE CASCADE,
+          member TEXT REFERENCES members(id) ON DELETE CASCADE,digest TEXT,cohort TEXT,kind TEXT,name TEXT,
+          verification TEXT,expiresAt INTEGER,joinedAfter INTEGER);
+        CREATE TABLE channel_messages(id INTEGER PRIMARY KEY AUTOINCREMENT,workspace TEXT REFERENCES channels(workspace) ON DELETE CASCADE,
+          sender TEXT,cohort TEXT,kind TEXT,name TEXT,external INTEGER,body TEXT,createdAt INTEGER);`)
+      for (const [i,id] of rooms.entries()) {
+        db.prepare('INSERT INTO channels VALUES(?,?,?)').run(id,'OLD'+i,Date.now()+60000)
+        for (const n of [1,2]) db.prepare("INSERT INTO channel_messages VALUES(?,?,'old','old','old','old',1,?,0)")
+          .run(10*i+n,id,'room '+i)
+      }
+      for (const [i,token] of guests.entries()) {
+        db.prepare("INSERT INTO channel_peers VALUES(?,?,NULL,?,'Studio','external','Lead',?,?,?)")
+          .run(String(i),rooms[i%2],createHash('sha256').update(token).digest('hex'),
+            i===2?'ABCD-2345':null,i===2?Date.now()+60000:null,i<2?10*i+1:null)
+      }
+    } finally { db.close() }
+  })
+  const read = token=>send('GET','/channel/messages',{token})
+  for (const [i,token] of guests.slice(0,2).entries()) {
+    assert.deepEqual((await read(token)).data.messages.map(m=>m.body),['room '+i])
+    const invite=await send('POST','/channel/invite',{cookie:owners.join('; '),headers:{'x-cohort-id':rooms[i]},body:{}})
+    assert.equal(invite.data.code,'OLD'+i)
+  }
+  assert.equal((await read(guests[2])).status,403)
+  assert.equal((await read(guests[3])).status,401)
+  reopen()
+  assert.equal((await send('POST','/channel/peers/2',{cookie:owners[0],body:{verification:'ABCD-2345'}})).status,200)
+  assert.deepEqual((await read(guests[2])).data.messages,[])
+})
+
+test('the room survives expiry of its original host and closes with the last owner grant', async t=>{
+  const {send,workspace,enroll,dbPath} = await setup(t)
+  const first = await workspace()
+  const second = (await send('POST','/workspace',{cookie:first,body:{name:'Next'}})).cookie
+  await enroll(first,'Lead','coordinator')
+  await enroll(second,'Lead','coordinator')
+  const {code} = (await send('POST','/channel/invite',{cookie:first,body:{}})).data
+  const token = fresh()
+  const {id,verification} = (await send('POST','/channel/connect',{token,body:{code,cohort:'Studio',kind:'Guest',name:'Lead'}})).data
+  assert.equal((await send('POST','/channel/peers/'+id,{cookie:second,body:{verification}})).status,200)
+  const db = new DatabaseSync(dbPath)
+  try {
+    const expire = async cookie => {
+      const {workspaceId} = (await send('GET','/state',{cookie})).data
+      db.prepare('UPDATE workspaces SET expires=0 WHERE id=?').run(workspaceId)
+    }
+    await expire(first)
+    assert.equal((await send('POST','/channel/messages',{token,body:{id,body:'Still here'}})).status,201)
+    assert.equal((await send('GET','/state',{cookie:second})).data.channel.peers.length,1)
+    await expire(second)
+    assert.equal((await send('GET','/channel/messages',{token})).status,401)
+    for(const table of ['channels','channel_hosts','channel_peers','channel_messages'])
+      assert.equal(db.prepare('SELECT count(*) n FROM '+table).get().n,0)
+    assert.deepEqual(db.prepare('PRAGMA foreign_key_check').all(),[])
+  } finally { db.close() }
+})
+
+test('an unassigned legacy cohort uses the owner’s sole room without disclosing sibling board names', async t=>{
+  const {send,workspace,enroll,dbPath,reopen} = await setup(t)
+  const a = await workspace()
+  const b = await workspace()
+  const visitor = await workspace()
+  await enroll(a,'One','coordinator')
+  await enroll(b,'Two','coordinator')
+  const lead = await enroll(visitor,'Visitor','coordinator')
+  const state = async cookie=>(await send('GET','/state',{cookie})).data
+  const B = (await state(b)).workspaceId
+  const {code} = (await send('POST','/channel/invite',{cookie:a,body:{}})).data
+  const {id,verification} = (await send('POST','/channel/join',{token:lead.token,body:{code}})).data
+  assert.equal((await send('POST','/channel/peers/'+id,{cookie:a,body:{verification}})).status,200)
+  // Pre-upgrade cohorts that had never issued an invitation have no room mapping.
+  reopen(()=>{
+    const db = new DatabaseSync(dbPath)
+    try {db.prepare('DELETE FROM channel_hosts WHERE workspace=?').run(B)} finally {db.close()}
+  })
+  const together = {cookie:b+'; '+a,headers:{'x-cohort-id':B}}
+  const invite = await send('POST','/channel/invite',{...together,body:{}})
+  assert.equal(invite.data.code,code)
+  assert.equal((await state(b)).channel.peers[0].id,id)
+  assert.equal((await send('DELETE','/channel/invite',{cookie:b})).status,200)
+  assert.equal((await send('PATCH','/workspace',{cookie:b,body:{name:'Private title'}})).status,200)
+  assert.equal((await send('POST','/channel/invite',{cookie:b,body:{}})).status,200)
+  assert.equal((await send('GET','/channel',lead)).data.host,'Coordinator Backchannel')
+  assert.equal((await state(visitor)).channel.visiting.name,'another owner')
+})
+
 test('only opted-in coordinators exchange channel messages and old memberships cannot read on rejoin',async t=>{
   const { send, workspace, enroll, pairing, reopen } = await setup(t)
   const a = await workspace()

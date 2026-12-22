@@ -577,7 +577,7 @@ test('dashboard views, focus restoration and small-screen dialog error visibilit
     assert.equal(await current(),'Lake')
   })
 
-  await t.test('the cohort picker keeps prompts, boards and guest invitations in the selected cohort',async st=>{
+  await t.test('cohort prompts and boards stay separate while the owner shares a coordinator room',async st=>{
     const { root }=await startApp(st)
     const page=await browser.newPage(st)
     const original=await createLiveWorkspace(page,root)
@@ -609,6 +609,7 @@ test('dashboard views, focus restoration and small-screen dialog error visibilit
     await page.waitFor('!document.querySelector(".requests")')
     await press('.tabs [data-action=team]')
     assert.match(await page.eval('document.querySelector(".channel .meta").textContent'),/^Optional cross-cohort backchannel for coordinators only\./)
+    assert.match(await page.eval('document.querySelector(".channel .meta").textContent'),/share one private room/)
     assert.equal(await page.eval('document.querySelector(".channel a")'),null)
     await press('[data-action=channel-invite]')
     await page.waitFor('document.querySelector("#contents strong")')
@@ -620,6 +621,7 @@ test('dashboard views, focus restoration and small-screen dialog error visibilit
     const headers={Authorization:'Bearer '+token,'Content-Type':'application/json'}
     const request=await fetch(root+'/api/channel/join',{method:'POST',headers,body:JSON.stringify({code:invitation})})
     assert.equal(request.status,201)
+    assert.equal((await fetch(root+'/api/channel/messages',{headers})).status,403)
     const {verification}=await request.json()
     await page.goto(root+'#home')
     await page.goto(root+'#dashboard')
@@ -635,6 +637,9 @@ test('dashboard views, focus restoration and small-screen dialog error visibilit
     await page.waitFor('document.querySelector("#desk h1")?.textContent==="My cohort"')
     assert.ok((await prompt()).includes(original))
     assert.equal(await page.eval('document.querySelectorAll(".requests, .channel").length'),0)
+    await press('.tabs [data-action=team]')
+    assert.match(await page.eval('document.querySelector(".channel-peer").textContent'),/Studio/)
+    assert.equal(await page.eval('document.querySelector(".channel-peer [data-action=channel-approve]")'),null)
     await press('.tabs [data-action=list]')
     assert.ok((await prompt()).includes(original))
     // Simulate a fresh tab with the same owner cookies but no previous choice.
@@ -656,6 +661,7 @@ test('dashboard views, focus restoration and small-screen dialog error visibilit
     assert.ok(await page.eval('document.querySelector("[data-action=channel-revoke]")!==null'))
     await press('#desk [data-action=settings]')
     await press('#contents [data-action=delete-cohort]')
+    assert.match(await page.eval('document.querySelector("#contents").textContent'),/keep the shared Backchannel/)
     await page.eval('document.querySelector("#contents input").value="Research"')
     await press('#contents form .primary')
     await page.waitFor('document.querySelector("#desk h1")?.textContent==="My cohort"')
