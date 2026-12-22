@@ -299,6 +299,26 @@ test('short watch catches arrivals during the polling interval without consuming
     assert.equal((await run(['read'])).messages[0].id, 7)
 })
 
+test('watch and read report the current drain and wake on return without consuming control messages',async t=>{
+    const {run,enroll,replies}=await fixture(t)
+    await enroll()
+    const rotation={status:'draining',cards:['current'],instruction:'Finish only this card.'}
+    const info={role:'member',leadership:{coordinatorId:'lead'},rotation}
+    const responses = (after,id) => {
+        const messages=[{id,from:'owner',body:'Check rotation'}]
+        for(const prefix of ['watch=1&','']) {
+            replies.set('/elves/api/messages?'+prefix+'after='+after,()=>({status:200,data:{messages,...info}}))
+        }
+    }
+    responses(0,7)
+    assert.deepEqual(await run(['watch','1']),{pending:true,...info})
+    assert.deepEqual((await run(['read'])).rotation,rotation)
+    delete info.rotation
+    responses(7,8)
+    assert.deepEqual(await run(['watch','1']),{pending:true,...info})
+    assert.equal((await run(['read'])).messages[0].id,8)
+})
+
 test('guard is profile scoped, leaves messages unread and distinguishes action from failure', async t => {
     const {run, enroll, replies, requests} = await fixture(t)
     await enroll(undefined, true, 'river')
@@ -363,6 +383,9 @@ test('guard surfaces dispatch and review IDs without repeating card text or chan
     data.guard.issues = [issue]
     assert.deepEqual(await run(guard,'',2),{clear:false,issues:[issue],...cards})
     assert.ok(requests.slice(-2).every(r=>r.method==='GET' && r.url==='/elves/api/state'))
+    data.guard.issues = []
+    for (const m of data.members) m.rotation={status:'drained',cards:[]}
+    assert.deepEqual(await run(guard),{clear:true,inReview:['check']})
     data.cards[4].id = 'bad id'
     await run(guard,'',false)
 })

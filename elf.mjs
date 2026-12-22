@@ -306,7 +306,8 @@ async function state(session, guard) {
     const cards = result.cards ?? []
     requireThat(Array.isArray(cards) && cards.every(c => identifier(c?.id)), 'Invalid guard cards.')
     const done = new Set(cards.filter(c => c.status === 'done').map(c => c.id))
-    const unassignedReady = cards.filter(c => c.status === 'ready' && c.assignee === '' &&
+    const available = result.members.some(m => !m.rotation)
+    const unassignedReady = cards.filter(c => available && c.status === 'ready' && c.assignee === '' &&
         Array.isArray(c.dependsOn) && c.dependsOn.every(id => done.has(id))).map(c => c.id)
     const inReview = cards.filter(c => c.status === 'review').map(c => c.id)
     const reminders = { ...(unassignedReady.length ? {unassignedReady} : {}), ...(inReview.length ? {inReview} : {}) }
@@ -335,13 +336,14 @@ async function messages(session, path, seconds, review = false, channel = false)
     const watch = {}
     for (;;) {
         const query = 'messages?' + mode + 'after=' + after
-        const { messages, role, leadership, peerId } = channel
+        const { messages, role, leadership, peerId, rotation } = channel
             ? await request(session, 'channel/' + query) : await poll(session, query, watch)
         if (channel) {
             watch.peer ??= peerId
             requireThat(identifier(peerId) && peerId === watch.peer, 'Channel membership changed. Check channel state.')
         }
         const status = channel ? { peerId } : leadership ? { role, leadership } : {}
+        if (!channel && rotation) status.rotation = rotation
         requireThat(Array.isArray(messages) && messages.length <= 100, 'Invalid messages response.')
         for (const item of messages) {
             requireThat(positive(item?.id) && item.id > after, 'Invalid message order.')

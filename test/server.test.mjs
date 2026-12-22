@@ -70,6 +70,9 @@ test('landing and guide bind the client and assets to this mount',async t=>{
     assert.match(guide,/different model family.*fresh subsession of the same model/)
     assert.match(guide,/Initialize it with the goal.*exact revision.*checks/)
     assert.match(guide,/same reviewer check the delta/)
+    assert.match(guide,/Finish only the work already underway.*independent review, commit and push when authorized.*verify delivery/)
+    assert.match(guide,/rotation.cards lists the assignments you may finish/)
+    assert.match(guide,/Take no new tasks until the owner allows work again/)
     assert.ok(guide.includes('node elf.mjs request'))
     assert.ok(guide.includes('Node 24'))
     for (const practice of ['Working with other people', 'one active unit per agent',

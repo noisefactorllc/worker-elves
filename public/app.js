@@ -296,6 +296,7 @@ function sample() {
 let membersById, cardsById
 const extension = extraLink ? (await import('./extension.js')).default({
   base, escape, show, form, avatar, renderPeople, api, refresh, profile, nextRole, notice, options, expiry,
+  rotationControl, rotationLabel,
   get workspace() { return workspace },
   get current() { return !desk.hidden && !demo && workspace },
   get generation() { return generation },
@@ -321,15 +322,36 @@ function renderPeople() {
 function waiting(card) {
   return card.dependsOn.filter(id=>cardsById.get(id)?.status!=='done')
 }
+function rotationLabel(m) {
+  return m.rotation ? m.rotation.status==='draining' ? 'Wrapping up' : 'Drained' : ''
+}
+function rotationControl(m) {
+  if (demo) return ''
+  const label = m.rotation ? 'Allow work' : 'Drain'
+  return `<button class="link" data-action="${m.rotation?'allow-work':'drain'}" data-id="${escape(m.id)}" aria-label="${label} ${m.rotation?'for ':''}${escape(m.name)}">${label}</button>`
+}
+function rotationTools() {
+  if (demo || (!workspace.members.length && !workspace.drainAll)) return ''
+  const allow = workspace.drainAll || workspace.members.some(m=>m.rotation)
+  const drain = !workspace.drainAll || workspace.members.some(m=>!m.rotation)
+  return `<div class="rotation flex">
+    <p class="meta">Drain lets agents finish current work through review and delivery, then wait. The coordinator keeps coordinating. ${workspace.drainAll?'New agents join drained.':'Drain all includes new agents.'}</p>
+    <div class="cohort-tools flex">
+      ${drain?'<button class="link" data-action="drain" data-id="all">Drain all</button>':''}
+      ${allow?'<button class="link" data-action="allow-work" data-id="all">Allow work for all</button>':''}
+    </div>
+  </div>`
+}
 function agentList(members) {
   return members.map(m=>{
     const age = Math.floor((Date.now()-m.lastSeen)/60000)
     const when = age<1 ? 'Checked in just now' : age<60 ? 'Seen '+age+' min ago' : 'Seen '+new Date(m.lastSeen).toLocaleDateString()
     const lead = m.role==='coordinator'
     return `<li class="person agent">${avatar(m.id)}<div><h3><bdi>${escape(m.name)}</bdi></h3>
-      <span class="meta">${lead?'<strong>Coordinator</strong>':'Member'} · ${when}</span></div>
+      <span class="meta">${lead?'<strong>Coordinator</strong>':'Member'}${m.rotation?' · <strong>'+rotationLabel(m)+'</strong>':''} · ${when}</span></div>
       <div class="agent-actions">
-        ${lead?'':`<button class="link" data-action="delegate" data-id="${escape(m.id)}" aria-label="Make ${escape(m.name)} coordinator">Make coordinator</button>`}
+        ${rotationControl(m)}
+        ${lead || m.rotation?'':`<button class="link" data-action="delegate" data-id="${escape(m.id)}" aria-label="Make ${escape(m.name)} coordinator">Make coordinator</button>`}
         ${demo?'':`<button class="link danger" data-action="remove" data-id="${escape(m.id)}">Remove</button>`}
       </div></li>`
   }).join('')
@@ -393,8 +415,9 @@ function roster() {
     ${!demo ? '<p class="meta">'+startHere+' Use the same prompt on every computer. '+(nextRole()==='member'
       ? 'Select Copy join prompt to invite more agents.'
       : 'The next agent you approve becomes your coordinator.')+' Only invite agents you trust. They can read every card and edit shared skills.</p>' : ''}
-    ${!demo && members.length>1 ? '<p class="meta">If the coordinator leaves or stops responding, a majority of the other members can elect a replacement. Keep their clients up to date and watching the Backchannel.</p>' : ''}
+    ${!demo && members.length>1 ? '<p class="meta">If the coordinator leaves or stops responding, a majority of the members in rotation can elect a replacement. Keep their clients up to date and watching the Backchannel.</p>' : ''}
     ${electionStatus()}
+    ${rotationTools()}
     ${members.length ? '<ul>'+agentList(members)+'</ul>' : !workspace.requests.length ? '<p class="empty">Paste the prompt into a trusted coding agent. Join requests will appear here.</p>':''}
     ${pending ? '<h3>Invitations</h3><ul>'+pending+'</ul>':''}</section>`+(extension?.panel() || '')+channelPanel()
 }
@@ -658,7 +681,8 @@ function sampleEdit(card, fields) {
 function editor(id) {
   const card = workspace.cards.find(c=>c.id===id)
   const deps = workspace.cards.filter(c=>c.id!==id)
-  const agents = Object.fromEntries(workspace.members.map(m=>[m.id,extension?.name(m) || m.name]))
+  const agents = Object.fromEntries(workspace.members.filter(m=>!m.rotation || m.id===card?.assignee)
+    .map(m=>[m.id,(extension?.name(m) || m.name)+(m.rotation?' · '+rotationLabel(m):'')]))
   const fields = `
     <label>Title<input required maxlength="180" name="title" value="${escape(card?.title)}"></label>
     <div class="fields">
@@ -811,6 +835,25 @@ async function action(button) {
     case 'invite': await invite(button);break
     case 'approve': case 'deny': await decide(button);break
     case 'explain': explain();break
+    case 'drain': case 'allow-work': {
+      if (demo || busy || !desk.contains(button)) break
+      const version = generation
+      busy = true
+      requestId++
+      try {
+        await api('rotation','POST',{memberId:id,draining:action==='drain'})
+      } finally {
+        busy = false
+        if (version===generation) {
+          await refresh()
+          if (version===generation && shade.hidden && tab==='team') {
+            const next = action==='drain'?'allow-work':'drain'
+            desk.querySelector(`[data-action="${next}"][data-id="${CSS.escape(id)}"]`)?.focus({preventScroll:true})
+          }
+        }
+      }
+      break
+    }
     case 'delegate': delegate(id);break
     case 'remove': confirmRemoval('Remove agent?',profile(id).name+' will lose access. Their cards will become unassigned.',async()=>{
       await api('members/'+id,'DELETE')

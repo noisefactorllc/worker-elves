@@ -101,6 +101,122 @@ async function setup(t, { secure = false, trustProxy = false, cloudFactory } = {
   return { send, workspace, invite, enroll, reopen, dbPath, pairing, request, approve, handle: (...args) => api.handle(...args) }
 }
 
+test('a drain freezes intake while the current card goes through review, corrections and delivery', async t=>{
+  const {workspace,send,enroll,reopen} = await setup(t)
+  const cookie = await workspace()
+  const lead = await enroll(cookie,'River','coordinator')
+  const member = await enroll(cookie,'Lake')
+  const other = await enroll(cookie,'Pine')
+  const state = async who => (await send('GET','/state',who)).data
+  const owner = {cookie,headers:{'x-cohort-id':(await state({cookie})).workspaceId}}
+  const rotate = draining=>send('POST','/rotation',{...owner,body:{memberId:member.id,draining}})
+  const add = (status,assignee=member.id)=>send('POST','/cards',{...lead,body:{title:'Draft',assignee,status}})
+  const edit = (who,card,fields)=>send('PATCH','/cards/'+card.id,{...who,body:{revision:card.revision,...fields}})
+  const first = (await add('working')).data
+  const queued = (await add('ready')).data
+  const review = (await add('review')).data
+  const watch = async who=>(await send('GET','/messages?watch=1',who)).data
+  await watch(member)
+  assert.equal((await state(lead)).guard.issues[0].action,'checkIn')
+  const note = await send('POST','/messages',{...member,body:{to:lead.id,body:'Review?'}})
+  assert.equal((await rotate(true)).status,200)
+  assert.equal((await rotate(true)).status,200)
+  reopen()
+  const current = await state(member)
+  assert.equal(current.rotation.status,'draining')
+  assert.deepEqual(current.rotation.cards,[first.id,review.id].sort())
+  assert.match(current.rotation.instruction,/independent review, commit and push when authorized/)
+  assert.deepEqual((await watch(member)).rotation,current.rotation)
+  assert.equal((await watch(member)).messages.filter(m=>m.from==='owner').length,1)
+  assert.equal((await watch(lead)).messages.at(-1).from,'owner')
+  assert.deepEqual((await state(lead)).guard.issues.map(i=>[i.action,i.messageId]),[['reply',note.data.id]])
+  assert.deepEqual((await watch(other)).messages,[])
+  assert.equal((await add('working')).status,409)
+  assert.equal((await add('ready')).status,409)
+  for (const who of [member,lead,owner]) {
+    assert.equal((await edit(who,queued,{status:'working'})).status,409)
+    assert.equal((await edit(who,queued,{status:'review'})).status,409)
+  }
+  assert.equal((await edit(member,queued,{evidence:'bypass'})).status,409)
+  assert.equal((await edit(lead,review,{assignee:other.id})).status,200)
+  assert.deepEqual((await state(member)).rotation.cards,[first.id])
+  let card = first
+  for (const status of ['review','blocked','ready','working','review','done']) {
+    const result = await edit(member,card,{status,commit:'123abcd',evidence:'Reviewed and tested'})
+    assert.equal(result.status,200)
+    card = result.data
+  }
+  assert.equal(card.evidence,'Reviewed and tested')
+  assert.equal((await state(member)).rotation.status,'drained')
+  assert.equal((await edit(lead,card,{status:'ready'})).status,409)
+  assert.equal((await edit(member,queued,{status:'working'})).status,409)
+  assert.equal((await rotate(false)).status,200)
+  assert.equal((await watch(member)).rotation,undefined)
+  assert.equal((await watch(member)).messages.filter(m=>m.from==='owner').length,2)
+  assert.equal((await edit(member,queued,{status:'working'})).status,200)
+})
+
+test('only the selected owner can drain all, return individual agents and set the default for new arrivals',async t=>{
+  const {send,workspace,enroll,reopen} = await setup(t)
+  const cookie = await workspace()
+  const other = await workspace()
+  const state = async who=>(await send('GET','/state',who)).data
+  const lead = await enroll(cookie,'River','coordinator')
+  const worker = await enroll(cookie,'Lake')
+  const foreign = await enroll(other,'Lake','coordinator')
+  const owner = {cookie,headers:{'x-cohort-id':(await state({cookie})).workspaceId}}
+  const rotate = (auth,memberId,draining=true)=>send('POST','/rotation',{...auth,body:{memberId,draining}})
+  assert.equal((await rotate({cookie},'all')).status,403)
+  assert.equal((await rotate(lead,'all')).status,403)
+  assert.equal((await rotate(worker,worker.id)).status,403)
+  assert.equal((await rotate({...owner,...worker},worker.id)).status,401)
+  assert.equal((await rotate(owner,foreign.id)).status,404)
+  assert.equal((await rotate(owner,'all','yes')).status,400)
+  assert.equal((await rotate(owner,'all')).status,200)
+  const late = await enroll(cookie,'Willow')
+  reopen()
+  assert.equal((await state(lead)).drainAll,true)
+  for (const who of [lead,worker,late]) assert.equal((await state(who)).rotation.status,'drained')
+  assert.equal((await state(foreign)).rotation,undefined)
+  assert.equal((await send('POST','/cards',{...lead,body:{title:'Self',assignee:lead.id}})).status,409)
+  const delegate = async target=>send('POST','/coordinator',{...owner,body:{term:(await state(owner)).leadership.term,memberId:target.id}})
+  assert.equal((await delegate(worker)).status,409)
+  assert.equal((await rotate(owner,worker.id,false)).status,200)
+  assert.equal((await state(worker)).rotation,undefined)
+  assert.equal((await state(late)).rotation.status,'drained')
+  assert.equal((await send('POST','/cards',{...lead,body:{title:'Ready',assignee:worker.id}})).status,201)
+  assert.equal((await delegate(worker)).status,200)
+  assert.equal((await state(lead)).rotation.status,'drained')
+  assert.equal((await rotate(owner,'all',false)).status,200)
+  const result = await state(owner)
+  assert.equal(result.drainAll,false)
+  assert.ok(result.members.every(m=>!m.rotation))
+  assert.equal((await state(await enroll(cookie,'Oak'))).rotation,undefined)
+})
+
+test('changing rotation retires a ballot and only members in rotation can replace a departing coordinator',async t=>{
+  const {send,workspace,enroll} = await setup(t)
+  const cookie=await workspace()
+  const lead=await enroll(cookie,'River','coordinator')
+  const a=await enroll(cookie,'Lake')
+  const b=await enroll(cookie,'Forest')
+  const state=async who=>(await send('GET','/state',who)).data
+  const {workspaceId,leadership}=await state({cookie})
+  const vote=(who,term,candidate)=>send('POST','/votes',{...who,body:{term,candidate}})
+  await send('POST','/step-down',{...lead,body:{term:leadership.term}})
+  const {term}=(await state(a)).leadership
+  assert.equal((await vote(a,term,a.id)).status,200)
+  assert.equal((await state(b)).leadership.ballot,a.id)
+  assert.equal((await send('POST','/rotation',{cookie,headers:{'x-cohort-id':workspaceId},body:{memberId:a.id,draining:true}})).status,200)
+  assert.equal((await vote(b,term,a.id)).status,409)
+  assert.equal((await state(a)).leadership.ballot,undefined)
+  const next=(await state(b)).leadership
+  assert.equal(next.ballot,b.id)
+  assert.equal(next.election.required,1)
+  assert.equal((await vote(b,next.term,b.id)).status,200)
+  assert.equal((await state(b)).role,'coordinator')
+})
+
 test('workspace creation is explicit, idempotent, private and guarded by origin', async t => {
   const { send, reopen } = await setup(t, { secure: true })
   assert.equal((await send('GET', '/state')).status, 401)

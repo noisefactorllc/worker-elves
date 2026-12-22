@@ -3,7 +3,7 @@ import { openSync, closeSync } from 'node:fs'
 import { isIP } from 'node:net'
 import { DatabaseSync } from 'node:sqlite'
 import { crc32 } from 'node:zlib'
-import { coordinatorRoutine } from './guide.mjs'
+import { coordinatorRoutine, wrapUp } from './guide.mjs'
 
 const minute = 60_000
 const hour = 60 * minute
@@ -207,6 +207,27 @@ const schema = `
     dependsOn TEXT NOT NULL, revision INTEGER NOT NULL, evidence TEXT NOT NULL, "commit" TEXT NOT NULL
   );
   CREATE INDEX IF NOT EXISTS cards_by_team ON cards(workspace);
+  CREATE TABLE IF NOT EXISTS drain_all (
+    workspace TEXT PRIMARY KEY REFERENCES workspaces(id) ON DELETE CASCADE
+  );
+  CREATE TABLE IF NOT EXISTS drains (
+    member TEXT PRIMARY KEY REFERENCES members(id) ON DELETE CASCADE
+  );
+  CREATE TABLE IF NOT EXISTS drain_cards (
+    card TEXT PRIMARY KEY REFERENCES cards(id) ON DELETE CASCADE,
+    member TEXT NOT NULL REFERENCES drains(member) ON DELETE CASCADE
+  );
+  CREATE INDEX IF NOT EXISTS drain_by_member ON drain_cards(member);
+  CREATE TRIGGER IF NOT EXISTS join_drained AFTER INSERT ON members
+    WHEN EXISTS (SELECT 1 FROM drain_all WHERE workspace=NEW.workspace)
+  BEGIN
+    INSERT INTO drains VALUES(NEW.id);
+  END;
+  CREATE TRIGGER IF NOT EXISTS finish_drain AFTER UPDATE OF status,assignee ON cards
+    WHEN NEW.status='done' OR NEW.assignee<>OLD.assignee
+  BEGIN
+    DELETE FROM drain_cards WHERE card=OLD.id;
+  END;
   CREATE TABLE IF NOT EXISTS skills (
     id TEXT PRIMARY KEY, workspace TEXT NOT NULL REFERENCES workspaces(id) ON DELETE CASCADE,
     name TEXT NOT NULL, description TEXT NOT NULL, body TEXT NOT NULL,
@@ -381,13 +402,15 @@ function skillsZip(skills) {
 function coordinatorGuard(db, workspace, coordinator, now, root) {
   const issues = []
   const members = db.prepare(`SELECT m.id,m.lastWatch,m.lastRead,c.contacted,c.pending,c.opened,
-      msg.id IS NULL AS expired
+      msg.id IS NULL AS expired, d.member AS draining
     FROM current_members m LEFT JOIN coordination c ON c.member=m.id AND c.coordinator=?
+    LEFT JOIN drains d ON d.member=m.id
     LEFT JOIN messages msg ON msg.id=c.pending
     WHERE m.workspace=? AND m.role='member' ORDER BY m.id`).all(coordinator, workspace)
-  for (const {id, lastRead, lastWatch, contacted, pending, opened, expired} of members) {
+  for (const {id, lastRead, lastWatch, contacted, pending, opened, expired, draining} of members) {
     if (pending) issues.push({ memberId:id, action:expired ? 'askToResend' : 'reply',
       messageId:pending, waitingSeconds:Math.max(0, Math.floor((now - opened) / 1000)) })
+    if (draining) continue
     const watching = lastWatch !== null && now - lastWatch <= 30_000
     const reading = lastRead !== null && now - lastRead <= 15 * minute
     if (!watching && !reading) continue
@@ -444,6 +467,15 @@ function changeCard(db, workspace, actor, method, id, input, url) {
   check(typeof card.assignee === 'string', 400, 'Invalid assignee')
   const assignee = card.assignee && db.prepare('SELECT role FROM members WHERE workspace=? AND id=?').get(workspace, card.assignee)
   check(!card.assignee || assignee, 400, 'Invalid assignee')
+  // A Ready reservation is not active work. Keep it queued, but never
+  // start it during a drain, even from a stale client or a direct API call.
+  if (assignee && db.prepare('SELECT 1 FROM drains WHERE member=?').get(card.assignee)) {
+    const continuing = existing?.assignee === card.assignee &&
+      db.prepare('SELECT 1 FROM drain_cards WHERE member=? AND card=?').get(card.assignee, id)
+    const retained = existing?.assignee === card.assignee && card.status === existing.status &&
+      actor.role !== 'member' && actor.role !== 'cloud'
+    check(continuing || retained, 409, 'This agent is out of rotation. Choose another agent or allow work first.')
+  }
   check(Array.isArray(card.dependsOn) && card.dependsOn.length <= 32 &&
     new Set(card.dependsOn).size === card.dependsOn.length && card.dependsOn.every(key => byId.has(key)),
     400, 'Invalid dependencies')
@@ -630,7 +662,15 @@ export function createApi({ dbPath, origin, basePath, trustProxy = false, client
     )`).run(workspace, workspace, now, maxNotices)
     return id
   }
-  const cloud = cloudFactory?.({ db, root:origin + basePath, maintain, changeCard, notify, announce, Problem })
+  const rotationQuery = db.prepare(`SELECT c.card FROM drains d LEFT JOIN drain_cards c ON c.member=d.member
+    WHERE d.member=? ORDER BY c.card`)
+  function rotation(member) {
+    const rows = rotationQuery.all(member)
+    if (!rows.length) return
+    const cards = rows.map(row=>row.card).filter(Boolean)
+    return { status:cards.length ? 'draining' : 'drained', cards }
+  }
+  const cloud = cloudFactory?.({ db, root:origin + basePath, maintain, changeCard, notify, announce, rotation, Problem })
   maintain(opened)
 
   // Renewals from another tab may arrive late. Each grant has its own cookie
@@ -697,14 +737,15 @@ export function createApi({ dbPath, origin, basePath, trustProxy = false, client
       candidate = deadline = null
     }
     if (!reason) return result
-    // The outgoing coordinator has no vote. Offline members remain in the denominator.
-    const { size } = db.prepare("SELECT count(*) AS size FROM members WHERE workspace=? AND role='member' AND id IS NOT ?")
+    // Only members in rotation vote. Offline eligible members still count.
+    const { size } = db.prepare(`SELECT count(*) AS size FROM members WHERE workspace=? AND role='member' AND id IS NOT ?
+      AND id NOT IN (SELECT member FROM drains)`)
       .get(workspace, retired)
     if (!size) return result
     const { votes, voted } = db.prepare('SELECT count(*) AS votes,max(voter=?) AS voted FROM votes WHERE workspace=?')
       .get(actor.id, workspace)
     result.election = { reason, candidate, deadline, votes, required:Math.floor(size / 2) + 1 }
-    if (actor.role === 'member' && actor.id !== retired && !voted) result.ballot = candidate || actor.id
+    if (actor.role === 'member' && actor.id !== retired && !voted && !rotation(actor.id)) result.ballot = candidate || actor.id
     return result
   }
   function prune(table, workspace, overhead) {
@@ -727,6 +768,9 @@ export function createApi({ dbPath, origin, basePath, trustProxy = false, client
   }
   function inspect(workspace, actor, now) {
     const { name } = db.prepare('SELECT name FROM workspaces WHERE id=?').get(workspace)
+    const members = db.prepare('SELECT id,name,role,lastSeen FROM current_members WHERE workspace=? ORDER BY role,name').all(workspace)
+    for (const member of members) member.rotation = rotation(member.id)
+    const own = members.find(m=>m.id===actor.id)?.rotation
     const notices = db.prepare("SELECT body FROM messages WHERE workspace=? AND sender='system' AND expiresAt>? ORDER BY id")
       .all(workspace, now).map(row => row.body)
     return {
@@ -738,7 +782,8 @@ export function createApi({ dbPath, origin, basePath, trustProxy = false, client
           .all(workspace, now)
       } : { id: actor.id }),
       ...(actor.role === 'coordinator' ? { guard: coordinatorGuard(db, workspace, actor.id, now, origin + basePath) } : {}),
-      members: db.prepare('SELECT id,name,role,lastSeen FROM current_members WHERE workspace=? ORDER BY role,name').all(workspace),
+      members, drainAll:!!db.prepare('SELECT 1 FROM drain_all WHERE workspace=?').get(workspace),
+      ...(own ? { rotation:{ ...own, instruction:wrapUp } } : {}),
       cards: listCards(db, workspace), skills: listSkills(db, workspace),
       invites: actor.role === 'member' ? [] :
         db.prepare('SELECT id,role,expiresAt FROM invites WHERE workspace=? AND expiresAt>? ORDER BY rowid').all(workspace, now)
@@ -1149,12 +1194,55 @@ export function createApi({ dbPath, origin, basePath, trustProxy = false, client
       reply.cookie = ownerCookie(ownerRecord.token, 0)
       return removed || { ok:true }
     }
+    if (post && path === '/rotation') {
+      check(isOwner && selected === workspace, 403, 'Select a cohort as its owner')
+      fields(input, ['memberId','draining'])
+      const {memberId,draining} = input
+      check(typeof memberId === 'string' && typeof draining === 'boolean',400,'Choose an agent or all agents and a rotation setting')
+      const all = memberId === 'all'
+      const targets = db.prepare('SELECT id,role FROM members WHERE workspace=? AND (? OR id=?)').all(workspace,+all,memberId)
+      check(all || targets.length,404,'Member not found')
+      if (all) {
+        if (draining) run('INSERT OR IGNORE INTO drain_all VALUES(?)',workspace)
+        else run('DELETE FROM drain_all WHERE workspace=?',workspace)
+      }
+      const changed = []
+      for (const target of targets) {
+        if (draining) {
+          if (!run('INSERT OR IGNORE INTO drains VALUES(?)',target.id).changes) continue
+          // Snapshot the active assignments once. Review corrections and retries
+          // stay with the same worker until completion or an explicit handoff.
+          run(`INSERT INTO drain_cards(card,member) SELECT id,assignee FROM cards
+            WHERE workspace=? AND assignee=? AND status IN ('working','review')`,workspace,target.id)
+        } else if (!run('DELETE FROM drains WHERE member=?',target.id).changes) continue
+        changed.push(target)
+      }
+      if (changed.some(m=>m.role==='member')) nextTerm(workspace)
+      if (changed.length) {
+        // Wake existing clients without consuming maintenance notice slots or
+        // attributing a request to another agent. State wins over stale notices.
+        const wake = (to,body) => run(`INSERT INTO messages(id,workspace,sender,recipient,body,createdAt)
+          VALUES(?,?,'owner',?,?,?)`,messageId('messages',workspace),workspace,to,body,now)
+        const refresh = 'Work rotation changed. Check state before picking up or assigning work.'
+        if (all || changed[0].role !== 'cloud') {
+          wake(memberId,refresh + (draining ? ' For agents with a rotation field in the current state, follow this rule. ' + wrapUp : ''))
+        }
+        if (!all && changed[0].role !== 'coordinator') {
+          const lead = query("SELECT id FROM members WHERE workspace=? AND role='coordinator'",workspace)
+          if (lead) wake(lead.id,refresh+' Assign new tasks only to agents without a rotation field. Finish reviews for work already underway.')
+        }
+        prune('messages',workspace,messageOverhead)
+      }
+      return { ok:true }
+    }
     if (post && path === '/coordinator') {
       check(isOwner, 403, 'Owner only')
       fields(input, ['term','memberId'])
       check(typeof input.memberId === 'string' && input.memberId, 400, 'Choose a member')
       const current = leadership(workspace, actor, now)
       check(input.term === current.term, 409, 'The cohort changed. Check the current coordinator and choose again.')
+      check(!query('SELECT 1 FROM drains d JOIN members m ON m.id=d.member WHERE m.workspace=? AND m.id=?',workspace,input.memberId),
+        409,'Allow work for this member before making them coordinator.')
       handoff(workspace, input.memberId, now)
       return leadership(workspace, actor, now)
     }
@@ -1387,7 +1475,9 @@ export function createApi({ dbPath, origin, basePath, trustProxy = false, client
           if (delivered.length) run(`UPDATE coordination SET seen=pending WHERE coordinator=? AND seen IS NULL
             AND pending IN (SELECT value FROM json_each(?))`, actor.id, JSON.stringify(delivered))
         }
-        return { messages, role:actor.role, leadership:leadership(workspace, actor, now) }
+        const own = rotation(actor.id)
+        return { messages, role:actor.role, leadership:leadership(workspace, actor, now),
+          ...(own ? {rotation:{ ...own, instruction:wrapUp }} : {}) }
       }
     }
     throw new Problem(404, 'Unknown route')

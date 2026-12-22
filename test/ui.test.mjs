@@ -577,6 +577,45 @@ test('dashboard views, focus restoration and small-screen dialog error visibilit
     assert.equal(await current(),'Lake')
   })
 
+  await t.test('Drain and Allow work update the roster, bulk controls and assignment choices on mobile',async st=>{
+    const {root}=await startApp(st)
+    const page=await browser.newPage(st)
+    const code=await createLiveWorkspace(page,root)
+    const lead=await submitJoinRequest(root,code,'River')
+    const worker=await submitJoinRequest(root,code,'Lake')
+    const press=async s=>{
+      await page.waitFor(`document.querySelector('${s}')`)
+      await page.focus(s)
+      await page.press('Enter')
+    }
+    await page.cdp('Emulation.setDeviceMetricsOverride',{width:320,height:568,deviceScaleFactor:1,mobile:true})
+    await page.goto(root+'#home')
+    await page.goto(root+'#dashboard')
+    for (const {id} of [lead,worker]) {
+      const selector=`[data-action=approve][data-id="${id}"]`
+      await press(selector)
+      await page.waitFor(`!document.querySelector('${selector}')`)
+    }
+    await press('.tabs [data-action=team]')
+    await press(`.agent [data-action=drain][data-id="${worker.id}"]`)
+    await page.waitFor('document.activeElement.dataset.action==="allow-work"')
+    assert.equal((await page.active()).dataId,worker.id)
+    assert.match(await page.eval('document.querySelector(".agent:has([data-action=allow-work])").textContent'),/Lake.*Drained/s)
+    assert.ok(await page.eval('!document.querySelector(".agent [data-action=delegate]")'))
+    assert.ok(await page.eval('document.documentElement.scrollWidth<=innerWidth && [...document.querySelectorAll(".rotation,.agent")].every(e=>e.scrollWidth<=e.clientWidth)'))
+    await press('.tabs [data-action=board]')
+    await press('[data-action=new]')
+    assert.deepEqual(await page.eval('[...document.querySelectorAll("select[name=assignee] option")].map(o=>o.textContent)'),['Unassigned','River'])
+    await page.press('Escape')
+    await press('.tabs [data-action=team]')
+    await press('.rotation [data-action=drain]')
+    await page.waitFor('document.querySelectorAll(".agent [data-action=allow-work]").length===2')
+    assert.match(await page.eval('document.querySelector(".rotation").textContent'),/New agents join drained/)
+    await press('.rotation [data-action=allow-work]')
+    await page.waitFor('document.querySelectorAll(".agent [data-action=drain]").length===2')
+    assert.ok(await page.eval('document.querySelector(".agent [data-action=delegate]")!==null'))
+  })
+
   await t.test('cohort prompts and boards stay separate while the owner shares a coordinator room',async st=>{
     const { root }=await startApp(st)
     const page=await browser.newPage(st)
