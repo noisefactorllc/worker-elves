@@ -447,6 +447,7 @@ export function createApi({ dbPath, origin, basePath, trustProxy = false, client
   const createLimit = limiter(4, hour)
   const requestLimit = limiter(32)
   const workspaceRequests = limiter(128, hour, workspaceKeys)
+  const channelRequests = limiter(128, hour, workspaceKeys)
   const joins = limiter(128, hour, workspaceKeys)
   const ownerWrites = limiter(90, minute, workspaceKeys)
   const actorWrites = limiter(90, minute, actorKeys)
@@ -890,7 +891,7 @@ export function createApi({ dbPath, origin, basePath, trustProxy = false, client
       const host = query(`SELECT w.id,w.expires FROM channels c JOIN workspaces w ON w.id=c.workspace
         WHERE c.code=? AND c.expiresAt>? AND w.expires>?`, input.code, now, now)
       check(host,401,unavailable)
-      workspaceRequests(host.id)
+      channelRequests(host.id)
       run('DELETE FROM channel_peers WHERE expiresAt<=?',now)
       if (member) check(!query('SELECT 1 FROM channel_peers WHERE member=?',member),409,'Leave the current channel first')
       check(query('SELECT count(*) AS n FROM channel_peers WHERE workspace=?',host.id).n < 64,409,'Channel full')

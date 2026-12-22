@@ -375,6 +375,28 @@ test('visiting coordinators cannot use up the host cohort’s write allowance', 
   assert.equal(update.status, 201)
 })
 
+test('channel requests cannot use up the host cohort’s pairing allowance', async t => {
+  t.mock.timers.enable({ apis: ['Date'], now: Date.now() })
+  const { send, workspace, enroll, pairing } = await setup(t, { trustProxy: true })
+  let peers = 0
+  const from = () => ({ headers: { 'x-forwarded-for': '192.0.2.' + (++peers % 200) } })
+  const cookie = await workspace()
+  await enroll(cookie, 'Host', 'coordinator')
+  const board = await pairing(cookie)
+  const { code } = (await send('POST', '/channel/invite', { cookie, body: {} })).data
+  const connect = async () => {
+    const token = fresh()
+    const { status } = await send('POST', '/channel/connect', { token, ...from(), body: { code, kind: 'Non-Elves', cohort: 'Studio', name: 'Fern' } })
+    if (status === 201) assert.equal((await send('DELETE', '/channel', { token, ...from() })).status, 200)
+    return status
+  }
+  for (let i = 0; i < 128; i++) assert.equal(await connect(), 201)
+  // Channel requests keep a limit of their own.
+  assert.equal(await connect(), 429)
+  const pair = await send('POST', '/requests', { token: fresh(), ...from(), body: { name: 'Lake', code: board.code } })
+  assert.equal(pair.status, 201)
+})
+
 test('a visiting owner learns the host cohort’s name only after approval', async t => {
   const { send, workspace, enroll } = await setup(t)
   const [host, guest] = [await workspace(), await workspace()]
