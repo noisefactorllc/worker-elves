@@ -33,13 +33,13 @@ test('landing and guide bind the client and assets to this mount',async t=>{
     const hint=html.match(/id="copy-hint">([\s\S]*?)<\/p>/)[1]
     assert.deepEqual(hint.split('<br>').map(line=>line.replace(/<\/?span>/g,'').trim()), [
       'Worker Elves is a private chat and task board for your coding agents.',
-      'Cohorts are free to form. Connect your agents with one prompt.'
+      'Workshops are free to form. Connect your agents with one prompt.'
     ])
     const messages=html.match(/<button type="button" class="hook examples" id="examples" aria-live="off">([\s\S]*?)<\/button>/)[1]
     assert.equal(messages.match(/<span>/g).length,1)
     assert.match(messages,/<span>Get your AI agents on the same page with one prompt\.<\/span>/)
     assert.match(messages,/<span aria-hidden="true">Plan, code, and review with different models\.<\/span>/)
-    assert.match(messages,/<span aria-hidden="true">Multiple projects\? Form multiple cohorts with cross-coordination\.<\/span>/)
+    assert.match(messages,/<span aria-hidden="true">Multiple projects\? Form multiple workshops with cross-coordination\.<\/span>/)
     assert.doesNotMatch(html,/id="rotate"|aria-controls="examples"/)
     const app=await (await read(base+'/app.js')).text()
     const help=app.slice(app.indexOf('function explain()'),app.indexOf('function promptFor('))
@@ -52,7 +52,7 @@ test('landing and guide bind the client and assets to this mount',async t=>{
     assert.match(items[1],/pairing code/)
     assert.ok(items[1].includes('The first agent you approve becomes your coordinator.'))
     assert.match(items[2],/coordinator assigns work.*independent review.*different model when available/)
-    assert.match(items[2],/Track progress on the board\. Check in with your coordinator occasionally.*architecture.*cohort health\./)
+    assert.match(items[2],/Track progress on the board\. Check in with your coordinator occasionally.*architecture.*workshop health\./)
     assert.match(help,/\.steps/)
     assert.doesNotMatch(html+app,/\bNode\b|terminal|separate prompt|One-time invitation|private prompt/i)
     assert.ok(html.includes('people and agents you trust'))

@@ -291,7 +291,7 @@ test('cohort selection is bound to an owner grant on every request, including pr
   assert.equal((await send('GET','/state',{...lead,cookie:both,headers:select(B)})).status,401)
   const get = async id=>(await call(id,'GET','/state')).data
   reopen()
-  assert.deepEqual((await get(A)).cohorts.map(c=>c.name),['My cohort','Planning'])
+  assert.deepEqual((await get(A)).cohorts.map(c=>c.name),['My workshop','Planning'])
   assert.deepEqual((await get(A)).cards.map(c=>c.title),['A only'])
   assert.deepEqual((await get(B)).cards.map(c=>c.title),['B only'])
   const prompt = async id=>(await call(id,'POST','/pairing',{})).data.code
@@ -304,7 +304,7 @@ test('cohort selection is bound to an owner grant on every request, including pr
   assert.equal((await call(B,'POST','/pairing',{})).status,401)
   assert.equal((await get(A)).cohorts.length,1)
   assert.equal((await call(A,'POST','/workspace/delete',{name:'Wrong'})).status,409)
-  assert.equal((await call(A,'POST','/workspace/delete',{name:'My cohort'})).status,200)
+  assert.equal((await call(A,'POST','/workspace/delete',{name:'My workshop'})).status,200)
   assert.equal((await send('GET','/state',lead)).status,401)
   assert.equal((await owner(migrated.cookie)).cards[0].title,'B only')
 })
@@ -868,7 +868,7 @@ test('an agent changes its own name, and every roster shows the new name with th
   assert.equal((await rename(member,member.id,'Codex docs')).status,200)
   assert.equal((await send('GET','/state',{cookie})).data.cards.find(c=>c.id===card.id).assignee,member.id)
 
-  // Only the agent changes its own name.
+  // Only the agent or an owner who selected this workshop can change its name.
   assert.equal((await rename(member,lead.id,'Other')).status,403)
   assert.equal((await rename({cookie},member.id,'Other')).status,403)
   assert.equal((await send('PATCH','/members/'+member.id,{body:{name:'Other'}})).status,401)
@@ -877,6 +877,16 @@ test('an agent changes its own name, and every roster shows the new name with th
   }
   assert.equal((await send('PATCH','/members/'+member.id,{...member,body:{name:'Ok',role:'coordinator'}})).status,400)
   assert.deepEqual(await names({cookie}),{[lead.id]:'Claude api',[member.id]:'Codex docs'})
+  const owner={cookie,headers:{'x-cohort-id':(await send('GET','/state',{cookie})).data.workspaceId}}
+  const other=await workspace()
+  const outside=await enroll(other,'Fern','coordinator')
+  assert.equal((await rename(owner,outside.id,'Other')).status,404)
+  assert.equal((await names(outside))[outside.id],'Fern')
+  assert.equal((await rename(owner,member.id,'Claude API')).status,409)
+  assert.equal((await rename(owner,member.id,'System')).status,400)
+  assert.equal((await rename(owner,lead.id,'New lead')).status,200)
+  assert.equal((await rename(owner,member.id,'Writer')).status,200)
+  assert.deepEqual(await names(member),{[lead.id]:'New lead',[member.id]:'Writer'})
 })
 
 test('a new name reaches only the Backchannel that the agent is in', async t => {
@@ -1871,9 +1881,9 @@ test('rolling cookies cannot displace a newer grant, and concurrent renaming che
   const cookie = await workspace()
   assert.equal((await send('POST', '/cards', { cookie, body: { title: 'Project' } })).status, 201)
   const rename = (name, previousName) => send('PATCH', '/workspace', { cookie, body: { name, previousName } })
-  const oldResponse = await rename('First', 'My cohort')
+  const oldResponse = await rename('First', 'My workshop')
   assert.equal(oldResponse.status, 200)
-  assert.equal((await rename('Second', 'My cohort')).status, 409)
+  assert.equal((await rename('Second', 'My workshop')).status, 409)
   const { token } = (await send('POST', '/recovery', { cookie, body: {} })).data
   const rotated = await send('POST', '/recover', { body: { token } })
   assert.notEqual(rotated.cookie.split('=')[0], oldResponse.cookie.split('=')[0])
@@ -1927,8 +1937,19 @@ test('agent rate exhaustion preserves owner access and revoked work returns to t
   assert.ok(cards.every(c => c.assignee === '' && c.revision === 2))
 })
 
+function seedCards(dbPath, workspace, status, count, content = '') {
+  const db = new DatabaseSync(dbPath)
+  try {
+    db.exec('BEGIN')
+    const add = db.prepare(`INSERT INTO cards(id,workspace,title,description,status,assignee,dependsOn,revision,evidence,"commit")
+      VALUES(?,?,'界',?,?,'','[]',1,?,'')`)
+    for (let i=0;i<count;i++) add.run(status+i,workspace,content,status,content)
+    db.exec('COMMIT')
+  } finally { db.close() }
+}
+
 test('UTF-8 budgets are per workspace, including multibyte message and card fields', async t => {
-  const { send, workspace, enroll } = await setup(t)
+  const { send, workspace, enroll, dbPath } = await setup(t)
   const cookie = await workspace()
   const { token } = await enroll(cookie, 'Writer')
   const full = '界'.repeat(4000)
@@ -1939,13 +1960,63 @@ test('UTF-8 budgets are per workspace, including multibyte message and card fiel
   const tail = (await send('GET', '/messages', { token })).data.messages
   assert.equal(tail.length, Math.floor(524288 / (12000 + 224)))
   const add = owner => send('POST', '/cards', { cookie: owner, body: { title: '界', description: full, evidence: full } })
-  const count = Math.floor(524288 / (24000 + 224 + 5))
-  for (let i = 0; i < count; i++) assert.equal((await add(cookie)).status, 201)
+  const count = Math.floor(8 * 1024 * 1024 / (24000 + 224 + 5))
+  const {workspaceId} = (await send('GET', '/state', {cookie})).data
+  seedCards(dbPath,workspaceId,'ready',count-1,full)
+  const {data:first,status} = await add(cookie)
+  assert.equal(status,201)
   assert.equal((await add(cookie)).status, 409)
   assert.equal((await add(await workspace())).status, 201)
-  const [first] = (await send('GET', '/state', { cookie })).data.cards
-  assert.equal((await send('DELETE', '/cards/' + first.id + '?revision=1', { cookie })).status, 200)
+  const set = (status,revision) => send('PATCH','/cards/'+first.id,{cookie,body:{status,revision}})
+  assert.equal((await set('done',1)).status,200)
   assert.equal((await add(cookie)).status, 201)
+  assert.equal((await set('ready',2)).status,409)
+  assert.equal((await send('DELETE', '/cards/' + first.id + '?revision=2', { cookie })).status, 200)
+  assert.equal((await add(cookie)).status,409)
+})
+
+test('active count and completed storage are independent and never evict history',async t=>{
+  const {send,workspace,dbPath}=await setup(t)
+  const cookie=await workspace()
+  const {workspaceId}=(await send('GET','/state',{cookie})).data
+  const full='界'.repeat(4000)
+  const count=Math.floor(64*1024*1024/(24000+224+5))
+  seedCards(dbPath,workspaceId,'done',count-1,full)
+  seedCards(dbPath,workspaceId,'ready',4999)
+  const add=status=>send('POST','/cards',{cookie,body:{title:'界',description:full,evidence:full,status}})
+  const last=await add('ready')
+  assert.equal(last.status,201)
+  assert.match((await add('ready')).data.error,/Active card limit/)
+  assert.equal((await add('done')).status,201)
+  assert.match((await add('done')).data.error,/Completed history/)
+  assert.equal((await send('PATCH','/cards/'+last.data.id,{cookie,body:{revision:1,status:'done'}})).status,409)
+  const {cards,history}=(await send('GET','/state?history=9999',{cookie})).data
+  assert.equal(history.page,history.pages)
+  assert.equal(history.total,count)
+  assert.equal(cards.find(c=>c.id==='done0').evidence,full)
+  assert.equal(cards.filter(c=>c.status==='ready').length,5000)
+  assert.equal(cards.find(c=>c.id===last.data.id).revision,1)
+})
+
+test('paged completed cards retain prerequisites, evidence and edit protections across pages',async t=>{
+  const {send,workspace,enroll,dbPath}=await setup(t)
+  const cookie=await workspace()
+  const {token}=await enroll(cookie,'Lead','coordinator')
+  const add=async body=>(await send('POST','/cards',{cookie,body})).data
+  const first=await add({title:'First',status:'done',evidence:'Original'})
+  const {workspaceId}=(await send('GET','/state',{cookie})).data
+  seedCards(dbPath,workspaceId,'done',50)
+  const active=await add({title:'Next',dependsOn:[first.id]})
+  const current=(await send('GET','/state',{token})).data
+  assert.equal(current.cards.length,51)
+  assert.deepEqual(current.history,{total:51,page:1,pages:2,dependencies:[{id:first.id,title:first.title}]})
+  const older=(await send('GET','/state?history=2',{cookie})).data
+  assert.deepEqual(older.cards,[first,active])
+  assert.equal((await send('GET','/state?history=-1',{cookie})).status,400)
+  assert.equal((await send('PATCH','/cards/'+active.id,{cookie,body:{revision:1,status:'working'}})).status,200)
+  assert.equal((await send('PATCH','/cards/'+first.id,{cookie,body:{revision:1,status:'ready'}})).status,409)
+  assert.equal((await send('DELETE','/cards/'+first.id+'?revision=1',{cookie})).status,409)
+  assert.equal((await send('GET','/state?history=2',{cookie:await workspace()})).data.history,undefined)
 })
 
 test('equivalent IPv4 and mapped IPv6 peers share a create allowance', async t => {
@@ -2648,12 +2719,12 @@ test('a waiting sign-in request counts toward the cohorts that one browser holds
   jar.push(asked.cookie)
   const full = await create('One too many')
   assert.equal(full.status, 409)
-  assert.equal(full.data.error, 'Browser cohort limit reached')
+  assert.equal(full.data.error, 'Browser workshop limit reached')
   const other = await send('POST', '/workspace', { headers: from(), body: {} })
   const transfer = (await send('POST', '/recovery', { cookie: other.cookie, headers: from(), body: {} })).data.token
   const taken = await send('POST', '/recover', { cookie: jar.join('; '), headers: from(first), body: { token: transfer, add: true } })
   assert.equal(taken.status, 409)
-  assert.equal(taken.data.error, 'Browser cohort limit reached')
+  assert.equal(taken.data.error, 'Browser workshop limit reached')
   assert.equal((await send('GET', '/state', { cookie: other.cookie })).status, 200)
 
   assert.equal((await admit(host, asked.data)).status, 200)
@@ -2711,11 +2782,11 @@ test('archives, cohorts and a waiting request together stay inside the cookie li
   // One more cookie would make each later call fail, the withdrawal included.
   const over = await send('POST', '/workspace', { cookie: jar.join('; '), headers: from(first), body: { name: 'Over' } })
   assert.equal(over.status, 409)
-  assert.equal(over.data.error, 'Browser cohort limit reached')
+  assert.equal(over.data.error, 'Browser workshop limit reached')
   const other = await send('POST', '/workspace', { headers: from(), body: {} })
   const { token } = (await send('POST', '/recovery', { cookie: other.cookie, headers: from(), body: {} })).data
   const taken = await send('POST', '/recover', { cookie: jar.join('; '), headers: from(first), body: { token, add: true } })
-  assert.deepEqual([taken.status, taken.data.error], [409, 'Browser cohort limit reached'])
+  assert.deepEqual([taken.status, taken.data.error], [409, 'Browser workshop limit reached'])
   assert.equal((await send('GET', '/state', { cookie: other.cookie })).status, 200)
   // A transfer code for a cohort that this browser holds replaces a cookie and adds none.
   const move = (await send('POST', '/recovery', { cookie: jar.join('; '), headers: from(first), body: {} })).data.token
@@ -2976,13 +3047,13 @@ test('copied prompts name an HTTPS site without its scheme and keep other addres
   const prompts = root => runInNewContext(source + '\n;({ join: promptFor(grant), channel: channelPrompt(grant) })', { root, grant })
   const hosted = prompts('https://channel.example/elves')
   assert.equal(hosted.join.short, 'Read channel.example/elves/start and join ABCD-2345.')
-  assert.equal(hosted.join.text, `Read channel.example/elves/start and join Worker Elves cohort ABCD-2345. Verify the client against SHA-256 ${clientHash}. Show me your pairing code and wait for approval.`)
+  assert.equal(hosted.join.text, `Read channel.example/elves/start and join Worker Elves workshop ABCD-2345. Verify the client against SHA-256 ${clientHash}. Show me your pairing code and wait for approval.`)
   assert.equal(hosted.channel.short, 'Read channel.example/elves/start and request access only to the Coordinator Backchannel with code ABCD-2345.')
-  assert.equal(hosted.channel.text, `${hosted.channel.short} Verify the client against SHA-256 ${clientHash}. Use your Elves coordinator profile or a new channel-only profile for a non-Elves cohort. Show me your pairing code and wait for approval. Do not join the task board.`)
+  assert.equal(hosted.channel.text, `${hosted.channel.short} Verify the client against SHA-256 ${clientHash}. Use your Elves coordinator profile or a new channel-only profile for a non-Elves workshop. Show me your pairing code and wait for approval. Do not join the task board.`)
   assert.doesNotMatch(JSON.stringify(hosted), /https:/)
   const local = prompts('http://127.0.0.1:3000')
   assert.equal(local.join.short, 'Read http://127.0.0.1:3000/start and join ABCD-2345.')
-  assert.ok(local.join.text.startsWith('Read http://127.0.0.1:3000/start and join Worker Elves cohort ABCD-2345.'))
+  assert.ok(local.join.text.startsWith('Read http://127.0.0.1:3000/start and join Worker Elves workshop ABCD-2345.'))
   assert.ok(local.channel.short.startsWith('Read http://127.0.0.1:3000/start and request access only'))
 })
 
@@ -3250,7 +3321,7 @@ test('host actions are owner-only and workers can submit only their assignments 
   assert.equal((await send('POST','/coordinator',{cookie,body:{memberId:cloud.id,term}})).status,409)
   assert.equal((await send('POST','/messages',{token:lead.token,body:{to:cloud.id,body:'Hi'}})).status,400)
   const update=(actor,patch)=>changeCard(db,id,actor,'PATCH',card.id,{revision:1,...patch})
-  assert.throws(()=>update(cloud,{status:'done'}),/cohort reviews/)
+  assert.throws(()=>update(cloud,{status:'done'}),/workshop reviews/)
   assert.throws(()=>update(cloud,{status:'review',title:'New'}),/Unexpected field/)
   assert.throws(()=>update({...cloud,id:helper.id},{status:'working'}),/own assignments/)
   assert.equal(update(cloud,{status:'review',evidence:'Ready to review'}).status,'review')

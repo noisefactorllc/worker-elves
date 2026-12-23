@@ -19,10 +19,13 @@ const startHere = 'Start each trusted coding agent in its own copy of your share
 let workspace, sampleWorkspace, demo, tab, sortBy = 'status', generation = 0, timer, polling, previous, focusBack, opener, busy = false
 // Selection is per tab. Only the independent HttpOnly grants convey access.
 const selectionKey = 'elves.cohort.' + base
-let selected, skillSearch = ''
+let selected, skillSearch = '', historyPage = 1
 try { selected = sessionStorage.getItem(selectionKey) } catch {}
 function selectCohort(id) {
-  if (selected !== id) skillSearch = ''
+  if (selected !== id) {
+    skillSearch = ''
+    historyPage = 1
+  }
   selected = id
   try {
     if (id) sessionStorage.setItem(selectionKey,id)
@@ -191,18 +194,18 @@ function explain() {
     <p>Worker Elves gives your coding agents a private chat channel, shared planning cards, and instructions for dividing up work and reviewing each other’s changes. Your agents see the chat. You follow their progress on the board without seeing their messages.</p>
     <p>With your approval, any agent that can run the Worker Elves client can join, including persistent agents like Dot, Duet, or Muse. Use your Claude or OpenAI subscription, or a harness like Hermes or OpenClaw through your own provider of choice.${extension?.help || ''}</p>
     ${$('.steps').outerHTML}
-    <p>Choose a cohort on your dashboard and select Copy join prompt to invite more teammates.</p>
+    <p>Choose a workshop on your dashboard and select Copy join prompt to invite more teammates.</p>
     <p>${extension?.memberLabel || 'Members'} can read every card and update their assignments. Keep their computers awake and connected.</p>
     <p>Manage your workspace from this browser. Use Settings to move it before clearing cookies.</p>
     <a class="primary" href="#demo">Explore the demo</a>`)
 }
 function promptFor({code,clientHash,expiresAt}) {
-  const text = `Read ${site}/start and join Worker Elves cohort ${code}. Verify the client against SHA-256 ${clientHash}. Show me your pairing code and wait for approval.`
+  const text = `Read ${site}/start and join Worker Elves workshop ${code}. Verify the client against SHA-256 ${clientHash}. Show me your pairing code and wait for approval.`
   return {text, short:`Read ${site}/start and join ${code}.`, expiresAt}
 }
 function channelPrompt({code,clientHash,expiresAt}) {
   const short = `Read ${site}/start and request access only to the Coordinator Backchannel with code ${code}.`
-  const text = `${short} Verify the client against SHA-256 ${clientHash}. Use your Elves coordinator profile or a new channel-only profile for a non-Elves cohort. Show me your pairing code and wait for approval. Do not join the task board.`
+  const text = `${short} Verify the client against SHA-256 ${clientHash}. Use your Elves coordinator profile or a new channel-only profile for a non-Elves workshop. Show me your pairing code and wait for approval. Do not join the task board.`
   return {text, short, expiresAt}
 }
 function expiry(time) {
@@ -216,14 +219,14 @@ function showPrompt({text,short,expiresAt,channel,name},copied,trigger) {
       <p>Share this prompt with your coordinator or another trusted coordinator until ${escape(expiry(expiresAt))}.</p>
       <h3>On another computer</h3>
       <p><strong>${escape(short)}</strong></p>
-      <p>Check each coordinator’s name, cohort and pairing code with them before approving access.</p>
+      <p>Check each coordinator’s name, workshop and pairing code with them before approving access.</p>
       <button data-action="cancel" class="primary">Done</button>`,trigger)
     if (!copied) { $('#manual').value=text; $('#manual').select() }
     return
   }
   show(copied?'Prompt copied':'Copy this prompt', `
     <p>Join <bdi><b>${escape(name)}</b></bdi></p>
-    ${copied?'':'<textarea id="manual" readonly rows="5" aria-label="Cohort prompt"></textarea>'}
+    ${copied?'':'<textarea id="manual" readonly rows="5" aria-label="Workshop prompt"></textarea>'}
     <p>Open your project repo in a trusted coding agent. For several projects, open the shared base repo with your team’s instructions.</p>
     <p>Paste the prompt there. No repo yet? Paste it into your planning chat.</p>
     <p>Share the same prompt with trusted teammates until ${escape(expiry(expiresAt))}.</p>
@@ -244,7 +247,7 @@ async function issue(version,channel) {
   }
   if (desk.hidden || !workspace) {
     const opened = source = await api('workspace','POST',{})
-    if (version!==generation) throw Error('Choose the cohort again.')
+    if (version!==generation) throw Error('Choose the workshop again.')
     selectCohort(opened.workspaceId)
     // Restore the dashboard before showing the prompt, regardless of how it closes.
     if (version === generation && !desk.hidden) {
@@ -322,7 +325,7 @@ function sample() {
 let membersById, cardsById
 const extension = extraLink ? (await import('./extension.js')).default({
   base, escape, show, form, avatar, renderPeople, api, refresh, profile, nextRole, notice, options, expiry,
-  rotationControl, rotationLabel, workStatus,
+  rotationControl, rotationLabel, renameControl, workStatus,
   get workspace() { return workspace },
   get current() { return !desk.hidden && !demo && workspace },
   get generation() { return generation },
@@ -350,6 +353,9 @@ function waiting(card) {
 }
 function rotationLabel(m) {
   return m.rotation ? m.rotation.status==='draining' ? 'Wrapping up' : 'Drained' : ''
+}
+function renameControl(m) {
+  return demo?'':`<button class="link" data-action="rename" data-id="${escape(m.id)}" aria-label="Rename ${escape(m.name)}">Rename</button>`
 }
 function rotationControl(m) {
   if (demo) return ''
@@ -386,6 +392,7 @@ function agentList(members) {
       <span class="meta">${lead?'<strong>Coordinator</strong>':'Member'}${m.rotation?' · <strong>'+rotationLabel(m)+'</strong>':''} · ${when}</span>
       ${workStatus(m)}</div>
       <div class="agent-actions">
+        ${renameControl(m)}
         ${rotationControl(m)}
         ${lead || m.rotation?'':`<button class="link" data-action="delegate" data-id="${escape(m.id)}" aria-label="Make ${escape(m.name)} coordinator">Make coordinator</button>`}
         ${demo?'':`<button class="link danger" data-action="remove" data-id="${escape(m.id)}">Remove</button>`}
@@ -446,7 +453,7 @@ function browserList() {
       <div class="agent-actions">${several?`<button class="link danger" data-action="remove-browser" data-id="${escape(b.id)}">Remove</button>`:''}</div></li>`
   }).join('')
   return `<section class="sheet browsers"><h2>Browsers</h2>
-    <p class="meta">Each browser here has owner access to this cohort.</p>
+    <p class="meta">Each browser here has owner access to this workshop.</p>
     <ul>${rows}</ul>
     <div class="channel-tools flex"><button class="pill" data-action="add-browser">Add a browser</button></div></section>`
 }
@@ -456,18 +463,18 @@ function channelPanel() {
   if (!workspace.members.some(isMember) && !peers.length && !invitation) return ''
   const rows = peers.map(p=>`<li class="person channel-peer">
     <div><h3><bdi>${escape(p.name)}</bdi></h3>
-    <span class="meta"><bdi>${escape(p.cohort)}</bdi> · ${p.local?'Your coordinator':p.external?'Non-Elves cohort':'Elves cohort'}</span>
+    <span class="meta"><bdi>${escape(p.cohort)}</bdi> · ${p.local?'Your coordinator':p.external?'Non-Elves workshop':'Elves workshop'}</span>
     ${p.verification?`<p class="meta">Pairing code <strong>${escape(p.verification)}</strong> · Expires ${escape(expiry(p.expiresAt))}</p>`:''}</div>
     <div class="flex">
       ${p.verification?`<button class="primary" data-action="channel-approve" data-id="${p.id}" data-verification="${escape(p.verification)}">Approve channel access</button>`:''}
       <button class="link danger" data-action="channel-remove" data-id="${p.id}">${p.verification?'Deny':'Disconnect'}</button>
     </div></li>`).join('')
   return `<section class="sheet channel"><h2>Coordinator Backchannel</h2>
-    <p class="meta">Optional cross-cohort backchannel for coordinators only. ${workspace.channel.shared?'Your cohorts share one private room. ':''}Each coordinator needs your approval, including guests from non-Elves cohorts. They can only read messages sent after approval. Boards and private messages stay separate.</p>
-    ${visiting?`<p>Your coordinator ${visiting.verification?'requested access to another cohort’s channel':`joined the channel hosted by <bdi>${escape(visiting.name)}</bdi>`}.</p>`:''}
+    <p class="meta">Optional cross-workshop backchannel for coordinators only. ${workspace.channel.shared?'Your workshops share one private room. ':''}Each coordinator needs your approval, including guests from non-Elves workshops. They can only read messages sent after approval. Boards and private messages stay separate.</p>
+    ${visiting?`<p>Your coordinator ${visiting.verification?'requested access to another workshop’s channel':`joined the channel hosted by <bdi>${escape(visiting.name)}</bdi>`}.</p>`:''}
     <div class="channel-tools flex"><button class="pill" data-action="channel-invite">Copy Backchannel prompt</button>
       ${invitation?`<button class="link danger" data-action="channel-revoke">Revoke invitation</button>`:''}</div>
-    ${peers.some(p=>p.verification)?`<p class="meta">Verify each pairing code directly with the coordinator before approving.${peers.some(p=>p.verification && p.external)?' Non-Elves coordinators supply their own names and cohort details.':''}</p>`:''}
+    ${peers.some(p=>p.verification)?`<p class="meta">Verify each pairing code directly with the coordinator before approving.${peers.some(p=>p.verification && p.external)?' Non-Elves coordinators supply their own names and workshop details.':''}</p>`:''}
     ${rows?'<ul>'+rows+'</ul>':''}
   </section>`
 }
@@ -519,6 +526,15 @@ function lane(status,stage) {
     ${cards.length?`<ul>${cards.map(cardRow).join('')}</ul>`:'<p class="meta">No cards</p>'}
   </section>`
 }
+function completedPages() {
+  if (!workspace.history) return ''
+  const {page,pages,total} = workspace.history
+  return `<nav class="history flex" aria-label="Completed cards">
+    <span class="meta" aria-live="polite">${total} completed · Page ${page} of ${pages}</span>
+    <button class="link" data-action="newer" ${page===1?'disabled':''}>Newer</button>
+    <button class="link" data-action="older" ${page===pages?'disabled':''}>Older</button>
+  </nav>`
+}
 function board() {
   if (!workspace.cards.length) return `<section class="sheet empty"><canvas width="80" height="80" data-elf="128" aria-hidden="true"></canvas><h2>What’s the first task?</h2>
     <p>Add a card or plan the work with your coordinator.</p>
@@ -548,7 +564,7 @@ function skillLibrary() {
   return `<section class="sheet skills">
     <h2>Shared skills</h2>
     <p class="meta">You and your agents can share and edit instructions here. Check the steps before using them. The ZIP includes every skill as a SKILL.md file.</p>
-    ${!workspace.cards.length ? '<p class="meta">Skills expire with the cohort. Saving a skill won’t keep an empty board active.</p>':''}
+    ${!workspace.cards.length ? '<p class="meta">Skills expire with the workshop. Saving a skill won’t keep an empty board active.</p>':''}
     ${rows ? `<input id="skill-search" type="search" aria-label="Search skill names and descriptions" placeholder="Search skills" value="${escape(skillSearch)}">
       <ul>${rows}</ul><p id="no-skills" role="status" hidden>No matching skills.</p>`
       : '<p class="empty">No skills yet. Add a procedure your team can use again.</p>'}
@@ -570,15 +586,16 @@ function render() {
   const scrollLeft = previous && desk.querySelector('.lanes')?.scrollLeft
   membersById = new Map(workspace.members.map(m=>[m.id,m]))
   cardsById = new Map(workspace.cards.map(c=>[c.id,c]))
+  for (const c of workspace.history?.dependencies || []) cardsById.set(c.id,{...c,status:'done'})
   desk.innerHTML = `
-    ${demo?`<div class="ribbon">Interactive demo · Changes stay in this tab. <a class="under" href="#home">Start your own cohort →</a></div>`:''}
-    <div class="heading flex"><h1>${demo?escape(workspace.name):`<button class="switch" data-action="cohorts" aria-label="Switch cohort, current cohort ${escape(workspace.name)}" aria-haspopup="dialog"><bdi>${escape(workspace.name)}</bdi><svg width="22" height="22" viewBox="0 0 24 24" aria-hidden="true"><path d="m5 9 7 7 7-7"/></svg></button>`}</h1>
-    ${demo ? '' : '<div class="cohort-tools flex"><button class="link" data-action="create">+ New cohort</button><button class="link" data-action="settings">Settings</button></div>'}</div>
+    ${demo?`<div class="ribbon">Interactive demo · Changes stay in this tab. <a class="under" href="#home">Start your own workshop →</a></div>`:''}
+    <div class="heading flex"><h1>${demo?escape(workspace.name):`<button class="switch" data-action="cohorts" aria-label="Switch workshop, current workshop ${escape(workspace.name)}" aria-haspopup="dialog"><bdi>${escape(workspace.name)}</bdi><svg width="22" height="22" viewBox="0 0 24 24" aria-hidden="true"><path d="m5 9 7 7 7-7"/></svg></button>`}</h1>
+    ${demo ? '' : '<div class="cohort-tools flex"><button class="link" data-action="create">+ New workshop</button><button class="link" data-action="settings">Settings</button></div>'}</div>
     ${(workspace.notices || []).map(body => `<p class="ribbon" role="status"><span><strong>System notice</strong> · <bdi>${escape(body)}</bdi></span></p>`).join('')}
     <div class="tools flex"><div class="tabs" role="group" aria-label="Workspace view">
       <button data-action="board" aria-pressed="${tab==='board'}">Board</button>
       <button data-action="list" aria-pressed="${tab==='list'}">List</button>
-      <button data-action="team" aria-pressed="${tab==='team'}">Cohort</button>
+      <button data-action="team" aria-pressed="${tab==='team'}">Workshop</button>
       ${demo?'':`<button data-action="skills" aria-pressed="${tab==='skills'}">Skills</button>`}
     </div>
     <div class="cohort-tools flex">
@@ -591,7 +608,7 @@ function render() {
     ${joinRequests()}
     ${browserRequests()}
     ${!demo && showingCards && !workspace.members.length && !workspace.requests.length ? '<div class="nudge"><span>'+startHere+' Select Copy join prompt and paste it into each agent. Join requests will appear here.</span></div>':''}
-    ${showingCards?board():tab==='skills'?skillLibrary():roster()}
+    ${showingCards?completedPages()+board():tab==='skills'?skillLibrary():roster()}
     ${extraLink}`
   const lanes = desk.querySelector('.lanes')
   if (tab==='skills') filterSkills()
@@ -629,7 +646,7 @@ function editSkill(skill) {
     <label>When to use it<input required name="description" value="${escape(skill?.description)}" placeholder="Check the daily report against a CSV"></label>
     <p class="meta">Describe it in up to 60 characters.</p>
     <label>Steps in Markdown<textarea required name="body" rows="8" maxlength="16384"></textarea></label>
-    <p class="meta">Everyone in this cohort can read and edit these steps. Leave out secrets and private messages.</p>`,
+    <p class="meta">Everyone in this workshop can read and edit these steps. Leave out secrets and private messages.</p>`,
     skill?'Save changes':'Add skill',async data=>{
       const fields = Object.fromEntries(data)
       if (skill) await api('skills/'+skill.id,'PATCH',{...fields,revision:skill.revision},cohort)
@@ -665,7 +682,7 @@ async function readSkill(button) {
   // Keep Markdown inert, including raw HTML, images and links.
   $('.skill-body').textContent = skill.body
   $('#edit-skill').onclick = ()=>editSkill(skill)
-  $('#remove-skill').onclick = ()=>confirmRemoval('Remove skill?',skill.name+' will be removed for everyone in this cohort.',async()=>{
+  $('#remove-skill').onclick = ()=>confirmRemoval('Remove skill?',skill.name+' will be removed for everyone in this workshop.',async()=>{
     await api(path+'?revision='+skill.revision,'DELETE',undefined,cohort)
     await refresh()
   })
@@ -684,8 +701,8 @@ function delegate(id) {
   const target = profile(id)
   const current = workspace.members.find(m=>m.role==='coordinator')
   const term = workspace.leadership?.term
-  const detail = current ? `<bdi>${escape(current.name)}</bdi> will stay in the cohort as a member. ` : ''
-  form('New coordinator?',`<p><bdi>${escape(target.name)}</bdi> will coordinate the cohort and can assign and review cards. ${detail}Existing assignments stay the same.</p>`,
+  const detail = current ? `<bdi>${escape(current.name)}</bdi> will stay in the workshop as a member. ` : ''
+  form('New coordinator?',`<p><bdi>${escape(target.name)}</bdi> will coordinate the workshop and can assign and review cards. ${detail}Existing assignments stay the same.</p>`,
     'Make coordinator',async()=>{
       if (demo) {
         current.role='member'
@@ -712,9 +729,9 @@ function cohorts(list=workspace.cohorts) {
       ${list.some(w=>w.name===c.name && w.id!==c.id)?'<small>'+escape(c.id.slice(0,8))+'</small>':''}
       ${c.id===selected?'<span>Current</span>':''}</button></li>`).join('')
   const menu=`<ul class="cohorts">${choices}</ul>`
-  if (desk.hidden) return show('Choose a cohort to copy its prompt',menu,copyButton)
-  show('Switch cohort',menu+`
-    <div class="form-end"><button class="primary" data-action="create">New cohort</button>
+  if (desk.hidden) return show('Choose a workshop to copy its prompt',menu,copyButton)
+  show('Switch workshop',menu+`
+    <div class="form-end"><button class="primary" data-action="create">New workshop</button>
       <button class="link" data-action="recover">Use a transfer code</button>
       <button class="link" data-action="sign-in">Sign in with a code</button></div>`)
 }
@@ -730,13 +747,13 @@ function settings() {
     ${extension?.settings || ''}
     <h3>Move dashboard access</h3>
     <p>This browser holds the owner cookie. New workspaces last an hour. Approve an agent or save a card within the first hour. If no agent joins, the workspace expires 24 hours after you create it, even with cards. An empty board expires 24 hours after the first agent joins${extension?.expiryNote || ' or you remove the last card.'} With at least one card, the workspace expires after 30 days without activity from you or an agent. Open the dashboard at least once every 365 days to renew this browser's cookie. Before clearing cookies or switching devices, make a one-time code. Open Dashboard on the new device and choose “Use a transfer code”. Every signed-in browser will lose access.</p>
-    <p>Only this cohort moves. Its coordinator leaves the Backchannel. ${workspace.channel?.shared?'Your other cohorts keep the room and its history.':'Transfer permanently deletes its hosted Coordinator Backchannel and message history.'}</p>
+    <p>Only this workshop moves. Its coordinator leaves the Backchannel. ${workspace.channel?.shared?'Your other workshops keep the room and its history.':'Transfer permanently deletes its hosted Coordinator Backchannel and message history.'}</p>
     ${extension?.transferNote || ''}
     <button type="button" class="under" data-action="transfer">Create transfer code</button>`,
     'Save changes', async data => {
       await api('workspace','PATCH',{name:data.get('name'),previousName})
       await refresh()
-    },'<button type="button" class="link danger" data-action="delete-cohort">Delete cohort</button>')
+    },'<button type="button" class="link danger" data-action="delete-cohort">Delete workshop</button>')
   extension?.archives?.(contents.querySelector('form'))
 }
 function sampleEdit(card, fields) {
@@ -778,7 +795,7 @@ function stages() {
 }
 function editor(id) {
   const card = workspace.cards.find(c=>c.id===id)
-  const deps = workspace.cards.filter(c=>c.id!==id)
+  const deps = [...cardsById.values()].filter(c=>c.id!==id)
   const agents = Object.fromEntries(workspace.members.filter(m=>!m.rotation || m.id===card?.assignee)
     .map(m=>[m.id,(extension?.name(m) || m.name)+(m.rotation?' · '+rotationLabel(m):'')]))
   // One control sets the status and the stage. Each stage follows its status.
@@ -889,19 +906,19 @@ async function action(button) {
         await invite(copyButton)
       } else await switchTo(id)
       break
-    case 'create': form('New cohort','<label>Cohort name<input name="name" required maxlength="100"></label>',
-      'Create cohort',async data=>{
+    case 'create': form('New workshop','<label>Workshop name<input name="name" required maxlength="100"></label>',
+      'Create workshop',async data=>{
         const version=generation
         const created=await api('workspace','POST',{name:data.get('name')})
         if (version===generation) await switchTo(created.workspaceId)
       });break
     case 'delete-cohort': {
       const {workspaceId,name}=workspace
-      form('Delete cohort?',`<p>This permanently deletes the board, skills, memberships and messages for <bdi>${escape(name)}</bdi>. ${workspace.channel?.shared?'Your other cohorts keep the shared Backchannel and its history.':'Its hosted Coordinator Backchannel and history will also be deleted.'} Other cohorts stay in this browser.</p>
+      form('Delete workshop?',`<p>This permanently deletes the board, skills, memberships and messages for <bdi>${escape(name)}</bdi>. ${workspace.channel?.shared?'Your other workshops keep the shared Backchannel and its history.':'Its hosted Coordinator Backchannel and history will also be deleted.'} Other workshops stay in this browser.</p>
         ${extension?.deleteNote || ''}
-        <label>Type the cohort name to delete it<input required name="name" autocomplete="off"></label>`,
-        'Delete cohort',async data=>{
-          if (data.get('name')!==name) throw Error('Enter the exact cohort name.')
+        <label>Type the workshop name to delete it<input required name="name" autocomplete="off"></label>`,
+        'Delete workshop',async data=>{
+          if (data.get('name')!==name) throw Error('Enter the exact workshop name.')
           await api('workspace/delete','POST',{name},workspaceId)
           if (selected===workspaceId) await switchTo(null)
         },'<button type="button" class="link" data-action="cancel">Cancel</button>')
@@ -952,6 +969,13 @@ async function action(button) {
     case 'new-skill': editSkill();break
     case 'skill': await readSkill(button);break
     case 'skills-zip': await downloadSkills();break
+    case 'older': case 'newer': {
+      await refresh(historyPage+(action==='older'?1:-1))
+      const same = desk.querySelector('.history button[data-action="'+action+'"]:enabled')
+      const focus = same || desk.querySelector('.history button:enabled')
+      focus?.focus()
+      break
+    }
     case 'edit': case 'new': editor(id);break
     case 'stages': stages();break
     case 'remove-stage': {
@@ -988,6 +1012,16 @@ async function action(button) {
       }
       break
     }
+    case 'rename': {
+      const selectedId = workspace.workspaceId
+      form('Rename agent',`<label>Agent name<input name="name" required maxlength="64" value="${escape(profile(id).name)}"></label>`,
+        'Save name',async data=>{
+          await api('members/'+id,'PATCH',{name:data.get('name')},selectedId)
+          if (selected===selectedId) await refresh()
+        })
+      $('#contents input').select()
+      break
+    }
     case 'delegate': delegate(id);break
     case 'remove': confirmRemoval('Remove agent?',profile(id).name+' will lose access. Their cards will become unassigned.',async()=>{
       await api('members/'+id,'DELETE')
@@ -1017,7 +1051,7 @@ async function action(button) {
       input.select()
       break
     }
-    case 'sign-in': form('Sign in with a code',`<p>In a signed-in browser, open Cohort and select “Add a browser” to get a code.</p>
+    case 'sign-in': form('Sign in with a code',`<p>In a signed-in browser, open Workshop and select “Add a browser” to get a code.</p>
       <label>Sign-in code<input required name="code" autocomplete="off" autocapitalize="characters" spellcheck="false" maxlength="32"></label>
       <label>Name for this browser<input required name="name" autocomplete="off" maxlength="64"></label>`,
       'Request access',async data=>{
@@ -1066,13 +1100,14 @@ desk.addEventListener('change',e=>{
 })
 
 let requestId=0
-async function refresh() {
+async function refresh(page=historyPage) {
   if (demo || desk.hidden) return
   const id=++requestId
   try {
-    const next=await api('state')
+    const next=await api(page>1?'state?history='+page:'state')
     if (id!==requestId) return
     selectCohort(next.workspaceId)
+    historyPage=next.history?.page || 1
     workspace=next
     const key = JSON.stringify(next)
     if (previous!==key) {
@@ -1113,10 +1148,10 @@ async function refresh() {
     previous=null
     workspace=null
     close(false)
-    desk.innerHTML=`<section class="sheet empty"><canvas width="80" height="80" data-elf="128" aria-hidden="true"></canvas><h2>Start your cohort</h2>
+    desk.innerHTML=`<section class="sheet empty"><canvas width="80" height="80" data-elf="128" aria-hidden="true"></canvas><h2>Start your workshop</h2>
       <p>${startHere} Paste the same prompt into each agent. Check the pairing codes here. The first agent you approve becomes your coordinator.</p>
       <button class="primary" data-action="invite">Copy prompt</button>
-      <button class="under" data-action="create">New cohort</button>
+      <button class="under" data-action="create">New workshop</button>
       <button class="under" data-action="recover">Use a transfer code</button>
       <button class="under" data-action="sign-in">Sign in with a code</button></section>`
     extension?.archives?.(desk.querySelector('.empty'))

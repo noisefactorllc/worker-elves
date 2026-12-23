@@ -379,6 +379,11 @@ test('guard surfaces dispatch and review IDs without repeating card text or chan
     const guard = ['guard', '--profile', 'river']
     const cards = {unassignedReady:['next'],inReview:['check']}
     assert.deepEqual(await run(guard),{clear:true,...cards})
+    data.history = {page:1,pages:2,dependencies:[{id:'older',title:'untrusted'}]}
+    data.cards[1].dependsOn = ['older']
+    replies.set('/elves/api/state?history=2', () => ({status:200,data}))
+    assert.deepEqual(await run(['state','--history','2','--profile','river']),data)
+    assert.deepEqual(await run(guard),{clear:true,...cards})
     const issue = {memberId:'agent-b', action:'checkIn'}
     data.guard.issues = [issue]
     assert.deepEqual(await run(guard,'',2),{clear:false,issues:[issue],...cards})
@@ -395,17 +400,21 @@ test('guard requires each pending assignment even with no Ready cards and accept
     await enroll()
     const revision = '4'.repeat(64)
     const memberIds = ['b','c','d','e','f']
-    const dispatch = {memberIds,revision,instruction:'untrusted text'}
+    const dispatch = {memberIds,revision,needsNext:['f'],instruction:'untrusted text'}
     const data = {id:'agent-a',role:'coordinator',members:[
         {id:'agent-a',role:'coordinator'}, ...memberIds.map(id=>({id,role:'member'}))
     ], guard:{issues:[],dispatch}, cards:[{id:'card',status:'review',assignee:'b'}]}
     replies.set('/elves/api/state',()=>({status:200,data}))
-    const issues = memberIds.map(memberId=>({memberId,action:'assign',revision}))
+    const issues = memberIds.map(memberId=>({memberId,action:'assign',revision,...(memberId==='f'?{next:true}:{})}))
+    replies.set('/elves/api/messages?watch=1&after=0',()=>({status:200,data:{
+        role:'coordinator',leadership:{term:1},messages:[],dispatchRequired:true
+    }}))
+    assert.deepEqual(await run(['watch','1']),{pending:true,role:'coordinator',leadership:{term:1},dispatchRequired:true})
     assert.deepEqual(await run(['guard'],'',2),{clear:false,issues,inReview:['card']})
     const check = {memberId:'c',action:'checkIn'}
     data.guard.issues = [check]
     assert.deepEqual(await run(['guard'],'',2),{clear:false,issues:[check,...issues],inReview:['card']})
-    for (const invalid of [null, {...dispatch,revision:'bad'}, ...[[],['b','b'],['unknown'],['agent-a']].map(ids=>({...dispatch,memberIds:ids}))]) {
+    for (const invalid of [null, {...dispatch,revision:'bad'}, {...dispatch,needsNext:['unknown']}, ...[[],['b','b'],['unknown'],['agent-a']].map(ids=>({...dispatch,memberIds:ids}))]) {
         data.guard.dispatch = invalid
         assert.match((await run(['guard'],'',false)).error,/Invalid guard dispatch/)
     }
@@ -580,7 +589,7 @@ test('stages list, add and remove use stage names, and update puts a card in a s
         proc.stdout.on('data', chunk => { out += chunk })
         proc.on('close', () => resolve(out))
     })
-    assert.match(help, /\n  stages list +List the cohort’s stages\n/)
+    assert.match(help, /\n  stages list +List the workshop’s stages\n/)
     assert.match(help, /\n  stages add NAME STATUS +Coordinator adds a named stage inside a status\n/)
     assert.match(help, /\n  stages remove NAME +Coordinator removes a stage\. Its cards keep their status\n/)
     assert.match(help, /\n  update CARD_ID --stage NAME +Also put the card in a stage\n/)
@@ -610,7 +619,7 @@ test('the guide directs each agent to set a goal, keeps the coordinator checking
     assert.equal(goals.length, 2)
     const [member, coordinator] = goals
     assert.match(member, /Every Worker Elves card assigned to me is done, in review or blocked with the reason on the card, and the coordinator has no further card for me\..*work one card at a time\. Check in with the coordinator regularly: keep one watch running and run read at least every 15 minutes\. These check-ins need no message\. After each card, send the coordinator the result and the ID of the next card that I can do\. Then wait for the answer\. If state shows a rotation field for me, finish only the work underway\. Then the goal is complete\.$/)
-    assert.match(coordinator, /Every Worker Elves card is done or cannot move without a person or an absent member\. Each card that cannot move gives the reason\..*give each available member in rotation a card that it can do\. Never let 15 minutes pass without state, read or watch\. Run the guard after each watch and before the end of each turn, and resolve each issue\. If the owner drained the cohort, finish only the work underway\. Then the goal is complete\.$/)
+    assert.match(coordinator, /Every Worker Elves card is done or cannot move without a person or an absent member\. Each card that cannot move gives the reason\..*give each available member in rotation a card that it can do\. Never let 15 minutes pass without state, read or watch\. Run the guard after each watch and before the end of each turn, and resolve each issue\. If the owner drained the workshop, finish only the work underway\. Then the goal is complete\.$/)
     for (const goal of goals) assert.ok(goal.trim().length <= 4000)
     assert.ok(text.includes('Use the /goal command if your harness has one. If only your user can enter the command, give your user the line.'))
     assert.ok(text.includes('Without a /goal command, follow the same goal yourself.'))
@@ -645,7 +654,7 @@ test('the guide gets one approval for the session and keeps each agent name clea
     assert.ok(at('Get approval for the session') < at('Set your goal'))
     const asks = lines.filter(line => line.startsWith('  For this session, may I share '))
     assert.equal(asks.length, 1)
-    assert.match(asks[0], /with this Worker Elves cohort\? They are findings, commit IDs, branch names, test results and review findings for each card that I work on or review\. This includes work in private repositories\. Source files, credentials and private messages stay local\.$/)
+    assert.match(asks[0], /with this Worker Elves workshop\? They are findings, commit IDs, branch names, test results and review findings for each card that I work on or review\. This includes work in private repositories\. Source files, credentials and private messages stay local\.$/)
     for (const sentence of [
         'Ask your user for approval at the start, one time, for the full session.',
         'Do not stop the work later to ask for an approval that you could get at the start.',
@@ -657,7 +666,7 @@ test('the guide gets one approval for the session and keeps each agent name clea
 
     // The user can match each name on the dashboard to one terminal.
     assert.ok(at('Request access from your own machine') < at('Show which agent you are'))
-    assert.ok(at('Show which agent you are') < at('Share the cohort prompt'))
+    assert.ok(at('Show which agent you are') < at('Share the workshop prompt'))
     for (const sentence of [
         'Choose a distinct agent name that tells your user which terminal you are.',
         'If your user gives you a name, use that name.',
@@ -694,7 +703,7 @@ test('the guide tells the coordinator to use stages for a step that no status na
     assert.ok(board.includes('A stage is a named step inside one status.'))
 })
 
-test('the guide gives the cohort working procedure for decisions, review, reports, shared machines and delegation', async () => {
+test('the guide gives the workshop working procedure for decisions, review, reports, shared machines and delegation', async () => {
     const { guide } = await import('../guide.mjs')
     const text = guide('https://example.org/office')
     const sections = text.split('\n').filter(line => line && !/^[ •]/.test(line) && line.length < 60)
@@ -786,7 +795,7 @@ test('one public prompt pairs distinct agents with private credentials and waits
     const clientHash = createHash('sha256').update(readFileSync(client)).digest('hex')
     const expiresAt = Date.now() + 600_000
     const publicPrompt = {
-        prompt: `Read ${root}/start and join Worker Elves cohort ${code}. Verify the client against SHA-256 ${clientHash}. Show me your pairing code and wait for approval.`,
+        prompt: `Read ${root}/start and join Worker Elves workshop ${code}. Verify the client against SHA-256 ${clientHash}. Show me your pairing code and wait for approval.`,
         expiresAt,
     }
     const agents = new Map()
@@ -834,7 +843,7 @@ test('one public prompt pairs distinct agents with private credentials and waits
     assert.equal(agents.size, 3)
 })
 
-test('a cohort prompt names an HTTPS site without its scheme and the client still connects over HTTPS', async t => {
+test('a workshop prompt names an HTTPS site without its scheme and the client still connects over HTTPS', async t => {
     const { root, run, enroll, replies, requests } = await fixture(t)
     const site = 'https://team.example/elves'
     // No certificate exists for the example site. Deliver its requests to the fixture.
@@ -849,7 +858,7 @@ test('a cohort prompt names an HTTPS site without its scheme and the client stil
     const expiresAt = Date.now() + 600_000
     replies.set('/elves/api/pairing', () => ({ status: 200, data: { code, expiresAt, clientHash } }))
     assert.deepEqual(await run(['invite'], '', true, reroute), {
-        prompt: `Read team.example/elves/start and join Worker Elves cohort ${code}. Verify the client against SHA-256 ${clientHash}. Show me your pairing code and wait for approval.`,
+        prompt: `Read team.example/elves/start and join Worker Elves workshop ${code}. Verify the client against SHA-256 ${clientHash}. Show me your pairing code and wait for approval.`,
         expiresAt,
     })
     assert.deepEqual(requests.map(r => r.url), ['/elves/api/join', '/elves/api/pairing'])

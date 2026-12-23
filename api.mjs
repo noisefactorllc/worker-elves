@@ -27,7 +27,11 @@ const maxPending = 1024
 // cookie deadline for a successful claim while enforcing the shorter deadline
 // on the server until the invitation is redeemed.
 const cookieDeadline = pendingDeadline => pendingDeadline - hour + ownerLifetime
-const cardBudget = 512 * 1024
+const cardBudget = 8 * 1024 * 1024
+const maxActiveCards = 5000
+const historyBudget = 64 * 1024 * 1024
+const historySize = 50
+const cardOverhead = 224
 const messageBudget = 512 * 1024
 const skillBudget = 128 * 1024
 const maxMessages = 2000
@@ -212,6 +216,8 @@ const schema = `
     dependsOn TEXT NOT NULL, revision INTEGER NOT NULL, evidence TEXT NOT NULL, "commit" TEXT NOT NULL
   );
   CREATE INDEX IF NOT EXISTS cards_by_team ON cards(workspace);
+  CREATE INDEX IF NOT EXISTS active_cards ON cards(workspace) WHERE status<>'done';
+  CREATE INDEX IF NOT EXISTS completed_cards ON cards(workspace) WHERE status='done';
   -- A stage is a named step inside one status. Each rule for a card reads only its status.
   CREATE TABLE IF NOT EXISTS stages (
     id TEXT PRIMARY KEY, workspace TEXT NOT NULL REFERENCES workspaces(id) ON DELETE CASCADE,
@@ -369,10 +375,28 @@ function openChannels(db) {
     COMMIT;`)
 }
 
-function listCards(db, workspace) {
-  return db.prepare(`SELECT c.id, c.title, c.description, c.status, c.assignee, c.dependsOn, c.revision, c.evidence, c."commit", s.stage
-    FROM cards c LEFT JOIN card_stages s ON s.card=c.id WHERE c.workspace=? ORDER BY c.rowid`)
-    .all(workspace).map(({ stage, ...c }) => ({ ...c, dependsOn: JSON.parse(c.dependsOn), ...(stage ? { stage } : {}) }))
+const cardSelect = `SELECT c.id, c.title, c.description, c.status, c.assignee, c.dependsOn, c.revision, c.evidence, c."commit", s.stage
+  FROM cards c LEFT JOIN card_stages s ON s.card=c.id`
+function readCard({ stage, ...card }) {
+  return { ...card, dependsOn: JSON.parse(card.dependsOn), ...(stage ? { stage } : {}) }
+}
+
+function boardPage(db, workspace, requested) {
+  const { total } = db.prepare("SELECT count(*) AS total FROM cards WHERE workspace=? AND status='done'").get(workspace)
+  const pages = Math.max(1, Math.ceil(total / historySize))
+  const page = Math.min(requested, pages)
+  // Page completed work by creation order. The board and guard always see every active card.
+  const cards = db.prepare(`${cardSelect} WHERE c.rowid IN (
+    SELECT rowid FROM cards WHERE workspace=? AND status<>'done'
+    UNION ALL SELECT rid FROM (SELECT rowid AS rid FROM cards WHERE workspace=? AND status='done'
+      ORDER BY rowid DESC LIMIT ? OFFSET ?)
+    ) ORDER BY c.rowid`).all(workspace, workspace, historySize, (page - 1) * historySize).map(readCard)
+  if (pages === 1) return { cards }
+  const visible = new Set(cards.map(c => c.id))
+  const missing = [...new Set(cards.flatMap(c => c.dependsOn))].filter(id => !visible.has(id))
+  const dependencies = db.prepare(`SELECT id,title FROM cards WHERE workspace=? AND status='done'
+    AND id IN (SELECT value FROM json_each(?))`).all(workspace, JSON.stringify(missing))
+  return { cards, history:{ page, pages, total, dependencies } }
 }
 
 function listStages(db, workspace) {
@@ -408,10 +432,10 @@ function saveSkill(db, workspace, actor, current, input, now, credentials) {
     400, 'Remove credentials before sharing this skill.')
   const id = current?.id || randomUUID()
   check(!db.prepare('SELECT 1 FROM skills WHERE workspace=? AND name=? AND id<>?').get(workspace,name,id),
-    409, 'This cohort already has a skill with that name.')
+    409, 'This workshop already has a skill with that name.')
   const used = db.prepare('SELECT count(*) AS n,coalesce(sum(octet_length(body)),0) AS bytes FROM skills WHERE workspace=? AND id<>?')
     .get(workspace,id)
-  check(used.n < 64 && used.bytes + bytes <= skillBudget, 413, 'The cohort can store up to 64 skills and 128 KiB of steps.')
+  check(used.n < 64 && used.bytes + bytes <= skillBudget, 413, 'The workshop can store up to 64 skills and 128 KiB of steps.')
   const skill = { id, name, description:description.trim(), body:body.replace(/\r\n?/g,'\n'),
     revision:(current?.revision || 0) + 1, authorId:actor.id, author:actor.name || 'Owner', updatedAt:now }
   const values = [name,skill.description,skill.body,skill.revision,skill.authorId,skill.author,now,workspace,id]
@@ -488,24 +512,25 @@ function coordinatorGuard(db, workspace, coordinator, now, root) {
 }
 
 function cardBytes(card) {
-  return 224 + [card.title, card.description, card.evidence, card.commit, JSON.stringify(card.dependsOn)]
+  return cardOverhead + [card.title, card.description, card.evidence, card.commit, JSON.stringify(card.dependsOn)]
     .reduce((sum, value) => sum + Buffer.byteLength(value), 0)
 }
 
 function changeCard(db, workspace, actor, method, id, input, url) {
-  const cards = listCards(db, workspace)
-  const byId = new Map(cards.map(card => [card.id, card]))
-  const existing = id && byId.get(id)
-  if (id) check(existing, 404, 'Card not found')
+  const row = id && db.prepare(`${cardSelect} WHERE c.workspace=? AND c.id=?`).get(workspace, id)
+  if (id) check(row, 404, 'Card not found')
+  const existing = row && readCard(row)
+  const dependents = () => db.prepare(`SELECT DISTINCT c.status FROM cards c, json_each(c.dependsOn) d
+    WHERE c.workspace=? AND d.value=?`).all(workspace, id)
   const patch = method === 'PATCH'
   if (actor.role === 'member' || actor.role === 'cloud') {
     check(patch && existing.assignee === actor.id, 403, 'Only update your own assignments')
     fields(input, ['revision', 'status', 'evidence', 'commit', ...(actor.role === 'member' ? ['stage'] : [])])
-    if (actor.role === 'cloud') check(['working','blocked','review'].includes(input.status), 403, 'The cohort reviews cloud assignments')
+    if (actor.role === 'cloud') check(['working','blocked','review'].includes(input.status), 403, 'The workshop reviews cloud assignments')
   }
   if (method === 'DELETE') {
     check(url.searchParams.get('revision') === String(existing.revision), 409, 'Reload this card before deleting')
-    check(!cards.some(c => c.dependsOn.includes(id)), 409, 'Another card depends on this one')
+    check(!dependents().length, 409, 'Another card depends on this one')
     db.prepare('DELETE FROM cards WHERE workspace=? AND id=?').run(workspace, id)
     return { ok: true }
   }
@@ -513,8 +538,6 @@ function changeCard(db, workspace, actor, method, id, input, url) {
   if (patch) {
     check(input.revision === existing.revision, 409, 'Reload this card before editing')
     allowed.push('revision')
-  } else {
-    check(cards.length < 500, 409, 'Card limit reached')
   }
   fields(input, allowed)
   const card = {
@@ -553,32 +576,50 @@ function changeCard(db, workspace, actor, method, id, input, url) {
     check(continuing || retained, 409, 'This agent is out of rotation. Choose another agent or allow work first.')
   }
   check(Array.isArray(card.dependsOn) && card.dependsOn.length <= 32 &&
-    new Set(card.dependsOn).size === card.dependsOn.length && card.dependsOn.every(key => byId.has(key)),
+    new Set(card.dependsOn).size === card.dependsOn.length && card.dependsOn.every(key => typeof key === 'string'),
     400, 'Invalid dependencies')
 
+  const dependency = db.prepare('SELECT status,dependsOn FROM cards WHERE workspace=? AND id=?')
   const pending = [...card.dependsOn]
-  const seen = new Set()
+  const seen = new Map()
+  const checkCycle = patch && Object.hasOwn(input, 'dependsOn')
   while (pending.length) {
     const key = pending.pop()
     check(key !== id, 409, 'A card cannot depend on itself')
     if (seen.has(key)) continue
-    seen.add(key)
-    pending.push(...byId.get(key).dependsOn)
+    const parent = dependency.get(workspace, key)
+    check(parent, 400, 'Invalid dependencies')
+    seen.set(key, parent.status)
+    if (checkCycle) pending.push(...JSON.parse(parent.dependsOn))
   }
   if (needsDependencies(card.status)) {
-    check(card.dependsOn.every(key => byId.get(key).status === 'done'), 409, 'Finish dependencies first')
+    check(card.dependsOn.every(key => seen.get(key) === 'done'), 409, 'Finish dependencies first')
   }
   if (existing?.status === 'done' && card.status !== 'done') {
-    check(!cards.some(c => c.dependsOn.includes(id) && needsDependencies(c.status)), 409, 'Reopen dependent cards first')
+    check(!dependents().some(c => needsDependencies(c.status)), 409, 'Reopen dependent cards first')
   }
   // A cloud worker can only hold a lease on the revision it claimed.
   if (card.status === 'working' && assignee?.role === 'cloud' && actor.role !== 'cloud') {
     card.status = 'ready'
     card.evidence = ''
   }
-  const used = cards.reduce((bytes, entry) => bytes + cardBytes(entry), 0)
-  const delta = cardBytes(card) - (existing ? cardBytes(existing) : 0)
-  check(delta <= 0 || used + delta <= cardBudget, 409, 'Card storage limit reached. Shorten or remove a card.')
+  const completed = card.status === 'done'
+  const sameBudget = existing && (existing.status === 'done') === completed
+  const delta = cardBytes(card) - (sameBudget ? cardBytes(existing) : 0)
+  // A leased assignment must be able to return its bounded evidence, even if
+  // the board filled after it started. Count it against all subsequent growth.
+  const finishing = actor.role === 'cloud' && existing?.status === 'working' &&
+    ['review','blocked'].includes(card.status) && !card.commit && delta <= Buffer.byteLength(card.evidence)
+  if (delta > 0 && !finishing) {
+    const { count, used } = db.prepare(`SELECT count(*) AS count,coalesce(sum(? + octet_length(title) +
+      octet_length(description) + octet_length(evidence) + octet_length("commit") + octet_length(dependsOn)),0) AS used
+      FROM cards WHERE workspace=? AND ${completed ? "status='done'" : "status<>'done'"}`).get(cardOverhead, workspace)
+    if (completed) check(used + delta <= historyBudget, 409, 'Completed history is full. The card is unchanged.')
+    else {
+      check(sameBudget || count < maxActiveCards, 409, 'Active card limit reached. Complete a card first.')
+      check(used + delta <= cardBudget, 409, 'Active card storage is full. Complete or shorten a card.')
+    }
+  }
   const data = [card.title, card.description, card.assignee, JSON.stringify(card.dependsOn),
     card.status, card.commit, card.evidence, card.revision, workspace, card.id]
   if (patch) {
@@ -767,7 +808,7 @@ export function createApi({ dbPath, origin, basePath, trustProxy = false, client
     const now = Date.now()
     check(db.isTransaction, 500, 'A transaction is required')
     check(Number.isSafeInteger(expiresAt) && expiresAt > now, 400, 'Invalid notice expiry')
-    check(db.prepare('SELECT 1 FROM workspaces WHERE id=? AND expires>?').get(workspace, now), 404, 'Unknown cohort')
+    check(db.prepare('SELECT 1 FROM workspaces WHERE id=? AND expires>?').get(workspace, now), 404, 'Unknown workshop')
     const id = messageId('messages', workspace)
     db.prepare(`INSERT INTO messages(id,workspace,sender,recipient,body,createdAt,expiresAt)
       VALUES(?,?,'system','all',?,?,?)`).run(id, workspace, text(body, 'notice', 4000, true), now, expiresAt)
@@ -888,7 +929,7 @@ export function createApi({ dbPath, origin, basePath, trustProxy = false, client
     if (dispatch) result.dispatch = dispatch
     return result
   }
-  function inspect(workspace, actor, now) {
+  function inspect(workspace, actor, now, historyPage = 1) {
     const { name } = db.prepare('SELECT name FROM workspaces WHERE id=?').get(workspace)
     const members = db.prepare('SELECT id,name,role,lastSeen FROM current_members WHERE workspace=? ORDER BY role,name').all(workspace)
     for (const member of members) member.rotation = rotation(member.id)
@@ -906,7 +947,7 @@ export function createApi({ dbPath, origin, basePath, trustProxy = false, client
       ...(actor.role === 'coordinator' ? { guard:guard(workspace, actor.id, now) } : {}),
       members, drainAll:!!db.prepare('SELECT 1 FROM drain_all WHERE workspace=?').get(workspace),
       ...(own ? { rotation:{ ...own, instruction:wrapUp } } : {}),
-      cards: listCards(db, workspace), stages: listStages(db, workspace), skills: listSkills(db, workspace),
+      ...boardPage(db, workspace, historyPage), stages: listStages(db, workspace), skills: listSkills(db, workspace),
       invites: actor.role === 'member' ? [] :
         db.prepare('SELECT id,role,expiresAt FROM invites WHERE workspace=? AND expiresAt>? ORDER BY rowid').all(workspace, now)
     }
@@ -965,7 +1006,7 @@ export function createApi({ dbPath, origin, basePath, trustProxy = false, client
       check(target, 401, invalid)
       const { workspace } = target
       check(!available.some(w => w.id === workspace), 409, 'This browser is already signed in')
-      check(available.length < maxCohorts, 409, 'Browser cohort limit reached')
+      check(available.length < maxCohorts, 409, 'Browser workshop limit reached')
       // One browser holds one request. A new request replaces it.
       for (const token of new Set(owners)) run('DELETE FROM browser_requests WHERE digest=?', hash(token))
       check(query('SELECT count(*) AS n FROM browser_requests WHERE workspace=?', workspace).n < maxBrowsers,
@@ -974,7 +1015,7 @@ export function createApi({ dbPath, origin, basePath, trustProxy = false, client
       // before the name check, so a spent allowance does not tell which names exist.
       browserSignIns(workspace)
       check(!browserNamed(workspace, name), 409, 'Choose a different browser name')
-      check(new Set(owners.filter(retains)).size + available.length < maxCohorts * 2, 409, 'Browser cohort limit reached')
+      check(new Set(owners.filter(retains)).size + available.length < maxCohorts * 2, 409, 'Browser workshop limit reached')
       const token = issue()
       const request = pendingPairing(target.expires)
       run('INSERT INTO browser_requests(id,workspace,name,digest,verification,expiresAt,issuer) VALUES(?,?,?,?,?,?,?)',
@@ -1011,9 +1052,9 @@ export function createApi({ dbPath, origin, basePath, trustProxy = false, client
     }
     const selected = req.headers['x-cohort-id']
     const ownerRecord = selected === undefined ? available[0] : available.find(w => w.id === selected)
-    if (selected !== undefined) check(ownerRecord, 401, 'This cohort is no longer accessible')
+    if (selected !== undefined) check(ownerRecord, 401, 'This workshop is no longer accessible')
     if (available.length > 1 && method !== 'GET' && selected === undefined) {
-      throw new Problem(409, 'Choose a cohort on the dashboard first.')
+      throw new Problem(409, 'Choose a workshop on the dashboard first.')
     }
     const ownerActor = { id: 'owner', role: 'owner' }
     const roomFor = id => query('SELECT room FROM channel_hosts WHERE workspace=?',id)?.room
@@ -1032,8 +1073,8 @@ export function createApi({ dbPath, origin, basePath, trustProxy = false, client
       }
       return room
     }
-    function dashboard(id) {
-      const result = inspect(id, ownerActor, now)
+    function dashboard(id, historyPage) {
+      const result = inspect(id, ownerActor, now, historyPage)
       const cohorts = available.filter(w=>w.id!==id).map(({id,name})=>({id,name}))
       cohorts.push({id,name:result.name})
       cohorts.sort((a,b)=>a.name.localeCompare(b.name) || a.id.localeCompare(b.id))
@@ -1182,7 +1223,7 @@ export function createApi({ dbPath, origin, basePath, trustProxy = false, client
           lifetime = (invited ? cookieDeadline(target.expires) : target.expires) - now
         }
         check(!ownerRecord || ownerRecord.id === workspace || input.add === true, 409, 'This browser already owns a different workspace')
-        check(places(workspace) < maxCohorts || available.some(w=>w.id===workspace), 409, 'Browser cohort limit reached')
+        check(places(workspace) < maxCohorts || available.some(w=>w.id===workspace), 409, 'Browser workshop limit reached')
         run('DELETE FROM channel_hosts WHERE workspace=?', workspace)
         run('DELETE FROM channel_peers WHERE member IN (SELECT id FROM members WHERE workspace=?)', workspace)
         run('UPDATE workspaces SET recovery=NULL,recoveryExpires=NULL,recoveryBrowser=NULL,owner=? WHERE id=?', hash(freshOwner), workspace)
@@ -1194,9 +1235,9 @@ export function createApi({ dbPath, origin, basePath, trustProxy = false, client
           if (!ownerRecord.pending) reply.cookie = ownerCookie(ownerRecord.token, ownerLifetime)
           return dashboard(ownerRecord.id)
         }
-        const name = input.name === undefined ? 'My cohort' : displayName(input.name,'cohort name',100)
-        check(places() < maxCohorts, 409, 'Browser cohort limit reached')
-        check(!available.some(w=>w.name.toLowerCase()===name.toLowerCase()), 409, 'Choose a different cohort name')
+        const name = input.name === undefined ? 'My workshop' : displayName(input.name,'workshop name',100)
+        check(places() < maxCohorts, 409, 'Browser workshop limit reached')
+        check(!available.some(w=>w.name.toLowerCase()===name.toLowerCase()), 409, 'Choose a different workshop name')
         createLimit(ip)
         lifetime = hour
         checkCapacity()
@@ -1228,7 +1269,7 @@ export function createApi({ dbPath, origin, basePath, trustProxy = false, client
       const retained = new Set(owners.filter(retains))
       // A browser that already holds the cohort replaces its cookie.
       const added = available.some(w=>w.id===workspace) ? 0 : 1
-      check(retained.size + places(workspace) + added <= maxCohorts * 2, 409, 'Browser cohort limit reached')
+      check(retained.size + places(workspace) + added <= maxCohorts * 2, 409, 'Browser workshop limit reached')
       reply.cookie = [ownerCookie(freshOwner, lifetime), ...expired()]
       held.add(hash(freshOwner))
       return dashboard(workspace)
@@ -1360,9 +1401,13 @@ export function createApi({ dbPath, origin, basePath, trustProxy = false, client
       }
     }
 
-    if (method === 'GET' && path === '/state') return isOwner ? dashboard(workspace) : inspect(workspace, actor, now)
+    if (method === 'GET' && path === '/state') {
+      const page = url.searchParams.get('history') ?? '1'
+      check(/^[1-9]\d{0,5}$/.test(page), 400, 'Invalid history page')
+      return isOwner ? dashboard(workspace, Number(page)) : inspect(workspace, actor, now, Number(page))
+    }
     if (path === '/skills' || path === '/skills.zip' || skillId) {
-      check(!isOwner || selected === workspace, 403, 'Select a cohort as its owner')
+      check(!isOwner || selected === workspace, 403, 'Select a workshop as its owner')
       if (path === '/skills.zip' && method === 'GET') {
         check(isOwner, 403, 'Only the owner can download all skills')
         const rows = db.prepare('SELECT name,description,body FROM skills WHERE workspace=? ORDER BY name').all(workspace)
@@ -1393,25 +1438,25 @@ export function createApi({ dbPath, origin, basePath, trustProxy = false, client
     }
     if (cloud?.grant && post && path === '/service') {
       check(isOwner ? selected === workspace && !ownerRecord.pending :
-        leader || actor.role === 'member', 403, 'Select an active cohort')
+        leader || actor.role === 'member', 403, 'Select an active workshop')
       return cloud.grant(workspace, actor.role, input)
     }
     if (cloud && post && path === '/cloud') {
-      check(isOwner && selected === workspace, 403, 'Select a cohort as its owner')
+      check(isOwner && selected === workspace, 403, 'Select a workshop as its owner')
       check(!ownerRecord.pending, 409, 'Approve your coordinator first')
       return cloud.action(workspace, input)
     }
     if (post && path === '/workspace/delete') {
-      check(isOwner && selected === workspace, 403, 'Select a cohort as its owner')
+      check(isOwner && selected === workspace, 403, 'Select a workshop as its owner')
       fields(input, ['name'])
-      check(input.name === ownerRecord.name, 409, 'Enter the current cohort name')
+      check(input.name === ownerRecord.name, 409, 'Enter the current workshop name')
       const removed = cloud?.remove?.(workspace)
       run('DELETE FROM workspaces WHERE id=?', workspace)
       reply.cookie = ownerCookie(ownerRecord.token, 0)
       return removed || { ok:true }
     }
     if (post && path === '/rotation') {
-      check(isOwner && selected === workspace, 403, 'Select a cohort as its owner')
+      check(isOwner && selected === workspace, 403, 'Select a workshop as its owner')
       fields(input, ['memberId','draining'])
       const {memberId,draining} = input
       check(typeof memberId === 'string' && typeof draining === 'boolean',400,'Choose an agent or all agents and a rotation setting')
@@ -1456,7 +1501,7 @@ export function createApi({ dbPath, origin, basePath, trustProxy = false, client
       fields(input, ['term','memberId'])
       check(typeof input.memberId === 'string' && input.memberId, 400, 'Choose a member')
       const current = leadership(workspace, actor, now)
-      check(input.term === current.term, 409, 'The cohort changed. Check the current coordinator and choose again.')
+      check(input.term === current.term, 409, 'The workshop changed. Check the current coordinator and choose again.')
       check(!query('SELECT 1 FROM drains d JOIN members m ON m.id=d.member WHERE m.workspace=? AND m.id=?',workspace,input.memberId),
         409,'Allow work for this member before making them coordinator.')
       handoff(workspace, input.memberId, now)
@@ -1488,7 +1533,7 @@ export function createApi({ dbPath, origin, basePath, trustProxy = false, client
         check(query('SELECT name FROM workspaces WHERE id=?', workspace).name === input.previousName, 409, 'Reload before renaming')
       }
       const name = displayName(input.name, 'workspace name', 100)
-      check(!available.some(w=>w.id!==workspace && w.name.toLowerCase()===name.toLowerCase()),409,'Choose a different cohort name')
+      check(!available.some(w=>w.id!==workspace && w.name.toLowerCase()===name.toLowerCase()),409,'Choose a different workshop name')
       run('UPDATE workspaces SET name=? WHERE id=?', name, workspace)
       return { name }
     }
@@ -1649,15 +1694,16 @@ export function createApi({ dbPath, origin, basePath, trustProxy = false, client
     }
     const memberId = path.match(/^\/members\/([a-f0-9-]+)$/)?.[1]
     if (method === 'PATCH' && memberId) {
-      // An agent names itself so that its user can tell the terminals apart. Its ID never changes.
-      check(actor.id === memberId && ['coordinator', 'member'].includes(actor.role), 403, 'Only the agent can change its name')
+      const self = actor.id === memberId && ['coordinator','member'].includes(actor.role)
+      check(self || (isOwner && selected === workspace), 403, 'Select the workshop as its owner or rename yourself')
+      check(query('SELECT 1 FROM members WHERE workspace=? AND id=?',workspace,memberId),404,'Agent not found')
       fields(input, ['name'])
       const name = displayName(input.name, 'name', 64)
-      // The owner approves no name here. Refuse the labels of the two message authors that are not agents.
-      check(!name.includes(bearer) && !/^(?:owner|system)$/i.test(name), 400, 'Invalid name')
+      check(!(bearer ? [bearer] : owners).some(token=>name.includes(token)) &&
+        !/^(?:owner|system)$/i.test(name), 400, 'Invalid name')
       const others = db.prepare('SELECT name FROM members WHERE workspace=? AND id<>?').all(workspace, memberId)
       check(!others.some(m => m.name.normalize('NFKC').toLowerCase() === name.toLowerCase()), 409, 'Name taken. Choose a different name.')
-      run('UPDATE members SET name=? WHERE id=?', name, memberId)
+      run('UPDATE members SET name=? WHERE workspace=? AND id=?', name, workspace, memberId)
       // Each stored copy of the name follows it. A skill keeps its revision.
       run('UPDATE skills SET author=? WHERE workspace=? AND authorId=?', name, workspace, memberId)
       run('UPDATE channel_peers SET name=? WHERE member=?', name, memberId)
@@ -1692,7 +1738,7 @@ export function createApi({ dbPath, origin, basePath, trustProxy = false, client
       const name = displayName(input.name, 'stage name', 40)
       const others = db.prepare('SELECT name FROM stages WHERE workspace=?').all(workspace)
       check(!others.some(other => other.name.normalize('NFKC').toLowerCase() === name.toLowerCase()),
-        409, 'This cohort already has a stage with that name.')
+        409, 'This workshop already has a stage with that name.')
       check(statuses.has(input.status), 400, 'Invalid status')
       check(others.length < maxStages, 409, 'Stage limit reached')
       const stage = { id: randomUUID(), name, status: input.status }
@@ -1702,7 +1748,10 @@ export function createApi({ dbPath, origin, basePath, trustProxy = false, client
     }
     const cardId = path.match(/^\/cards\/([a-f0-9-]+)$/)?.[1]
     if ((post && path === '/cards') || (cardId && ['PATCH', 'DELETE'].includes(method))) {
-      const card = changeCard(db, workspace, actor, method, cardId, input, url)
+      const attach = leader && method !== 'DELETE' && cloud?.selectProject && Object.hasOwn(input, 'project')
+      const { project, ...rest } = input
+      const card = changeCard(db, workspace, actor, method, cardId, attach ? rest : input, url)
+      if (attach) cloud.selectProject(workspace, card, project)
       if (post && ownerRecord?.pending) {
         // No agent has joined yet. Count one day from creation, not from this card.
         claim(workspace, ownerRecord.expires - hour + day)
@@ -1772,7 +1821,7 @@ export function createApi({ dbPath, origin, basePath, trustProxy = false, client
         check(/^\d+$/.test(cursor) && Number.isSafeInteger(Number(cursor)), 400, 'Invalid cursor')
         const review = url.searchParams.get('guard') === '1'
         if (review) check(leader, 403, 'Coordinator only')
-        if (leader && !review && url.searchParams.get('watch') === '1') cloud?.onWatch?.(workspace, actor.id)
+        const dispatch = leader && !review && url.searchParams.get('watch') === '1' && cloud?.onWatch?.(workspace, actor.id)
         const open = review ? `AND EXISTS (SELECT 1 FROM coordination c
           WHERE c.member=sender AND c.coordinator=recipient AND messages.id BETWEEN c.firstId AND c.pending)` : ''
         const messages = db.prepare(`SELECT id,sender AS "from",recipient AS "to",body,createdAt FROM messages
@@ -1787,6 +1836,7 @@ export function createApi({ dbPath, origin, basePath, trustProxy = false, client
         }
         const own = rotation(actor.id)
         return { messages, role:actor.role, leadership:leadership(workspace, actor, now),
+          ...(dispatch ? {dispatchRequired:true} : {}),
           ...(own ? {rotation:{ ...own, instruction:wrapUp }} : {}) }
       }
     }

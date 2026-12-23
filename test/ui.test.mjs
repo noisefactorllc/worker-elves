@@ -60,7 +60,7 @@ test('dashboard views, focus restoration and small-screen dialog error visibilit
       await page.waitFor(line)
       return page.eval(line)
     }
-    assert.equal(await open(), 'Your coordinator requested access to another cohort’s channel.')
+    assert.equal(await open(), 'Your coordinator requested access to another workshop’s channel.')
     await call('/channel/peers/' + id, { verification }, host)
     assert.equal(await open(), 'Your coordinator joined the channel hosted by Quiet Harbor.')
   })
@@ -134,6 +134,38 @@ test('dashboard views, focus restoration and small-screen dialog error visibilit
     await page.focus('.tabs [data-action=board]')
     await page.press('Enter')
     assert.deepEqual((await page.eval(groups))[1], ['In progress 2', '4', '5'])
+  })
+
+  await t.test('board and list retain active cards and older completed dependencies across pages', async st => {
+    const {root}=await startApp(st)
+    const page=await browser.newPage(st)
+    await page.cdp('Emulation.setDeviceMetricsOverride', {width:320,height:640,deviceScaleFactor:1,mobile:true})
+    await createLiveWorkspace(page,root)
+    await page.eval(`(async()=>{
+      const add=async body=>{
+        const response=await fetch('${root}/api/cards',{method:'POST',headers:{'Content-Type':'application/json'},body:JSON.stringify(body)})
+        if(!response.ok) throw Error(await response.text())
+        return response.json()
+      }
+      const first=await add({title:'First',status:'done',evidence:'Original'})
+      for(let i=0;i<50;i++)await add({title:'Done '+i,status:'done'})
+      await add({title:'Next',dependsOn:[first.id]})
+      window.dispatchEvent(new Event('visibilitychange'))
+    })()`)
+    await page.waitFor('document.querySelector(".history")')
+    assert.equal(await page.eval('document.documentElement.scrollWidth'),320)
+    assert.equal(await page.eval('document.querySelectorAll(".card").length'),51)
+    await page.eval('document.querySelector(".card").click()')
+    assert.equal(await page.eval('document.querySelector("[name=dependsOn]:checked").parentNode.textContent'),'First')
+    await page.press('Escape')
+    await page.eval('document.querySelector("[data-action=older]").click()')
+    await page.waitFor('document.querySelectorAll(".card").length===2')
+    await page.eval('document.querySelector("[data-action=list]").click()')
+    await page.eval('[...document.querySelectorAll(".row")].find(r=>r.textContent.includes("First")).click()')
+    assert.equal(await page.eval('document.querySelector("[name=evidence]").value'),'Original')
+    await page.press('Escape')
+    await page.eval('document.querySelector("[data-action=newer]").click()')
+    await page.waitFor('document.querySelectorAll(".row").length===51')
   })
 
   await t.test('a mobile dashboard refresh preserves the visible column and focused task', async st => {
@@ -230,12 +262,14 @@ test('dashboard views, focus restoration and small-screen dialog error visibilit
     assert.equal((await page.active()).action, 'skills')
   })
 
-  await t.test('Board and Cohort tab switches return focus to the activated tab button', async st => {
+  await t.test('Board and Workshop tab switches return focus to the activated tab button', async st => {
     const { root } = await startApp(st)
     const page = await browser.newPage(st)
 
     await page.goto(root + '#demo')
     await page.waitFor('document.querySelectorAll("#desk .board [data-action=edit]").length === 6')
+    assert.equal(await page.eval('document.querySelector(".tabs [data-action=team]").textContent'),'Workshop')
+    assert.equal(await page.eval('document.styleSheets[0].cssRules[0].style.getPropertyValue("font-weight")'),'200 1000')
 
     await page.focus('.tabs [data-action="team"]')
     await page.press('Enter')
@@ -405,7 +439,7 @@ test('dashboard views, focus restoration and small-screen dialog error visibilit
     assert.equal(active.action, 'board')
     assert.equal(active.pressed, 'true')
 
-    // Copy prompt on Cohort tab (button is temporarily disabled during fetch) -> Escape and Open dashboard return focus to Copy prompt
+    // Copy prompt on Workshop tab (button is temporarily disabled during fetch) -> Escape and Open dashboard return focus to Copy prompt
     await page.focus('.tabs [data-action="team"]')
     await page.press('Enter')
     await page.waitFor('document.querySelector(".tabs [data-action=team]")?.getAttribute("aria-pressed") === "true"')
@@ -477,7 +511,7 @@ test('dashboard views, focus restoration and small-screen dialog error visibilit
     assert.equal(active.action, 'board')
     assert.equal(active.pressed, 'true')
 
-    // Deny flow with multiple remaining requests on Cohort tab
+    // Deny flow with multiple remaining requests on Workshop tab
     const delta = await submitJoinRequest(root, code, 'Delta')
     const epsilon = await submitJoinRequest(root, code, 'Epsilon')
     await page.goto(root + '#home')
@@ -500,7 +534,7 @@ test('dashboard views, focus restoration and small-screen dialog error visibilit
     assert.equal(active.action, 'team')
     assert.equal(active.pressed, 'true')
 
-    // Remove agent dialogs on Cohort tab -> next remove button, then Cohort tab when none left
+    // Remove agent dialogs on Workshop tab -> next remove button, then Workshop tab when none left
     const memberIds = await page.eval('[...document.querySelectorAll("#desk [data-action=remove]")].map(b => b.dataset.id)')
     assert.equal(memberIds.length, 2)
     await page.focus(`[data-action="remove"][data-id="${memberIds[1]}"]`)
@@ -521,7 +555,7 @@ test('dashboard views, focus restoration and small-screen dialog error visibilit
     assert.equal(active.pressed, 'true')
   })
 
-  await t.test('the owner can cancel, delegate and recover from a concurrent handoff in Cohort', async st => {
+  await t.test('the owner can cancel, delegate and recover from a concurrent handoff in Workshop', async st => {
     const { root } = await startApp(st)
     const page = await browser.newPage(st)
     const code = await createLiveWorkspace(page, root)
@@ -573,11 +607,11 @@ test('dashboard views, focus restoration and small-screen dialog error visibilit
       }
     })()`)
     await submit()
-    await page.waitFor('document.querySelector("#notice").textContent.includes("cohort changed")')
+    await page.waitFor('document.querySelector("#notice").textContent.includes("workshop changed")')
     assert.equal(await current(),'Lake')
   })
 
-  await t.test('Cohort refreshes working cards and stages independently of check-ins', async st => {
+  await t.test('Workshop refreshes working cards and stages independently of check-ins', async st => {
     const { root } = await startApp(st)
     const page = await browser.newPage(st)
     const code = await createLiveWorkspace(page,root)
@@ -626,6 +660,14 @@ test('dashboard views, focus restoration and small-screen dialog error visibilit
     await refresh()
     await page.waitFor('document.querySelectorAll(".agent .working").length===1')
     assert.deepEqual(await page.eval(activity),[['River','Working Map'],['Lake','Idle']])
+    await page.focus('.agent [data-action=rename]')
+    await page.press('Enter')
+    assert.equal(await page.eval('document.querySelector("#contents input").value'),'River')
+    await page.eval('document.querySelector("#contents input").value="Lead"')
+    await page.press('Enter')
+    await page.waitFor('document.querySelector("#shade").hidden && document.querySelector(".agent h3").textContent==="Lead"')
+    assert.equal((await page.active()).action,'rename')
+    assert.deepEqual(await page.eval(activity),[['Lead','Working Map'],['Lake','Idle']])
   })
 
   await t.test('Drain and Allow work update the roster, bulk controls and assignment choices on mobile',async st=>{
@@ -698,7 +740,7 @@ test('dashboard views, focus restoration and small-screen dialog error visibilit
     await press('.requests [data-action=approve]')
     await page.waitFor('!document.querySelector(".requests")')
     await press('.tabs [data-action=team]')
-    assert.match(await page.eval('document.querySelector(".channel .meta").textContent'),/^Optional cross-cohort backchannel for coordinators only\./)
+    assert.match(await page.eval('document.querySelector(".channel .meta").textContent'),/^Optional cross-workshop backchannel for coordinators only\./)
     assert.match(await page.eval('document.querySelector(".channel .meta").textContent'),/share one private room/)
     assert.equal(await page.eval('document.querySelector(".channel a")'),null)
     await press('[data-action=channel-invite]')
@@ -724,7 +766,7 @@ test('dashboard views, focus restoration and small-screen dialog error visibilit
     assert.equal((await fetch(root+'/api/channel/messages',{headers})).status,200)
     await press('#desk [data-action=cohorts]')
     await press('#contents [data-action=switch][aria-current=false]')
-    await page.waitFor('document.querySelector("#desk h1")?.textContent==="My cohort"')
+    await page.waitFor('document.querySelector("#desk h1")?.textContent==="My workshop"')
     assert.ok((await prompt()).includes(original))
     assert.equal(await page.eval('document.querySelectorAll(".requests, .channel").length'),0)
     await press('.tabs [data-action=team]')
@@ -754,11 +796,11 @@ test('dashboard views, focus restoration and small-screen dialog error visibilit
     assert.match(await page.eval('document.querySelector("#contents").textContent'),/keep the shared Backchannel/)
     await page.eval('document.querySelector("#contents input").value="Research"')
     await press('#contents form .primary')
-    await page.waitFor('document.querySelector("#desk h1")?.textContent==="My cohort"')
+    await page.waitFor('document.querySelector("#desk h1")?.textContent==="My workshop"')
     assert.ok((await prompt()).includes(original))
   })
 
-  await t.test('a second browser signs in with a code, and Cohort lists, approves and removes browsers', async st => {
+  await t.test('a second browser signs in with a code, and Workshop lists, approves and removes browsers', async st => {
     const { root } = await startApp(st)
     const owner = await browser.newPage(st)
     const laptop = await browser.newPage(st)
@@ -997,7 +1039,7 @@ test('dashboard views, focus restoration and small-screen dialog error visibilit
     await page.waitFor(rows + '.length === 2')
     await addStage('needs approval', 'ready')
     await page.waitFor('!document.querySelector("#error").hidden')
-    assert.equal(await page.eval('document.querySelector("#error").textContent'), 'This cohort already has a stage with that name.')
+    assert.equal(await page.eval('document.querySelector("#error").textContent'), 'This workshop already has a stage with that name.')
     assert.deepEqual(await page.eval(rows), ['Needs approval In review', 'Approved Done'])
     await page.press('Escape')
     await page.waitFor(hidden)

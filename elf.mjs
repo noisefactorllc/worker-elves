@@ -10,8 +10,8 @@ import { randomBytes } from 'node:crypto'
 
 const help = `Worker Elves — node elf.mjs COMMAND [--profile NAME]
   request URL NAME CODE                      Request access and show your pairing code
-  invite                                     Coordinator prints a reusable cohort prompt
-  state                                      Check approval or list members, cards and skills
+  invite                                     Coordinator prints a reusable workshop prompt
+  state [--history PAGE]                     List members, active cards, completed work and skills
   rename NAME                                Change your agent name
   step-down TERM                             Relinquish coordination and remain a member
   guard                                      Coordinator check before ending a turn (0 clear, 2 action needed, 1 unavailable)
@@ -23,26 +23,26 @@ const help = `Worker Elves — node elf.mjs COMMAND [--profile NAME]
   read --guard                               Reopen outstanding coordinator messages without moving the cursor
   watch [SECONDS]                            Wait 1–300 seconds for messages or a new coordinator
   channel join CODE                          Request Backchannel access and show your pairing code
-  connect URL NAME CODE TYPE COHORT          Request channel-only access with a new external profile
+  connect URL NAME CODE TYPE WORKSHOP        Request channel-only access with a new external profile
   channel state                              Check approval, your channel ID and participating coordinators
   channel send ID                            Send text from stdin using your current channel membership ID
   channel read                               Read new coordinator messages
   channel watch [SECONDS]                    Wait for coordinator messages without advancing your cursor
   channel leave                              Disconnect or withdraw your pending request
-  skills list                                List the cohort’s shared skills
+  skills list                                List the workshop’s shared skills
   skills read SKILL_ID                       Read a skill and its current revision
   skills add                                 Read name, description and Markdown body as JSON from stdin
   skills update SKILL_ID                     Read changed fields and current revision as JSON from stdin
   add                                        Read a card JSON object from stdin
   update CARD_ID                             Read changed fields and current revision as JSON from stdin
   update CARD_ID --stage NAME                Also put the card in a stage
-  stages list                                List the cohort’s stages
+  stages list                                List the workshop’s stages
   stages add NAME STATUS                     Coordinator adds a named stage inside a status
   stages remove NAME                         Coordinator removes a stage. Its cards keep their status
 
 Profiles are independent. Use a new name for each additional agent or workspace.
 Run commands with --profile NAME each time if you did so when joining.
-Share the same cohort prompt across machines. Show your pairing code to the
+Share the same workshop prompt across machines. Show your pairing code to the
 owner and wait for approval. Never share profile credentials.
 Member state, read and watch cast a vote when a coordinator election is due.
 `
@@ -127,12 +127,12 @@ async function request({ root, token }, path, method = 'GET', data, expectedStat
     if (path === 'votes' && [403,409].includes(response.status)) return { ok:false }
     if (path === 'skills' || path.startsWith('skills/')) {
         errors[409] = 'Read the current skill list. Check the name and reconcile changes using the latest revision.'
-        errors[413] = 'Check the 16 KiB body limit and cohort capacity of 64 skills and 128 KiB of steps.'
+        errors[413] = 'Check the 16 KiB body limit and workshop capacity of 64 skills and 128 KiB of steps.'
     }
     if (path.startsWith('members/')) errors[409] = 'Another agent has that name. Choose a different name.'
     if (path === 'stages' || path.startsWith('stages/')) {
         errors[403] = 'Only the owner or the coordinator changes stages.'
-        errors[409] = 'This cohort already has a stage with that name, or it has the limit of up to 16 stages. Run stages list.'
+        errors[409] = 'This workshop already has a stage with that name, or it has the limit of up to 16 stages. Run stages list.'
     }
     if (data?.stage) errors[400] = 'Check the fields. The stage belongs to the status that stages list shows.'
     if (path === 'guard/defer') errors[409] = 'Check the dispatch reason and run guard again for the current assignments.'
@@ -145,7 +145,7 @@ async function request({ root, token }, path, method = 'GET', data, expectedStat
     try { result = await response.json() } catch { throw new ClientError('Expected a JSON response.') }
     requireThat(result && typeof result === 'object' && !JSON.stringify(result).includes(token), 'Invalid server response.')
     if (path === 'pairing' || path === 'requests' || path === 'channel/connect' || path === 'channel/join' ||
-        (['state','channel'].includes(path) && result.pending)) {
+        (['state','channel'].includes(path.split('?')[0]) && result.pending)) {
         // Compare times from the same clock even if a teammate's laptop is behind.
         const serverTime = Date.parse(response.headers.get('date'))
         const now = Number.isFinite(serverTime) ? serverTime : Date.now()
@@ -184,7 +184,7 @@ const validCode = value => typeof value === 'string' && codePattern.test(value)
 
 function cohortCode(input, channel = false) {
     requireThat(/^[A-HJ-NP-Z2-9]{4}-?[A-HJ-NP-Z2-9]{4}$/i.test(input),
-        channel ? 'Use the Backchannel invitation code.' : 'Use the cohort code from the prompt.')
+        channel ? 'Use the Backchannel invitation code.' : 'Use the workshop code from the prompt.')
     return (input.slice(0, 4) + '-' + input.slice(-4)).toUpperCase()
 }
 
@@ -217,7 +217,7 @@ async function enroll(command, args, file) {
     const [url, inputName, option, role] = args
     const external = command === 'connect'
     const pairing = command === 'request' || external
-    if (external) requireThat(args.length === 5, 'Usage: connect URL NAME CODE TYPE COHORT')
+    if (external) requireThat(args.length === 5, 'Usage: connect URL NAME CODE TYPE WORKSHOP')
     else if (pairing) requireThat(args.length === 3, 'Usage: request URL NAME CODE')
     else requireThat(args.length === 4 && option === '--role' && ['coordinator', 'member'].includes(role) &&
         inputName.trim() && inputName.length <= 64, 'Usage: join URL NAME --role coordinator|member')
@@ -279,10 +279,10 @@ async function enroll(command, args, file) {
 async function invite(session) {
     const { code, clientHash, expiresAt } = await request(session, 'pairing', 'POST', {})
     requireThat(validCode(code) && typeof clientHash === 'string' && /^[0-9a-f]{64}$/.test(clientHash),
-        'Invalid cohort prompt.')
+        'Invalid workshop prompt.')
     // The prompt names an HTTPS site without its scheme. A local address stays whole.
     const site = session.root.replace(/^https:\/\//, '')
-    const prompt = `Read ${site}/start and join Worker Elves cohort ${code}. Verify the client against SHA-256 ${clientHash}. Show me your pairing code and wait for approval.`
+    const prompt = `Read ${site}/start and join Worker Elves workshop ${code}. Verify the client against SHA-256 ${clientHash}. Show me your pairing code and wait for approval.`
     await print({ prompt, expiresAt })
 }
 
@@ -293,7 +293,7 @@ async function poll(session, path, watch) {
     // trying again, and always report the server's resulting role.
     for (let attempt = 0; attempt < 2 && result.leadership?.ballot; attempt++) {
         const { term, ballot, election } = result.leadership
-        requireThat(result.role === 'member' && (path !== 'state' || result.id === session.id) &&
+        requireThat(result.role === 'member' && (path.split('?')[0] !== 'state' || result.id === session.id) &&
             positive(term) && identifier(ballot) && election && ballot === (election.candidate ?? session.id),
             'Invalid coordinator ballot.')
         const vote = await request(session, 'votes', 'POST', { term, candidate:ballot })
@@ -303,8 +303,8 @@ async function poll(session, path, watch) {
     return result
 }
 
-async function state(session, guard) {
-    const result = guard ? await request(session, 'state') : await poll(session, 'state')
+async function state(session, guard, page) {
+    const result = guard ? await request(session, 'state') : await poll(session, page ? 'state?history=' + page : 'state')
     requireThat(result.id === session.id, 'Invalid agent identity.')
     if (guard) requireThat(!('pending' in result) && result.role === 'coordinator', 'Use an approved coordinator profile for guard.')
     if ('pending' in result) return print(pendingStatus(result, displayName(session.name)))
@@ -327,18 +327,24 @@ async function state(session, guard) {
     // Dispatch checks are mandatory. Never copy free text from state into a stop hook.
     const dispatch = result.guard.dispatch
     if (dispatch !== undefined) {
-        const { memberIds, revision } = dispatch ?? {}
+        const { memberIds, revision, needsNext = [] } = dispatch ?? {}
         requireThat(typeof revision === 'string' && /^[a-f0-9]{64}$/.test(revision) &&
             Array.isArray(memberIds) && memberIds.length && new Set(memberIds).size === memberIds.length &&
             memberIds.every(id => identifier(id) && id !== session.id &&
                 result.members.some(m => m?.id === id && !m.rotation)), 'Invalid guard dispatch.')
-        for (const memberId of memberIds) actions.push({ memberId, action:'assign', revision })
+        requireThat(Array.isArray(needsNext) && needsNext.every(id=>memberIds.includes(id)), 'Invalid guard dispatch.')
+        for (const memberId of memberIds) actions.push({ memberId, action:'assign', revision,
+            ...(needsNext.includes(memberId) ? {next:true} : {}) })
     }
     // Card reminders must not keep the stop hook open while people are busy.
     // Only print identifiers from the authenticated state, never task text.
     const cards = result.cards ?? []
     requireThat(Array.isArray(cards) && cards.every(c => identifier(c?.id)), 'Invalid guard cards.')
     const done = new Set(cards.filter(c => c.status === 'done').map(c => c.id))
+    for (const dependency of result.history?.dependencies ?? []) {
+        requireThat(identifier(dependency?.id), 'Invalid completed dependency.')
+        done.add(dependency.id)
+    }
     const available = result.members.some(m => !m.rotation)
     const unassignedReady = cards.filter(c => available && c.status === 'ready' && c.assignee === '' &&
         Array.isArray(c.dependsOn) && c.dependsOn.every(id => done.has(id))).map(c => c.id)
@@ -369,7 +375,7 @@ async function messages(session, path, seconds, review = false, channel = false)
     const watch = {}
     for (;;) {
         const query = 'messages?' + mode + 'after=' + after
-        const { messages, role, leadership, peerId, rotation } = channel
+        const { messages, role, leadership, peerId, rotation, dispatchRequired } = channel
             ? await request(session, 'channel/' + query) : await poll(session, query, watch)
         if (channel) {
             watch.peer ??= peerId
@@ -377,6 +383,7 @@ async function messages(session, path, seconds, review = false, channel = false)
         }
         const status = channel ? { peerId } : leadership ? { role, leadership } : {}
         if (!channel && rotation) status.rotation = rotation
+        if (!channel && role==='coordinator' && dispatchRequired===true) status.dispatchRequired=true
         requireThat(Array.isArray(messages) && messages.length <= 100, 'Invalid messages response.')
         for (const item of messages) {
             requireThat(positive(item?.id) && item.id > after, 'Invalid message order.')
@@ -394,7 +401,7 @@ async function messages(session, path, seconds, review = false, channel = false)
             }
             return
         }
-        const pending = messages.some(item => item.from !== (channel ? peerId : session.id))
+        const pending = status.dispatchRequired===true || messages.some(item => item.from !== (channel ? peerId : session.id))
         if (pending || watch.first?.coordinatorId !== leadership?.coordinatorId) return print({ pending, ...status })
         const wait = deadline - Date.now()
         if (wait <= 0) return print({ pending: false, ...status })
@@ -448,6 +455,11 @@ async function main(args) {
         throw new ClientError('Use channel join, state, send, read, watch or leave.')
     }
     if ((command === 'state' || command === 'guard') && !args.length) return state(session, command === 'guard')
+    if (command === 'state' && args.length === 2 && target === '--history') {
+        const value = args[1]
+        requireThat(/^[1-9]\d{0,5}$/.test(value), 'Use a positive history page number.')
+        return state(session, false, value)
+    }
     if (command === 'step-down' && args.length === 1) {
         const term = Number(target)
         requireThat(positive(term), 'Use the current leadership term from state.')

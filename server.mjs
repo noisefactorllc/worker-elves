@@ -86,7 +86,7 @@ if (process.argv[1] && fileURLToPath(import.meta.url) === resolve(process.argv[1
     console.log(`Worker Elves • Node 24 or later • no package install required
 
   node server.mjs
-  Open http://127.0.0.1:3000 in a browser. Copy one cohort prompt for
+  Open http://127.0.0.1:3000 in a browser. Copy one workshop prompt for
   your trusted agents. Match each agent’s pairing code in the dashboard
   before approving it. The first agent you approve becomes coordinator.
 
