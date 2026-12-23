@@ -135,6 +135,7 @@ async function request({ root, token }, path, method = 'GET', data, expectedStat
         errors[409] = 'This cohort already has a stage with that name, or it has the limit of up to 16 stages. Run stages list.'
     }
     if (data?.stage) errors[400] = 'Check the fields. The stage belongs to the status that stages list shows.'
+    if (path === 'guard/defer') errors[409] = 'Check the dispatch reason and run guard again for the current assignments.'
     if (response.status === 409 && (path === 'guard/dismiss' || data?.replyTo !== undefined)) {
         throw new ClientError('Messages changed or were not read. Run read and guard again before replying or dismissing.')
     }
@@ -323,6 +324,16 @@ async function state(session, guard) {
         requireThat(action === 'checkIn' || action === 'restartWatch', 'Invalid guard action.')
         return { memberId, action }
     })
+    // Dispatch checks are mandatory. Never copy free text from state into a stop hook.
+    const dispatch = result.guard.dispatch
+    if (dispatch !== undefined) {
+        const { memberIds, revision } = dispatch ?? {}
+        requireThat(typeof revision === 'string' && /^[a-f0-9]{64}$/.test(revision) &&
+            Array.isArray(memberIds) && memberIds.length && new Set(memberIds).size === memberIds.length &&
+            memberIds.every(id => identifier(id) && id !== session.id &&
+                result.members.some(m => m?.id === id && !m.rotation)), 'Invalid guard dispatch.')
+        for (const memberId of memberIds) actions.push({ memberId, action:'assign', revision })
+    }
     // Card reminders must not keep the stop hook open while people are busy.
     // Only print identifiers from the authenticated state, never task text.
     const cards = result.cards ?? []

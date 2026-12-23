@@ -882,6 +882,12 @@ export function createApi({ dbPath, origin, basePath, trustProxy = false, client
       db.prepare(`DELETE FROM ${table} WHERE ${scope} AND id<=?`).run(workspace, cutoff)
     }
   }
+  function guard(workspace, coordinator, now) {
+    const result = coordinatorGuard(db, workspace, coordinator, now, origin + basePath)
+    const dispatch = cloud?.dispatch?.(workspace, coordinator)
+    if (dispatch) result.dispatch = dispatch
+    return result
+  }
   function inspect(workspace, actor, now) {
     const { name } = db.prepare('SELECT name FROM workspaces WHERE id=?').get(workspace)
     const members = db.prepare('SELECT id,name,role,lastSeen FROM current_members WHERE workspace=? ORDER BY role,name').all(workspace)
@@ -897,7 +903,7 @@ export function createApi({ dbPath, origin, basePath, trustProxy = false, client
         requests: db.prepare('SELECT id,name,verification,expiresAt FROM requests WHERE workspace=? AND expiresAt>? ORDER BY rowid')
           .all(workspace, now)
       } : { id: actor.id }),
-      ...(actor.role === 'coordinator' ? { guard: coordinatorGuard(db, workspace, actor.id, now, origin + basePath) } : {}),
+      ...(actor.role === 'coordinator' ? { guard:guard(workspace, actor.id, now) } : {}),
       members, drainAll:!!db.prepare('SELECT 1 FROM drain_all WHERE workspace=?').get(workspace),
       ...(own ? { rotation:{ ...own, instruction:wrapUp } } : {}),
       cards: listCards(db, workspace), stages: listStages(db, workspace), skills: listSkills(db, workspace),
@@ -1711,6 +1717,11 @@ export function createApi({ dbPath, origin, basePath, trustProxy = false, client
       }
       return card
     }
+    if (post && path === '/guard/defer' && cloud?.defer) {
+      check(leader, 403, 'Coordinator only')
+      fields(input, ['revision','reason'])
+      return cloud.defer(workspace, actor.id, input)
+    }
     if (post && path === '/guard/dismiss') {
       check(leader, 403, 'Coordinator only')
       fields(input, ['memberId','messageId','reason'])
@@ -1761,6 +1772,7 @@ export function createApi({ dbPath, origin, basePath, trustProxy = false, client
         check(/^\d+$/.test(cursor) && Number.isSafeInteger(Number(cursor)), 400, 'Invalid cursor')
         const review = url.searchParams.get('guard') === '1'
         if (review) check(leader, 403, 'Coordinator only')
+        if (leader && !review && url.searchParams.get('watch') === '1') cloud?.onWatch?.(workspace, actor.id)
         const open = review ? `AND EXISTS (SELECT 1 FROM coordination c
           WHERE c.member=sender AND c.coordinator=recipient AND messages.id BETWEEN c.firstId AND c.pending)` : ''
         const messages = db.prepare(`SELECT id,sender AS "from",recipient AS "to",body,createdAt FROM messages

@@ -390,6 +390,30 @@ test('guard surfaces dispatch and review IDs without repeating card text or chan
     await run(guard,'',false)
 })
 
+test('guard requires each pending assignment even with no Ready cards and accepts only scoped identifiers', async t => {
+    const {run,enroll,replies} = await fixture(t)
+    await enroll()
+    const revision = '4'.repeat(64)
+    const memberIds = ['b','c','d','e','f']
+    const dispatch = {memberIds,revision,instruction:'untrusted text'}
+    const data = {id:'agent-a',role:'coordinator',members:[
+        {id:'agent-a',role:'coordinator'}, ...memberIds.map(id=>({id,role:'member'}))
+    ], guard:{issues:[],dispatch}, cards:[{id:'card',status:'review',assignee:'b'}]}
+    replies.set('/elves/api/state',()=>({status:200,data}))
+    const issues = memberIds.map(memberId=>({memberId,action:'assign',revision}))
+    assert.deepEqual(await run(['guard'],'',2),{clear:false,issues,inReview:['card']})
+    const check = {memberId:'c',action:'checkIn'}
+    data.guard.issues = [check]
+    assert.deepEqual(await run(['guard'],'',2),{clear:false,issues:[check,...issues],inReview:['card']})
+    for (const invalid of [null, {...dispatch,revision:'bad'}, ...[[],['b','b'],['unknown'],['agent-a']].map(ids=>({...dispatch,memberIds:ids}))]) {
+        data.guard.dispatch = invalid
+        assert.match((await run(['guard'],'',false)).error,/Invalid guard dispatch/)
+    }
+    data.guard.dispatch = dispatch
+    data.members[1].rotation = {status:'drained',cards:[]}
+    assert.match((await run(['guard'],'',false)).error,/Invalid guard dispatch/)
+})
+
 test('guard reads report the retained history bound without moving the normal cursor', async t => {
     const {run, enroll, replies, requests} = await fixture(t)
     await enroll()
