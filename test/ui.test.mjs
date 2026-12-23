@@ -577,6 +577,57 @@ test('dashboard views, focus restoration and small-screen dialog error visibilit
     assert.equal(await current(),'Lake')
   })
 
+  await t.test('Cohort refreshes working cards and stages independently of check-ins', async st => {
+    const { root } = await startApp(st)
+    const page = await browser.newPage(st)
+    const code = await createLiveWorkspace(page,root)
+    const call = (path,body,method='POST') => page.eval(`(async()=>{
+      const response = await fetch(${JSON.stringify(root+'/api/'+path)}, {
+        method:${JSON.stringify(method)}, headers:{'Content-Type':'application/json'}, body:${JSON.stringify(JSON.stringify(body))}
+      })
+      if (!response.ok) throw Error(await response.text())
+      return response.json()
+    })()`)
+    const join = async (name,role) => {
+      const {id,verification} = await submitJoinRequest(root,code,name)
+      await call('requests/'+id,{role,verification})
+      return id
+    }
+    const lead = await join('River','coordinator')
+    const member = await join('Lake','member')
+    const stage = await call('stages',{name:'Checking output',status:'working'})
+    const title = '<b>Chart</b> & '+'x'.repeat(150)
+    const card = await call('cards',{title,assignee:member,stage:stage.id})
+    for (const status of ['ready','review','blocked','done']) {
+      await call('cards',{title:status,assignee:lead,status})
+    }
+    const refresh = () => page.eval('window.dispatchEvent(new Event("visibilitychange"))')
+    await refresh()
+    await page.waitFor('document.querySelectorAll(".card").length===5')
+    await page.focus('.tabs [data-action=team]')
+    await page.press('Enter')
+    const activity = `[...document.querySelectorAll(".agent")].map(row=>[
+      row.querySelector('h3').textContent,
+      ...[...row.querySelectorAll('.activity')].map(el=>el.textContent.replace(/\\s+/g,' ').trim())
+    ])`
+    assert.deepEqual(await page.eval(activity),[['River','Idle'],['Lake','Working '+title+' · Checking output']])
+    assert.match(await page.eval('document.querySelector(".agent .meta").textContent'),/Coordinator · Checked in/)
+    assert.equal(await page.eval('document.querySelector(".activity b")'),null)
+    await page.cdp('Emulation.setDeviceMetricsOverride',{width:320,height:568,deviceScaleFactor:1,mobile:true})
+    assert.ok(await page.eval('[...document.querySelectorAll(".agent,.activity")].every(el=>el.scrollWidth<=el.clientWidth)'))
+    await page.focus('.agent [data-action=delegate]')
+    const moved = await call('cards/'+card.id,{revision:card.revision,assignee:lead,title:'Chart'},'PATCH')
+    await call('cards',{title:'Map',assignee:lead,status:'working'})
+    await refresh()
+    await page.waitFor('document.querySelectorAll(".agent:first-child .working").length===2')
+    assert.deepEqual(await page.eval(activity),[['River','Working Chart · Checking output','Working Map'],['Lake','Idle']])
+    assert.equal((await page.active()).action,'delegate')
+    await call('cards/'+card.id,{revision:moved.revision,status:'review'},'PATCH')
+    await refresh()
+    await page.waitFor('document.querySelectorAll(".agent .working").length===1')
+    assert.deepEqual(await page.eval(activity),[['River','Working Map'],['Lake','Idle']])
+  })
+
   await t.test('Drain and Allow work update the roster, bulk controls and assignment choices on mobile',async st=>{
     const {root}=await startApp(st)
     const page=await browser.newPage(st)

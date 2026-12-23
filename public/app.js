@@ -322,7 +322,7 @@ function sample() {
 let membersById, cardsById
 const extension = extraLink ? (await import('./extension.js')).default({
   base, escape, show, form, avatar, renderPeople, api, refresh, profile, nextRole, notice, options, expiry,
-  rotationControl, rotationLabel,
+  rotationControl, rotationLabel, workStatus,
   get workspace() { return workspace },
   get current() { return !desk.hidden && !demo && workspace },
   get generation() { return generation },
@@ -368,13 +368,23 @@ function rotationTools() {
     </div>
   </div>`
 }
+function workStatus(m) {
+  const cards = workspace.cards.filter(c=>c.assignee===m.id && c.status==='working')
+  if (!cards.length) return '<div class="activity"><span class="status">Idle</span></div>'
+  return cards.map(c=>{
+    const stage = stageOf(c)
+    return `<div class="activity"><span class="status working">Working</span>
+      <span><bdi>${escape(c.title)}</bdi>${stage?' <small>· <bdi>'+escape(stage.name)+'</bdi></small>':''}</span></div>`
+  }).join('')
+}
 function agentList(members) {
   return members.map(m=>{
     const age = Math.floor((Date.now()-m.lastSeen)/60000)
     const when = age<1 ? 'Checked in just now' : age<60 ? 'Seen '+age+' min ago' : 'Seen '+new Date(m.lastSeen).toLocaleDateString()
     const lead = m.role==='coordinator'
     return `<li class="person agent">${avatar(m.id)}<div><h3><bdi>${escape(m.name)}</bdi></h3>
-      <span class="meta">${lead?'<strong>Coordinator</strong>':'Member'}${m.rotation?' · <strong>'+rotationLabel(m)+'</strong>':''} · ${when}</span></div>
+      <span class="meta">${lead?'<strong>Coordinator</strong>':'Member'}${m.rotation?' · <strong>'+rotationLabel(m)+'</strong>':''} · ${when}</span>
+      ${workStatus(m)}</div>
       <div class="agent-actions">
         ${rotationControl(m)}
         ${lead || m.rotation?'':`<button class="link" data-action="delegate" data-id="${escape(m.id)}" aria-label="Make ${escape(m.name)} coordinator">Make coordinator</button>`}
