@@ -879,6 +879,36 @@ test('an agent changes its own name, and every roster shows the new name with th
   assert.deepEqual(await names({cookie}),{[lead.id]:'Claude api',[member.id]:'Codex docs'})
 })
 
+test('a new name reaches only the Backchannel that the agent is in', async t => {
+  const { send, workspace, enroll, dbPath } = await setup(t)
+  const host = await workspace()
+  await enroll(host,'Kestrel','coordinator')
+  const lead = await enroll(await workspace(),'Heron','coordinator')
+  const code = (await send('POST','/channel/invite',{cookie:host,body:{}})).data.code
+  const ask = async () => (await send('POST','/channel/join',{...lead,body:{code}})).data
+  const admit = async peer =>
+    assert.equal((await send('POST','/channel/peers/'+peer.id,{cookie:host,body:{verification:peer.verification}})).status,200)
+  const rename = async name => assert.equal((await send('PATCH','/members/'+lead.id,{...lead,body:{name}})).status,200)
+  const db = new DatabaseSync(dbPath)
+  t.after(() => db.close())
+  const kept = () => db.prepare('SELECT body,name FROM channel_messages ORDER BY id').all().map(m=>[m.body,m.name])
+  const visit = await ask()
+  await admit(visit)
+  assert.equal((await send('POST','/channel/messages',{...lead,body:{id:visit.id,body:'Agreed'}})).status,201)
+
+  // The host ends the visit. The visitor cannot change what the host keeps, for example to the name of the host's own agent.
+  assert.equal((await send('DELETE','/channel/peers/'+visit.id,{cookie:host})).status,200)
+  await rename('Kestrel')
+  assert.deepEqual(kept(),[['Agreed','Heron']])
+  // A request to return changes nothing until the host approves it.
+  const again = await ask()
+  await rename('Merlin')
+  assert.deepEqual(kept(),[['Agreed','Heron']])
+  await admit(again)
+  await rename('Osprey')
+  assert.deepEqual(kept(),[['Agreed','Osprey']])
+})
+
 test('an upgrade records which agent sent each Backchannel message, so a later rename reaches them', async t => {
   const { send, workspace, enroll, reopen, dbPath } = await setup(t)
   const cookie = await workspace()
@@ -1517,9 +1547,7 @@ test('a cohort names stages inside the built-in statuses, and only its owner and
 
   // Members and other cohorts change nothing.
   assert.equal((await add(member, { name: 'Mine', status: 'ready' })).status, 403)
-  assert.equal((await send('PATCH', '/stages/' + build.id, { ...member, body: { name: 'Mine' } })).status, 403)
   assert.equal((await send('DELETE', '/stages/' + build.id, member)).status, 403)
-  assert.equal((await send('PATCH', '/stages/' + build.id, { cookie: elsewhere, body: { name: 'Theirs' } })).status, 404)
   assert.equal((await send('DELETE', '/stages/' + build.id, { cookie: elsewhere })).status, 404)
   assert.equal((await add({}, { name: 'Nobody', status: 'ready' })).status, 401)
 
@@ -1531,12 +1559,6 @@ test('a cohort names stages inside the built-in statuses, and only its owner and
     [{ name: 'needs approval', status: 'ready' }, 409],
   ]) assert.equal((await add({ cookie }, body)).status, status, JSON.stringify(body))
   assert.equal((await add({ cookie: elsewhere }, { name: 'Needs approval', status: 'done' })).status, 201)
-
-  const renamed = await send('PATCH', '/stages/' + build.id, { ...lead, body: { name: 'Second draft' } })
-  assert.deepEqual(renamed.data, { id: build.id, name: 'Second draft', status: 'working' })
-  assert.equal((await send('PATCH', '/stages/' + build.id, { cookie, body: { name: 'NEEDS APPROVAL' } })).status, 409)
-  assert.equal((await send('PATCH', '/stages/' + build.id, { cookie, body: { name: 'second DRAFT' } })).status, 200)
-  assert.equal((await send('PATCH', '/stages/' + build.id, { cookie, body: { name: 'Ok', status: 'done' } })).status, 400)
 
   for (let i = 2; i < 16; i++) assert.equal((await add({ cookie }, { name: 'Stage ' + i, status: 'ready' })).status, 201)
   const full = await add({ cookie }, { name: 'One too many', status: 'ready' })
@@ -1561,6 +1583,7 @@ test('a card in a stage follows the rules of its status, and leaves the stage wh
   const stage = async (who, name, status) => (await send('POST', '/stages', { ...who, body: { name, status } })).data
   const approval = await stage({ cookie }, 'Needs approval', 'review')
   const approved = await stage(lead, 'Approved', 'done')
+  const second = await stage(lead, 'Second look', 'review')
   const theirs = await stage({ cookie: foreign }, 'Needs approval', 'review')
   const cards = async who => (await send('GET', '/state', who)).data.cards
   const edit = (who, card, body) => send('PATCH', '/cards/' + card.id, { ...who, body: { revision: card.revision, ...body } })
@@ -1574,12 +1597,14 @@ test('a card in a stage follows the rules of its status, and leaves the stage wh
   for (const who of [{ cookie }, lead, member]) {
     assert.deepEqual((await cards(who)).map(c => [c.title, c.status, c.stage]), [['Base', 'review', approval.id], ['Next', 'ready', undefined]])
   }
-  // The dependency rule reads the status, not the stage.
+  // The dependency rule reads the status, not the stage. A stage alone meets the rule of its status.
   assert.equal((await edit(member, next, { status: 'working' })).status, 409)
+  assert.equal((await edit(member, next, { stage: approval.id })).data.error, 'Finish dependencies first')
 
   // A stage belongs to one status of this cohort.
   assert.equal((await edit(member, card, { status: 'working', stage: approval.id })).status, 400)
   assert.equal((await edit(member, card, { stage: theirs.id })).status, 400)
+  assert.equal((await send('POST', '/cards', { ...lead, body: { title: 'Elsewhere', stage: theirs.id } })).status, 400)
   assert.equal((await edit(member, card, { stage: 'nope' })).status, 400)
   assert.equal((await edit(member, card, { stage: 7 })).status, 400)
   assert.deepEqual((await cards(lead))[0].stage, approval.id)
@@ -1587,8 +1612,10 @@ test('a card in a stage follows the rules of its status, and leaves the stage wh
   // An edit that keeps the status keeps the stage. An empty stage returns the card to the plain status.
   card = (await edit(lead, card, { title: 'Base work' })).data
   assert.deepEqual([card.status, card.stage], ['review', approval.id])
+  card = (await edit(member, card, { stage: second.id })).data
+  assert.deepEqual([card.status, card.stage, (await cards(lead))[0].stage], ['review', second.id, second.id])
   card = (await edit(member, card, { stage: '' })).data
-  assert.deepEqual([card.status, 'stage' in card], ['review', false])
+  assert.deepEqual([card.status, 'stage' in card, (await cards(lead))[0].stage], ['review', false, undefined])
   card = (await edit(member, card, { status: 'review', stage: approval.id })).data
   assert.equal(card.stage, approval.id)
   // A status change without a stage leaves the stage.
@@ -1600,6 +1627,7 @@ test('a card in a stage follows the rules of its status, and leaves the stage wh
   card = (await edit(lead, card, { stage: approved.id })).data
   assert.deepEqual([card.status, card.stage], ['done', approved.id])
   assert.equal((await edit(member, next, { status: 'working' })).status, 200)
+  assert.equal((await edit(lead, card, { stage: approval.id })).data.error, 'Reopen dependent cards first')
 
   // A new card can start in a stage.
   const started = await send('POST', '/cards', { ...lead, body: { title: 'Started', stage: approval.id, assignee: member.id } })
@@ -2546,6 +2574,23 @@ test('removing a browser leaves the codes and invitations that other browsers ma
   assert.equal((await send('GET', '/state', { cookie: moved.cookie })).status, 200)
 })
 
+test('an invitation from before a transfer ends when the next owner removes a browser', async t => {
+  const { send, workspace, enroll, invite, addBrowser } = await setup(t)
+  const cookie = await workspace()
+  await enroll(cookie, 'Lead', 'coordinator')
+  const laptop = await addBrowser(cookie, 'Laptop')
+  const { token: earlier } = await invite(laptop.cookie)
+  const { token } = (await send('POST', '/recovery', { cookie, body: {} })).data
+  const moved = await send('POST', '/recover', { body: { token } })
+  assert.equal((await send('GET', '/state', { cookie: laptop.cookie })).status, 401)
+  const phone = await addBrowser(moved.cookie, 'Phone')
+  const { token: current } = await invite(moved.cookie)
+  assert.equal((await send('DELETE', '/browsers/' + phone.row.id, { cookie: moved.cookie })).status, 200)
+  const join = (token, name) => send('POST', '/join', { token, body: { name, role: 'member' } })
+  assert.equal((await join(earlier, 'Earlier')).status, 401)
+  assert.equal((await join(current, 'Current')).status, 201)
+})
+
 test('codes and invitations from before their browser was recorded end when any browser is removed', async t => {
   const { send, workspace, enroll, invite, browserCode, signIn, admit, addBrowser, dbPath } = await setup(t)
   const cookie = await workspace()
@@ -2555,6 +2600,11 @@ test('codes and invitations from before their browser was recorded end when any 
   const { code } = await browserCode(cookie)
   const waiting = await signIn(code, 'Tablet')
   const { token: invitation } = await invite(cookie)
+  const neighbor = await workspace()
+  await enroll(neighbor, 'Other lead', 'coordinator')
+  const theirs = { transfer: (await send('POST', '/recovery', { cookie: neighbor, body: {} })).data.token,
+    code: (await browserCode(neighbor)).code, invitation: (await invite(neighbor)).token }
+  const desk = await signIn(theirs.code, 'Desk')
   const db = new DatabaseSync(dbPath)
   try {
     db.exec(`UPDATE workspaces SET recoveryBrowser=NULL; UPDATE browser_codes SET browser=NULL;
@@ -2565,10 +2615,15 @@ test('codes and invitations from before their browser was recorded end when any 
   assert.equal((await send('POST', '/browsers/requests', { body: { code, name: 'Again' } })).status, 401)
   assert.equal((await admit(cookie, waiting.row)).status, 404)
   assert.equal((await send('POST', '/join', { token: invitation, body: { name: 'Guest', role: 'member' } })).status, 401)
+  // Another cohort keeps its own.
+  assert.equal((await admit(neighbor, desk.row)).status, 200)
+  assert.equal((await send('POST', '/browsers/requests', { body: { code: theirs.code, name: 'Tablet' } })).status, 201)
+  assert.equal((await send('POST', '/join', { token: theirs.invitation, body: { name: 'Guest', role: 'member' } })).status, 201)
+  assert.equal((await send('POST', '/recover', { body: { token: theirs.transfer } })).status, 200)
 })
 
 test('a waiting sign-in request counts toward the cohorts that one browser holds', async t => {
-  const { send, workspace, enroll, browserCode, admit } = await setup(t, { trustProxy: true })
+  const { send, workspace, enroll, browserCode, admit, dbPath } = await setup(t, { trustProxy: true })
   let peers = 0
   const from = id => ({ 'x-forwarded-for': '192.0.2.' + (++peers), ...(id ? { 'x-cohort-id': id } : {}) })
   const host = await workspace()
@@ -2609,6 +2664,54 @@ test('a waiting sign-in request counts toward the cohorts that one browser holds
   assert.equal(gone.status, 200)
   const again = await send('POST', '/workspace', { cookie: withdrawn.join('; '), headers: from(first), body: { name: 'Last place' } })
   assert.equal(again.status, 201)
+  // An expired request holds no place.
+  const ask = async name => {
+    const r = await send('POST', '/browsers/requests', { cookie: withdrawn.join('; '), headers: from(), body: { code, name } })
+    assert.equal(r.status, 201)
+    return [...withdrawn, r.cookie].join('; ')
+  }
+  const late = await ask('Late')
+  const db = new DatabaseSync(dbPath)
+  try { db.exec('UPDATE browser_requests SET expiresAt=0') } finally { db.close() }
+  assert.equal((await send('POST', '/workspace', { cookie: late, headers: from(first), body: { name: 'After it' } })).status, 201)
+  // A request and a transfer code for one cohort share one place.
+  const same = await ask('Same cohort')
+  const move = (await send('POST', '/recovery', { cookie: host, headers: from(), body: {} })).data.token
+  assert.equal((await send('POST', '/recover', { cookie: same, headers: from(first), body: { token: move, add: true } })).status, 200)
+})
+
+test('archives, cohorts and a waiting request together stay inside the cookie limit', async t => {
+  const kept = new Set()
+  const { send, workspace, enroll, browserCode, dbPath } = await setup(t, { trustProxy: true, cloudFactory: () => ({
+    state: () => ({}), close() {}, archives: hashes => ({ hashes }), retained: owner => kept.has(owner)
+  }) })
+  let peers = 0
+  const from = id => ({ 'x-forwarded-for': '192.0.2.' + (++peers), ...(id ? { 'x-cohort-id': id } : {}) })
+  const host = await workspace()
+  await enroll(host, 'Lead', 'coordinator')
+  const { code } = await browserCode(host)
+  const archived = []
+  for (let i = 0; i < 9; i++) archived.push((await send('POST', '/workspace', { headers: from(), body: {} })).cookie)
+  for (const cookie of archived) kept.add(digest(cookie))
+  const db = new DatabaseSync(dbPath)
+  try { db.exec('UPDATE workspaces SET expires=0 WHERE pending=1') } finally { db.close() }
+  const jar = [...archived]
+  let first
+  for (let i = 0; i < 6; i++) {
+    const r = await send('POST', '/workspace', { cookie: jar.join('; '), headers: from(first), body: i ? { name: 'Cohort ' + i } : {} })
+    assert.equal(r.status, 201)
+    jar.push(r.cookie)
+    first ??= r.data.workspaceId
+  }
+  const asked = await send('POST', '/browsers/requests', { cookie: jar.join('; '), headers: from(), body: { code, name: 'Tablet' } })
+  assert.equal(asked.status, 201)
+  jar.push(asked.cookie)
+  assert.equal(new Set(jar.map(cookie => cookie.split('=')[0])).size, 16)
+  // One more cookie would make each later call fail, the withdrawal included.
+  const over = await send('POST', '/workspace', { cookie: jar.join('; '), headers: from(first), body: { name: 'Over' } })
+  assert.equal(over.status, 409)
+  assert.equal(over.data.error, 'Browser cohort limit reached')
+  assert.equal((await send('DELETE', '/browsers/requests/' + asked.data.id, { cookie: jar.join('; ') })).status, 200)
 })
 
 test('browser sign-in requests cannot use up the cohort’s agent pairing allowance', async t => {
@@ -2758,9 +2861,10 @@ test('hosted archives follow the browsers signed in when a cohort closes', async
     // A cohort with one browser, the one that holds the owner hash, needs no record.
     assert.deepEqual(db.prepare('SELECT digest,owner FROM retired_browsers').all().map(row => ({ ...row })),
       [{ digest: digest(laptop.cookie), owner: digest(cookie) }])
-    // A start without the archive service keeps the record, so archive access stays the same.
+    // A start without the archive service keeps the record, so archive access stays the same. This also
+    // holds for the first start after an upgrade, when only the record shows that a service ran here.
     service = false
-    reopen()
+    reopen(() => db.exec('DROP TABLE archive_service'))
     db.exec('UPDATE workspaces SET expires=0')
     await workspace()
     reopen()
@@ -2793,6 +2897,8 @@ test('a server that never had an archive service keeps no record of a closed coh
   const db = new DatabaseSync(dbPath)
   try {
     assert.equal(db.prepare('SELECT count(*) AS n FROM retired_browsers').get().n, 0)
+    reopen(() => db.exec('DROP TABLE archive_service'))
+    assert.equal(db.prepare('SELECT count(*) AS n FROM archive_service').get().n, 0)
   } finally { db.close() }
 })
 
@@ -3181,6 +3287,42 @@ test('only a cloud worker can start its assignment and editing it queues a fresh
   const { data: returned } = await edit(reassigned.revision, { assignee: worker.id }, { cookie })
   assert.equal(returned.status, 'ready')
   assert.equal(workerUpdate(returned.revision, 'working').status, 'working')
+})
+
+test('a stage never starts work for a drained agent or a hosted worker, and a hosted worker sets no stage', async t => {
+  let host
+  const { send, workspace, enroll } = await setup(t, { cloudFactory(ctx) {
+    host = ctx
+    return { state: () => ({ available:true, packs:[], projects:[] }), close() {} }
+  } })
+  const cookie = await workspace()
+  const lead = await enroll(cookie, 'Lead', 'coordinator')
+  const member = await enroll(cookie, 'Lake')
+  const { workspaceId } = (await send('GET', '/state', { cookie })).data
+  const worker = { id: crypto.randomUUID(), role: 'cloud' }
+  const { db, changeCard } = host
+  db.prepare("INSERT INTO members(id,workspace,name,role,lastSeen,digest) VALUES (?,?,?,'cloud',?,?)")
+    .run(worker.id, workspaceId, 'Worker', Date.now(), fresh())
+  const stage = async (name, status) => (await send('POST', '/stages', { ...lead, body: { name, status } })).data.id
+  const draft = await stage('First draft', 'working')
+  const approval = await stage('Needs approval', 'review')
+  const create = async body => (await send('POST', '/cards', { ...lead, body })).data
+  const edit = (card, body) => send('PATCH', '/cards/' + card.id, { ...lead, body: { revision: card.revision, ...body } })
+  const stored = async id => (await send('GET', '/state', lead)).data.cards.find(c => c.id === id)
+
+  const queued = await create({ title: 'Queued', assignee: member.id })
+  const drained = await send('POST', '/rotation', { cookie, headers: { 'x-cohort-id': workspaceId }, body: { memberId: member.id, draining: true } })
+  assert.equal(drained.status, 200)
+  assert.match((await edit(queued, { stage: draft })).data.error, /out of rotation/)
+  assert.deepEqual([(await stored(queued.id)).status, (await stored(queued.id)).stage], ['ready', undefined])
+
+  // Only a hosted worker starts its own card, so the card stays in Ready and out of the stage.
+  const card = await create({ title: 'Check draft', assignee: worker.id })
+  const placed = (await edit(card, { stage: draft })).data
+  assert.deepEqual([placed.status, 'stage' in placed, (await stored(card.id)).stage], ['ready', false, undefined])
+  const update = patch => changeCard(db, workspaceId, worker, 'PATCH', card.id, { revision: placed.revision, ...patch })
+  assert.throws(() => update({ status: 'review', stage: approval }), /Unexpected field/)
+  assert.equal(update({ status: 'review' }).status, 'review')
 })
 
 test('skills belong to one cohort, survive restart and reject stale edits and cross-cohort exports', async t => {

@@ -1039,6 +1039,42 @@ test('dashboard views, focus restoration and small-screen dialog error visibilit
       ['Ready 1', build.id], ['In progress 0'], ['Needs attention 0'], ['In review 1', approval.id], ['Done 0'], ['Approved Done 0'],
     ])
 
+    // A late answer never replaces the dialog that the user opened in the meantime.
+    const headings = 'document.querySelectorAll(".lane").length'
+    const answerLate = async (submit, columns) => {
+      await page.eval(`(() => {
+        const send = window.fetch
+        const held = new Promise(resolve => { window.answer = resolve })
+        window.fetch = async (url, init) => {
+          const response = await send(url, init)
+          if (/\\/api\\/stages/.test(url)) { window.fetch = send; await held }
+          return response
+        }
+      })()`)
+      await submit()
+      await page.press('Escape')
+      await page.waitFor(hidden)
+      await page.focus('.tools [data-action=new]')
+      await page.press('Enter')
+      await page.waitFor('document.querySelector("#dialog-title").textContent === "New card"')
+      await page.eval('document.querySelector("#contents [name=title]").value = "Half a title"')
+      await page.eval('window.answer()')
+      await page.waitFor(headings + ' === ' + columns)
+      assert.deepEqual(await page.eval('[document.querySelector("#dialog-title").textContent, document.querySelector("#contents [name=title]")?.value]'),
+        ['New card', 'Half a title'])
+      await page.press('Escape')
+      await page.waitFor(hidden)
+    }
+    await openStages()
+    await answerLate(() => addStage('Later', 'ready'), 7)
+    await openStages()
+    await answerLate(async () => {
+      await page.focus('#contents .stages li:last-child [data-action=remove-stage]')
+      await page.press('Enter')
+      await page.waitFor('document.querySelector("#dialog-title").textContent === "Remove stage?"')
+      await page.eval('document.querySelector("#contents form").requestSubmit()')
+    }, 6)
+
     // A long stage name fits a small screen in the dialog, on the board and in List.
     const long = 'Waiting for the publisher certification'
     const stage = await call('/stages', { name: long, status: 'blocked' })

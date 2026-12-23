@@ -759,10 +759,11 @@ function stages() {
       <label>Status<select name="status">${options(states)}</select></label>
     </div>`,'Add stage',async data=>{
       const cohort = workspace.workspaceId
+      const current = contents.firstElementChild
       await api('stages','POST',{name:data.get('name'),status:data.get('status')},cohort)
       await refresh()
-      // The dialog stays open for the next stage.
-      if (cohort===selected && !shade.hidden) stages()
+      // The dialog stays open for the next stage, unless the user has left it.
+      if (cohort===selected && contents.contains(current)) stages()
     })
 }
 function editor(id) {
@@ -947,9 +948,10 @@ async function action(button) {
       const stage = workspace.stages.find(s=>s.id===id)
       if (stage) confirmRemoval('Remove stage?','Cards in '+stage.name+' return to '+states[stage.status]+'.',async()=>{
         const cohort = workspace.workspaceId
+        const current = contents.firstElementChild
         await api('stages/'+id,'DELETE',undefined,cohort)
         await refresh()
-        if (cohort===selected && !shade.hidden) stages()
+        if (cohort===selected && contents.contains(current)) stages()
       })
       break
     }

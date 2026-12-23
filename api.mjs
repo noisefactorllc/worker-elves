@@ -225,7 +225,7 @@ const schema = `
   CREATE INDEX IF NOT EXISTS cards_by_stage ON card_stages(stage);
   -- A card that changes status leaves a stage of its earlier status, whatever changed it.
   CREATE TRIGGER IF NOT EXISTS leave_stage AFTER UPDATE OF status ON cards WHEN NEW.status<>OLD.status BEGIN
-    DELETE FROM card_stages WHERE card=NEW.id AND stage NOT IN (SELECT id FROM stages WHERE status=NEW.status);
+    DELETE FROM card_stages WHERE card=NEW.id AND NEW.status<>(SELECT status FROM stages WHERE id=card_stages.stage);
   END;
   CREATE TABLE IF NOT EXISTS drain_all (
     workspace TEXT PRIMARY KEY REFERENCES workspaces(id) ON DELETE CASCADE
@@ -285,8 +285,6 @@ const schema = `
   CREATE INDEX IF NOT EXISTS browser_requests_by_expiry ON browser_requests(expiresAt);
   CREATE TABLE IF NOT EXISTS retired_browsers (digest TEXT PRIMARY KEY, owner TEXT NOT NULL);
   CREATE INDEX IF NOT EXISTS retired_by_owner ON retired_browsers(owner);
-  -- Present once an archive service has run on this database.
-  CREATE TABLE IF NOT EXISTS archive_service (id INTEGER PRIMARY KEY CHECK (id=1));
   CREATE TRIGGER IF NOT EXISTS first_browser AFTER INSERT ON workspaces BEGIN
     INSERT INTO browsers(id,workspace,digest,lastSeen) VALUES(lower(hex(randomblob(16))),NEW.id,NEW.owner,unixepoch()*1000);
   END;
@@ -627,6 +625,14 @@ export function createApi({ dbPath, origin, basePath, trustProxy = false, client
     db.exec(`BEGIN IMMEDIATE;
       ALTER TABLE channel_messages ADD COLUMN member TEXT;
       UPDATE channel_messages SET member=(SELECT member FROM channel_peers WHERE id=sender);
+      COMMIT;`)
+  }
+  if (lacks('archive_service', 'id')) {
+    // Present once an archive service has run on this database. Earlier versions
+    // kept a closed cohort's browsers only for that service.
+    db.exec(`BEGIN IMMEDIATE;
+      CREATE TABLE archive_service (id INTEGER PRIMARY KEY CHECK (id=1));
+      INSERT INTO archive_service SELECT 1 WHERE EXISTS (SELECT 1 FROM retired_browsers);
       COMMIT;`)
   }
   for (const [table, column] of [['workspaces', 'recoveryBrowser'], ['invites', 'browser'],
@@ -1214,7 +1220,7 @@ export function createApi({ dbPath, origin, basePath, trustProxy = false, client
         run('INSERT INTO channel_hosts(workspace,room) VALUES(?,?)',workspace,room)
       } else ensureRoom(workspace)
       const retained = new Set(owners.filter(retains))
-      check(retained.size + available.length < maxCohorts * 2, 409, 'Browser cohort limit reached')
+      check(retained.size + places(workspace) < maxCohorts * 2, 409, 'Browser cohort limit reached')
       reply.cookie = [ownerCookie(freshOwner, lifetime), ...expired()]
       held.add(hash(freshOwner))
       return dashboard(workspace)
@@ -1586,13 +1592,14 @@ export function createApi({ dbPath, origin, basePath, trustProxy = false, client
       check(query('SELECT count(*) AS n FROM browsers WHERE workspace=?', workspace).n > 1, 409, 'Add another browser before removing this one')
       run('DELETE FROM browsers WHERE id=?', browserId)
       remember(workspace, browser.digest)
-      // The removed browser can hold a grant that it made. End each of its grants that waits, and
-      // each grant from before the browser was recorded. The other browsers keep their grants.
+      // The removed browser can hold a grant that it made. End each grant whose maker is not signed in,
+      // and each grant from before the browser was recorded. The other browsers keep their grants.
+      const ended = maker => `(${maker} IS NULL OR ${maker} NOT IN (SELECT id FROM browsers))`
       run(`UPDATE workspaces SET recovery=NULL,recoveryExpires=NULL,recoveryBrowser=NULL
-        WHERE id=? AND (recoveryBrowser IS NULL OR recoveryBrowser=?)`, workspace, browserId)
-      run('DELETE FROM browser_codes WHERE workspace=? AND (browser IS NULL OR browser=?)', workspace, browserId)
-      run('DELETE FROM browser_requests WHERE workspace=? AND (issuer IS NULL OR issuer=?)', workspace, browserId)
-      run("DELETE FROM invites WHERE workspace=? AND issuer='owner' AND (browser IS NULL OR browser=?)", workspace, browserId)
+        WHERE id=? AND ${ended('recoveryBrowser')}`, workspace)
+      run(`DELETE FROM browser_codes WHERE workspace=? AND ${ended('browser')}`, workspace)
+      run(`DELETE FROM browser_requests WHERE workspace=? AND ${ended('issuer')}`, workspace)
+      run(`DELETE FROM invites WHERE workspace=? AND issuer='owner' AND ${ended('browser')}`, workspace)
       if (browser.digest === hash(ownerRecord.token)) reply.cookie = ownerCookie(ownerRecord.token, 0)
       return { ok: true }
     }
@@ -1646,7 +1653,9 @@ export function createApi({ dbPath, origin, basePath, trustProxy = false, client
       // Each stored copy of the name follows it. A skill keeps its revision.
       run('UPDATE skills SET author=? WHERE workspace=? AND authorId=?', name, workspace, memberId)
       run('UPDATE channel_peers SET name=? WHERE member=?', name, memberId)
-      run('UPDATE channel_messages SET name=? WHERE member=?', name, memberId)
+      // A room that the agent is not in keeps the name that it saw.
+      run(`UPDATE channel_messages SET name=? WHERE member=? AND room=
+        (SELECT room FROM channel_peers WHERE member=? AND joinedAfter IS NOT NULL)`, name, memberId, memberId)
       return { id:memberId, name }
     }
     if (method === 'DELETE' && memberId) {
@@ -1664,24 +1673,18 @@ export function createApi({ dbPath, origin, basePath, trustProxy = false, client
       return { ok: true }
     }
     const stageId = path.match(/^\/stages\/([a-f0-9-]+)$/)?.[1]
-    if ((post && path === '/stages') || (stageId && ['PATCH', 'DELETE'].includes(method))) {
+    if ((post && path === '/stages') || (stageId && method === 'DELETE')) {
       check(isOwner || leader, 403, 'Only the owner or the coordinator can change stages')
-      const current = stageId && query('SELECT id,name,status FROM stages WHERE workspace=? AND id=?', workspace, stageId)
-      if (stageId) check(current, 404, 'Stage not found')
       if (method === 'DELETE') {
         // The cards of the stage keep their status and their revision.
-        run('DELETE FROM stages WHERE id=?', stageId)
+        check(run('DELETE FROM stages WHERE workspace=? AND id=?', workspace, stageId).changes, 404, 'Stage not found')
         return { ok: true }
       }
-      fields(input, post ? ['name', 'status'] : ['name'])
+      fields(input, ['name', 'status'])
       const name = displayName(input.name, 'stage name', 40)
-      const others = db.prepare('SELECT name FROM stages WHERE workspace=? AND id IS NOT ?').all(workspace, stageId ?? null)
+      const others = db.prepare('SELECT name FROM stages WHERE workspace=?').all(workspace)
       check(!others.some(other => other.name.normalize('NFKC').toLowerCase() === name.toLowerCase()),
         409, 'This cohort already has a stage with that name.')
-      if (!post) {
-        run('UPDATE stages SET name=? WHERE id=?', name, stageId)
-        return { ...current, name }
-      }
       check(statuses.has(input.status), 400, 'Invalid status')
       check(others.length < maxStages, 409, 'Stage limit reached')
       const stage = { id: randomUUID(), name, status: input.status }
