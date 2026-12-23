@@ -628,8 +628,8 @@ export function createApi({ dbPath, origin, basePath, trustProxy = false, client
       COMMIT;`)
   }
   if (lacks('archive_service', 'id')) {
-    // Present once an archive service has run on this database. Earlier versions
-    // kept a closed cohort's browsers only for that service.
+    // Present once an archive service has run on this database. Earlier versions kept
+    // a closed cohort's browsers past the next cleanup only for that service.
     db.exec(`BEGIN IMMEDIATE;
       CREATE TABLE archive_service (id INTEGER PRIMARY KEY CHECK (id=1));
       INSERT INTO archive_service SELECT 1 WHERE EXISTS (SELECT 1 FROM retired_browsers);
@@ -1220,7 +1220,9 @@ export function createApi({ dbPath, origin, basePath, trustProxy = false, client
         run('INSERT INTO channel_hosts(workspace,room) VALUES(?,?)',workspace,room)
       } else ensureRoom(workspace)
       const retained = new Set(owners.filter(retains))
-      check(retained.size + places(workspace) < maxCohorts * 2, 409, 'Browser cohort limit reached')
+      // A browser that already holds the cohort replaces its cookie.
+      const added = available.some(w=>w.id===workspace) ? 0 : 1
+      check(retained.size + places(workspace) + added <= maxCohorts * 2, 409, 'Browser cohort limit reached')
       reply.cookie = [ownerCookie(freshOwner, lifetime), ...expired()]
       held.add(hash(freshOwner))
       return dashboard(workspace)

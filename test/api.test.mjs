@@ -2711,6 +2711,12 @@ test('archives, cohorts and a waiting request together stay inside the cookie li
   const over = await send('POST', '/workspace', { cookie: jar.join('; '), headers: from(first), body: { name: 'Over' } })
   assert.equal(over.status, 409)
   assert.equal(over.data.error, 'Browser cohort limit reached')
+  // A transfer code for a cohort that this browser holds replaces a cookie and adds none.
+  const move = (await send('POST', '/recovery', { cookie: jar.join('; '), headers: from(first), body: {} })).data.token
+  const moved = await send('POST', '/recover', { cookie: jar.join('; '), headers: from(first), body: { token: move } })
+  assert.equal(moved.status, 200)
+  const changed = moved.setCookie.split(/, (?=[^ ]+=)/)
+  assert.deepEqual([changed.filter(c => !c.includes('Max-Age=0')).length, changed.filter(c => c.includes('Max-Age=0')).length], [1, 1])
   assert.equal((await send('DELETE', '/browsers/requests/' + asked.data.id, { cookie: jar.join('; ') })).status, 200)
 })
 
