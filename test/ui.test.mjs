@@ -707,6 +707,235 @@ test('dashboard views, focus restoration and small-screen dialog error visibilit
     assert.ok((await prompt()).includes(original))
   })
 
+  await t.test('a second browser signs in with a code, and Cohort lists, approves and removes browsers', async st => {
+    const { root } = await startApp(st)
+    const owner = await browser.newPage(st)
+    const laptop = await browser.newPage(st)
+    const code = await createLiveWorkspace(owner, root)
+    const press = async (page, selector) => { await page.focus(selector); await page.press('Enter') }
+    const title = page => page.eval('document.querySelector("#shade").hidden ? "" : document.querySelector("#dialog-title").textContent')
+    const cohort = async page => {
+      await page.goto(root + '#home')
+      await page.goto(root + '#dashboard')
+      await page.waitFor('document.querySelector(".tabs [data-action=team]")')
+      await press(page, '.tabs [data-action="team"]')
+      await page.waitFor('document.querySelector(".browsers")')
+    }
+    const rows = page => page.eval(`[...document.querySelectorAll('.browsers li')].map(li =>
+      [li.querySelector('h3').textContent, li.querySelector('.meta').textContent, !!li.querySelector('[data-action=remove-browser]')])`)
+    const fits = page => page.eval('[...document.querySelectorAll(".browsers li,.requests li,#dialog")].every(e=>e.scrollWidth<=e.clientWidth)')
+    const narrow = page => page.cdp('Emulation.setDeviceMetricsOverride', { width: 320, height: 568, deviceScaleFactor: 1, mobile: true })
+    const status = page => page.eval(`fetch(${JSON.stringify(root + '/api/state')}).then(r => r.status)`)
+
+    // A cohort lists the browser that created it. It needs a coordinator before it adds another.
+    await cohort(owner)
+    assert.deepEqual(await rows(owner), [['First browser', 'This browser', false]])
+    await press(owner, '.browsers [data-action="add-browser"]')
+    await owner.waitFor('document.querySelector("#notice").textContent === "Approve your coordinator first"')
+    const lead = await submitJoinRequest(root, code, 'Lead')
+    await cohort(owner)
+    await press(owner, `[data-action="approve"][data-id="${lead.id}"]`)
+    await owner.waitFor('!document.querySelector(".requests")')
+
+    await press(owner, '.browsers [data-action="add-browser"]')
+    await owner.waitFor('!document.querySelector("#shade").hidden && document.querySelector("#contents input")')
+    assert.equal(await title(owner), 'Add a browser')
+    let signInCode = await owner.eval('document.querySelector("#contents input").value')
+    // A removal ends the sign-in code. The owner makes a new one.
+    const newCode = async () => {
+      await cohort(owner)
+      await press(owner, '.browsers [data-action="add-browser"]')
+      await owner.waitFor('!document.querySelector("#shade").hidden && document.querySelector("#contents input")')
+      const next = await owner.eval('document.querySelector("#contents input").value')
+      await owner.press('Escape')
+      assert.notEqual(next, signInCode)
+      return next
+    }
+    assert.match(signInCode, /^[A-Z2-9]{4}-[A-Z2-9]{4}$/)
+    assert.notEqual(signInCode, code)
+    assert.match(await owner.eval('document.querySelector("#contents").textContent'), /“Sign in with a code”/)
+    await owner.press('Escape')
+    assert.equal((await owner.active()).action, 'add-browser')
+    await press(owner, '#desk [data-action="cohorts"]')
+    await owner.waitFor('document.querySelector("#contents [data-action=sign-in]")')
+    await owner.press('Escape')
+
+    // The new browser has no cohort. It asks with the code and a name, then shows its pairing code.
+    await narrow(laptop)
+    await laptop.goto(root + '#dashboard')
+    await laptop.waitFor('document.querySelector("#desk [data-action=sign-in]")')
+    const ask = async (signIn, name) => {
+      if (await title(laptop) !== 'Sign in with a code') {
+        await press(laptop, '#desk [data-action="sign-in"]')
+        await laptop.waitFor('document.querySelector("#contents input[name=code]")')
+      }
+      await laptop.eval(`(() => {
+        const form = document.querySelector('#contents form')
+        form.querySelector('[name=code]').value = ${JSON.stringify(signIn)}
+        form.querySelector('[name=name]').value = ${JSON.stringify(name)}
+        form.requestSubmit()
+      })()`)
+    }
+    const waiting = async name => {
+      await laptop.waitFor('document.querySelector("#dialog-title").textContent === "Waiting for approval"')
+      const pairing = await laptop.eval('document.querySelector("#contents strong").textContent')
+      assert.match(pairing, /^[A-Z2-9]{4}-[A-Z2-9]{4}$/)
+      assert.notEqual(pairing, signInCode)
+      assert.ok((await laptop.eval('document.querySelector("#contents").textContent')).includes(name))
+      assert.ok(await fits(laptop))
+      // The browser holds no readable credential and no access before approval.
+      assert.equal(await laptop.eval('document.cookie'), '')
+      assert.equal(await status(laptop), 401)
+      await cohort(owner)
+      await owner.waitFor('document.querySelector(".requests [data-action=approve-browser]")')
+      assert.deepEqual(await owner.eval(`[...document.querySelectorAll('.requests li')].filter(li => li.querySelector('[data-action=approve-browser]')).map(li =>
+        [li.querySelector('h3').textContent, li.querySelector('strong').textContent])`), [[name, pairing]])
+    }
+    await ask('AAAA-2222', 'Laptop')
+    await laptop.waitFor('!document.querySelector("#error").hidden')
+    assert.equal(await laptop.eval('document.querySelector("#error").textContent'), 'Invalid sign-in code or request')
+    // A name with markup shows as text on both browsers.
+    const markup = 'Laptop <img src=x onerror=window.pwned=1>'
+    await ask(' ' + signInCode.toLowerCase() + ' ', markup)
+    await waiting(markup)
+
+    // Deny: the request leaves both browsers. A join request that waits too does not take the focus.
+    const member = await submitJoinRequest(root, code, 'Member')
+    await cohort(owner)
+    await owner.waitFor('document.querySelector(".requests [data-action=deny-browser]") && document.querySelector(".requests [data-action=approve]")')
+    await narrow(owner)
+    assert.ok(await fits(owner))
+    await press(owner, '.requests [data-action="deny-browser"]')
+    await owner.waitFor('!document.querySelector(".requests [data-action=deny-browser]")')
+    assert.equal((await owner.active()).action, 'team')
+    await laptop.waitFor('document.querySelector("#shade").hidden', 15000)
+    assert.equal(await laptop.eval('document.querySelector("#notice").textContent'), 'Sign-in request denied or expired.')
+    assert.equal((await laptop.active()).action, 'sign-in')
+    assert.deepEqual([await owner.eval('window.pwned'), await laptop.eval('window.pwned')], [undefined, undefined])
+
+    // Cancel: the new browser withdraws its own request. A code without its hyphen works.
+    await ask(signInCode.replace('-', ''), 'Laptop')
+    await waiting('Laptop')
+    await press(laptop, '#contents [data-action="cancel"]')
+    await laptop.waitFor('document.querySelector("#shade").hidden')
+    await cohort(owner)
+    await owner.waitFor('!document.querySelector(".requests [data-action=approve-browser]")')
+    // Deny in the other section: focus does not move to a browser request's Approve button.
+    await ask(signInCode, 'Laptop')
+    await laptop.waitFor('document.querySelector("#dialog-title").textContent === "Waiting for approval"')
+    await cohort(owner)
+    await owner.waitFor('document.querySelector(".requests [data-action=approve-browser]") && document.querySelector(".requests [data-action=deny]")')
+    await press(owner, `.requests [data-action="deny"][data-id="${member.id}"]`)
+    await owner.waitFor('!document.querySelector(".requests [data-action=deny]")')
+    assert.equal((await owner.active()).action, 'team')
+    await press(laptop, '#contents [data-action="cancel"]')
+    await laptop.waitFor('document.querySelector("#shade").hidden')
+    await cohort(owner)
+    await owner.waitFor('!document.querySelector(".requests")')
+
+    // Cancel just after the approval: the browser gives its access back.
+    await laptop.eval('window.keptInterval = window.setInterval; window.setInterval = () => 0')
+    await ask(signInCode, 'Laptop')
+    await waiting('Laptop')
+    await press(owner, '.requests [data-action="approve-browser"]')
+    await owner.waitFor('document.querySelectorAll(".browsers li").length === 2')
+    await press(laptop, '#contents [data-action="cancel"]')
+    await laptop.waitFor('document.querySelector("#shade").hidden')
+    await laptop.eval('window.setInterval = window.keptInterval')
+    await owner.waitFor('document.querySelectorAll(".browsers li").length === 1', 15000)
+    assert.equal(await status(laptop), 401)
+    assert.equal(await laptop.eval('document.cookie'), '')
+
+    // Approve: the new browser opens the dashboard and both browsers list each other.
+    await ask(signInCode, 'Laptop')
+    await laptop.waitFor('!document.querySelector("#error").hidden')
+    assert.equal(await laptop.eval('document.querySelector("#error").textContent'), 'Invalid sign-in code or request')
+    signInCode = await newCode()
+    await ask(signInCode, 'Laptop')
+    await waiting('Laptop')
+    await press(owner, '.requests [data-action="approve-browser"]')
+    await owner.waitFor('document.querySelectorAll(".browsers li").length === 2')
+    assert.deepEqual(await rows(owner), [['First browser', 'This browser', true], ['Laptop', 'Seen just now', true]])
+    assert.ok(await fits(owner))
+    await laptop.waitFor('document.querySelector("#shade").hidden && document.querySelector("#desk [data-action=settings]")', 15000)
+    assert.equal(await status(laptop), 200)
+    await press(laptop, '.tabs [data-action="team"]')
+    assert.deepEqual(await rows(laptop), [['First browser', 'Seen just now', true], ['Laptop', 'This browser', true]])
+    assert.ok(await fits(laptop))
+
+    // The owner removes the other browser.
+    await press(owner, '.browsers li:last-child [data-action="remove-browser"]')
+    await owner.waitFor('document.querySelector("#dialog-title").textContent === "Remove browser?"')
+    assert.match(await owner.eval('document.querySelector("#contents").textContent'), /Laptop will lose access\./)
+    assert.ok(await fits(owner))
+    await owner.eval('document.querySelector("#contents form").requestSubmit()')
+    await owner.waitFor('document.querySelector("#shade").hidden && document.querySelectorAll(".browsers li").length === 1')
+    assert.equal((await owner.active()).action, 'team')
+    assert.equal(await status(laptop), 401)
+    await laptop.goto(root + '#home')
+    await laptop.goto(root + '#dashboard')
+    await laptop.waitFor('document.querySelector("#desk [data-action=sign-in]")')
+
+    // A browser can remove itself while another one stays signed in.
+    signInCode = await newCode()
+    await ask(signInCode, 'Laptop')
+    await waiting('Laptop')
+    await press(owner, '.requests [data-action="approve-browser"]')
+    await laptop.waitFor('document.querySelector("#shade").hidden && document.querySelector("#desk [data-action=settings]")', 15000)
+    await press(laptop, '.tabs [data-action="team"]')
+    await press(laptop, '.browsers li:last-child [data-action="remove-browser"]')
+    await laptop.waitFor('document.querySelector("#dialog-title").textContent === "Remove browser?"')
+    assert.match(await laptop.eval('document.querySelector("#contents").textContent'), /This browser will lose access\./)
+    await laptop.eval('document.querySelector("#contents form").requestSubmit()')
+    await laptop.waitFor('document.querySelector("#shade").hidden && document.querySelector("#desk [data-action=sign-in]")')
+    assert.equal(await status(laptop), 401)
+    await cohort(owner)
+    assert.deepEqual(await rows(owner), [['First browser', 'This browser', false]])
+  })
+
+  await t.test('the card editor gives wide, tall text boxes on a desktop screen and fits a small screen', async st => {
+    const { root } = await startApp(st)
+    const page = await browser.newPage(st)
+    const measure = async (width, height, mobile) => {
+      await page.cdp('Emulation.setDeviceMetricsOverride', { width, height, deviceScaleFactor: 1, mobile })
+      await page.goto(root + '#demo')
+      await page.waitFor('document.querySelector("[data-action=edit][data-id=\'6\']")')
+      await page.focus('[data-action="edit"][data-id="6"]')
+      await page.press('Enter')
+      await page.waitFor('!document.querySelector("#shade").hidden && document.querySelector("#contents textarea[name=description]")')
+      const sizes = await page.eval(`(() => {
+        const dialog = document.querySelector('#dialog')
+        for (const d of dialog.querySelectorAll('details')) d.open = true
+        const box = name => dialog.querySelector('[name=' + name + ']')
+        const line = box('title').clientHeight - 20
+        return {
+          dialog: dialog.getBoundingClientRect().width,
+          title: box('title').getBoundingClientRect().width,
+          description: { rows: box('description').rows, lines: (box('description').clientHeight - 20) / line },
+          evidence: { rows: box('evidence').rows, lines: (box('evidence').clientHeight - 20) / line },
+          fits: document.documentElement.scrollWidth <= innerWidth && dialog.scrollWidth <= dialog.clientWidth &&
+            dialog.getBoundingClientRect().right <= innerWidth,
+        }
+      })()`)
+      await page.press('Escape')
+      await page.waitFor('document.querySelector("#shade").hidden')
+      return sizes
+    }
+    const desktop = await measure(1280, 800, false)
+    const report = JSON.stringify(desktop)
+    assert.equal(desktop.dialog, 680, report)
+    assert.ok(desktop.title >= 600, report)
+    assert.equal(desktop.description.rows, 8, report)
+    assert.equal(desktop.evidence.rows, 6, report)
+    // Each box shows its full count of lines of text.
+    assert.ok(desktop.description.lines >= 7.5 && desktop.evidence.lines >= 5.5, report)
+    assert.ok(desktop.fits, report)
+
+    const small = await measure(320, 568, true)
+    assert.ok(small.dialog <= 320 && small.fits, JSON.stringify(small))
+    assert.equal(small.description.rows, 8)
+  })
+
   await t.test('dialog validation errors scroll into view inside #dialog at 320x568', async st => {
     const { root } = await startApp(st)
     const page = await browser.newPage(st)

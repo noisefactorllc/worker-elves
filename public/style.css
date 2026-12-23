@@ -143,9 +143,10 @@ body:has(#desk:not([hidden])) .mast{background:var(--paper)}
 .cohorts bdi{overflow-wrap:anywhere}
 .cohorts button[aria-current=true],.cohorts button:hover{background:#e2eae1}
 .cohorts span{margin-left:auto;color:var(--green);font-size:14px}
-.channel{margin-top:24px;overflow-wrap:anywhere}
+.channel,.browsers{margin-top:24px;overflow-wrap:anywhere}
 .channel .channel-tools{margin:18px 0}
-.channel .pill,.channel .primary{font-size:15px;padding:8px 16px}
+.browsers .channel-tools{margin-top:18px}
+.channel .pill,.channel .primary,.browsers .pill{font-size:15px;padding:8px 16px}
 .channel-peer{flex-wrap:wrap}
 .channel-peer .flex{row-gap:8px}
 .channel-peer strong{color:var(--green);font-size:17px;letter-spacing:.05em}
@@ -178,7 +179,7 @@ ul{padding:0;margin:0;list-style:none}
 .row,.person{border-top:1px solid var(--line);padding:16px 22px;width:100%;text-align:left}
 .person{padding-inline:0}
 .person .link{margin-left:auto}
-.agent>div:first-of-type{flex:1}
+.agent>div:first-of-type,.browser>div:first-of-type{flex:1}
 .agent strong{color:var(--green)}
 .rotation{gap:12px 24px;flex-wrap:wrap;margin:18px 0}
 .rotation .meta{flex:1 1 340px}
@@ -200,7 +201,7 @@ ul{padding:0;margin:0;list-style:none}
 .skills ul,#no-skills{margin-top:16px}
 #skill-search{margin-top:18px}
 .skill-body{white-space:pre-wrap;overflow-wrap:anywhere;background:var(--fog);padding:14px;border-radius:12px;font-size:15px;line-height:1.55}
-#dialog:has(.skill-body,#contents textarea[name=body]){width:min(100%,680px)}
+#dialog:has(.skill-body,#contents textarea[name=body],#contents textarea[name=description]){width:min(100%,680px)}
 #dialog:has(.skill-body) h2{overflow-wrap:anywhere}
 .task,.owner{overflow-wrap:anywhere;min-width:0;font-weight:820;font-size:17px;line-height:1.32}
 .task small{display:block;margin-top:4px}
@@ -285,7 +286,7 @@ input[type=checkbox]{width:18px;height:18px;margin:5px 0 0;flex:none;accent-colo
   .sheet{border-radius:16px}
   #dialog{padding:21px 18px}
   .person .elf{width:38px;height:38px}
-  .agent{flex-wrap:wrap;row-gap:4px}
+  .agent,.browser{flex-wrap:wrap;row-gap:4px}
   .agent-actions{width:100%;gap:12px;flex-wrap:wrap}
   .agent-actions .link:first-child{margin-left:0}
   .agent-actions .danger:only-child{margin-left:auto}

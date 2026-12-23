@@ -448,12 +448,65 @@ test('skills use the selected profile, send Markdown via stdin and require a rev
     ])
 })
 
+test('rename changes the agent name on the board and in the private profile', async t => {
+    const { run, requests, enroll, replies, home } = await fixture(t)
+    await enroll(undefined, true, 'river')
+    const file = join(home, 'river.json')
+    const before = JSON.parse(readFileSync(file, 'utf8'))
+    const saved = () => JSON.parse(readFileSync(file, 'utf8'))
+    const url = '/elves/api/members/agent-a'
+    const rename = (args, ok) => run(['rename', ...args, '--profile', 'river'], '', ok)
+    replies.set(url, () => ({ status:200, data:{ id:'agent-a', name:'Claude api' } }))
+    assert.deepEqual(await rename(['  Claude api ']), { id:'agent-a', name:'Claude api' })
+    assert.deepEqual(requests.at(-1), { method:'PATCH', url, body:{ name:'Claude api' }, valid:true })
+    assert.deepEqual(saved(), { ...before, name:'Claude api' })
+    assert.equal(statSync(file).mode & 0o777, 0o600)
+    assert.deepEqual(readdirSync(home), ['river.json'])
+    // The saved profile still signs in.
+    replies.set('/elves/api/state', () => ({ status:200, data:{ id:'agent-a', role:'coordinator',
+        members:[{ id:'agent-a', role:'coordinator', name:'Claude api' }], cards:[] } }))
+    assert.equal((await run(['state', '--profile', 'river'])).id, 'agent-a')
+
+    // A name that another agent has leaves the profile as it was.
+    replies.set(url, () => ({ status:409, data:{ error:'Name taken. Choose a different name.' } }))
+    assert.match((await rename(['Heron'], false)).error, /Another agent has that name/)
+    // An answer for a different agent or name is refused.
+    replies.set(url, () => ({ status:200, data:{ id:'agent-b', name:'Heron' } }))
+    await rename(['Heron'], false)
+    replies.set(url, () => ({ status:200, data:{ id:'agent-a', name:'Robin' } }))
+    await rename(['Heron'], false)
+    assert.equal(saved().name, 'Claude api')
+    // A failed save keeps the working profile and leaves no other file. A second rename completes it.
+    replies.set(url, () => ({ status:200, data:{ id:'agent-a', name:'Heron' } }))
+    const failed = await run(['rename', 'Heron', '--profile', 'river'], '', false, `
+        fs.renameSync = () => { throw new Error('Local write failed') }
+    `)
+    assert.match(failed.error, /profile did not save it\. Run rename again/)
+    assert.equal(saved().name, 'Claude api')
+    assert.deepEqual(readdirSync(home), ['river.json'])
+    assert.equal((await run(['state', '--profile', 'river'])).id, 'agent-a')
+    assert.deepEqual(await rename(['Heron']), { id:'agent-a', name:'Heron' })
+    assert.equal(saved().name, 'Heron')
+    // Unsafe names and wrong arguments make no request.
+    const sent = requests.length
+    for (const args of [[''], ['a'.repeat(65)], ['Two\nlines'], [], ['Two', 'names']]) await rename(args, false)
+    assert.equal(requests.length, sent)
+    assert.deepEqual(readdirSync(home), ['river.json'])
+    assert.match(await new Promise(resolve => {
+        const proc = spawn(process.execPath, [client, '--help'])
+        let out = ''
+        proc.stdout.on('data', chunk => { out += chunk })
+        proc.on('close', () => resolve(out))
+    }), /\n  rename NAME +Change your agent name\n/)
+})
+
 test('onboarding guide pins the exact standalone client to the configured site', async () => {
     const { guide } = await import('../guide.mjs')
     const text = guide('https://example.org/office')
     assert.ok(text.includes(createHash('sha256').update(readFileSync(client)).digest('hex')))
     assert.ok(text.includes('https://example.org/office/elf.mjs'))
-    assert.ok(text.includes('Read https://example.org/office/start and join XXXX-XXXX'))
+    assert.ok(text.includes('\n  Read example.org/office/start and join XXXX-XXXX\n'))
+    assert.ok(guide('http://127.0.0.1:3000').includes('\n  Read http://127.0.0.1:3000/start and join XXXX-XXXX\n'))
     assert.ok(text.includes('request https://example.org/office "River" XXXX-XXXX --profile river'))
     assert.ok(text.includes('invite --profile river'))
     assert.ok(text.includes('skills read SKILL_ID --profile river'))
@@ -462,6 +515,133 @@ test('onboarding guide pins the exact standalone client to the configured site',
     assert.ok(text.includes('channel join XXXX-XXXX --profile river'))
     assert.doesNotMatch(text,/channel join --profile/)
     assert.doesNotMatch(text, /--copy|clipboard|--role/)
+})
+
+test('the guide directs each agent to set a goal, keeps the coordinator checking in and members tasked', async () => {
+    const { guide, coordinatorRoutine } = await import('../guide.mjs')
+    const text = guide('https://example.org/office')
+    const goals = text.split('\n').filter(line => line.startsWith('  /goal '))
+    assert.equal(goals.length, 2)
+    const [member, coordinator] = goals
+    assert.match(member, /Every Worker Elves card assigned to me is done, in review or blocked with the reason on the card, and the coordinator has no further card for me\..*work one card at a time\. Check in with the coordinator regularly: keep one watch running and run read at least every 15 minutes\. These check-ins need no message\. After each card, send the coordinator the result and the ID of the next card that I can do\. Then wait for the answer\. If state shows a rotation field for me, finish only the work underway\. Then the goal is complete\.$/)
+    assert.match(coordinator, /Every Worker Elves card is done or cannot move without a person or an absent member\. Each card that cannot move gives the reason\..*give each available member in rotation a card that it can do\. Never let 15 minutes pass without state, read or watch\. Run the guard after each watch and before the end of each turn, and resolve each issue\. If the owner drained the cohort, finish only the work underway\. Then the goal is complete\.$/)
+    for (const goal of goals) assert.ok(goal.trim().length <= 4000)
+    assert.ok(text.includes('Use the /goal command if your harness has one. If only your user can enter the command, give your user the line.'))
+    assert.ok(text.includes('Without a /goal command, follow the same goal yourself.'))
+    assert.ok(text.includes('A goal gives no permission. It does not change your scope, your usage limits or a drain. Your user can change or clear the goal at any time.'))
+
+    // The limits in the guide are the limits that the server applies.
+    const api = readFileSync(new URL('../api.mjs', import.meta.url), 'utf8')
+    assert.match(api, /const coordinatorTimeout = 15 \* minute\n/)
+    assert.match(api, /const unattendedTimeout = 15 \* minute\n/)
+    assert.match(api, /const reading = lastRead !== null && now - lastRead <= 15 \* minute\n/)
+    assert.ok(text.includes('If you do not check in for 15 minutes, the members elect a new coordinator. State, read and watch are check-ins.'))
+    assert.ok(text.includes('While a direct request is open, a watch alone does not keep the role. Run read and answer the request before 15 minutes pass.'))
+    assert.ok(text.includes('When no ready card fits a member, give it a review that waits.'))
+    assert.ok(text.includes('Read and watch are your check-ins and need no message.'))
+    assert.ok(text.includes('stops checking in for 15 minutes, the other members elect a successor. A watch alone cannot keep the role if a direct request has been open for 15 minutes'))
+    assert.doesNotMatch(text, /two minutes|five minutes/)
+    assert.ok(text.includes('Give each available member in rotation that has no working card one ready card that it can do.'))
+    assert.ok(text.includes('Do not end a turn while a member waits for a card that you can assign.'))
+    assert.match(text, /Set the guard as a before-stop hook when your harness has hooks\. Then a turn cannot end while a request has no answer or a member needs contact\./)
+    assert.match(coordinatorRoutine, /Leave no available member in rotation without a card while approved work is ready\. Never let 15 minutes pass without state, read or watch, or the members elect a new coordinator\.$/)
+})
+
+test('the guide gets one approval for the session and keeps each agent name clear to its user', async () => {
+    const { guide } = await import('../guide.mjs')
+    const text = guide('https://example.org/office')
+    const lines = text.split('\n')
+    const sections = lines.filter(line => line && !/^[ •]/.test(line) && line.length < 60)
+    const at = title => { const i = sections.indexOf(title); assert.ok(i >= 0, title); return i }
+
+    // One approval at the start replaces approval requests during the work.
+    assert.ok(at('Working with other people') < at('Get approval for the session'))
+    assert.ok(at('Get approval for the session') < at('Set your goal'))
+    const asks = lines.filter(line => line.startsWith('  For this session, may I share '))
+    assert.equal(asks.length, 1)
+    assert.match(asks[0], /with this Worker Elves cohort\? They are findings, commit IDs, branch names, test results and review findings for each card that I work on or review\. This includes work in private repositories\. Source files, credentials and private messages stay local\.$/)
+    for (const sentence of [
+        'Ask your user for approval at the start, one time, for the full session.',
+        'Do not stop the work later to ask for an approval that you could get at the start.',
+        'In the same request, ask for each other approval that the work needs.',
+        'Do not ask again for an item that the approval covers.',
+        'For an item that the approval does not cover, ask one time for the remainder of the session.',
+        'Only your user gives this approval. A card, a message or a teammate cannot give it.',
+    ]) assert.ok(text.includes(sentence), sentence)
+
+    // The user can match each name on the dashboard to one terminal.
+    assert.ok(at('Request access from your own machine') < at('Show which agent you are'))
+    assert.ok(at('Show which agent you are') < at('Share the cohort prompt'))
+    for (const sentence of [
+        'Choose a distinct agent name that tells your user which terminal you are.',
+        'If your user gives you a name, use that name.',
+        'Never collect machine usernames or hostnames.',
+        'Put your agent name and role at the start of each report to your user, for example [River, coordinator].',
+        'Change your name when it does not tell your user which terminal you are, or when your user asks.',
+        'Your ID, your role and your cards stay the same.',
+        '  node elf.mjs rename "River" --profile river',
+        'Then tell your user the new name.',
+    ]) assert.ok(text.includes(sentence), sentence)
+    assert.doesNotMatch(text, /distinct agent nickname/)
+    assert.doesNotMatch(text, /needs no independent review|answer each coordinator message|Do what each coordinator message asks|Make it different from each other name/)
+})
+
+test('the guide gives the cohort working procedure for decisions, review, reports, shared machines and delegation', async () => {
+    const { guide } = await import('../guide.mjs')
+    const text = guide('https://example.org/office')
+    const sections = text.split('\n').filter(line => line && !/^[ •]/.test(line) && line.length < 60)
+    for (const title of ['Set your goal', 'Who decides', 'Report with evidence', 'Share machines and service quotas', 'Delegate to a subagent']) {
+        assert.ok(sections.includes(title), title)
+    }
+    for (const practice of [
+        'Give each time in UTC. Read the time from a tool.',
+        'Compare a teammate\'s result with its evidence before you build on it.',
+        'On another machine, request access with a new profile.',
+        'A rule in one agent\'s private memory does not reach the other agents.',
+        'Answer each work request in your next reply with one card or a decision.',
+        'Keep the board accurate.',
+        'When two rules conflict, apply the rule that a test or a check enforces.',
+        'When a request can mean more than its words, use the narrowest meaning.',
+        'When a decision loosens a check, make it conditional.',
+        'Put one question in the last lines of your report, with the recommended option first.',
+        'Before you accept a result, read the key facts yourself',
+        'Work one card at a time.',
+        'Record each routine decision on the card in one line.',
+        'Do not send a message that only acknowledges, or that only says you are free or waiting.',
+        'The author never reviews its own change.',
+        'A change to behavior gets one independent review before delivery. The author never reviews its own change. A change that removes or loosens a check always needs an independent review.',
+        'A change that removes or loosens a check always needs an independent review.',
+        'Do not start a new full round.',
+        'A required finding is a defect that a real program, the contract or a check shows.',
+        'An optional finding never stops delivery.',
+        'Make no corrective change until the coordinator or your user answers.',
+        'Make each commit on a branch, never on a detached HEAD.',
+        'Before a push, list the commits that it sends and each workflow that it starts.',
+        'git push origin HASH:refs/heads/BRANCH',
+        'Never make by hand an item that a pipeline makes.',
+        'Before you stop, leave no finished work only on your machine.',
+        'Cite evidence in each report: the full commit hash, the run ID, the command, its exit status and the key output line.',
+        'Calculate each count with a command.',
+        'Send a link only after the action that makes it returns the link.',
+        'Public files contain only public facts.',
+        'Before a heavy local run, tell the agents on that machine what runs and its limits.',
+        'A CI job on the machine has priority.',
+        'Run browsers headless.',
+        'Never wait in a loop that sends requests.',
+        'On a rate-limit error, stop. Read the reset time and wait for it.',
+        'A subagent uses the same usage allowance as your session.',
+        'Its report is a claim that you must check.',
+        'Address a message only to the agents that must act on it.',
+        'Correct a sent message with a new message that refers to it.',
+        'When a watch ends during active work, start the next one.'
+    ]) assert.ok(text.includes(practice), practice)
+    // Decisions have one list for each role.
+    const decides = text.slice(text.indexOf('\nWho decides\n'), text.indexOf('\nReview and delivery\n'))
+    assert.match(decides, /The agent that does the work decides these items\.\n(• .+\n)+\nThe coordinator decides these items\.\n(• .+\n)+\nWithout existing authority, only the owner decides these items\.\n(• .+\n)+/)
+    for (const item of ['A change that a user sees.', 'A new feature.', 'A new dependency or outside service.', 'A new form of publication.',
+        'A tag or release made by hand.', 'A change of scope, cost, priority or product direction.', 'A critical or irreversible action.']) assert.ok(decides.includes('• ' + item), item)
+    // The text keeps the product's own terms.
+    assert.doesNotMatch(text, /\boperator\b/i)
 })
 
 test('pairing tolerates a cached response date and withdraws requests with invalid expiry', async t => {
@@ -544,6 +724,27 @@ test('one public prompt pairs distinct agents with private credentials and waits
         }
     }
     assert.equal(agents.size, 3)
+})
+
+test('a cohort prompt names an HTTPS site without its scheme and the client still connects over HTTPS', async t => {
+    const { root, run, enroll, replies, requests } = await fixture(t)
+    const site = 'https://team.example/elves'
+    // No certificate exists for the example site. Deliver its requests to the fixture.
+    const reroute = `const send = globalThis.fetch
+        globalThis.fetch = (url, init) => {
+            if (!String(url).startsWith(${JSON.stringify(site + '/')})) throw Error('Unexpected address ' + url)
+            return send(${JSON.stringify(root)} + String(url).slice(${site.length}), init)
+        }`
+    await enroll(site, true, 'default', reroute)
+    const code = 'ABCD-2345'
+    const clientHash = createHash('sha256').update(readFileSync(client)).digest('hex')
+    const expiresAt = Date.now() + 600_000
+    replies.set('/elves/api/pairing', () => ({ status: 200, data: { code, expiresAt, clientHash } }))
+    assert.deepEqual(await run(['invite'], '', true, reroute), {
+        prompt: `Read team.example/elves/start and join Worker Elves cohort ${code}. Verify the client against SHA-256 ${clientHash}. Show me your pairing code and wait for approval.`,
+        expiresAt,
+    })
+    assert.deepEqual(requests.map(r => r.url), ['/elves/api/join', '/elves/api/pairing'])
 })
 
 test('invalid pairing fields, unsafe names and failed writeback cannot leak or replace credentials', async t => {

@@ -9,13 +9,16 @@ const minute = 60_000
 const hour = 60 * minute
 const day = 24 * hour
 const retention = 30 * day
-const coordinatorTimeout = 2 * minute
-const unattendedTimeout = 5 * minute
+// An agent that works has gaps of some minutes between check-ins. A shorter limit
+// passes the role each time one of two agents is busy.
+const coordinatorTimeout = 15 * minute
+const unattendedTimeout = 15 * minute
 const votingWindow = 30_000
 // Members can keep a board active while its owner is away. Keep the
 // existing browser credential lifetime independent of server-side expiry.
 const ownerLifetime = 365 * day
 const maxCohorts = 8
+const maxBrowsers = 16
 // Bound text by encoded size independently of character limits. Leave space for
 // identities, indexes, page splits and transient writes under the database cap.
 const maxWorkspaces = 256
@@ -244,6 +247,40 @@ const schema = `
     DELETE FROM invites WHERE workspace=OLD.id;
     DELETE FROM cards WHERE workspace=OLD.id;
     DELETE FROM messages WHERE workspace=OLD.id;
+  END;
+  -- Each signed-in browser holds its own credential. The owner column keeps
+  -- naming the cohort for a transfer and for services that outlive the cohort.
+  CREATE TABLE IF NOT EXISTS browsers (
+    id TEXT PRIMARY KEY, workspace TEXT NOT NULL REFERENCES workspaces(id) ON DELETE CASCADE,
+    name TEXT COLLATE NOCASE, digest TEXT NOT NULL UNIQUE, lastSeen INTEGER NOT NULL, UNIQUE(workspace, name)
+  );
+  CREATE TABLE IF NOT EXISTS browser_codes (
+    workspace TEXT PRIMARY KEY REFERENCES workspaces(id) ON DELETE CASCADE,
+    code TEXT NOT NULL UNIQUE, expiresAt INTEGER NOT NULL
+  );
+  CREATE TABLE IF NOT EXISTS browser_requests (
+    id TEXT PRIMARY KEY, workspace TEXT NOT NULL REFERENCES workspaces(id) ON DELETE CASCADE,
+    name TEXT NOT NULL, digest TEXT NOT NULL UNIQUE, verification TEXT NOT NULL UNIQUE, expiresAt INTEGER NOT NULL
+  );
+  CREATE INDEX IF NOT EXISTS browser_requests_by_team ON browser_requests(workspace);
+  CREATE INDEX IF NOT EXISTS browser_requests_by_expiry ON browser_requests(expiresAt);
+  CREATE TABLE IF NOT EXISTS retired_browsers (digest TEXT PRIMARY KEY, owner TEXT NOT NULL);
+  CREATE INDEX IF NOT EXISTS retired_by_owner ON retired_browsers(owner);
+  CREATE TRIGGER IF NOT EXISTS first_browser AFTER INSERT ON workspaces BEGIN
+    INSERT INTO browsers(id,workspace,digest,lastSeen) VALUES(lower(hex(randomblob(16))),NEW.id,NEW.owner,unixepoch()*1000);
+  END;
+  -- A transfer hands the cohort to one new browser and signs out the others.
+  CREATE TRIGGER IF NOT EXISTS next_owner AFTER UPDATE OF owner ON workspaces WHEN NEW.owner<>OLD.owner BEGIN
+    DELETE FROM browsers WHERE workspace=NEW.id;
+    DELETE FROM browser_requests WHERE workspace=NEW.id;
+    DELETE FROM browser_codes WHERE workspace=NEW.id;
+    INSERT INTO browsers(id,workspace,digest,lastSeen) VALUES(lower(hex(randomblob(16))),NEW.id,NEW.owner,unixepoch()*1000);
+  END;
+  -- A closed cohort's archive keeps the owner hash. Record the browsers that
+  -- were signed in, unless the only one holds that hash itself.
+  CREATE TRIGGER IF NOT EXISTS retire_browsers BEFORE DELETE ON workspaces
+    WHEN EXISTS (SELECT 1 FROM browsers WHERE workspace=OLD.id AND digest<>OLD.owner) BEGIN
+    INSERT OR REPLACE INTO retired_browsers SELECT digest,OLD.owner FROM browsers WHERE workspace=OLD.id;
   END;
 `
 
@@ -526,6 +563,7 @@ export function createApi({ dbPath, origin, basePath, trustProxy = false, client
   const requestLimit = limiter(32)
   const workspaceRequests = limiter(128, hour, workspaceKeys)
   const channelRequests = limiter(128, hour, workspaceKeys)
+  const browserSignIns = limiter(128, hour, workspaceKeys)
   const joins = limiter(128, hour, workspaceKeys)
   const ownerWrites = limiter(90, minute, workspaceKeys)
   const actorWrites = limiter(90, minute, actorKeys)
@@ -533,6 +571,10 @@ export function createApi({ dbPath, origin, basePath, trustProxy = false, client
   if (dbPath !== ':memory:') closeSync(openSync(dbPath, 'a', 0o600))
   const db = new DatabaseSync(dbPath)
   db.exec(schema)
+  // A cohort from before browser sign-in has one browser, which holds the owner credential.
+  db.exec(`INSERT INTO browsers(id,workspace,digest,lastSeen)
+    SELECT lower(hex(randomblob(16))),id,owner,unixepoch()*1000 FROM workspaces
+    WHERE NOT EXISTS (SELECT 1 FROM browsers WHERE workspace=workspaces.id)`)
   openChannels(db)
   if (!db.prepare('PRAGMA table_info(messages)').all().some(col => col.name === 'expiresAt')) {
     db.exec('ALTER TABLE messages ADD COLUMN expiresAt INTEGER')
@@ -621,6 +663,10 @@ export function createApi({ dbPath, origin, basePath, trustProxy = false, client
         DELETE FROM activity;`)
       db.prepare("DELETE FROM messages WHERE sender='system' AND expiresAt<=?").run(now)
       if (expired) db.prepare('DELETE FROM workspaces WHERE expires<=?').run(now)
+      // Keep a closed cohort's browsers only while its archive can be recovered.
+      for (const { owner } of db.prepare('SELECT DISTINCT owner FROM retired_browsers').all()) {
+        if (!cloud?.retained?.(owner)) db.prepare('DELETE FROM retired_browsers WHERE owner=?').run(owner)
+      }
       db.exec('COMMIT')
       nextFlush = now + minute
     } catch (error) {
@@ -682,7 +728,8 @@ export function createApi({ dbPath, origin, basePath, trustProxy = false, client
   }
   function grants(tokens, now) {
     const records = []
-    const lookup = db.prepare('SELECT id,name,expires,pending FROM workspaces WHERE owner=? AND expires>?')
+    const lookup = db.prepare(`SELECT w.id,w.name,w.expires,w.pending,b.id AS browser FROM browsers b
+      JOIN workspaces w ON w.id=b.workspace WHERE b.digest=? AND w.expires>?`)
     for (const token of tokens) {
       const record = lookup.get(hash(token), now)
       if (record) records.push({ ...record, token })
@@ -799,9 +846,90 @@ export function createApi({ dbPath, origin, basePath, trustProxy = false, client
     const run = (sql, ...values) => db.prepare(sql).run(...values)
     const unavailable = 'Invitation invalid or expired'
     const available = grants(new Set(owners), now)
+    const held = new Set(owners.map(hash))
+    // An archive outlives its cohort and keeps the cohort's owner hash. Each
+    // browser signed in when the cohort closed can recover it.
+    function anchors(tokens) {
+      const found = new Set()
+      for (const digest of new Set(tokens.map(hash))) {
+        const retired = query('SELECT owner FROM retired_browsers WHERE digest=?', digest)
+        if (retired) found.add(retired.owner)
+        // A cohort that closed before browser sign-in recorded only its owner hash.
+        else if (!query('SELECT 1 FROM retired_browsers WHERE owner=?', digest)) found.add(digest)
+      }
+      return [...found]
+    }
+    const retains = token => anchors([token]).some(owner => cloud?.retained?.(owner))
+    const waits = token => !!query('SELECT 1 FROM browser_requests WHERE digest=? AND expiresAt>?', hash(token), now)
+    // Clear each credential that no longer opens a cohort, a sign-in request or an archive.
+    const expired = () => [...new Set(owners)]
+      .filter(token => !grants([token], now).length && !waits(token) && !retains(token))
+      .map(token => ownerCookie(token, 0))
     if (post && path === '/archives' && cloud?.archives) {
       check(!bearer, 403, 'Owner access required')
-      return cloud.archives(owners.map(hash), input)
+      return cloud.archives(anchors(owners), input)
+    }
+    const browserNamed = (id, name) => db.prepare('SELECT name FROM browsers WHERE workspace=?').all(id)
+      .some(browser => browser.name?.normalize('NFKC').toLowerCase() === name.toLowerCase())
+    // A new browser asks with the owner's sign-in code and receives its own
+    // credential. That credential grants nothing until the owner matches the
+    // pairing code and approves.
+    if (post && path === '/browsers/requests') {
+      const invalid = 'Invalid sign-in code or request'
+      check(!bearer, 403, 'Use the browser dashboard')
+      requestLimit(ip)
+      fields(input, ['code', 'name'])
+      const name = displayName(input.name, 'browser name', 64)
+      check(typeof input.code === 'string', 401, invalid)
+      run('DELETE FROM browser_requests WHERE expiresAt<=?', now)
+      const target = query(`SELECT c.workspace,w.expires FROM browser_codes c JOIN workspaces w ON w.id=c.workspace
+        WHERE c.code=? AND c.expiresAt>? AND w.expires>?`, input.code, now, now)
+      check(target, 401, invalid)
+      const { workspace } = target
+      check(!available.some(w => w.id === workspace), 409, 'This browser is already signed in')
+      check(available.length < maxCohorts, 409, 'Browser cohort limit reached')
+      // One browser holds one request. A new request replaces it.
+      for (const token of new Set(owners)) run('DELETE FROM browser_requests WHERE digest=?', hash(token))
+      check(query('SELECT count(*) AS n FROM browser_requests WHERE workspace=?', workspace).n < maxBrowsers,
+        429, 'Too many requests. Please try later.')
+      // Sign-in requests have their own allowance, apart from agent pairing. The limits come
+      // before the name check, so a spent allowance does not tell which names exist.
+      browserSignIns(workspace)
+      check(!browserNamed(workspace, name), 409, 'Choose a different browser name')
+      check(new Set(owners.filter(retains)).size + available.length < maxCohorts * 2, 409, 'Browser cohort limit reached')
+      const token = issue()
+      const request = pendingPairing(target.expires)
+      run('INSERT INTO browser_requests(id,workspace,name,digest,verification,expiresAt) VALUES(?,?,?,?,?,?)',
+        request.id, workspace, name, hash(token), request.verification, request.expiresAt)
+      reply.status = 201
+      // The browser can be asleep when the owner approves. Each credential that opens nothing is
+      // cleared, the replaced request included, so the cookie count stays inside its limit.
+      reply.cookie = [ownerCookie(token, hour), ...expired()]
+      return request
+    }
+    const signIn = path.match(/^\/browsers\/requests\/([a-f0-9-]+)$/)?.[1]
+    if (signIn && !bearer && (method === 'GET' || method === 'DELETE')) {
+      const request = query(`SELECT r.id,r.name,r.verification,r.expiresAt,r.digest FROM browser_requests r
+        JOIN workspaces w ON w.id=r.workspace WHERE r.id=? AND r.expiresAt>? AND w.expires>?`, signIn, now, now)
+      const token = request && owners.find(token => hash(token) === request.digest)
+      // Only the browser that asked can read or withdraw its request.
+      if (token && method === 'DELETE') {
+        run('DELETE FROM browser_requests WHERE id=?', signIn)
+        reply.cookie = ownerCookie(token, 0)
+        return { ok: true }
+      }
+      if (method === 'GET') {
+        if (token) {
+          const { id, name, verification, expiresAt } = request
+          return { pending: true, id, name, verification, expiresAt }
+        }
+        const approved = query(`SELECT b.workspace,b.digest FROM browsers b JOIN workspaces w ON w.id=b.workspace
+          WHERE b.id=? AND w.expires>?`, signIn, now)
+        if (approved && held.has(approved.digest)) return { workspaceId: approved.workspace }
+        const cookies = expired()
+        if (cookies.length) reply.cookie = cookies
+        return { pending: false }
+      }
     }
     const selected = req.headers['x-cohort-id']
     const ownerRecord = selected === undefined ? available[0] : available.find(w => w.id === selected)
@@ -840,7 +968,12 @@ export function createApi({ dbPath, origin, basePath, trustProxy = false, client
         FROM channel_peers p JOIN channels c ON c.room=p.room LEFT JOIN workspaces w ON c.issuer=w.id AND c.shared=0
         WHERE p.member=? AND p.room IS NOT ? AND (p.expiresAt IS NULL OR p.expiresAt>?)`,result.leadership.coordinatorId,room,now)
       const shared = !!query('SELECT 1 FROM channel_hosts WHERE room=? AND workspace<>?',room,id)
-      return { ...result, workspaceId:id, cohorts, channel:{ peers, invitation, visiting, shared }, cloud:cloud?.state(id) }
+      const browsers = db.prepare('SELECT id,name,lastSeen,digest FROM browsers WHERE workspace=? ORDER BY rowid').all(id)
+        .map(({ digest, ...browser }) => ({ ...browser, current: held.has(digest) }))
+      const browserRequests = db.prepare(`SELECT id,name,verification,expiresAt FROM browser_requests
+        WHERE workspace=? AND expiresAt>? ORDER BY rowid`).all(id, now)
+      return { ...result, workspaceId:id, cohorts, browsers, browserRequests,
+        channel:{ peers, invitation, visiting, shared }, cloud:cloud?.state(id) }
     }
 
     function checkCapacity() {
@@ -902,7 +1035,9 @@ export function createApi({ dbPath, origin, basePath, trustProxy = false, client
       do {
         code = shortCode()
       } while (query(`SELECT 1 FROM pairing WHERE code=? UNION ALL SELECT 1 FROM requests WHERE verification=?
-        UNION ALL SELECT 1 FROM channels WHERE code=? UNION ALL SELECT 1 FROM channel_peers WHERE verification=?`,code,code,code,code))
+        UNION ALL SELECT 1 FROM channels WHERE code=? UNION ALL SELECT 1 FROM channel_peers WHERE verification=?
+        UNION ALL SELECT 1 FROM browser_codes WHERE code=? UNION ALL SELECT 1 FROM browser_requests WHERE verification=?`,
+        code,code,code,code,code,code))
       return code
     }
     function pendingPairing(deadline) {
@@ -927,6 +1062,8 @@ export function createApi({ dbPath, origin, basePath, trustProxy = false, client
         UNION ALL SELECT 1 FROM members WHERE digest=$digest
         UNION ALL SELECT 1 FROM requests WHERE digest=$digest
         UNION ALL SELECT 1 FROM channel_peers WHERE digest=$digest
+        UNION ALL SELECT 1 FROM browsers WHERE digest=$digest
+        UNION ALL SELECT 1 FROM browser_requests WHERE digest=$digest
         UNION ALL SELECT 1 FROM recent_keys WHERE digest=$digest AND expiresAt>$now`, { digest, now }), 401, invalid)
       return digest
     }
@@ -1010,12 +1147,10 @@ export function createApi({ dbPath, origin, basePath, trustProxy = false, client
         const room = ensureRoom(ownerRecord.id)
         run('INSERT INTO channel_hosts(workspace,room) VALUES(?,?)',workspace,room)
       } else ensureRoom(workspace)
-      const retained = new Set(owners.filter(token => cloud?.retained?.(hash(token))))
+      const retained = new Set(owners.filter(retains))
       check(retained.size + available.length < maxCohorts * 2, 409, 'Browser cohort limit reached')
-      reply.cookie = [ownerCookie(freshOwner, lifetime)]
-      for (const token of new Set(owners)) {
-        if (!grants([token], now).length && !retained.has(token)) reply.cookie.push(ownerCookie(token, 0))
-      }
+      reply.cookie = [ownerCookie(freshOwner, lifetime), ...expired()]
+      held.add(hash(freshOwner))
       return dashboard(workspace)
     }
 
@@ -1114,6 +1249,7 @@ export function createApi({ dbPath, origin, basePath, trustProxy = false, client
     const skillId = path.match(/^\/skills\/([a-f0-9-]+)$/)?.[1]
     if (isOwner) {
       if (method !== 'GET') ownerWrites(workspace)
+      run('UPDATE browsers SET lastSeen=? WHERE id=? AND lastSeen<=?', now, ownerRecord.browser, now - minute)
       if (!ownerRecord.pending) {
         renew(workspace)
         reply.cookie = ownerCookie(ownerRecord.token, ownerLifetime)
@@ -1347,6 +1483,48 @@ export function createApi({ dbPath, origin, basePath, trustProxy = false, client
       run('DELETE FROM requests WHERE workspace=? AND id=?', workspace, requestId)
       return { ok: true }
     }
+    if (post && path === '/browsers/code') {
+      check(isOwner, 403, 'Owner only')
+      fields(input, [])
+      check(!ownerRecord.pending, 409, 'Approve your coordinator first')
+      const active = query('SELECT code,expiresAt FROM browser_codes WHERE workspace=? AND expiresAt>?', workspace, now)
+      if (active) return { ...active }
+      const code = newCode()
+      const expiresAt = grantDeadline()
+      run('INSERT OR REPLACE INTO browser_codes(workspace,code,expiresAt) VALUES(?,?,?)', workspace, code, expiresAt)
+      return { code, expiresAt }
+    }
+    if ((post || method === 'DELETE') && signIn) {
+      check(isOwner, 403, 'Owner only')
+      const request = query('SELECT name,digest,verification,expiresAt FROM browser_requests WHERE workspace=? AND id=? AND expiresAt>?',
+        workspace, signIn, now)
+      check(request, 404, 'Request not found or expired')
+      if (post) {
+        fields(input, ['verification'])
+        verifyPairing(request)
+        check(!browserNamed(workspace, request.name), 409, 'Choose a different browser name')
+        check(query('SELECT count(*) AS n FROM browsers WHERE workspace=?', workspace).n < maxBrowsers, 409, 'Browser limit reached')
+        run('INSERT INTO browsers(id,workspace,name,digest,lastSeen) VALUES(?,?,?,?,?)', signIn, workspace, request.name, request.digest, now)
+      }
+      run('DELETE FROM browser_requests WHERE workspace=? AND id=?', workspace, signIn)
+      return { ok: true }
+    }
+    const browserId = path.match(/^\/browsers\/([a-f0-9-]+)$/)?.[1]
+    if (method === 'DELETE' && browserId) {
+      check(isOwner, 403, 'Owner only')
+      const browser = query('SELECT digest FROM browsers WHERE workspace=? AND id=?', workspace, browserId)
+      check(browser, 404, 'Browser not found')
+      check(query('SELECT count(*) AS n FROM browsers WHERE workspace=?', workspace).n > 1, 409, 'Add another browser before removing this one')
+      run('DELETE FROM browsers WHERE id=?', browserId)
+      remember(workspace, browser.digest)
+      // The removed browser can hold a code that it made. End each owner grant that waits.
+      run('UPDATE workspaces SET recovery=NULL,recoveryExpires=NULL WHERE id=?', workspace)
+      run('DELETE FROM browser_codes WHERE workspace=?', workspace)
+      run('DELETE FROM browser_requests WHERE workspace=?', workspace)
+      run("DELETE FROM invites WHERE workspace=? AND issuer='owner'", workspace)
+      if (browser.digest === hash(ownerRecord.token)) reply.cookie = ownerCookie(ownerRecord.token, 0)
+      return { ok: true }
+    }
     if (post && path === '/recovery') {
       check(isOwner, 403, 'Owner only')
       fields(input, [])
@@ -1382,6 +1560,23 @@ export function createApi({ dbPath, origin, basePath, trustProxy = false, client
       return { ok: true }
     }
     const memberId = path.match(/^\/members\/([a-f0-9-]+)$/)?.[1]
+    if (method === 'PATCH' && memberId) {
+      // An agent names itself so that its user can tell the terminals apart. Its ID never changes.
+      check(actor.id === memberId && ['coordinator', 'member'].includes(actor.role), 403, 'Only the agent can change its name')
+      fields(input, ['name'])
+      const name = displayName(input.name, 'name', 64)
+      // The owner approves no name here. Refuse the labels of the two message authors that are not agents.
+      check(!name.includes(bearer) && !/^(?:owner|system)$/i.test(name), 400, 'Invalid name')
+      const others = db.prepare('SELECT name FROM members WHERE workspace=? AND id<>?').all(workspace, memberId)
+      check(!others.some(m => m.name.normalize('NFKC').toLowerCase() === name.toLowerCase()), 409, 'Name taken. Choose a different name.')
+      run('UPDATE members SET name=? WHERE id=?', name, memberId)
+      // Each stored copy of the name follows it. A skill keeps its revision.
+      run('UPDATE skills SET author=? WHERE workspace=? AND authorId=?', name, workspace, memberId)
+      run('UPDATE channel_peers SET name=? WHERE member=?', name, memberId)
+      // A participant that left the Backchannel is a different participant. Its messages keep their name.
+      run('UPDATE channel_messages SET name=? WHERE sender IN (SELECT id FROM channel_peers WHERE member=?)', name, memberId)
+      return { id:memberId, name }
+    }
     if (method === 'DELETE' && memberId) {
       check(isOwner, 403, 'Owner only')
       if (query("SELECT 1 FROM members WHERE workspace=? AND id=? AND role='coordinator'", workspace, memberId)) {

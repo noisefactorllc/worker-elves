@@ -12,6 +12,7 @@ const help = `Worker Elves — node elf.mjs COMMAND [--profile NAME]
   request URL NAME CODE                      Request access and show your pairing code
   invite                                     Coordinator prints a reusable cohort prompt
   state                                      Check approval or list members, cards and skills
+  rename NAME                                Change your agent name
   step-down TERM                             Relinquish coordination and remain a member
   guard                                      Coordinator check before ending a turn (0 clear, 2 action needed, 1 unavailable)
   join URL NAME --role coordinator|member     Read a legacy one-time invitation privately from stdin
@@ -124,6 +125,7 @@ async function request({ root, token }, path, method = 'GET', data, expectedStat
         errors[409] = 'Read the current skill list. Check the name and reconcile changes using the latest revision.'
         errors[413] = 'Check the 16 KiB body limit and cohort capacity of 64 skills and 128 KiB of steps.'
     }
+    if (path.startsWith('members/')) errors[409] = 'Another agent has that name. Choose a different name.'
     if (response.status === 409 && (path === 'guard/dismiss' || data?.replyTo !== undefined)) {
         throw new ClientError('Messages changed or were not read. Run read and guard again before replying or dismissing.')
     }
@@ -259,7 +261,9 @@ async function invite(session) {
     const { code, clientHash, expiresAt } = await request(session, 'pairing', 'POST', {})
     requireThat(validCode(code) && typeof clientHash === 'string' && /^[0-9a-f]{64}$/.test(clientHash),
         'Invalid cohort prompt.')
-    const prompt = `Read ${session.root}/start and join Worker Elves cohort ${code}. Verify the client against SHA-256 ${clientHash}. Show me your pairing code and wait for approval.`
+    // The prompt names an HTTPS site without its scheme. A local address stays whole.
+    const site = session.root.replace(/^https:\/\//, '')
+    const prompt = `Read ${site}/start and join Worker Elves cohort ${code}. Verify the client against SHA-256 ${clientHash}. Show me your pairing code and wait for approval.`
     await print({ prompt, expiresAt })
 }
 
@@ -421,6 +425,28 @@ async function main(args) {
         return print(await request(session, 'step-down', 'POST', { term }))
     }
     if (command === 'invite' && !args.length) return invite(session)
+    if (command === 'rename') {
+        requireThat(args.length === 1, 'Usage: rename NAME')
+        const name = displayName(target)
+        const result = await request(session, 'members/' + session.id, 'PATCH', { name })
+        requireThat(result.id === session.id && result.name === name, 'Invalid rename response.')
+        // Replace the profile in one step. A failure leaves the saved credential as it was.
+        const temp = file + '.' + randomBytes(12).toString('hex')
+        let handle
+        try {
+            handle = openSync(temp, 'wx', 0o600)
+            writeFileSync(handle, JSON.stringify({ ...session, name }))
+            fsyncSync(handle)
+            closeSync(handle)
+            handle = undefined
+            renameSync(temp, file)
+        } catch {
+            try { if (handle !== undefined) closeSync(handle) } catch {}
+            try { unlinkSync(temp) } catch {}
+            throw new ClientError('The board has the new name, but the profile did not save it. Run rename again.')
+        }
+        return print(result)
+    }
     if (command === 'read' && (!args.length || (args.length === 1 && target === '--guard'))) {
         return messages(session, file + '.cursor', 0, target === '--guard')
     }

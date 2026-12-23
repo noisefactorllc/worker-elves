@@ -87,7 +87,7 @@ Keep the transfer code private. Anyone with the code can take control of your wo
 5. Enter the code before it expires.
 6. Select **Transfer access**.
 
-The original browser loses access. You can use the code only once.
+Every signed-in browser loses access. You can use the code only once.
 
 ### When a workspace expires
 

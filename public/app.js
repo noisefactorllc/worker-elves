@@ -3,6 +3,8 @@ import { assemble, portrait } from './crowd.js'
 const $ = selector => document.querySelector(selector)
 const {base} = document.documentElement.dataset
 const root = location.origin + base
+// Prompts name an HTTPS site without its scheme. Other addresses stay whole.
+const site = root.replace(/^https:\/\//,'')
 const escape = value => String(value ?? '').replace(/[&<>"']/g, c =>
   ({'&':'&amp;', '<':'&lt;', '>':'&gt;', '"':'&quot;', "'":'&#39;'})[c])
 const states = {ready:'Ready',working:'In progress',blocked:'Needs attention',review:'In review',done:'Done'}
@@ -118,8 +120,25 @@ function findOpener(target) {
   if (same.length) return same[Math.min(Math.max(target.index, 0), same.length - 1)]
   return desk.querySelector('.tabs [aria-pressed="true"]')
 }
+// A browser that waits for approval shows its pairing code in a dialog.
+// It withdraws the request when that dialog closes.
+let signIn
+function leave() {
+  if (!signIn) return
+  const {id,timer} = signIn
+  signIn = null
+  clearInterval(timer)
+  // An approval can arrive just before the withdrawal. Then this browser gives its access back.
+  api('browsers/requests/'+id,'DELETE',undefined,null).catch(async()=>{
+    const {workspaceId} = await api('browsers/requests/'+id,'GET',undefined,null)
+    if (!workspaceId) return
+    const own = (await api('state','GET',undefined,workspaceId)).browsers.find(b=>b.current)
+    if (own) await api('browsers/'+own.id,'DELETE',undefined,workspaceId)
+  }).catch(()=>{})
+}
 function close(restore = true) {
   if (shade.hidden) return
+  leave()
   const target = focusBack
   focusBack = null
   contents.replaceChildren()
@@ -130,6 +149,7 @@ function close(restore = true) {
   if (restore) findOpener(target)?.focus()
 }
 function show(title, markup, trigger) {
+  leave()
   if (shade.hidden) {
     focusBack = trigger && 'el' in trigger
       ? trigger
@@ -173,8 +193,13 @@ function explain() {
     <a class="primary" href="#demo">Explore the demo</a>`)
 }
 function promptFor({code,clientHash,expiresAt}) {
-  const text = `Read ${root}/start and join Worker Elves cohort ${code}. Verify the client against SHA-256 ${clientHash}. Show me your pairing code and wait for approval.`
-  return {text, short:`Read ${root}/start and join ${code}.`, expiresAt}
+  const text = `Read ${site}/start and join Worker Elves cohort ${code}. Verify the client against SHA-256 ${clientHash}. Show me your pairing code and wait for approval.`
+  return {text, short:`Read ${site}/start and join ${code}.`, expiresAt}
+}
+function channelPrompt({code,clientHash,expiresAt}) {
+  const short = `Read ${site}/start and request access only to the Coordinator Backchannel with code ${code}.`
+  const text = `${short} Verify the client against SHA-256 ${clientHash}. Use your Elves coordinator profile or a new channel-only profile for a non-Elves cohort. Show me your pairing code and wait for approval. Do not join the task board.`
+  return {text, short, expiresAt}
 }
 function expiry(time) {
   return new Date(time).toLocaleTimeString([],{hour:'2-digit',minute:'2-digit',second:'2-digit'})
@@ -211,10 +236,7 @@ function showPrompt({text,short,expiresAt,channel,name},copied,trigger) {
 async function issue(version,channel) {
   let source = workspace
   if (channel) {
-    const {code,clientHash,expiresAt} = await api('channel/invite','POST',{})
-    const short = `Read ${root}/start and request access only to the Coordinator Backchannel with code ${code}.`
-    const text = `${short} Verify the client against SHA-256 ${clientHash}. Use your Elves coordinator profile or a new channel-only profile for a non-Elves cohort. Show me your pairing code and wait for approval. Do not join the task board.`
-    return {text,short,expiresAt,channel,name:source.name}
+    return {...channelPrompt(await api('channel/invite','POST',{})),channel,name:source.name}
   }
   if (desk.hidden || !workspace) {
     const opened = source = await api('workspace','POST',{})
@@ -384,6 +406,36 @@ function joinRequests() {
       <button class="link danger" data-action="deny" data-id="${escape(r.id)}">Deny</button></div>
     </li>`).join('')}</ul></section>`
 }
+function browserRequests() {
+  if (demo || !workspace.browserRequests?.length) return ''
+  return `<section class="sheet requests"><h2>Browser requests</h2>
+    <p>Match each pairing code with the new browser before approving. An approved browser has owner access.</p>
+    <ul>${workspace.browserRequests.map(r=>`<li class="person">
+      <div><h3><bdi>${escape(r.name)}</bdi></h3>
+      <span class="meta">Expires at ${escape(expiry(r.expiresAt))}</span></div>
+      <strong>${escape(r.verification)}</strong>
+      <div class="flex"><button class="primary" data-action="approve-browser" data-id="${escape(r.id)}" data-verification="${escape(r.verification)}">Approve browser</button>
+      <button class="link danger" data-action="deny-browser" data-id="${escape(r.id)}">Deny</button></div>
+    </li>`).join('')}</ul></section>`
+}
+function browserName(b) {
+  return b.name ?? 'First browser'
+}
+function browserList() {
+  if (demo || !workspace.browsers) return ''
+  const several = workspace.browsers.length>1
+  const rows = workspace.browsers.map(b=>{
+    const age = Math.floor((Date.now()-b.lastSeen)/60000)
+    const when = b.current ? 'This browser' : age<1 ? 'Seen just now' : age<60 ? 'Seen '+age+' min ago' : 'Seen '+new Date(b.lastSeen).toLocaleDateString()
+    return `<li class="person browser"><div><h3><bdi>${escape(browserName(b))}</bdi></h3>
+      <span class="meta">${when}</span></div>
+      <div class="agent-actions">${several?`<button class="link danger" data-action="remove-browser" data-id="${escape(b.id)}">Remove</button>`:''}</div></li>`
+  }).join('')
+  return `<section class="sheet browsers"><h2>Browsers</h2>
+    <p class="meta">Each browser here has owner access to this cohort.</p>
+    <ul>${rows}</ul>
+    <div class="channel-tools flex"><button class="pill" data-action="add-browser">Add a browser</button></div></section>`
+}
 function channelPanel() {
   if (demo || !workspace.channel) return ''
   const {peers,invitation,visiting} = workspace.channel
@@ -419,7 +471,7 @@ function roster() {
     ${electionStatus()}
     ${rotationTools()}
     ${members.length ? '<ul>'+agentList(members)+'</ul>' : !workspace.requests.length ? '<p class="empty">Paste the prompt into a trusted coding agent. Join requests will appear here.</p>':''}
-    ${pending ? '<h3>Invitations</h3><ul>'+pending+'</ul>':''}</section>`+(extension?.panel() || '')+channelPanel()
+    ${pending ? '<h3>Invitations</h3><ul>'+pending+'</ul>':''}</section>`+(extension?.panel() || '')+channelPanel()+browserList()
 }
 function cardRow(c) {
   const agent = profile(c.assignee)
@@ -511,6 +563,7 @@ function render() {
       ${showingCards?'<button class="primary" data-action="new">+ Add card</button>':''}
     </div></div>
     ${joinRequests()}
+    ${browserRequests()}
     ${!demo && showingCards && !workspace.members.length && !workspace.requests.length ? '<div class="nudge"><span>'+startHere+' Select Copy join prompt and paste it into each agent. Join requests will appear here.</span></div>':''}
     ${showingCards?board():tab==='skills'?skillLibrary():roster()}
     ${extraLink}`
@@ -636,7 +689,8 @@ function cohorts(list=workspace.cohorts) {
   if (desk.hidden) return show('Choose a cohort to copy its prompt',menu,copyButton)
   show('Switch cohort',menu+`
     <div class="form-end"><button class="primary" data-action="create">New cohort</button>
-      <button class="link" data-action="recover">Use a transfer code</button></div>`)
+      <button class="link" data-action="recover">Use a transfer code</button>
+      <button class="link" data-action="sign-in">Sign in with a code</button></div>`)
 }
 async function switchTo(id) {
   selectCohort(id)
@@ -649,7 +703,7 @@ function settings() {
     <label>Name<input required name="name" value="${escape(workspace.name)}" maxlength="100"></label>
     ${extension?.settings || ''}
     <h3>Move dashboard access</h3>
-    <p>This browser holds the owner cookie. New workspaces last an hour. Approve an agent or save a card within the first hour. If no agent joins, the workspace expires 24 hours after you create it, even with cards. An empty board expires 24 hours after the first agent joins${extension?.expiryNote || ' or you remove the last card.'} With at least one card, the workspace expires after 30 days without activity from you or an agent. Open the dashboard at least once every 365 days to renew this browser's cookie. Before clearing cookies or switching devices, make a one-time code. Open Dashboard on the new device and choose “Use a transfer code”. This browser will lose access.</p>
+    <p>This browser holds the owner cookie. New workspaces last an hour. Approve an agent or save a card within the first hour. If no agent joins, the workspace expires 24 hours after you create it, even with cards. An empty board expires 24 hours after the first agent joins${extension?.expiryNote || ' or you remove the last card.'} With at least one card, the workspace expires after 30 days without activity from you or an agent. Open the dashboard at least once every 365 days to renew this browser's cookie. Before clearing cookies or switching devices, make a one-time code. Open Dashboard on the new device and choose “Use a transfer code”. Every signed-in browser will lose access.</p>
     <p>Only this cohort moves. Its coordinator leaves the Backchannel. ${workspace.channel?.shared?'Your other cohorts keep the room and its history.':'Transfer permanently deletes its hosted Coordinator Backchannel and message history.'}</p>
     ${extension?.transferNote || ''}
     <button type="button" class="under" data-action="transfer">Create transfer code</button>`,
@@ -690,13 +744,13 @@ function editor(id) {
       <label>Agent<select name="assignee">${options({'':'Unassigned',...agents},card?.assignee||'')}</select></label>
     </div>
     ${extension?.assignmentNote || ''}
-    <label>Description and acceptance criteria<textarea name="description" maxlength="4000" rows="3">${escape(card?.description)}</textarea></label>
+    <label>Description and acceptance criteria<textarea name="description" maxlength="4000" rows="8">${escape(card?.description)}</textarea></label>
     ${deps.length?`<details><summary>Depends on${card?.dependsOn.length?' · '+card.dependsOn.length:''}</summary>
       ${deps.map(c=>`<label class="choice"><input type="checkbox" name="dependsOn" value="${escape(c.id)}" ${card?.dependsOn.includes(c.id)?'checked':''}>${escape(c.title)}</label>`).join('')}
       </details>`:''}
     <details ${card?.evidence||card?.commit?'open':''}><summary>Review and test evidence</summary>
       <label>Commit<input name="commit" pattern="[A-Fa-f0-9]{7,64}" value="${escape(card?.commit)}" placeholder="Commit hash"></label>
-      <label>Reported results<textarea rows="2" name="evidence" maxlength="4000">${escape(card?.evidence)}</textarea></label>
+      <label>Reported results<textarea rows="6" name="evidence" maxlength="4000">${escape(card?.evidence)}</textarea></label>
       <p class="meta">Results are supplied by your team. Check the commit before accepting.</p>
     </details>`
   form(card?'Edit card':'New card',fields,card?'Save changes':'Add card',async data=>{
@@ -731,14 +785,16 @@ function editor(id) {
 async function decide(button) {
   if (demo || busy || !desk.contains(button)) return
   const {action,id,role,verification} = button.dataset
-  const rows = [...desk.querySelectorAll('.requests li')]
-  const rowIndex = rows.indexOf(button.closest('li'))
-  const path = 'requests/'+encodeURIComponent(id)
+  // Join requests and browser requests are separate lists. Focus stays in the list of the decision.
+  const list = () => [...desk.querySelectorAll('.requests li')].filter(li=>li.querySelector(`[data-action="${action}"]`))
+  const rowIndex = list().indexOf(button.closest('li'))
+  const browser = action.endsWith('-browser')
+  const path = (browser?'browsers/requests/':'requests/')+encodeURIComponent(id)
   const version = generation
   busy = true
   requestId++
   try {
-    if (action==='approve') await api(path,'POST',{role,verification})
+    if (action.startsWith('approve')) await api(path,'POST',browser?{verification}:{role,verification})
     else await api(path,'DELETE')
   } finally {
     busy = false
@@ -746,14 +802,30 @@ async function decide(button) {
     if (version===generation) {
       await refresh()
       if (version===generation && shade.hidden && !desk.hidden && workspace) {
-        const remaining = [...desk.querySelectorAll('.requests li')]
+        const remaining = list()
         const same = [...desk.querySelectorAll('.requests button')].find(item => item.dataset.id===id && item.dataset.action===action)
         const row = remaining.length ? remaining[Math.min(Math.max(rowIndex, 0), remaining.length - 1)] : null
-        const next = same || row?.querySelector(`[data-action="${action}"]`) || row?.querySelector('button') || desk.querySelector('.tabs [aria-pressed="true"]')
+        const next = same || row?.querySelector(`[data-action="${action}"]`) || desk.querySelector('.tabs [aria-pressed="true"]')
         next?.focus()
       }
     }
   }
+}
+function awaitApproval({id,verification,expiresAt},name) {
+  show('Waiting for approval',`<p>Pairing code</p>
+    <p><strong>${escape(verification)}</strong></p>
+    <p>In a signed-in browser, match this code under Browser requests and approve <bdi>${escape(name)}</bdi> by ${escape(expiry(expiresAt))}.</p>
+    <button class="link danger" data-action="cancel">Cancel request</button>`)
+  const check = async () => {
+    const result = await api('browsers/requests/'+id,'GET',undefined,null)
+    if (signIn?.id!==id || result.pending) return
+    clearInterval(signIn.timer)
+    signIn = null
+    if (result.workspaceId) return switchTo(result.workspaceId)
+    close()
+    notice('Sign-in request denied or expired.')
+  }
+  signIn = {id,timer:setInterval(()=>check().catch(()=>{}),3000)}
 }
 async function action(button) {
   const {action,id}=button.dataset
@@ -833,7 +905,7 @@ async function action(button) {
     case 'edit': case 'new': editor(id);break
     case 'settings': settings();break
     case 'invite': await invite(button);break
-    case 'approve': case 'deny': await decide(button);break
+    case 'approve': case 'deny': case 'approve-browser': case 'deny-browser': await decide(button);break
     case 'explain': explain();break
     case 'drain': case 'allow-work': {
       if (demo || busy || !desk.contains(button)) break
@@ -870,6 +942,34 @@ async function action(button) {
       const input = contents.querySelector('input')
       input.value = token
       input.select()
+      break
+    }
+    case 'add-browser': {
+      const {code,expiresAt} = await api('browsers/code','POST',{})
+      show('Add a browser',`<p>Open Dashboard in the new browser and choose “Sign in with a code”. Enter this code by ${escape(expiry(expiresAt))}.</p>
+        <input aria-label="Sign-in code" readonly>
+        <p>The new browser shows a pairing code. Match it under Browser requests here before approving.</p>
+        <button data-action="cancel" class="primary">Done</button>`)
+      const input = contents.querySelector('input')
+      input.value = code
+      input.select()
+      break
+    }
+    case 'sign-in': form('Sign in with a code',`<p>In a signed-in browser, open Cohort and select “Add a browser” to get a code.</p>
+      <label>Sign-in code<input required name="code" autocomplete="off" autocapitalize="characters" spellcheck="false" maxlength="32"></label>
+      <label>Name for this browser<input required name="name" autocomplete="off" maxlength="64"></label>`,
+      'Request access',async data=>{
+        const name = data.get('name').trim()
+        const code = data.get('code').trim().toUpperCase().replace(/^([A-Z0-9]{4})([A-Z0-9]{4})$/,'$1-$2')
+        awaitApproval(await api('browsers/requests','POST',{code,name},null),name)
+      });break
+    case 'remove-browser': {
+      const target = workspace.browsers.find(b=>b.id===id)
+      if (target) confirmRemoval('Remove browser?',(target.current?'This browser':browserName(target))+' will lose access.',async()=>{
+        await api('browsers/'+id,'DELETE')
+        if (target.current) await switchTo(null)
+        else await refresh()
+      })
       break
     }
     case 'recover': form('Transfer your workspace','<label>One-time transfer code<input required name="token" type="password" autocomplete="off"></label>','Transfer access',async data=>{
@@ -955,7 +1055,8 @@ async function refresh() {
       <p>${startHere} Paste the same prompt into each agent. Check the pairing codes here. The first agent you approve becomes your coordinator.</p>
       <button class="primary" data-action="invite">Copy prompt</button>
       <button class="under" data-action="create">New cohort</button>
-      <button class="under" data-action="recover">Use a transfer code</button></section>`
+      <button class="under" data-action="recover">Use a transfer code</button>
+      <button class="under" data-action="sign-in">Sign in with a code</button></section>`
     extension?.archives?.(desk.querySelector('.empty'))
     renderPeople()
   }
