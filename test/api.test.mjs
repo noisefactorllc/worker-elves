@@ -1960,7 +1960,7 @@ test('UTF-8 budgets are per workspace, including multibyte message and card fiel
   const tail = (await send('GET', '/messages', { token })).data.messages
   assert.equal(tail.length, Math.floor(524288 / (12000 + 224)))
   const add = owner => send('POST', '/cards', { cookie: owner, body: { title: '界', description: full, evidence: full } })
-  const count = Math.floor(8 * 1024 * 1024 / (24000 + 224 + 5))
+  const count = Math.floor(32 * 1024 * 1024 / (24000 + 224 + 5))
   const {workspaceId} = (await send('GET', '/state', {cookie})).data
   seedCards(dbPath,workspaceId,'ready',count-1,full)
   const {data:first,status} = await add(cookie)
@@ -1980,7 +1980,7 @@ test('active count and completed storage are independent and never evict history
   const cookie=await workspace()
   const {workspaceId}=(await send('GET','/state',{cookie})).data
   const full='界'.repeat(4000)
-  const count=Math.floor(64*1024*1024/(24000+224+5))
+  const count=Math.floor(256*1024*1024/(24000+224+5))
   seedCards(dbPath,workspaceId,'done',count-1,full)
   seedCards(dbPath,workspaceId,'ready',4999)
   const add=status=>send('POST','/cards',{cookie,body:{title:'界',description:full,evidence:full,status}})
@@ -1990,12 +1990,85 @@ test('active count and completed storage are independent and never evict history
   assert.equal((await add('done')).status,201)
   assert.match((await add('done')).data.error,/Completed history/)
   assert.equal((await send('PATCH','/cards/'+last.data.id,{cookie,body:{revision:1,status:'done'}})).status,409)
-  const {cards,history}=(await send('GET','/state?history=9999',{cookie})).data
+  const {cards,history,capacity}=(await send('GET','/state?history=9999',{cookie})).data
+  assert.deepEqual(capacity.activeCards,{used:5000,limit:5000})
+  assert.deepEqual(capacity.historyBytes,{used:count*(24000+224+5),limit:256*1024*1024})
   assert.equal(history.page,history.pages)
   assert.equal(history.total,count)
   assert.equal(cards.find(c=>c.id==='done0').evidence,full)
   assert.equal(cards.filter(c=>c.status==='ready').length,5000)
   assert.equal(cards.find(c=>c.id===last.data.id).revision,1)
+})
+
+test('large workshop snapshots preserve card order, escaping and owner and agent fields',async t=>{
+  const {send,workspace,enroll,dbPath}=await setup(t)
+  const cookie=await workspace()
+  const {token,id}=await enroll(cookie,'Writer')
+  const {workspaceId}=(await send('GET','/state',{cookie})).data
+  const content='界 "\\ 🌙\n'.repeat(400)
+  seedCards(dbPath,workspaceId,'ready',100,content)
+  seedCards(dbPath,workspaceId,'done',450)
+  const db=new DatabaseSync(dbPath)
+  const title='界'.repeat(180)
+  try {
+    db.prepare("UPDATE cards SET title=? WHERE status='done'").run(title)
+    const attach=db.prepare('UPDATE cards SET dependsOn=? WHERE id=?')
+    for (let i=0;i<100;i++) {
+      attach.run(JSON.stringify(Array.from({length:4},(_,j)=>'done'+(i*4+j))),'ready'+i)
+    }
+  } finally { db.close() }
+  const [owner,agent]=await Promise.all([send('GET','/state',{cookie}),send('GET','/state',{token})])
+  assert.equal(owner.data.workspaceId,workspaceId)
+  assert.equal(owner.data.capacity.activeCards.used,100)
+  assert.equal(agent.data.id,id)
+  assert.equal(agent.data.role,'member')
+  assert.equal(agent.data.capacity,undefined)
+  assert.deepEqual(owner.data.cards,agent.data.cards)
+  assert.deepEqual(owner.data.history,agent.data.history)
+  assert.equal(owner.data.history.dependencies.length,400)
+  const dependencies=new Map(owner.data.history.dependencies.map(c=>[c.id,c.title]))
+  assert.equal(owner.data.cards.length,150)
+  for (const [index,card] of owner.data.cards.slice(0,100).entries()) {
+    assert.equal(card.id,'ready'+index)
+    assert.equal(card.description,content)
+    assert.equal(card.evidence,content)
+    for (const id of card.dependsOn) assert.equal(dependencies.get(id),title)
+  }
+})
+
+test('workshop capacity measures all pages, edits, moves and deletions for the selected owner',async t=>{
+  const {send,workspace,enroll,dbPath,reopen}=await setup(t)
+  const cookie=await workspace()
+  const {token}=await enroll(cookie,'Lead','coordinator')
+  const state=async()=> (await send('GET','/state',{cookie})).data
+  const {workspaceId,capacity:empty}=await state()
+  assert.deepEqual(empty,{
+    activeCards:{used:0,limit:5000},activeBytes:{used:0,limit:32*1024*1024},
+    historyBytes:{used:0,limit:256*1024*1024}
+  })
+  seedCards(dbPath,workspaceId,'done',51)
+  const {data:card}=await send('POST','/cards',{cookie,body:{title:'界',description:'ok'}})
+  const path='/cards/'+card.id
+  const edit=async body=>assert.equal((await send('PATCH',path,{cookie,body})).status,200)
+  const bytes=224+3+2
+  assert.equal((await state()).capacity.activeBytes.used,bytes+2)
+  await edit({revision:1,status:'done',evidence:'界'})
+  const {capacity}=await state()
+  assert.equal(capacity.activeCards.used,0)
+  assert.equal(capacity.activeBytes.used,0)
+  assert.equal(capacity.historyBytes.used,52*bytes+5)
+  assert.deepEqual((await send('GET','/state?history=2',{cookie})).data.capacity,capacity)
+  assert.equal((await send('GET','/state',{token})).data.capacity,undefined)
+  assert.deepEqual((await send('GET','/state',{cookie:await workspace()})).data.capacity,empty)
+  await reopen()
+  assert.deepEqual((await state()).capacity,capacity)
+  await edit({revision:2,status:'ready',description:''})
+  assert.equal((await state()).capacity.activeBytes.used,bytes+3)
+  assert.equal((await send('DELETE',path+'?revision=3',{cookie})).status,200)
+  const after=(await state()).capacity
+  assert.equal(after.activeCards.used,0)
+  assert.equal(after.activeBytes.used,0)
+  assert.equal(after.historyBytes.used,51*bytes)
 })
 
 test('paged completed cards retain prerequisites, evidence and edit protections across pages',async t=>{

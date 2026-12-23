@@ -95,6 +95,52 @@ test('dashboard views, focus restoration and small-screen dialog error visibilit
     await page.waitFor('!' + banner)
   })
 
+  await t.test('workshop capacity warns only above 85% on each dashboard tab and clears on refresh',async st=>{
+    const {root}=await startApp(st)
+    const page=await browser.newPage(st)
+    await createLiveWorkspace(page,root)
+    const banner='document.querySelector("#desk .capacity[role=status]")'
+    assert.equal(await page.eval(banner),null)
+    await page.eval(`(()=>{
+      const send=window.fetch
+      window.fetch=async (url,init)=>{
+        const response=await send(url,init)
+        if (!url.endsWith('/api/state')) return response
+        const data=await response.json()
+        for (const [key,entry] of Object.entries(data.capacity)) {
+          entry.used=Math.floor(entry.limit*85/100)+(window.extra[key]||0)
+        }
+        window.readCapacity=true
+        return Response.json(data)
+      }
+    })()`)
+    const refresh=async extra=>{
+      await page.eval(`window.extra=${JSON.stringify(extra)};window.readCapacity=false;window.dispatchEvent(new Event('visibilitychange'))`)
+      await page.waitFor('window.readCapacity')
+    }
+    await refresh({})
+    assert.equal(await page.eval(banner),null)
+    await refresh({activeCards:1})
+    await page.waitFor(banner)
+    assert.match(await page.eval(banner+'.textContent'),/749 remaining/)
+    await refresh({activeBytes:1})
+    await page.waitFor(banner+'?.textContent.includes("Active storage")')
+    assert.doesNotMatch(await page.eval(banner+'.textContent'),/Active cards|Completed history/)
+    await refresh({historyBytes:1})
+    await page.waitFor(banner+'?.textContent.includes("Completed history")')
+    assert.doesNotMatch(await page.eval(banner+'.textContent'),/Active storage/)
+    await refresh({activeCards:750,activeBytes:1,historyBytes:1})
+    await page.waitFor(banner+'?.textContent.includes("full")')
+    await page.cdp('Emulation.setDeviceMetricsOverride',{width:320,height:568,deviceScaleFactor:1,mobile:true})
+    for (const tab of ['board','list','team','skills']) {
+      await page.eval(`document.querySelector('.tabs [data-action=${tab}]').click()`)
+      assert.equal(await page.eval(banner+'.querySelectorAll("span").length'),3)
+      assert.equal(await page.eval(banner+'.scrollWidth<='+banner+'.clientWidth'),true)
+    }
+    await refresh({})
+    await page.waitFor('!'+banner)
+  })
+
   await t.test('Board groups tasks by status and shares edits with the sortable List', async st => {
     const { root } = await startApp(st)
     const page = await browser.newPage(st)

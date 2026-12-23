@@ -201,6 +201,7 @@ h3{font-size:var(--hf-size-lg);letter-spacing:-.015em;overflow-wrap:anywhere}
 .sort,.person,.nudge,.ribbon,.owner,.form-end{display:flex;align-items:center}
 .ribbon,.nudge{background:var(--hf-success-bg);color:var(--hf-success);padding:var(--hf-space-3-half) var(--hf-space-5-half);font-weight:var(--hf-weight-strong);font-size:var(--hf-size-ui);margin:0 0 var(--hf-space-6);border-radius:var(--hf-radius-xl);flex-wrap:wrap}
 .ribbon bdi{overflow-wrap:anywhere;white-space:pre-wrap}
+.ribbon.capacity{justify-content:flex-start;color:var(--hf-warning);background:var(--hf-warning-bg);overflow-wrap:anywhere}
 .sheet{background:var(--hf-bg-surface);border:var(--hf-border-width) solid var(--hf-border-subtle);border-radius:var(--hf-radius-panel);box-shadow:var(--hf-shadow-sm);overflow:hidden}
 .sheet:not(.board){padding:clamp(var(--hf-space-4-half),3.5vw,calc(var(--hf-space-1) * 9))}
 .sheet h2+*,.sheet p+*,.sheet ul+h3{margin-top:var(--hf-space-3)}

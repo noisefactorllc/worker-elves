@@ -580,6 +580,25 @@ function filterSkills() {
   }
   $('#no-skills').hidden = !!desk.querySelector('.skills li:not([hidden])')
 }
+function capacityWarning(capacity) {
+  if (!capacity) return ''
+  const limits = [
+    ['Active cards',capacity.activeCards],
+    ['Active storage',capacity.activeBytes],
+    ['Completed history',capacity.historyBytes]
+  ]
+  const near = limits.filter(([,entry])=>entry.used * 100 > entry.limit * 85)
+  if (!near.length) return ''
+  const messages = near.map(([label,entry])=>{
+    const left = entry.limit - entry.used
+    if (left<=0) return label+' · full'
+    if (entry===capacity.activeCards) return label+' · '+left.toLocaleString('en-US')+' remaining'
+    const mib = left / (1024*1024)
+    return label+' · '+(mib<0.1?'less than 0.1':mib.toFixed(1))+' MiB remaining'
+  })
+  return `<div class="ribbon capacity" role="status"><strong>Workshop capacity warning</strong>
+    ${messages.map(message=>`<span>${escape(message)}</span>`).join('')}</div>`
+}
 function render() {
   if (!workspace) return
   const showingCards = tab==='board' || tab==='list'
@@ -592,6 +611,7 @@ function render() {
     <div class="heading flex"><h1>${demo?escape(workspace.name):`<button class="switch" data-action="cohorts" aria-label="Switch workshop, current workshop ${escape(workspace.name)}" aria-haspopup="dialog"><bdi>${escape(workspace.name)}</bdi><svg width="22" height="22" viewBox="0 0 24 24" aria-hidden="true"><path d="m5 9 7 7 7-7"/></svg></button>`}</h1>
     ${demo ? '' : '<div class="cohort-tools flex"><button class="link" data-action="create">+ New workshop</button><button class="link" data-action="settings">Settings</button></div>'}</div>
     ${(workspace.notices || []).map(body => `<p class="ribbon" role="status"><span><strong>System notice</strong> · <bdi>${escape(body)}</bdi></span></p>`).join('')}
+    ${capacityWarning(workspace.capacity)}
     <div class="tools flex"><div class="tabs" role="group" aria-label="Workspace view">
       <button data-action="board" aria-pressed="${tab==='board'}">Board</button>
       <button data-action="list" aria-pressed="${tab==='list'}">List</button>

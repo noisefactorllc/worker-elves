@@ -2,6 +2,7 @@ import { createHash, createHmac, randomBytes, randomInt, randomUUID } from 'node
 import { openSync, closeSync } from 'node:fs'
 import { isIP } from 'node:net'
 import { DatabaseSync } from 'node:sqlite'
+import { pipeline } from 'node:stream'
 import { crc32 } from 'node:zlib'
 import { coordinatorRoutine, wrapUp } from './guide.mjs'
 
@@ -27,11 +28,13 @@ const maxPending = 1024
 // cookie deadline for a successful claim while enforcing the shorter deadline
 // on the server until the invitation is redeemed.
 const cookieDeadline = pendingDeadline => pendingDeadline - hour + ownerLifetime
-const cardBudget = 8 * 1024 * 1024
+const cardBudget = 32 * 1024 * 1024
 const maxActiveCards = 5000
-const historyBudget = 64 * 1024 * 1024
+const historyBudget = 256 * 1024 * 1024
 const historySize = 50
 const cardOverhead = 224
+const storedCardBytes = `${cardOverhead} + octet_length(title) + octet_length(description) +
+  octet_length(evidence) + octet_length("commit") + octet_length(dependsOn)`
 const messageBudget = 512 * 1024
 const skillBudget = 128 * 1024
 const maxMessages = 2000
@@ -218,6 +221,8 @@ const schema = `
   CREATE INDEX IF NOT EXISTS cards_by_team ON cards(workspace);
   CREATE INDEX IF NOT EXISTS active_cards ON cards(workspace) WHERE status<>'done';
   CREATE INDEX IF NOT EXISTS completed_cards ON cards(workspace) WHERE status='done';
+  -- Read quota usage from the index without loading every completed result on each refresh.
+  CREATE INDEX IF NOT EXISTS card_usage ON cards(workspace, status='done', ${storedCardBytes});
   -- A stage is a named step inside one status. Each rule for a card reads only its status.
   CREATE TABLE IF NOT EXISTS stages (
     id TEXT PRIMARY KEY, workspace TEXT NOT NULL REFERENCES workspaces(id) ON DELETE CASCADE,
@@ -381,8 +386,26 @@ function readCard({ stage, ...card }) {
   return { ...card, dependsOn: JSON.parse(card.dependsOn), ...(stage ? { stage } : {}) }
 }
 
-function boardPage(db, workspace, requested) {
-  const { total } = db.prepare("SELECT count(*) AS total FROM cards WHERE workspace=? AND status='done'").get(workspace)
+function cardUsage(db, workspace, completed) {
+  return db.prepare(`SELECT count(*) AS count, coalesce(sum(${storedCardBytes}),0) AS used
+    FROM cards WHERE workspace=? AND (status='done')=?`).get(workspace, Number(completed))
+}
+
+function boardPage(db, workspace, requested, owner) {
+  const result = {}
+  let total
+  if (owner) {
+    const active = cardUsage(db, workspace, false)
+    const history = cardUsage(db, workspace, true)
+    result.capacity = {
+      activeCards:{ used:active.count, limit:maxActiveCards },
+      activeBytes:{ used:active.used, limit:cardBudget },
+      historyBytes:{ used:history.used, limit:historyBudget }
+    }
+    total = history.count
+  } else {
+    total = db.prepare("SELECT count(*) AS total FROM cards WHERE workspace=? AND status='done'").get(workspace).total
+  }
   const pages = Math.max(1, Math.ceil(total / historySize))
   const page = Math.min(requested, pages)
   // Page completed work by creation order. The board and guard always see every active card.
@@ -391,12 +414,40 @@ function boardPage(db, workspace, requested) {
     UNION ALL SELECT rid FROM (SELECT rowid AS rid FROM cards WHERE workspace=? AND status='done'
       ORDER BY rowid DESC LIMIT ? OFFSET ?)
     ) ORDER BY c.rowid`).all(workspace, workspace, historySize, (page - 1) * historySize).map(readCard)
-  if (pages === 1) return { cards }
+  if (pages === 1) return { ...result, cards }
   const visible = new Set(cards.map(c => c.id))
   const missing = [...new Set(cards.flatMap(c => c.dependsOn))].filter(id => !visible.has(id))
   const dependencies = db.prepare(`SELECT id,title FROM cards WHERE workspace=? AND status='done'
     AND id IN (SELECT value FROM json_each(?))`).all(workspace, JSON.stringify(missing))
-  return { cards, history:{ page, pages, total, dependencies } }
+  return { ...result, cards, history:{ page, pages, total, dependencies } }
+}
+
+// Send the committed snapshot in chunks. One large JSON string plus its UTF-8
+// copy per tab can exhaust the server while other tabs are refreshing.
+function* arrayJson(rows) {
+  let chunk = '['
+  for (let i=0; i<rows.length; i++) {
+    chunk += (i ? ',' : '') + JSON.stringify(rows[i])
+    rows[i] = null
+    if (chunk.length >= 64 * 1024) {
+      yield Buffer.from(chunk)
+      chunk = ''
+    }
+  }
+  yield Buffer.from(chunk + ']')
+}
+
+function* boardJson({ cards, history, ...fields }) {
+  yield JSON.stringify(fields).slice(0,-1)
+  if (history) {
+    const { dependencies, ...page } = history
+    yield ',"history":' + JSON.stringify(page).slice(0,-1) + ',"dependencies":'
+    yield* arrayJson(dependencies)
+    yield '}'
+  }
+  yield ',"cards":'
+  yield* arrayJson(cards)
+  yield '}'
 }
 
 function listStages(db, workspace) {
@@ -611,9 +662,7 @@ function changeCard(db, workspace, actor, method, id, input, url) {
   const finishing = actor.role === 'cloud' && existing?.status === 'working' &&
     ['review','blocked'].includes(card.status) && !card.commit && delta <= Buffer.byteLength(card.evidence)
   if (delta > 0 && !finishing) {
-    const { count, used } = db.prepare(`SELECT count(*) AS count,coalesce(sum(? + octet_length(title) +
-      octet_length(description) + octet_length(evidence) + octet_length("commit") + octet_length(dependsOn)),0) AS used
-      FROM cards WHERE workspace=? AND ${completed ? "status='done'" : "status<>'done'"}`).get(cardOverhead, workspace)
+    const { count, used } = cardUsage(db, workspace, completed)
     if (completed) check(used + delta <= historyBudget, 409, 'Completed history is full. The card is unchanged.')
     else {
       check(sameBudget || count < maxActiveCards, 409, 'Active card limit reached. Complete a card first.')
@@ -947,7 +996,8 @@ export function createApi({ dbPath, origin, basePath, trustProxy = false, client
       ...(actor.role === 'coordinator' ? { guard:guard(workspace, actor.id, now) } : {}),
       members, drainAll:!!db.prepare('SELECT 1 FROM drain_all WHERE workspace=?').get(workspace),
       ...(own ? { rotation:{ ...own, instruction:wrapUp } } : {}),
-      ...boardPage(db, workspace, historyPage), stages: listStages(db, workspace), skills: listSkills(db, workspace),
+      ...boardPage(db, workspace, historyPage, actor.role === 'owner'),
+      stages: listStages(db, workspace), skills: listSkills(db, workspace),
       invites: actor.role === 'member' ? [] :
         db.prepare('SELECT id,role,expiresAt FROM invites WHERE workspace=? AND expiresAt>? ORDER BY rowid').all(workspace, now)
     }
@@ -1924,6 +1974,10 @@ export function createApi({ dbPath, origin, basePath, trustProxy = false, client
       return res.end(result)
     }
     res.writeHead(reply.status)
+    if (result?.role && (result.cards?.length > historySize || result.history?.dependencies?.length > historySize)) {
+      // Pipeline stops the generator when a client disconnects.
+      return pipeline(boardJson(result), res, () => {})
+    }
     res.end(JSON.stringify(result))
   }
 
