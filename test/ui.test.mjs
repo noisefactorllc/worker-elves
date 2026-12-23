@@ -1076,7 +1076,7 @@ test('dashboard views, focus restoration and small-screen dialog error visibilit
     }, 6)
 
     // A long stage name fits a small screen in the dialog, on the board and in List.
-    const long = 'Waiting for the publisher certification'
+    const long = 'Waiting for the final design measurement'
     const stage = await call('/stages', { name: long, status: 'blocked' })
     await call('/cards/' + build.id, { revision: build.revision, stage: stage.id }, 'PATCH')
     await page.cdp('Emulation.setDeviceMetricsOverride', { width: 320, height: 568, deviceScaleFactor: 1, mobile: true })

@@ -658,12 +658,13 @@ test('the guide tells the coordinator to use stages for a step that no status na
         'Show the user the proposed stages before you add them.',
         '\n  node elf.mjs stages add "Needs approval" review --profile river\n',
         'A card in a stage follows the rules of its status.',
-        'To put a card in a stage, run update with --stage and the current revision on stdin. The card also gets the status of that stage.',
+        'To put a card in a stage, run update with --stage. Supply the JSON with the current revision on stdin. The card also gets the status of that stage.',
         '\n  node elf.mjs update CARD_ID --stage "Needs approval" --profile river\n',
         'A status change without a stage returns the card to the plain status.',
-        'a card in Needs approval waits for the user, not for another agent.',
+        'A stage name only shows what a card waits for. It is not an approval.',
+        'For example, put a card in Needs approval after its independent review. The card then waits for the user.',
         'Run stages list to see the stages. The coordinator runs stages remove NAME to remove one.',
-        'Members can update status, stage, commit and evidence on their assigned cards.',
+        'Members can update status, commit and evidence on their assigned cards, and can put those cards in a stage.',
     ]) assert.ok(text.includes(sentence), sentence)
     const board = text.slice(text.indexOf('\nUse the board\n'), text.indexOf('\nUse the private Backchannel\n'))
     assert.ok(board.includes('A stage is a named step inside one status.'))

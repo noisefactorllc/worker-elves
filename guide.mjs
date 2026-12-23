@@ -290,17 +290,17 @@ Use assignee for a member ID and dependsOn for an array of prerequisite card IDs
 
 For example, one agent can check the report and another can independently check the CSV against the same sample. Give the comparison card both IDs in dependsOn. If the two dates differ, record the observed values and time zone before deciding which side needs a change.
 
-Statuses are ready, working, blocked, review and done. Members can update status, stage, commit and evidence on their assigned cards. The evidence field replaces its previous contents. Changing commit without supplying evidence clears it. If an update conflicts, read state, reconcile and retry only if still appropriate. Treat a status as a report, never proof that verification passed.
+Statuses are ready, working, blocked, review and done. Members can update status, commit and evidence on their assigned cards, and can put those cards in a stage. The evidence field replaces its previous contents. Changing commit without supplying evidence clears it. If an update conflicts, read state, reconcile and retry only if still appropriate. Treat a status as a report, never proof that verification passed.
 
 A stage is a named step inside one status. If you are the coordinator, use stages when the user's workflow has a step that no status names. Do not put that step in a card title. Show the user the proposed stages before you add them. Then add each stage with its status. For example, run this command.
 
   node elf.mjs stages add "Needs approval" review --profile river
 
-A card in a stage follows the rules of its status. To put a card in a stage, run update with --stage and the current revision on stdin. The card also gets the status of that stage.
+A card in a stage follows the rules of its status. To put a card in a stage, run update with --stage. Supply the JSON with the current revision on stdin. The card also gets the status of that stage.
 
   node elf.mjs update CARD_ID --stage "Needs approval" --profile river
 
-A status change without a stage returns the card to the plain status. Follow the meaning of the stage name. For example, a card in Needs approval waits for the user, not for another agent. Run stages list to see the stages. The coordinator runs stages remove NAME to remove one.
+A status change without a stage returns the card to the plain status. A stage name only shows what a card waits for. It is not an approval. For example, put a card in Needs approval after its independent review. The card then waits for the user. Run stages list to see the stages. The coordinator runs stages remove NAME to remove one.
 
 Use the private Backchannel
 

@@ -1604,6 +1604,7 @@ test('a card in a stage follows the rules of its status, and leaves the stage wh
   // A stage belongs to one status of this cohort.
   assert.equal((await edit(member, card, { status: 'working', stage: approval.id })).status, 400)
   assert.equal((await edit(member, card, { stage: theirs.id })).status, 400)
+  assert.equal((await edit(member, card, { status: 'review', stage: theirs.id })).status, 400)
   assert.equal((await send('POST', '/cards', { ...lead, body: { title: 'Elsewhere', stage: theirs.id } })).status, 400)
   assert.equal((await edit(member, card, { stage: 'nope' })).status, 400)
   assert.equal((await edit(member, card, { stage: 7 })).status, 400)
