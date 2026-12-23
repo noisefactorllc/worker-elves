@@ -818,7 +818,7 @@ test('separate cohorts cannot see or change each other’s cards, invitations or
 })
 
 test('an agent changes its own name, and every roster shows the new name with the same ID', async t => {
-  const { send, workspace, enroll } = await setup(t)
+  const { send, workspace, enroll, dbPath } = await setup(t)
   const cookie = await workspace()
   const lead = await enroll(cookie,'Kestrel','coordinator')
   const member = await enroll(cookie,'Heron')
@@ -827,8 +827,17 @@ test('an agent changes its own name, and every roster shows the new name with th
   const card = (await send('POST','/cards',{...lead,body:{title:'Check the report',assignee:member.id}})).data
   const skill = (await send('POST','/skills',{...lead,body:{name:'checks',description:'Before review',body:'Run the tests.'}})).data
   const code = (await send('POST','/channel/invite',{cookie,body:{}})).data.code
-  const peer = (await send('POST','/channel/join',{...lead,body:{code}})).data
-  assert.equal((await send('POST','/channel/peers/'+peer.id,{cookie,body:{verification:peer.verification}})).status,200)
+  const enter = async () => {
+    const peer = (await send('POST','/channel/join',{...lead,body:{code}})).data
+    assert.equal((await send('POST','/channel/peers/'+peer.id,{cookie,body:{verification:peer.verification}})).status,200)
+    return peer
+  }
+  // The agent leaves the Backchannel and joins again before it changes its name.
+  const earlier = await enter()
+  assert.equal((await send('POST','/channel/messages',{...lead,body:{id:earlier.id,body:'Earlier'}})).status,201)
+  assert.equal((await send('DELETE','/channel',lead)).status,200)
+  const peer = await enter()
+  assert.notEqual(peer.id,earlier.id)
 
   assert.equal((await send('POST','/channel/messages',{...lead,body:{id:peer.id,body:'Before'}})).status,201)
   const changed = await rename(lead,lead.id,'  Claude api  ')
@@ -847,6 +856,11 @@ test('an agent changes its own name, and every roster shows the new name with th
   assert.equal((await send('POST','/channel/messages',{...lead,body:{id:peer.id,body:'Ready'}})).status,201)
   assert.deepEqual((await send('GET','/channel/messages?after=0',lead)).data.messages.map(m=>[m.body,m.name]),
     [['Before','Claude api'],['Ready','Claude api']])
+  const db = new DatabaseSync(dbPath)
+  try {
+    assert.deepEqual(db.prepare('SELECT body,name FROM channel_messages ORDER BY id').all().map(m=>[m.body,m.name]),
+      [['Earlier','Claude api'],['Before','Claude api'],['Ready','Claude api']])
+  } finally { db.close() }
 
   // A name stays unique in the cohort in any letter case. An agent can keep its own name.
   assert.equal((await rename(member,member.id,'claude API')).status,409)
@@ -863,6 +877,28 @@ test('an agent changes its own name, and every roster shows the new name with th
   }
   assert.equal((await send('PATCH','/members/'+member.id,{...member,body:{name:'Ok',role:'coordinator'}})).status,400)
   assert.deepEqual(await names({cookie}),{[lead.id]:'Claude api',[member.id]:'Codex docs'})
+})
+
+test('an upgrade records which agent sent each Backchannel message, so a later rename reaches them', async t => {
+  const { send, workspace, enroll, reopen, dbPath } = await setup(t)
+  const cookie = await workspace()
+  const lead = await enroll(cookie,'Kestrel','coordinator')
+  const code = (await send('POST','/channel/invite',{cookie,body:{}})).data.code
+  const peer = (await send('POST','/channel/join',{...lead,body:{code}})).data
+  assert.equal((await send('POST','/channel/peers/'+peer.id,{cookie,body:{verification:peer.verification}})).status,200)
+  const guest = fresh()
+  const visitor = (await send('POST','/channel/connect',{token:guest,body:{code,cohort:'Studio',kind:'external',name:'Kestrel'}})).data
+  assert.equal((await send('POST','/channel/peers/'+visitor.id,{cookie,body:{verification:visitor.verification}})).status,200)
+  assert.equal((await send('POST','/channel/messages',{...lead,body:{id:peer.id,body:'Mine'}})).status,201)
+  assert.equal((await send('POST','/channel/messages',{token:guest,body:{id:visitor.id,body:'Theirs'}})).status,201)
+  reopen(() => {
+    const db = new DatabaseSync(dbPath)
+    try { db.exec('ALTER TABLE channel_messages DROP COLUMN member') } finally { db.close() }
+  })
+  assert.equal((await send('PATCH','/members/'+lead.id,{...lead,body:{name:'Claude api'}})).status,200)
+  // A guest with the same name is a different sender.
+  assert.deepEqual((await send('GET','/channel/messages?after=0',lead)).data.messages.map(m=>[m.body,m.name]),
+    [['Mine','Claude api'],['Theirs','Kestrel']])
 })
 
 test('coordinator can share a prompt but only the owner can grant membership', async t => {
@@ -2330,6 +2366,96 @@ test('removing a browser ends each code and invitation that waits, so the remove
   assert.notEqual((await browserCode(cookie)).code, code)
 })
 
+test('removing a browser leaves the codes and invitations that other browsers made', async t => {
+  const { send, workspace, enroll, invite, browserCode, signIn, admit, addBrowser } = await setup(t)
+  const cookie = await workspace()
+  await enroll(cookie, 'Lead', 'coordinator')
+  const laptop = await addBrowser(cookie, 'Laptop')
+  // Each browser has its own sign-in code. A code for another browser replaces the earlier code.
+  const { code: theirs } = await browserCode(laptop.cookie)
+  const { code } = await browserCode(cookie)
+  assert.notEqual(code, theirs)
+  assert.equal((await send('POST', '/browsers/requests', { body: { code: theirs, name: 'Old code' } })).status, 401)
+  assert.equal((await browserCode(cookie)).code, code)
+  const transfer = (await send('POST', '/recovery', { cookie, body: {} })).data.token
+  const waiting = await signIn(code, 'Tablet')
+  const { token: invitation } = await invite(cookie)
+  assert.equal((await send('DELETE', '/browsers/' + laptop.row.id, { cookie })).status, 200)
+
+  assert.equal((await browserCode(cookie)).code, code)
+  assert.deepEqual((await send('GET', '/state', { cookie })).data.browserRequests.map(r => r.id), [waiting.row.id])
+  assert.equal((await admit(cookie, waiting.row)).status, 200)
+  assert.equal((await send('POST', '/join', { token: invitation, body: { name: 'Guest', role: 'member' } })).status, 201)
+  const moved = await send('POST', '/recover', { body: { token: transfer } })
+  assert.equal(moved.status, 200)
+  assert.equal((await send('GET', '/state', { cookie: moved.cookie })).status, 200)
+})
+
+test('codes and invitations from before their browser was recorded end when any browser is removed', async t => {
+  const { send, workspace, enroll, invite, browserCode, signIn, admit, addBrowser, dbPath } = await setup(t)
+  const cookie = await workspace()
+  await enroll(cookie, 'Lead', 'coordinator')
+  const laptop = await addBrowser(cookie, 'Laptop')
+  const transfer = (await send('POST', '/recovery', { cookie, body: {} })).data.token
+  const { code } = await browserCode(cookie)
+  const waiting = await signIn(code, 'Tablet')
+  const { token: invitation } = await invite(cookie)
+  const db = new DatabaseSync(dbPath)
+  try {
+    db.exec(`UPDATE workspaces SET recoveryBrowser=NULL; UPDATE browser_codes SET browser=NULL;
+      UPDATE browser_requests SET issuer=NULL; UPDATE invites SET browser=NULL`)
+  } finally { db.close() }
+  assert.equal((await send('DELETE', '/browsers/' + laptop.row.id, { cookie })).status, 200)
+  assert.equal((await send('POST', '/recover', { body: { token: transfer } })).status, 401)
+  assert.equal((await send('POST', '/browsers/requests', { body: { code, name: 'Again' } })).status, 401)
+  assert.equal((await admit(cookie, waiting.row)).status, 404)
+  assert.equal((await send('POST', '/join', { token: invitation, body: { name: 'Guest', role: 'member' } })).status, 401)
+})
+
+test('a waiting sign-in request counts toward the cohorts that one browser holds', async t => {
+  const { send, workspace, enroll, browserCode, admit } = await setup(t, { trustProxy: true })
+  let peers = 0
+  const from = id => ({ 'x-forwarded-for': '192.0.2.' + (++peers), ...(id ? { 'x-cohort-id': id } : {}) })
+  const host = await workspace()
+  await enroll(host, 'Lead', 'coordinator')
+  const { code } = await browserCode(host)
+  // One browser creates cohorts until one place is left.
+  const jar = []
+  let first
+  const create = async name => {
+    const r = await send('POST', '/workspace', { cookie: jar.join('; ') || undefined, headers: from(first), body: name ? { name } : {} })
+    if (r.status === 201) {
+      jar.push(r.cookie)
+      first ??= r.data.workspaceId
+    }
+    return r
+  }
+  for (let i = 0; i < 7; i++) assert.equal((await create(i ? 'Cohort ' + i : undefined)).status, 201)
+  // The request for the last place waits for approval.
+  const asked = await send('POST', '/browsers/requests', { cookie: jar.join('; '), headers: from(), body: { code, name: 'Tablet' } })
+  assert.equal(asked.status, 201)
+  jar.push(asked.cookie)
+  const full = await create('One too many')
+  assert.equal(full.status, 409)
+  assert.equal(full.data.error, 'Browser cohort limit reached')
+  const other = await send('POST', '/workspace', { headers: from(), body: {} })
+  const transfer = (await send('POST', '/recovery', { cookie: other.cookie, headers: from(), body: {} })).data.token
+  const taken = await send('POST', '/recover', { cookie: jar.join('; '), headers: from(first), body: { token: transfer, add: true } })
+  assert.equal(taken.status, 409)
+  assert.equal(taken.data.error, 'Browser cohort limit reached')
+  assert.equal((await send('GET', '/state', { cookie: other.cookie })).status, 200)
+
+  assert.equal((await admit(host, asked.data)).status, 200)
+  const held = (await send('GET', '/state', { cookie: jar.join('; '), headers: { 'x-cohort-id': first } })).data.cohorts
+  assert.equal(held.length, 8)
+  // Without the request, the last place is free.
+  const withdrawn = jar.slice(0, 7)
+  const gone = await send('DELETE', '/browsers/' + asked.data.id, { cookie: host })
+  assert.equal(gone.status, 200)
+  const again = await send('POST', '/workspace', { cookie: withdrawn.join('; '), headers: from(first), body: { name: 'Last place' } })
+  assert.equal(again.status, 201)
+})
+
 test('browser sign-in requests cannot use up the cohort’s agent pairing allowance', async t => {
   t.mock.timers.enable({ apis: ['Date'], now: Date.now() })
   const { send, workspace, enroll, pairing, browserCode, addBrowser } = await setup(t, { trustProxy: true })
@@ -2447,11 +2573,12 @@ test('browser sign-in is limited for each cohort and each browser', async t => {
 
 test('hosted archives follow the browsers signed in when a cohort closes', async t => {
   const kept = new Set()
-  const { send, workspace, enroll, addBrowser, dbPath } = await setup(t, { cloudFactory: () => ({
+  let service = true
+  const { send, workspace, enroll, addBrowser, reopen, dbPath } = await setup(t, { cloudFactory: () => service ? {
     state: () => ({}), close() {},
     archives: hashes => ({ hashes }),
     retained: owner => kept.has(owner),
-  }) })
+  } : undefined })
   const cookie = await workspace()
   await enroll(cookie, 'Lead', 'coordinator')
   const laptop = await addBrowser(cookie, 'Laptop')
@@ -2476,12 +2603,41 @@ test('hosted archives follow the browsers signed in when a cohort closes', async
     // A cohort with one browser, the one that holds the owner hash, needs no record.
     assert.deepEqual(db.prepare('SELECT digest,owner FROM retired_browsers').all().map(row => ({ ...row })),
       [{ digest: digest(laptop.cookie), owner: digest(cookie) }])
+    // A start without the archive service keeps the record, so archive access stays the same.
+    service = false
+    reopen()
+    db.exec('UPDATE workspaces SET expires=0')
+    await workspace()
+    reopen()
+    assert.equal(db.prepare('SELECT count(*) AS n FROM retired_browsers').get().n, 1)
+    service = true
+    reopen()
+    assert.deepEqual(await archives(laptop.cookie), [digest(cookie)])
+    assert.deepEqual(await archives(cookie), [])
     // The record lasts only while the archive can be recovered.
     kept.clear()
     db.exec('UPDATE workspaces SET expires=0')
     await workspace()
     assert.equal(db.prepare('SELECT count(*) AS n FROM retired_browsers').get().n, 0)
     assert.deepEqual(await archives(laptop.cookie), [digest(laptop.cookie)])
+  } finally { db.close() }
+})
+
+test('a server that never had an archive service keeps no record of a closed cohort’s browsers', async t => {
+  const { send, workspace, enroll, addBrowser, reopen, dbPath } = await setup(t)
+  const cookie = await workspace()
+  await enroll(cookie, 'Lead', 'coordinator')
+  await addBrowser(cookie, 'Laptop')
+  const { name, workspaceId } = (await send('GET', '/state', { cookie })).data
+  assert.equal((await send('POST', '/workspace/delete', { cookie, headers: { 'x-cohort-id': workspaceId }, body: { name } })).status, 200)
+  const before = new DatabaseSync(dbPath)
+  try {
+    assert.equal(before.prepare('SELECT count(*) AS n FROM retired_browsers').get().n, 2)
+  } finally { before.close() }
+  reopen()
+  const db = new DatabaseSync(dbPath)
+  try {
+    assert.equal(db.prepare('SELECT count(*) AS n FROM retired_browsers').get().n, 0)
   } finally { db.close() }
 })
 

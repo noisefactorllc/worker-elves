@@ -740,17 +740,7 @@ test('dashboard views, focus restoration and small-screen dialog error visibilit
     await press(owner, '.browsers [data-action="add-browser"]')
     await owner.waitFor('!document.querySelector("#shade").hidden && document.querySelector("#contents input")')
     assert.equal(await title(owner), 'Add a browser')
-    let signInCode = await owner.eval('document.querySelector("#contents input").value')
-    // A removal ends the sign-in code. The owner makes a new one.
-    const newCode = async () => {
-      await cohort(owner)
-      await press(owner, '.browsers [data-action="add-browser"]')
-      await owner.waitFor('!document.querySelector("#shade").hidden && document.querySelector("#contents input")')
-      const next = await owner.eval('document.querySelector("#contents input").value')
-      await owner.press('Escape')
-      assert.notEqual(next, signInCode)
-      return next
-    }
+    const signInCode = await owner.eval('document.querySelector("#contents input").value')
     assert.match(signInCode, /^[A-Z2-9]{4}-[A-Z2-9]{4}$/)
     assert.notEqual(signInCode, code)
     assert.match(await owner.eval('document.querySelector("#contents").textContent'), /“Sign in with a code”/)
@@ -833,6 +823,20 @@ test('dashboard views, focus restoration and small-screen dialog error visibilit
     await cohort(owner)
     await owner.waitFor('!document.querySelector(".requests")')
 
+    // Leaving the page while the request waits withdraws it.
+    await ask(signInCode, 'Laptop')
+    await waiting('Laptop')
+    await laptop.goto('about:blank')
+    const pending = () => owner.eval(`fetch(${JSON.stringify(root + '/api/state')}).then(r => r.json()).then(s => s.browserRequests.length)`)
+    for (let i = 0; i < 50 && await pending(); i++) await new Promise(resolve => setTimeout(resolve, 100))
+    assert.equal(await pending(), 0)
+    await cohort(owner)
+    assert.equal(await owner.eval('document.querySelector(".requests")'), null)
+    await laptop.goto(root + '#dashboard')
+    await laptop.waitFor('document.querySelector("#desk [data-action=sign-in]")')
+    assert.equal(await laptop.eval('document.cookie'), '')
+    assert.equal(await status(laptop), 401)
+
     // Cancel just after the approval: the browser gives its access back.
     await laptop.eval('window.keptInterval = window.setInterval; window.setInterval = () => 0')
     await ask(signInCode, 'Laptop')
@@ -847,10 +851,7 @@ test('dashboard views, focus restoration and small-screen dialog error visibilit
     assert.equal(await laptop.eval('document.cookie'), '')
 
     // Approve: the new browser opens the dashboard and both browsers list each other.
-    await ask(signInCode, 'Laptop')
-    await laptop.waitFor('!document.querySelector("#error").hidden')
-    assert.equal(await laptop.eval('document.querySelector("#error").textContent'), 'Invalid sign-in code or request')
-    signInCode = await newCode()
+    // The owner's sign-in code still works after the other browser left.
     await ask(signInCode, 'Laptop')
     await waiting('Laptop')
     await press(owner, '.requests [data-action="approve-browser"]')
@@ -877,7 +878,6 @@ test('dashboard views, focus restoration and small-screen dialog error visibilit
     await laptop.waitFor('document.querySelector("#desk [data-action=sign-in]")')
 
     // A browser can remove itself while another one stays signed in.
-    signInCode = await newCode()
     await ask(signInCode, 'Laptop')
     await waiting('Laptop')
     await press(owner, '.requests [data-action="approve-browser"]')

@@ -136,6 +136,10 @@ function leave() {
     if (own) await api('browsers/'+own.id,'DELETE',undefined,workspaceId)
   }).catch(()=>{})
 }
+// A page that closes cannot wait for an answer. This request outlives the page.
+window.addEventListener('pagehide',()=>{
+  if (signIn) fetch(base+'/api/browsers/requests/'+signIn.id,{method:'DELETE',credentials:'same-origin',keepalive:true}).catch(()=>{})
+})
 function close(restore = true) {
   if (shade.hidden) return
   leave()
