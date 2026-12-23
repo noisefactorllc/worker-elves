@@ -1496,6 +1496,161 @@ test('assignments, dependency order, cycles, conflicts and stale evidence', asyn
   assert.equal((await send('DELETE', '/cards/' + third.id + '?revision=1', { cookie })).status, 200)
 })
 
+test('a cohort names stages inside the built-in statuses, and only its owner and coordinator change them', async t => {
+  const { send, workspace, enroll, reopen } = await setup(t)
+  const cookie = await workspace()
+  const lead = await enroll(cookie, 'Lead', 'coordinator')
+  const member = await enroll(cookie, 'Lake')
+  const elsewhere = await workspace()
+  const add = (who, body) => send('POST', '/stages', { ...who, body })
+  const stages = async who => (await send('GET', '/state', who)).data.stages
+  assert.deepEqual(await stages({ cookie }), [])
+
+  const approval = await add({ cookie }, { name: '  Needs approval  ', status: 'review' })
+  assert.equal(approval.status, 201)
+  assert.match(approval.data.id, /^[0-9a-f-]{36}$/)
+  assert.deepEqual(approval.data, { id: approval.data.id, name: 'Needs approval', status: 'review' })
+  const build = (await add(lead, { name: 'First draft', status: 'working' })).data
+  const listed = [approval.data, build]
+  for (const who of [{ cookie }, lead, member]) assert.deepEqual(await stages(who), listed)
+  assert.deepEqual(await stages({ cookie: elsewhere }), [])
+
+  // Members and other cohorts change nothing.
+  assert.equal((await add(member, { name: 'Mine', status: 'ready' })).status, 403)
+  assert.equal((await send('PATCH', '/stages/' + build.id, { ...member, body: { name: 'Mine' } })).status, 403)
+  assert.equal((await send('DELETE', '/stages/' + build.id, member)).status, 403)
+  assert.equal((await send('PATCH', '/stages/' + build.id, { cookie: elsewhere, body: { name: 'Theirs' } })).status, 404)
+  assert.equal((await send('DELETE', '/stages/' + build.id, { cookie: elsewhere })).status, 404)
+  assert.equal((await add({}, { name: 'Nobody', status: 'ready' })).status, 401)
+
+  // A name is short, visible and distinct in the cohort in any letter case. Another cohort can use it.
+  for (const [body, status] of [
+    [{ name: 'Later', status: 'paused' }, 400], [{ name: 'Later' }, 400], [{ status: 'ready' }, 400],
+    [{ name: ' ', status: 'ready' }, 400], [{ name: 'a'.repeat(41), status: 'ready' }, 400],
+    [{ name: 'Two\nlines', status: 'ready' }, 400], [{ name: 'Later', status: 'ready', id: 'x' }, 400],
+    [{ name: 'needs approval', status: 'ready' }, 409],
+  ]) assert.equal((await add({ cookie }, body)).status, status, JSON.stringify(body))
+  assert.equal((await add({ cookie: elsewhere }, { name: 'Needs approval', status: 'done' })).status, 201)
+
+  const renamed = await send('PATCH', '/stages/' + build.id, { ...lead, body: { name: 'Second draft' } })
+  assert.deepEqual(renamed.data, { id: build.id, name: 'Second draft', status: 'working' })
+  assert.equal((await send('PATCH', '/stages/' + build.id, { cookie, body: { name: 'NEEDS APPROVAL' } })).status, 409)
+  assert.equal((await send('PATCH', '/stages/' + build.id, { cookie, body: { name: 'second DRAFT' } })).status, 200)
+  assert.equal((await send('PATCH', '/stages/' + build.id, { cookie, body: { name: 'Ok', status: 'done' } })).status, 400)
+
+  for (let i = 2; i < 16; i++) assert.equal((await add({ cookie }, { name: 'Stage ' + i, status: 'ready' })).status, 201)
+  const full = await add({ cookie }, { name: 'One too many', status: 'ready' })
+  assert.equal(full.status, 409)
+  assert.equal(full.data.error, 'Stage limit reached')
+  assert.deepEqual((await send('DELETE', '/stages/' + build.id, lead)).data, { ok: true })
+  assert.equal((await send('DELETE', '/stages/' + build.id, lead)).status, 404)
+  assert.equal((await add({ cookie }, { name: 'One more', status: 'ready' })).status, 201)
+  reopen()
+  const kept = await stages(member)
+  assert.equal(kept.length, 16)
+  assert.deepEqual(kept[0], approval.data)
+  assert.deepEqual(kept.at(-1).name, 'One more')
+})
+
+test('a card in a stage follows the rules of its status, and leaves the stage when its status changes', async t => {
+  const { send, workspace, enroll, reopen, dbPath } = await setup(t)
+  const cookie = await workspace()
+  const lead = await enroll(cookie, 'Lead', 'coordinator')
+  const member = await enroll(cookie, 'Lake')
+  const foreign = await workspace()
+  const stage = async (who, name, status) => (await send('POST', '/stages', { ...who, body: { name, status } })).data
+  const approval = await stage({ cookie }, 'Needs approval', 'review')
+  const approved = await stage(lead, 'Approved', 'done')
+  const theirs = await stage({ cookie: foreign }, 'Needs approval', 'review')
+  const cards = async who => (await send('GET', '/state', who)).data.cards
+  const edit = (who, card, body) => send('PATCH', '/cards/' + card.id, { ...who, body: { revision: card.revision, ...body } })
+  const base = (await send('POST', '/cards', { ...lead, body: { title: 'Base', assignee: member.id } })).data
+  const next = (await send('POST', '/cards', { ...lead, body: { title: 'Next', dependsOn: [base.id], assignee: member.id } })).data
+  assert.ok(!('stage' in base))
+
+  // A stage moves the card to its status. The assignee sets it.
+  let card = (await edit(member, base, { stage: approval.id })).data
+  assert.deepEqual([card.status, card.stage, card.revision], ['review', approval.id, 2])
+  for (const who of [{ cookie }, lead, member]) {
+    assert.deepEqual((await cards(who)).map(c => [c.title, c.status, c.stage]), [['Base', 'review', approval.id], ['Next', 'ready', undefined]])
+  }
+  // The dependency rule reads the status, not the stage.
+  assert.equal((await edit(member, next, { status: 'working' })).status, 409)
+
+  // A stage belongs to one status of this cohort.
+  assert.equal((await edit(member, card, { status: 'working', stage: approval.id })).status, 400)
+  assert.equal((await edit(member, card, { stage: theirs.id })).status, 400)
+  assert.equal((await edit(member, card, { stage: 'nope' })).status, 400)
+  assert.equal((await edit(member, card, { stage: 7 })).status, 400)
+  assert.deepEqual((await cards(lead))[0].stage, approval.id)
+
+  // An edit that keeps the status keeps the stage. An empty stage returns the card to the plain status.
+  card = (await edit(lead, card, { title: 'Base work' })).data
+  assert.deepEqual([card.status, card.stage], ['review', approval.id])
+  card = (await edit(member, card, { stage: '' })).data
+  assert.deepEqual([card.status, 'stage' in card], ['review', false])
+  card = (await edit(member, card, { status: 'review', stage: approval.id })).data
+  assert.equal(card.stage, approval.id)
+  // A status change without a stage leaves the stage.
+  card = (await edit(member, card, { status: 'working' })).data
+  assert.deepEqual([card.status, 'stage' in card], ['working', false])
+  assert.equal((await cards(lead))[0].stage, undefined)
+
+  // A stage of Done counts as done for the cards that wait.
+  card = (await edit(lead, card, { stage: approved.id })).data
+  assert.deepEqual([card.status, card.stage], ['done', approved.id])
+  assert.equal((await edit(member, next, { status: 'working' })).status, 200)
+
+  // A new card can start in a stage.
+  const started = await send('POST', '/cards', { ...lead, body: { title: 'Started', stage: approval.id, assignee: member.id } })
+  assert.deepEqual([started.status, started.data.status, started.data.stage], [201, 'review', approval.id])
+
+  // Removing the agent returns its active cards to Ready, outside their stage.
+  reopen()
+  assert.equal((await send('DELETE', '/members/' + member.id, { cookie })).status, 200)
+  assert.deepEqual((await cards(lead)).map(c => [c.title, c.status, c.stage]),
+    [['Base work', 'done', approved.id], ['Next', 'ready', undefined], ['Started', 'ready', undefined]])
+
+  // Removing a stage returns its cards to the plain status and keeps their revision.
+  const before = (await cards(lead))[0]
+  assert.equal((await send('DELETE', '/stages/' + approved.id, { cookie })).status, 200)
+  const after = (await cards(lead))[0]
+  assert.deepEqual([after.status, after.stage, after.revision], ['done', undefined, before.revision])
+  assert.equal((await edit(lead, after, { stage: approved.id })).status, 400)
+
+  // Cards in stages can be removed, and so can their cohort.
+  const last = (await cards(lead))[2]
+  card = (await edit(lead, last, { stage: approval.id })).data
+  assert.equal((await send('DELETE', '/cards/' + card.id + '?revision=' + card.revision, { cookie })).status, 200)
+  const kept = (await cards(lead))[1]
+  assert.equal((await edit(lead, kept, { stage: approval.id })).status, 200)
+  const { name, workspaceId } = (await send('GET', '/state', { cookie })).data
+  assert.equal((await send('POST', '/workspace/delete', { cookie, headers: { 'x-cohort-id': workspaceId }, body: { name } })).status, 200)
+  const db = new DatabaseSync(dbPath)
+  try {
+    assert.deepEqual(db.prepare('SELECT name FROM stages').all().map(row => row.name), ['Needs approval'])
+    assert.equal(db.prepare('SELECT count(*) AS n FROM card_stages').get().n, 0)
+    assert.deepEqual(db.prepare('PRAGMA foreign_key_check').all(), [])
+  } finally { db.close() }
+  assert.equal((await send('GET', '/state', { cookie: foreign })).data.stages[0].id, theirs.id)
+})
+
+test('an upgrade adds stages to an existing board without changing its cards', async t => {
+  const { send, workspace, enroll, reopen, dbPath } = await setup(t)
+  const cookie = await workspace()
+  const lead = await enroll(cookie, 'Lead', 'coordinator')
+  const card = (await send('POST', '/cards', { ...lead, body: { title: 'Before' } })).data
+  reopen(() => {
+    const db = new DatabaseSync(dbPath)
+    try { db.exec('DROP TRIGGER leave_stage; DROP TABLE card_stages; DROP TABLE stages') } finally { db.close() }
+  })
+  const state = (await send('GET', '/state', lead)).data
+  assert.deepEqual(state.stages, [])
+  assert.deepEqual(state.cards, [card])
+  const added = (await send('POST', '/stages', { ...lead, body: { name: 'Needs approval', status: 'review' } })).data
+  assert.equal((await send('PATCH', '/cards/' + card.id, { ...lead, body: { revision: 1, stage: added.id } })).data.stage, added.id)
+})
+
 test('owner transfer rotates access, blocks overwrite and consumes a grant once', async t => {
   const { send, workspace, enroll } = await setup(t)
   const cookie = await workspace()

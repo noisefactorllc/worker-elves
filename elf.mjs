@@ -35,6 +35,10 @@ const help = `Worker Elves — node elf.mjs COMMAND [--profile NAME]
   skills update SKILL_ID                     Read changed fields and current revision as JSON from stdin
   add                                        Read a card JSON object from stdin
   update CARD_ID                             Read changed fields and current revision as JSON from stdin
+  update CARD_ID --stage NAME                Also put the card in a stage
+  stages list                                List the cohort’s stages
+  stages add NAME STATUS                     Coordinator adds a named stage inside a status
+  stages remove NAME                         Coordinator removes a stage. Its cards keep their status
 
 Profiles are independent. Use a new name for each additional agent or workspace.
 Run commands with --profile NAME each time if you did so when joining.
@@ -126,6 +130,11 @@ async function request({ root, token }, path, method = 'GET', data, expectedStat
         errors[413] = 'Check the 16 KiB body limit and cohort capacity of 64 skills and 128 KiB of steps.'
     }
     if (path.startsWith('members/')) errors[409] = 'Another agent has that name. Choose a different name.'
+    if (path === 'stages' || path.startsWith('stages/')) {
+        errors[403] = 'Only the owner or the coordinator changes stages.'
+        errors[409] = 'This cohort already has a stage with that name, or it has the limit of up to 16 stages. Run stages list.'
+    }
+    if (data?.stage) errors[400] = 'Check the fields. The stage belongs to the status that stages list shows.'
     if (response.status === 409 && (path === 'guard/dismiss' || data?.replyTo !== undefined)) {
         throw new ClientError('Messages changed or were not read. Run read and guard again before replying or dismissing.')
     }
@@ -178,12 +187,21 @@ function cohortCode(input, channel = false) {
     return (input.slice(0, 4) + '-' + input.slice(-4)).toUpperCase()
 }
 
-function displayName(value) {
+function displayName(value, kind = 'an agent', limit = 64) {
     requireThat(typeof value === 'string' && !/[\p{C}\p{Zl}\p{Zp}\p{Default_Ignorable_Code_Point}]/u.test(value),
-        'Choose a visible agent name.')
+        'Choose a visible ' + kind.replace(/^an? /, '') + ' name.')
     const name = value.normalize('NFKC').trim()
-    requireThat(name && name.length <= 64, 'Use an agent name of 1–64 characters.')
+    requireThat(name && name.length <= limit, 'Use ' + kind + ' name of 1–' + limit + ' characters.')
     return name
+}
+
+async function findStage(session, input) {
+    const name = displayName(input, 'a stage', 40).toLowerCase()
+    const { stages } = await request(session, 'state')
+    requireThat(Array.isArray(stages), 'Stages unavailable. Check your approval and the server version.')
+    const stage = stages.find(s => typeof s?.name === 'string' && s.name.normalize('NFKC').toLowerCase() === name)
+    requireThat(identifier(stage?.id), 'No stage has that name. Run stages list.')
+    return stage.id
 }
 
 function pendingStatus(result, name, cohort) {
@@ -486,10 +504,33 @@ async function main(args) {
         }
         throw new ClientError('Use skills list, read SKILL_ID, add or update SKILL_ID.')
     }
-    if ((command === 'add' && !args.length) || (command === 'update' && args.length === 1 && identifier(target))) {
+    if (command === 'stages') {
+        if (target === 'list' && args.length === 1) {
+            const { stages } = await request(session, 'state')
+            requireThat(Array.isArray(stages), 'Stages unavailable. Check your approval and the server version.')
+            return print({ stages })
+        }
+        if (target === 'add' && args.length === 3) {
+            const name = displayName(args[1], 'a stage', 40)
+            requireThat(['ready', 'working', 'blocked', 'review', 'done'].includes(args[2]),
+                'Use the status ready, working, blocked, review or done.')
+            return print(await request(session, 'stages', 'POST', { name, status:args[2] }, 201))
+        }
+        if (target === 'remove' && args.length === 2) {
+            return print(await request(session, 'stages/' + await findStage(session, args[1]), 'DELETE'))
+        }
+        throw new ClientError('Use stages list, add NAME STATUS or remove NAME.')
+    }
+    const staged = command === 'update' && args.length === 3 && args[1] === '--stage'
+    if ((command === 'add' && !args.length) || (command === 'update' && (args.length === 1 || staged) && identifier(target))) {
+        if (staged) displayName(args[2], 'a stage', 40)
         const data = await readObject()
         if (command === 'add') return print(await request(session, 'cards', 'POST', data))
         requireThat(positive(data.revision), 'Supply the current card revision from state.')
+        if (staged) {
+            requireThat(!('stage' in data), 'Give the stage once, by name or in the JSON.')
+            data.stage = await findStage(session, args[2])
+        }
         return print(await request(session, 'cards/' + target, 'PATCH', data))
     }
     throw new ClientError('Unknown command or arguments. Run node elf.mjs help.')

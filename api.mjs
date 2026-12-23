@@ -42,6 +42,7 @@ function shortCode() {
   return code.slice(0, 4) + '-' + code.slice(4)
 }
 const statuses = new Set(['ready', 'working', 'blocked', 'review', 'done'])
+const maxStages = 16
 const needsDependencies = status => ['working', 'review', 'done'].includes(status)
 
 class Problem extends Error {
@@ -211,6 +212,21 @@ const schema = `
     dependsOn TEXT NOT NULL, revision INTEGER NOT NULL, evidence TEXT NOT NULL, "commit" TEXT NOT NULL
   );
   CREATE INDEX IF NOT EXISTS cards_by_team ON cards(workspace);
+  -- A stage is a named step inside one status. Each rule for a card reads only its status.
+  CREATE TABLE IF NOT EXISTS stages (
+    id TEXT PRIMARY KEY, workspace TEXT NOT NULL REFERENCES workspaces(id) ON DELETE CASCADE,
+    name TEXT NOT NULL, status TEXT NOT NULL
+  );
+  CREATE INDEX IF NOT EXISTS stages_by_team ON stages(workspace);
+  CREATE TABLE IF NOT EXISTS card_stages (
+    card TEXT PRIMARY KEY REFERENCES cards(id) ON DELETE CASCADE,
+    stage TEXT NOT NULL REFERENCES stages(id) ON DELETE CASCADE
+  );
+  CREATE INDEX IF NOT EXISTS cards_by_stage ON card_stages(stage);
+  -- A card that changes status leaves a stage of its earlier status, whatever changed it.
+  CREATE TRIGGER IF NOT EXISTS leave_stage AFTER UPDATE OF status ON cards WHEN NEW.status<>OLD.status BEGIN
+    DELETE FROM card_stages WHERE card=NEW.id AND stage NOT IN (SELECT id FROM stages WHERE status=NEW.status);
+  END;
   CREATE TABLE IF NOT EXISTS drain_all (
     workspace TEXT PRIMARY KEY REFERENCES workspaces(id) ON DELETE CASCADE
   );
@@ -356,8 +372,13 @@ function openChannels(db) {
 }
 
 function listCards(db, workspace) {
-  return db.prepare('SELECT id, title, description, status, assignee, dependsOn, revision, evidence, "commit" FROM cards WHERE workspace=? ORDER BY rowid')
-    .all(workspace).map(c => ({ ...c, dependsOn: JSON.parse(c.dependsOn) }))
+  return db.prepare(`SELECT c.id, c.title, c.description, c.status, c.assignee, c.dependsOn, c.revision, c.evidence, c."commit", s.stage
+    FROM cards c LEFT JOIN card_stages s ON s.card=c.id WHERE c.workspace=? ORDER BY c.rowid`)
+    .all(workspace).map(({ stage, ...c }) => ({ ...c, dependsOn: JSON.parse(c.dependsOn), ...(stage ? { stage } : {}) }))
+}
+
+function listStages(db, workspace) {
+  return db.prepare('SELECT id,name,status FROM stages WHERE workspace=? ORDER BY rowid').all(workspace)
 }
 
 function listSkills(db, workspace) {
@@ -481,7 +502,7 @@ function changeCard(db, workspace, actor, method, id, input, url) {
   const patch = method === 'PATCH'
   if (actor.role === 'member' || actor.role === 'cloud') {
     check(patch && existing.assignee === actor.id, 403, 'Only update your own assignments')
-    fields(input, ['revision', 'status', 'evidence', 'commit'])
+    fields(input, ['revision', 'status', 'evidence', 'commit', ...(actor.role === 'member' ? ['stage'] : [])])
     if (actor.role === 'cloud') check(['working','blocked','review'].includes(input.status), 403, 'The cohort reviews cloud assignments')
   }
   if (method === 'DELETE') {
@@ -490,7 +511,7 @@ function changeCard(db, workspace, actor, method, id, input, url) {
     db.prepare('DELETE FROM cards WHERE workspace=? AND id=?').run(workspace, id)
     return { ok: true }
   }
-  const allowed = ['title', 'description', 'assignee', 'dependsOn', 'status', 'commit', 'evidence']
+  const allowed = ['title', 'description', 'assignee', 'dependsOn', 'status', 'commit', 'evidence', 'stage']
   if (patch) {
     check(input.revision === existing.revision, 409, 'Reload this card before editing')
     allowed.push('revision')
@@ -502,6 +523,19 @@ function changeCard(db, workspace, actor, method, id, input, url) {
     title: '', description: '', assignee: '', dependsOn: [], status: 'ready', commit: '', evidence: '',
     ...existing, ...input, id: id || randomUUID(), revision: (existing?.revision || 0) + 1
   }
+  // A stage alone moves the card to the status of that stage. A card keeps its stage while it
+  // keeps its status, and leaves the stage when only its status changes.
+  let stage = null
+  if (Object.hasOwn(input, 'stage')) {
+    check(typeof input.stage === 'string', 400, 'Invalid stage')
+    if (input.stage) {
+      stage = db.prepare('SELECT id,status FROM stages WHERE workspace=? AND id=?').get(workspace, input.stage)
+      check(stage, 400, 'Invalid stage')
+      if (Object.hasOwn(input, 'status')) check(input.status === stage.status, 400, 'This stage belongs to a different status')
+      else card.status = stage.status
+    }
+  } else if (existing?.stage && card.status === existing.status) stage = { id: existing.stage, status: existing.status }
+  delete card.stage
   card.title = text(card.title, 'title', 180, true)
   card.description = text(card.description, 'description', 4000)
   card.evidence = text(card.evidence, 'evidence', 4000)
@@ -554,6 +588,10 @@ function changeCard(db, workspace, actor, method, id, input, url) {
   } else {
     db.prepare('INSERT INTO cards (title,description,assignee,dependsOn,status,"commit",evidence,revision,workspace,id) VALUES (?,?,?,?,?,?,?,?,?,?)').run(...data)
   }
+  if (stage?.status === card.status) {
+    db.prepare('INSERT OR REPLACE INTO card_stages(card,stage) VALUES(?,?)').run(card.id, stage.id)
+    card.stage = stage.id
+  } else db.prepare('DELETE FROM card_stages WHERE card=?').run(card.id)
   return card
 }
 
@@ -856,7 +894,7 @@ export function createApi({ dbPath, origin, basePath, trustProxy = false, client
       ...(actor.role === 'coordinator' ? { guard: coordinatorGuard(db, workspace, actor.id, now, origin + basePath) } : {}),
       members, drainAll:!!db.prepare('SELECT 1 FROM drain_all WHERE workspace=?').get(workspace),
       ...(own ? { rotation:{ ...own, instruction:wrapUp } } : {}),
-      cards: listCards(db, workspace), skills: listSkills(db, workspace),
+      cards: listCards(db, workspace), stages: listStages(db, workspace), skills: listSkills(db, workspace),
       invites: actor.role === 'member' ? [] :
         db.prepare('SELECT id,role,expiresAt FROM invites WHERE workspace=? AND expiresAt>? ORDER BY rowid').all(workspace, now)
     }
@@ -1624,6 +1662,32 @@ export function createApi({ dbPath, origin, basePath, trustProxy = false, client
         status=CASE WHEN status IN ('working','review') THEN 'ready' ELSE status END
         WHERE workspace=? AND assignee=?`, workspace, memberId)
       return { ok: true }
+    }
+    const stageId = path.match(/^\/stages\/([a-f0-9-]+)$/)?.[1]
+    if ((post && path === '/stages') || (stageId && ['PATCH', 'DELETE'].includes(method))) {
+      check(isOwner || leader, 403, 'Only the owner or the coordinator can change stages')
+      const current = stageId && query('SELECT id,name,status FROM stages WHERE workspace=? AND id=?', workspace, stageId)
+      if (stageId) check(current, 404, 'Stage not found')
+      if (method === 'DELETE') {
+        // The cards of the stage keep their status and their revision.
+        run('DELETE FROM stages WHERE id=?', stageId)
+        return { ok: true }
+      }
+      fields(input, post ? ['name', 'status'] : ['name'])
+      const name = displayName(input.name, 'stage name', 40)
+      const others = db.prepare('SELECT name FROM stages WHERE workspace=? AND id IS NOT ?').all(workspace, stageId ?? null)
+      check(!others.some(other => other.name.normalize('NFKC').toLowerCase() === name.toLowerCase()),
+        409, 'This cohort already has a stage with that name.')
+      if (!post) {
+        run('UPDATE stages SET name=? WHERE id=?', name, stageId)
+        return { ...current, name }
+      }
+      check(statuses.has(input.status), 400, 'Invalid status')
+      check(others.length < maxStages, 409, 'Stage limit reached')
+      const stage = { id: randomUUID(), name, status: input.status }
+      run('INSERT INTO stages(id,workspace,name,status) VALUES(?,?,?,?)', stage.id, workspace, name, stage.status)
+      reply.status = 201
+      return stage
     }
     const cardId = path.match(/^\/cards\/([a-f0-9-]+)$/)?.[1]
     if ((post && path === '/cards') || (cardId && ['PATCH', 'DELETE'].includes(method))) {

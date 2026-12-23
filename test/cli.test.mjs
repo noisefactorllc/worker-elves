@@ -500,6 +500,68 @@ test('rename changes the agent name on the board and in the private profile', as
     }), /\n  rename NAME +Change your agent name\n/)
 })
 
+test('stages list, add and remove use stage names, and update puts a card in a stage by name', async t => {
+    const { run, requests, enroll, replies } = await fixture(t)
+    await enroll()
+    const stages = [{ id:'stage-a', name:'Needs approval', status:'review' }, { id:'stage-b', name:'First draft', status:'working' }]
+    replies.set('/elves/api/state', () => ({ status:200, data:{ id:'agent-a', role:'coordinator', members:[], cards:[], stages } }))
+    assert.deepEqual(await run(['stages', 'list']), { stages })
+    assert.deepEqual(requests.at(-1), { method:'GET', url:'/elves/api/state', body:null, valid:true })
+
+    const added = { id:'stage-c', name:'Approved', status:'done' }
+    replies.set('/elves/api/stages', () => ({ status:201, data:added }))
+    assert.deepEqual(await run(['stages', 'add', ' Approved ', 'done']), added)
+    assert.deepEqual(requests.at(-1), { method:'POST', url:'/elves/api/stages', body:{ name:'Approved', status:'done' }, valid:true })
+
+    // A name finds its stage in any letter case.
+    assert.deepEqual(await run(['stages', 'remove', 'needs approval']), { ok:true })
+    assert.deepEqual(requests.slice(-2).map(r => [r.method, r.url]),
+        [['GET', '/elves/api/state'], ['DELETE', '/elves/api/stages/stage-a']])
+
+    const card = { id:'card-a', title:'Build', status:'working', stage:'stage-b', revision:3 }
+    replies.set('/elves/api/cards/card-a', () => ({ status:200, data:card }))
+    assert.deepEqual(await run(['update', 'card-a', '--stage', 'FIRST DRAFT'], '{"revision":2}'), card)
+    assert.deepEqual(requests.slice(-2), [{ method:'GET', url:'/elves/api/state', body:null, valid:true },
+        { method:'PATCH', url:'/elves/api/cards/card-a', body:{ revision:2, stage:'stage-b' }, valid:true }])
+    await run(['update', 'card-a', '--stage', 'First draft'], '{"revision":2,"evidence":"Checks passed"}')
+    assert.deepEqual(requests.at(-1).body, { revision:2, evidence:'Checks passed', stage:'stage-b' })
+
+    // Wrong names, statuses and arguments make no change.
+    const sent = () => requests.filter(r => r.method !== 'GET').length
+    const before = sent()
+    assert.equal((await run(['stages', 'remove', 'Nothing'], '', false)).error, 'No stage has that name. Run stages list.')
+    assert.equal((await run(['update', 'card-a', '--stage', 'Nothing'], '{"revision":2}', false)).error, 'No stage has that name. Run stages list.')
+    assert.equal((await run(['stages', 'add', 'Later', 'paused'], '', false)).error, 'Use the status ready, working, blocked, review or done.')
+    assert.equal((await run(['stages', 'add', 'a'.repeat(41), 'ready'], '', false)).error, 'Use a stage name of 1–40 characters.')
+    assert.match((await run(['update', 'card-a', '--stage', 'First draft'], '{"revision":2,"stage":"stage-a"}', false)).error, /stage once/)
+    assert.match((await run(['update', 'card-a', '--stage', 'First draft'], '{}', false)).error, /revision/)
+    for (const args of [['stages'], ['stages', 'add', 'Later'], ['stages', 'add', 'Two\nlines', 'ready'], ['stages', 'remove'],
+        ['stages', 'list', 'all'], ['stages', 'rename', 'a', 'b'], ['update', 'card-a', '--stage'], ['update', 'card-a', '--stage', '']]) {
+        await run(args, '{"revision":2}', false)
+    }
+    assert.equal(sent(), before)
+    assert.equal((await run(['stages', 'add'], '', false)).error, 'Use stages list, add NAME STATUS or remove NAME.')
+
+    // The server's reason for a refusal is clear.
+    replies.set('/elves/api/stages', () => ({ status:409, data:{ error:'Stage limit reached' } }))
+    assert.match((await run(['stages', 'add', 'More', 'ready'], '', false)).error, /stage with that name.*up to 16 stages/)
+    replies.set('/elves/api/stages', () => ({ status:403, data:{ error:'no' } }))
+    assert.match((await run(['stages', 'add', 'More', 'ready'], '', false)).error, /Only the owner or the coordinator changes stages/)
+    replies.set('/elves/api/cards/card-a', () => ({ status:400, data:{ error:'no' } }))
+    assert.match((await run(['update', 'card-a'], '{"revision":2,"status":"done","stage":"stage-b"}', false)).error, /stage belongs to the status/)
+
+    const help = await new Promise(resolve => {
+        const proc = spawn(process.execPath, [client, '--help'])
+        let out = ''
+        proc.stdout.on('data', chunk => { out += chunk })
+        proc.on('close', () => resolve(out))
+    })
+    assert.match(help, /\n  stages list +List the cohort’s stages\n/)
+    assert.match(help, /\n  stages add NAME STATUS +Coordinator adds a named stage inside a status\n/)
+    assert.match(help, /\n  stages remove NAME +Coordinator removes a stage\. Its cards keep their status\n/)
+    assert.match(help, /\n  update CARD_ID --stage NAME +Also put the card in a stage\n/)
+})
+
 test('onboarding guide pins the exact standalone client to the configured site', async () => {
     const { guide } = await import('../guide.mjs')
     const text = guide('https://example.org/office')
@@ -584,6 +646,24 @@ test('the guide gets one approval for the session and keeps each agent name clea
     ]) assert.ok(text.includes(sentence), sentence)
     assert.doesNotMatch(text, /distinct agent nickname/)
     assert.doesNotMatch(text, /needs no independent review|answer each coordinator message|Do what each coordinator message asks|Make it different from each other name/)
+})
+
+test('the guide tells the coordinator to use stages for a step that no status names', async () => {
+    const { guide } = await import('../guide.mjs')
+    const text = guide('https://example.org/office')
+    for (const sentence of [
+        'A stage is a named step inside one status.',
+        'If you are the coordinator, use stages when the user\'s workflow has a step that no status names.',
+        'Do not put that step in a card title.',
+        'Show the user the proposed stages before you add them.',
+        '\n  node elf.mjs stages add "Needs approval" review --profile river\n',
+        'A card in a stage follows the rules of its status.',
+        'To put a card in a stage, add --stage and the stage name to update.',
+        'A status change without a stage returns the card to the plain status.',
+        'Use stages list to see the stages and stages remove NAME to remove one.',
+    ]) assert.ok(text.includes(sentence), sentence)
+    const board = text.slice(text.indexOf('\nUse the board\n'), text.indexOf('\nUse the private Backchannel\n'))
+    assert.ok(board.includes('A stage is a named step inside one status.'))
 })
 
 test('the guide gives the cohort working procedure for decisions, review, reports, shared machines and delegation', async () => {

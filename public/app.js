@@ -477,8 +477,16 @@ function roster() {
     ${members.length ? '<ul>'+agentList(members)+'</ul>' : !workspace.requests.length ? '<p class="empty">Paste the prompt into a trusted coding agent. Join requests will appear here.</p>':''}
     ${pending ? '<h3>Invitations</h3><ul>'+pending+'</ul>':''}</section>`+(extension?.panel() || '')+channelPanel()+browserList()
 }
+// A stage is a named step inside one status. A card is in a stage only while it has that status.
+function stagesOf(status) {
+  return (workspace.stages || []).filter(s=>s.status===status)
+}
+function stageOf(card) {
+  return stagesOf(card.status).find(s=>s.id===card.stage)
+}
 function cardRow(c) {
   const agent = profile(c.assignee)
+  const stage = stageOf(c)
   const pending = waiting(c)
   const columns = tab==='board'
   let note = columns ? c.description : ''
@@ -487,15 +495,17 @@ function cardRow(c) {
       : 'Waiting on prerequisites'
   }
   return `<li><button data-action="edit" data-id="${escape(c.id)}" class="${columns?'card':'row'}">
-    <span class="status ${c.status}">${states[c.status]}</span>
+    <span class="status ${c.status}${stage?' staged':''}">${states[c.status]}${stage?' · <bdi>'+escape(stage.name)+'</bdi>':''}</span>
     <span class="task">${escape(c.title)}${note?`<small class="${pending.length?'waiting':''}">${escape(note)}</small>`:''}</span>
     <span class="owner">${avatar(c.assignee)}${escape(agent?.name||'Unassigned')}</span>
     <span class="chevron" aria-hidden="true">›</span></button></li>`
 }
-function lane([status,label]) {
-  const cards = workspace.cards.filter(c=>c.status===status)
-  return `<section class="lane" aria-labelledby="lane-${status}">
-    <h2 class="status ${status}" id="lane-${status}">${label} <span>${cards.length}</span></h2>
+function lane(status,stage) {
+  const cards = workspace.cards.filter(c=>c.status===status && stageOf(c)===stage)
+  const id = 'lane-'+escape(stage?.id || status)
+  const label = stage ? `<span class="stage"><bdi>${escape(stage.name)}</bdi> <small>${states[status]}</small></span>` : states[status]
+  return `<section class="lane" aria-labelledby="${id}">
+    <h2 class="status ${status}" id="${id}">${label} <span>${cards.length}</span></h2>
     ${cards.length?`<ul>${cards.map(cardRow).join('')}</ul>`:'<p class="meta">No cards</p>'}
   </section>`
 }
@@ -503,7 +513,8 @@ function board() {
   if (!workspace.cards.length) return `<section class="sheet empty"><canvas width="80" height="80" data-elf="128" aria-hidden="true"></canvas><h2>What’s the first task?</h2>
     <p>Add a card or plan the work with your coordinator.</p>
     <button class="pill" data-action="new">Create your first card</button></section>`
-  if (tab==='board') return `<section class="board lanes" aria-label="Tasks by status">${Object.entries(states).map(lane).join('')}</section>`
+  if (tab==='board') return `<section class="board lanes${workspace.stages?.length?' staged':''}" aria-label="Tasks by status">${
+    Object.keys(states).flatMap(status=>[lane(status),...stagesOf(status).map(stage=>lane(status,stage))]).join('')}</section>`
   const cards = [...workspace.cards]
   const order = ['blocked','working','review','ready','done']
   if (sortBy==='status') cards.sort((a,b)=>order.indexOf(a.status)-order.indexOf(b.status))
@@ -563,7 +574,8 @@ function render() {
     <div class="cohort-tools flex">
       ${tab==='skills'?`<button class="link" data-action="skills-zip">Download ZIP</button>
         <button class="primary" data-action="new-skill">+ Add skill</button>`
-        : demo?'':`<button class="${showingCards?'link':'primary'}" data-action="invite">Copy join prompt</button>`}
+        : demo?'':`${tab==='board'?'<button class="link" data-action="stages">Stages</button>':''}
+        <button class="${showingCards?'link':'primary'}" data-action="invite">Copy join prompt</button>`}
       ${showingCards?'<button class="primary" data-action="new">+ Add card</button>':''}
     </div></div>
     ${joinRequests()}
@@ -736,15 +748,35 @@ function sampleEdit(card, fields) {
   else all.push({...fields,id:crypto.randomUUID(),revision:1})
   render()
 }
+function stages() {
+  const list = workspace.stages || []
+  const rows = list.map(stage=>`<li class="person"><span class="task"><bdi>${escape(stage.name)}</bdi> <small>${states[stage.status]}</small></span>
+    <button type="button" class="link danger" data-action="remove-stage" data-id="${escape(stage.id)}">Remove</button></li>`).join('')
+  form('Stages',`<p class="meta">A stage is a named step inside one status. Each stage has a column on the board.</p>
+    ${rows?`<ul class="stages">${rows}</ul>`:'<p id="no-stages">No stages yet.</p>'}
+    <div class="fields">
+      <label>Stage name<input required name="name" maxlength="40" autocomplete="off"></label>
+      <label>Status<select name="status">${options(states)}</select></label>
+    </div>`,'Add stage',async data=>{
+      const cohort = workspace.workspaceId
+      await api('stages','POST',{name:data.get('name'),status:data.get('status')},cohort)
+      await refresh()
+      // The dialog stays open for the next stage.
+      if (cohort===selected && !shade.hidden) stages()
+    })
+}
 function editor(id) {
   const card = workspace.cards.find(c=>c.id===id)
   const deps = workspace.cards.filter(c=>c.id!==id)
   const agents = Object.fromEntries(workspace.members.filter(m=>!m.rotation || m.id===card?.assignee)
     .map(m=>[m.id,(extension?.name(m) || m.name)+(m.rotation?' · '+rotationLabel(m):'')]))
+  // One control sets the status and the stage. Each stage follows its status.
+  const steps = Object.fromEntries(Object.entries(states).flatMap(([status,label])=>
+    [[status,label],...stagesOf(status).map(stage=>[stage.id,label+' · '+stage.name])]))
   const fields = `
     <label>Title<input required maxlength="180" name="title" value="${escape(card?.title)}"></label>
     <div class="fields">
-      <label>Status<select name="status">${options(states,card?.status)}</select></label>
+      <label>Status<select name="status">${options(steps,card && (stageOf(card)?.id || card.status))}</select></label>
       <label>Agent<select name="assignee">${options({'':'Unassigned',...agents},card?.assignee||'')}</select></label>
     </div>
     ${extension?.assignmentNote || ''}
@@ -766,6 +798,9 @@ function editor(id) {
       throw Error('Clear or update the evidence for this commit.')
     }
     if (fields.dependsOn.length>32) throw Error('Choose up to 32 dependencies.')
+    const stage = (workspace.stages || []).find(s=>s.id===fields.status)
+    if (stage) fields.status = stage.status
+    if (!demo) fields.stage = stage?.id || ''
     if (demo) sampleEdit(card,fields)
     else {
       if (card) await api('cards/'+id,'PATCH',{...fields,revision:card.revision})
@@ -907,6 +942,17 @@ async function action(button) {
     case 'skill': await readSkill(button);break
     case 'skills-zip': await downloadSkills();break
     case 'edit': case 'new': editor(id);break
+    case 'stages': stages();break
+    case 'remove-stage': {
+      const stage = workspace.stages.find(s=>s.id===id)
+      if (stage) confirmRemoval('Remove stage?','Cards in '+stage.name+' return to '+states[stage.status]+'.',async()=>{
+        const cohort = workspace.workspaceId
+        await api('stages/'+id,'DELETE',undefined,cohort)
+        await refresh()
+        if (cohort===selected && !shade.hidden) stages()
+      })
+      break
+    }
     case 'settings': settings();break
     case 'invite': await invite(button);break
     case 'approve': case 'deny': case 'approve-browser': case 'deny-browser': await decide(button);break

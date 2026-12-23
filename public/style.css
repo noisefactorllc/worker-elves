@@ -219,6 +219,14 @@ ul{padding:0;margin:0;list-style:none}
 .lanes{display:grid;grid-auto-flow:column;grid-auto-columns:minmax(0,1fr);gap:clamp(12px,1.2vw,22px)}
 .lane h2.status{position:sticky;top:0;z-index:1;display:flex;width:100%;justify-content:space-between;gap:6px;padding:11px 14px;font-size:16px;font-weight:920;letter-spacing:-.012em;white-space:normal}
 .lane h2 span{font-size:15px;font-weight:760;font-variant-numeric:tabular-nums}
+.lane h2 .stage{min-width:0;font:inherit;overflow-wrap:anywhere}
+.lane h2 small{display:block;color:inherit;font-size:13px;font-weight:760}
+.status.staged{display:inline-block;white-space:normal;overflow-wrap:anywhere}
+#dialog .stages{margin-top:14px}
+@media(min-width:1180px){
+  .lanes.staged{grid-auto-columns:minmax(220px,1fr);overflow-x:auto;padding-bottom:12px}
+  .lanes.staged h2.status{position:static}
+}
 .lane p{padding:16px 14px}
 .lane li{margin-top:9px;padding-bottom:3px;contain-intrinsic-block-size:auto 170px}
 .card{display:grid;grid-template-columns:1fr auto;align-items:center;gap:16px 8px;text-align:left;width:100%;padding:16px;background:var(--paper);border:1px solid var(--line);border-radius:16px;box-shadow:0 3px 0 #e2e7df;scroll-margin-top:60px}
@@ -272,6 +280,7 @@ input[type=checkbox]{width:18px;height:18px;margin:5px 0 0;flex:none;accent-colo
   .cohort-tools{gap:14px}
   .tools .cohort-tools:has([data-action=new],[data-action=new-skill]){width:100%;justify-content:space-between}
   .tools .cohort-tools:empty{display:none}
+  .tools .cohort-tools:has([data-action=stages]){gap:8px}
   .switch svg{width:26px;height:26px}
   .sheet.board li{contain-intrinsic-block-size:auto 94px}
   .row{grid-template-columns:1fr auto;gap:9px;padding:15px 16px}

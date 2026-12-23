@@ -893,6 +893,188 @@ test('dashboard views, focus restoration and small-screen dialog error visibilit
     assert.deepEqual(await rows(owner), [['First browser', 'This browser', false]])
   })
 
+  await t.test('Stages add named columns after their status, and the card editor moves a card into a stage', async st => {
+    const { root } = await startApp(st)
+    const page = await browser.newPage(st)
+    await page.cdp('Emulation.setDeviceMetricsOverride', { width: 1280, height: 800, deviceScaleFactor: 1, mobile: false })
+    await createLiveWorkspace(page, root)
+    const call = (path, body, method = 'POST') => page.eval(`(async () => {
+      const response = await fetch(${JSON.stringify(root + '/api' + path)}, {
+        method:${JSON.stringify(method)}, headers:{'Content-Type':'application/json'}, body:${JSON.stringify(JSON.stringify(body))}
+      })
+      if (!response.ok) throw Error(await response.text())
+      const data = await response.json()
+      window.dispatchEvent(new Event('visibilitychange'))
+      return data
+    })()`)
+    const build = await call('/cards', { title: 'Build the page' })
+    const approval = await call('/cards', { title: 'Check the page', status: 'review' })
+    await page.waitFor('document.querySelectorAll(".lanes .card").length === 2')
+    const groups = `[...document.querySelectorAll('.lane')].map(lane => [
+      lane.querySelector('h2').textContent.replace(/\\s+/g, ' ').trim(), ...[...lane.querySelectorAll('.card')].map(c => c.dataset.id)
+    ])`
+    const shown = '!document.querySelector("#shade").hidden'
+    const hidden = 'document.querySelector("#shade").hidden'
+    const rows = '[...document.querySelectorAll("#contents .stages li")].map(li => li.querySelector(".task").textContent.replace(/\\s+/g, " ").trim())'
+    const openStages = async () => {
+      await page.focus('.tools [data-action=stages]')
+      await page.press('Enter')
+      await page.waitFor(shown + ' && document.querySelector("#contents input[name=name]")')
+    }
+    const addStage = (name, status) => page.eval(`(() => {
+      const form = document.querySelector('#contents form')
+      form.elements.name.value = ${JSON.stringify(name)}
+      form.elements.status.value = ${JSON.stringify(status)}
+      form.requestSubmit()
+    })()`)
+
+    // The control is on Board only.
+    assert.equal(await page.eval('document.querySelector(".tools [data-action=stages]").textContent'), 'Stages')
+    await openStages()
+    assert.equal(await page.eval('document.querySelector("#dialog-title").textContent'), 'Stages')
+    assert.equal(await page.eval('document.querySelector("#no-stages").textContent'), 'No stages yet.')
+    assert.deepEqual(await page.eval('[...document.querySelector("#contents select[name=status]").options].map(o => o.textContent)'),
+      ['Ready', 'In progress', 'Needs attention', 'In review', 'Done'])
+    assert.equal(await page.eval('document.querySelector("#contents input[name=name]").maxLength'), 40)
+
+    // The dialog stays open after each stage, ready for the next name.
+    await addStage(' Needs approval ', 'review')
+    await page.waitFor(rows + '.length === 1')
+    assert.deepEqual(await page.eval(rows), ['Needs approval In review'])
+    assert.deepEqual(await page.eval('[document.activeElement.name, document.activeElement.value]'), ['name', ''])
+    await addStage('Approved', 'done')
+    await page.waitFor(rows + '.length === 2')
+    await addStage('needs approval', 'ready')
+    await page.waitFor('!document.querySelector("#error").hidden')
+    assert.equal(await page.eval('document.querySelector("#error").textContent'), 'This cohort already has a stage with that name.')
+    assert.deepEqual(await page.eval(rows), ['Needs approval In review', 'Approved Done'])
+    await page.press('Escape')
+    await page.waitFor(hidden)
+    assert.equal((await page.active()).action, 'stages')
+
+    // Each stage has a column after the column of its status.
+    assert.deepEqual(await page.eval(groups), [
+      ['Ready 1', build.id], ['In progress 0'], ['Needs attention 0'], ['In review 1', approval.id],
+      ['Needs approval In review 0'], ['Done 0'], ['Approved Done 0'],
+    ])
+    assert.deepEqual(await page.eval('[...document.querySelectorAll(".lane h2")].map(h => h.className)'),
+      ['status ready', 'status working', 'status blocked', 'status review', 'status review', 'status done', 'status done'])
+    const layout = `(() => {
+      const lanes = [...document.querySelectorAll('.lane')]
+      return { columns: new Set(lanes.map(l => l.offsetLeft)).size, narrowest: Math.min(...lanes.map(l => l.getBoundingClientRect().width)),
+        page: document.documentElement.scrollWidth <= innerWidth,
+        tools: [...document.querySelectorAll('.tools button')].every(b => b.getBoundingClientRect().left >= 0 && b.getBoundingClientRect().right <= innerWidth) }
+    })()`
+    const wide = await page.eval(layout)
+    assert.ok(wide.columns === 7 && wide.narrowest >= 200 && wide.page && wide.tools, JSON.stringify(wide))
+
+    // The editor keeps one Status control. It lists each stage below its status.
+    const chooseStatus = label => page.eval(`(() => {
+      const form = document.querySelector('#contents form')
+      const option = [...form.elements.status.options].find(o => o.textContent === ${JSON.stringify(label)})
+      form.elements.status.value = option.value
+      form.requestSubmit()
+    })()`)
+    const selected = 'document.querySelector("#contents select[name=status]").selectedOptions[0].textContent'
+    await page.focus(`.card[data-id="${approval.id}"]`)
+    await page.press('Enter')
+    await page.waitFor(shown + ' && document.querySelector("#contents select[name=status]")')
+    assert.deepEqual(await page.eval('[...document.querySelector("#contents select[name=status]").options].map(o => o.textContent)'),
+      ['Ready', 'In progress', 'Needs attention', 'In review', 'In review · Needs approval', 'Done', 'Done · Approved'])
+    assert.equal(await page.eval(selected), 'In review')
+    assert.equal(await page.eval('document.querySelectorAll("#contents select").length'), 2)
+    await chooseStatus('In review · Needs approval')
+    await page.waitFor(hidden)
+    await page.waitFor(`document.querySelectorAll('.lane')[4].querySelector('.card')`)
+    assert.deepEqual((await page.eval(groups)).slice(3, 5), [['In review 0'], ['Needs approval In review 1', approval.id]])
+    assert.equal(await page.eval(`document.querySelector('.card[data-id="${approval.id}"] .status').textContent`), 'In review · Needs approval')
+
+    // List names the status and the stage.
+    await page.focus('.tabs [data-action=list]')
+    await page.press('Enter')
+    assert.equal(await page.eval('document.querySelector(".tools [data-action=stages]")'), null)
+    const chips = '[...document.querySelectorAll(".row .status")].map(s => s.textContent)'
+    assert.deepEqual((await page.eval(chips)).sort(), ['In review · Needs approval', 'Ready'])
+    const chipFits = `[...document.querySelectorAll('.row')].every(row => {
+      const chip = row.querySelector('.status').getBoundingClientRect(), box = row.getBoundingClientRect()
+      const task = row.querySelector('.task').getBoundingClientRect()
+      return chip.left >= box.left && chip.right <= box.right && (chip.right <= task.left || chip.top >= task.bottom)
+    })`
+    assert.equal(await page.eval(chipFits), true)
+    await page.focus(`.row[data-id="${approval.id}"]`)
+    await page.press('Enter')
+    await page.waitFor(shown + ' && document.querySelector("#contents select[name=status]")')
+    assert.equal(await page.eval(selected), 'In review · Needs approval')
+    // A plain status takes the card out of its stage.
+    await chooseStatus('In progress')
+    await page.waitFor(hidden)
+    await page.waitFor(chips + '.includes("In progress")')
+    assert.deepEqual((await page.eval(chips)).sort(), ['In progress', 'Ready'])
+    await page.focus(`.row[data-id="${approval.id}"]`)
+    await page.press('Enter')
+    await page.waitFor(shown + ' && document.querySelector("#contents select[name=status]")')
+    await chooseStatus('In review · Needs approval')
+    await page.waitFor(hidden)
+    await page.waitFor(chips + '.includes("In review · Needs approval")')
+    await page.focus('.tabs [data-action=team]')
+    await page.press('Enter')
+    assert.equal(await page.eval('document.querySelector(".tools [data-action=stages]")'), null)
+
+    // Removing a stage asks first, then returns its cards to the plain status.
+    await page.focus('.tabs [data-action=board]')
+    await page.press('Enter')
+    await openStages()
+    await page.focus('#contents .stages li:first-child [data-action=remove-stage]')
+    assert.equal(await page.eval('document.activeElement.textContent'), 'Remove')
+    await page.press('Enter')
+    await page.waitFor('document.querySelector("#dialog-title").textContent === "Remove stage?"')
+    assert.equal(await page.eval('document.querySelector("#contents p").textContent'), 'Cards in Needs approval return to In review.')
+    await page.eval('document.querySelector("#contents form").requestSubmit()')
+    await page.waitFor('document.querySelector("#dialog-title").textContent === "Stages" && ' + rows + '.length === 1')
+    assert.deepEqual(await page.eval(rows), ['Approved Done'])
+    await page.press('Escape')
+    await page.waitFor(hidden)
+    assert.equal((await page.active()).action, 'stages')
+    assert.deepEqual(await page.eval(groups), [
+      ['Ready 1', build.id], ['In progress 0'], ['Needs attention 0'], ['In review 1', approval.id], ['Done 0'], ['Approved Done 0'],
+    ])
+
+    // A long stage name fits a small screen in the dialog, on the board and in List.
+    const long = 'Waiting for the publisher certification'
+    const stage = await call('/stages', { name: long, status: 'blocked' })
+    await call('/cards/' + build.id, { revision: build.revision, stage: stage.id }, 'PATCH')
+    await page.cdp('Emulation.setDeviceMetricsOverride', { width: 320, height: 568, deviceScaleFactor: 1, mobile: true })
+    await page.waitFor(`[...document.querySelectorAll('.lane h2')].some(h => h.textContent.includes(${JSON.stringify(long)}))`)
+    const small = await page.eval(layout)
+    assert.ok(small.columns === 7 && small.page && small.tools, JSON.stringify(small))
+    // Stages, Copy join prompt and Add card stay on one row.
+    assert.equal(await page.eval(`(() => {
+      const boxes = [...document.querySelectorAll('.tools .cohort-tools button')].map(b => b.getBoundingClientRect())
+      return boxes.length === 3 && boxes.every(box => box.top < boxes[0].bottom && box.bottom > boxes[0].top)
+    })()`), true)
+    assert.equal(await page.eval(`[...document.querySelectorAll('.lane h2')].every(h => h.scrollWidth <= h.clientWidth)`), true)
+    await openStages()
+    assert.equal(await page.eval(`(() => {
+      const dialog = document.querySelector('#dialog')
+      return document.documentElement.scrollWidth <= innerWidth && dialog.scrollWidth <= dialog.clientWidth &&
+        dialog.getBoundingClientRect().right <= innerWidth &&
+        [...dialog.querySelectorAll('button,input,select,li')].every(el => el.getBoundingClientRect().right <= dialog.getBoundingClientRect().right)
+    })()`), true)
+    await page.press('Escape')
+    await page.waitFor(hidden)
+    await page.focus('.tabs [data-action=list]')
+    await page.press('Enter')
+    assert.ok((await page.eval(chips)).includes('Needs attention · ' + long))
+    assert.equal(await page.eval(chipFits), true)
+    assert.equal(await page.eval('document.documentElement.scrollWidth <= innerWidth'), true)
+
+    // The demo board keeps its five columns and has no stages control.
+    await page.goto(root + '#demo')
+    await page.waitFor('document.querySelector(".lanes .card")')
+    assert.equal(await page.eval('document.querySelectorAll(".lane").length'), 5)
+    assert.equal(await page.eval('document.querySelector("[data-action=stages]")'), null)
+  })
+
   await t.test('the card editor gives wide, tall text boxes on a desktop screen and fits a small screen', async st => {
     const { root } = await startApp(st)
     const page = await browser.newPage(st)
