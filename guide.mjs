@@ -300,7 +300,7 @@ A card in a stage follows the rules of its status. To put a card in a stage, run
 
   node elf.mjs update CARD_ID --stage "Needs approval" --profile river
 
-A status change without a stage returns the card to the plain status. A stage name only shows what a card waits for. It is not an approval. For example, put a card in Needs approval after its independent review. The card then waits for the user. Run stages list to see the stages. The coordinator runs stages remove NAME to remove one.
+A status change without a stage returns the card to the plain status. A stage name only shows which step a card is in. It is not an approval. For example, if a card needs the user's approval, put it in Needs approval after its independent review. The card then waits for the user. Run stages list to see the stages. The coordinator runs stages remove NAME to remove one.
 
 Use the private Backchannel
 

@@ -661,8 +661,8 @@ test('the guide tells the coordinator to use stages for a step that no status na
         'To put a card in a stage, run update with --stage. Supply the JSON with the current revision on stdin. The card also gets the status of that stage.',
         '\n  node elf.mjs update CARD_ID --stage "Needs approval" --profile river\n',
         'A status change without a stage returns the card to the plain status.',
-        'A stage name only shows what a card waits for. It is not an approval.',
-        'For example, put a card in Needs approval after its independent review. The card then waits for the user.',
+        'A stage name only shows which step a card is in. It is not an approval.',
+        'For example, if a card needs the user\'s approval, put it in Needs approval after its independent review. The card then waits for the user.',
         'Run stages list to see the stages. The coordinator runs stages remove NAME to remove one.',
         'Members can update status, commit and evidence on their assigned cards, and can put those cards in a stage.',
     ]) assert.ok(text.includes(sentence), sentence)
