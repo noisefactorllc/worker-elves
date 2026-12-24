@@ -24,6 +24,8 @@ async function setup(t, { secure = false, trustProxy = false, cloudFactory } = {
     const path = new URL(req.url, 'http://localhost').pathname.slice(prefix.length)
     return api.handle(req, res, path)
   })
+  // A test that fills the database blocks this process. Keep idle connections through it.
+  server.keepAliveTimeout = 0
   server.listen(0, '127.0.0.1')
   await once(server, 'listening')
   const local = 'http://127.0.0.1:' + server.address().port
