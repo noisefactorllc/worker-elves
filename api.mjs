@@ -755,11 +755,18 @@ function changeCard(db, workspace, actor, method, id, input, url) {
   return card
 }
 
+// Changes since the last trim, for each workshop. The first change after a start trims too,
+// so rows from an import or from a service that writes cards directly are counted soon.
+const untrimmed = new Map()
+
 // The triggers record a change without its author. The name stays readable after an agent leaves.
 function nameActor(db, workspace, actor, card, revision) {
   const name = actor.role === 'owner' ? 'Owner' : actor.role === 'feed' ? actor.name : db.prepare('SELECT name FROM members WHERE id=?').get(actor.id)?.name ?? ''
   const row = db.prepare("UPDATE card_changes SET actor=? WHERE card=? AND revision=? AND actor='' RETURNING id").get(name, card, revision)
-  if (row && row.id % 64 === 0) trimRecord(db, workspace)
+  if (!row) return
+  const count = untrimmed.get(workspace) ?? 64
+  if (count >= 64) trimRecord(db, workspace)
+  untrimmed.set(workspace, count >= 64 ? 1 : count + 1)
 }
 
 function recordStage(db, workspace, card) {

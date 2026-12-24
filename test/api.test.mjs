@@ -3751,6 +3751,7 @@ test('a full record drops its oldest changes and never stops work', async t => {
   const cookie = await workspace(), other = await workspace()
   await send('POST', '/cards', { cookie: other, body: { title: 'Elsewhere' } })
   const card = (await send('POST', '/cards', { cookie, body: { title: 'Busy' } })).data
+  let elsewhere = (await send('GET', '/state', { cookie: other })).data.cards[0]
   const { workspace: id } = sql('SELECT workspace FROM cards WHERE id=?', card.id)
   // Each text takes 16,000 bytes of the 32 MiB.
   sql(`WITH RECURSIVE n(i) AS (SELECT 1 UNION ALL SELECT i+1 FROM n WHERE i<2200)
@@ -3760,13 +3761,15 @@ test('a full record drops its oldest changes and never stops work', async t => {
     const r = await send('PATCH', '/cards/' + card.id, { cookie, body: { revision: current.revision, evidence: 'Step ' + i } })
     assert.equal(r.status, 200)
     current = r.data
+    // Another workshop that writes in turn does not take the trims of this one.
+    elsewhere = (await send('PATCH', '/cards/' + elsewhere.id, { cookie: other, body: { revision: elsewhere.revision, evidence: 'Step ' + i } })).data
   }
   const { used, oldest } = sql('SELECT sum(octet_length(evidence)) AS used, min(at) AS oldest FROM card_changes WHERE workspace=?', id)
   assert.ok(used <= 32 * 1024 * 1024 && used > 30 * 1024 * 1024)
   assert.ok(oldest > 1)
   const { changes } = (await send('GET', `/cards/${card.id}/changes`, { cookie })).data
   assert.deepEqual([changes.length, changes[0].evidence], [200, 'Step 63'])
-  assert.equal(sql("SELECT count(*) AS n FROM card_changes WHERE workspace<>?", id).n, 1)
+  assert.equal(sql("SELECT count(*) AS n FROM card_changes WHERE workspace<>?", id).n, 65)
 })
 
 test('a card has its finish date while it is done, and each way out of a stage is recorded', async t => {
