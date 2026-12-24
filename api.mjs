@@ -881,7 +881,7 @@ const recordSchema = `
   CREATE TRIGGER record_new_card AFTER INSERT ON cards BEGIN
     INSERT INTO card_changes(workspace,card,at,revision,status,assignee,evidence,"commit")
       VALUES(NEW.workspace,NEW.id,unixepoch('subsec')*1000,NEW.revision,NEW.status,
-        CASE NEW.assignee WHEN 'cloud' THEN 'Any cloud worker' ELSE (SELECT name FROM members WHERE id=NEW.assignee) END,nullif(NEW.evidence,''),nullif(NEW."commit",''));
+        CASE NEW.assignee WHEN 'cloud' THEN 'Next free worker' ELSE (SELECT name FROM members WHERE id=NEW.assignee) END,nullif(NEW.evidence,''),nullif(NEW."commit",''));
     UPDATE cards SET finishedAt=unixepoch('subsec')*1000 WHERE id=NEW.id AND status='done' AND finishedAt IS NULL;
   END;
   -- A null field did not change. An empty one was cleared. Names stay readable after a member leaves.
@@ -892,7 +892,7 @@ const recordSchema = `
       VALUES(NEW.workspace,NEW.id,unixepoch('subsec')*1000,NEW.revision,
         CASE WHEN NEW.status<>OLD.status THEN NEW.status END,
         CASE WHEN EXISTS (SELECT 1 FROM card_stages c JOIN stages s ON s.id=c.stage WHERE c.card=NEW.id AND s.status<>NEW.status) THEN '' END,
-        CASE WHEN NEW.assignee<>OLD.assignee THEN CASE NEW.assignee WHEN 'cloud' THEN 'Any cloud worker'
+        CASE WHEN NEW.assignee<>OLD.assignee THEN CASE NEW.assignee WHEN 'cloud' THEN 'Next free worker'
           ELSE coalesce((SELECT name FROM members WHERE id=NEW.assignee),'') END END,
         CASE WHEN NEW.evidence<>OLD.evidence THEN NEW.evidence END,
         CASE WHEN NEW."commit"<>OLD."commit" THEN NEW."commit" END);

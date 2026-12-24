@@ -338,8 +338,8 @@ const extension = extraLink ? (await import('./extension.js')).default({
 function isMember(m) {
   return m.role==='member' || m.role==='coordinator'
 }
-// A card can wait for any cloud worker. The first free one takes it.
-const cloudGroup = {id:'cloud',name:'Any cloud worker'}
+// A card can wait for a hosted worker. The first free one takes it.
+const cloudGroup = {id:'cloud',name:'Next free worker'}
 function profile(id) {
   return id===cloudGroup.id ? cloudGroup : membersById.get(id)
 }

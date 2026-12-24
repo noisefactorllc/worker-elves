@@ -4021,7 +4021,7 @@ test('a card for any cloud worker waits as Ready and never belongs to a person',
   card = (await patch({ status: 'done' })).data
   assert.equal(card.assignee, '')
   const { changes } = (await send('GET', `/cards/${card.id}/changes`, { cookie })).data
-  assert.deepEqual(changes.map(c => c.assignee), ['', undefined, 'Any cloud worker'])
+  assert.deepEqual(changes.map(c => c.assignee), ['', undefined, 'Next free worker'])
   const waits = (await add()).data
   sql("DELETE FROM members WHERE id='w1' RETURNING id")
   assert.equal(sql('SELECT assignee FROM cards WHERE id=?', waits.id).assignee, '')
