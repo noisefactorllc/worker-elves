@@ -956,7 +956,7 @@ const recordSchema = `
   DROP TRIGGER IF EXISTS leave_stage;
   INSERT INTO card_changes(workspace,card,at,revision,status)
     SELECT workspace,id,unixepoch('subsec')*1000,0,status FROM cards WHERE status<>'done'
-      AND NOT EXISTS (SELECT 1 FROM card_changes WHERE card=cards.id AND status IS NOT NULL);
+      AND NOT EXISTS (SELECT 1 FROM card_changes WHERE workspace=cards.workspace);
 `
 
 export function createApi({ dbPath, origin, basePath, trustProxy = false, clientHash, cloudFactory }) {

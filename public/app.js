@@ -545,11 +545,11 @@ async function loadRecord(page=1) {
   recordWaiting++
   try {
     const [next,weekly] = await Promise.all([api('record?page='+page,'GET',undefined,cohort),
-      page===1 ? api('record/flow','GET',undefined,cohort) : flow])
+      page===1 ? api('record/flow','GET',undefined,cohort).catch(()=>null) : flow])
     if (cohort===selected && request===recordRequest) {
       record = next
-      flow = weekly
-      if (page===1) flowCards = JSON.stringify([cards,next.total])
+      flow = weekly || flow
+      if (page===1) flowCards = weekly && JSON.stringify([cards,next.total])
     }
   } finally { recordWaiting-- }
 }

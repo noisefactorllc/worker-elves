@@ -4094,4 +4094,6 @@ test('a card that is older than its history keeps its place in the past weeks', 
   // The limit of the history can remove the entry of a card that does not move.
   sql('DELETE FROM card_changes WHERE card=? RETURNING id', still.id)
   assert.deepEqual(await flow(), weeks)
+  reopen()
+  assert.deepEqual(await flow(), weeks)
 })
