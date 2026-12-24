@@ -2101,7 +2101,7 @@ test('equivalent IPv4 and mapped IPv6 peers share a create allowance', async t =
   assert.equal((await create('::ffff:0:192.0.2.5')).status, 201)
 })
 
-test('allocation follows the creating network across activation from another network and restarts', async t => {
+test('allocation follows the creating network across restarts until activation from another network', async t => {
   const { send, reopen, dbPath } = await setup(t, { trustProxy: true })
   const open = (ip, cookie) => send('POST', '/workspace', { cookie, headers: { 'x-forwarded-for': ip }, body: {} })
   const original = '2001:db8:2:3::'
@@ -2110,9 +2110,6 @@ test('allocation follows the creating network across activation from another net
     const result = await open(original + i)
     assert.equal(result.status, 201)
     cookie = result.cookie
-    assert.equal((await send('POST', '/cards', {
-      cookie, headers: { 'x-forwarded-for': '192.0.2.' + i }, body: { title: 'Plan' }
-    })).status, 201)
   }
   reopen()
   assert.equal((await open(original + '9')).status, 429)
@@ -2124,6 +2121,12 @@ test('allocation follows the creating network across activation from another net
   } finally { db.close() }
   assert.equal((await open(original + 'a')).status, 201)
   assert.equal((await open(original + 'b')).status, 429)
+  assert.equal((await send('POST', '/cards', {
+    cookie, headers: { 'x-forwarded-for': '192.0.2.4' }, body: { title: 'Plan' }
+  })).status, 201)
+  assert.equal((await open(original + 'c')).status, 201)
+  reopen()
+  assert.equal((await open(original + 'd')).status, 429)
   assert.equal((await send('GET', '/state', { cookie })).data.cards[0].title, 'Plan')
 })
 
@@ -3319,13 +3322,28 @@ test('a returning member persists renewal before replying while the owner is awa
   assert.equal((await send('GET', '/state', { cookie })).status, 200)
 })
 
+test('a network that runs claimed workshops can still open new ones', async t => {
+  const { send, enroll, reopen } = await setup(t, { trustProxy: true })
+  const open = ip => send('POST', '/workspace', { body: {}, headers: { 'x-forwarded-for': ip } })
+  const office = '2001:db8:5:6::'
+  for (let i = 1; i <= 4; i++) {
+    const result = await open(office + i)
+    assert.equal(result.status, 201)
+    await enroll(result.cookie, 'Agent ' + i, 'coordinator')
+  }
+  reopen()
+  for (let i = 5; i <= 8; i++) assert.equal((await open(office + i)).status, 201)
+  reopen()
+  assert.equal((await open(office + '9')).status, 429)
+})
+
 test('related IPv6 networks share an allocation ceiling that releases on expiry', async t => {
   const { send, dbPath, reopen } = await setup(t, { trustProxy: true })
   const open = ip => send('POST', '/workspace', { body: {}, headers: { 'x-forwarded-for': ip } })
   const owner = await open('2001:db8:a::1')
   assert.equal(owner.status, 201)
   assert.equal((await send('POST', '/cards', {cookie: owner.cookie, body: {title:'Work'}})).status, 201)
-  for (let n = 1; n < 16; n++) {
+  for (let n = 1; n <= 16; n++) {
     assert.equal((await open('2001:db8:a:' + n + '::1')).status, 201)
   }
   reopen()
