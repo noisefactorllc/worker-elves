@@ -3,7 +3,9 @@ import { readFileSync } from 'node:fs'
 
 const digest = createHash('sha256').update(readFileSync(new URL('./elf.mjs', import.meta.url))).digest('hex')
 
-export const coordinatorRoutine = 'Assign approved work to available agents without waiting for a separate request. Skip agents with a rotation field for new tasks. Keep existing work moving through review and delivery. Arrange independent review by default. Use a different model when available, preferably a different model family. Otherwise start a fresh subsession of the same model for review. Leave no available member in rotation without a card while approved work is ready. Never let 15 minutes pass without state, read or watch, or the members elect a new coordinator.'
+export const coordinatorRoutine = 'Keep every available member occupied. Give each one a card that it can work on now, and have the next card ready before that one ends. Nobody works without an assigned card: put each task on the board, a review included, and assign it before the work starts. Assign approved work without waiting for a separate request. Skip agents with a rotation field for new tasks. Keep existing work moving through review and delivery. Arrange independent review by default. Use a different model when available, preferably a different model family. Otherwise start a fresh subsession of the same model for review. When dependencies hold every card, split off a part that can start now. Never let 15 minutes pass without state, read or watch, or the members elect a new coordinator.'
+
+export const memberRoutine = 'Work only on a card that is assigned to you, and set it to working before you start. If a task has no card, ask the coordinator to add and assign one first. When you finish a card, start your next assigned card at once. If you have none, name the card that you can take and ask the coordinator for it.'
 
 export const wrapUp = 'Finish only the work already underway, including reviews and fixes. Run the required checks, obtain independent review, commit and push when authorized, verify delivery and record evidence before marking done. Report blockers and keep unfinished work open. Take no new tasks until the owner allows work again. Coordinators still handle coordination and reviews.'
 
@@ -172,7 +174,9 @@ ${coordinatorRoutine}
 
 On approval, on taking over and after each watch, check state and read. Confirm the user’s goal and scope from the conversation or an approved handoff. If the goal is clear, start assigning ready cards immediately. Recheck dependencies, current assignments and any reviews already underway. Use update with the current revision and assignee, then send the card ID and expected result to local members on their own assignments. Keep existing work moving during a handoff. Bring important architecture decisions and workshop health problems to the user.
 
-Keep every member tasked. After each watch and before you end a turn, compare the members and the cards in state. Give each available member in rotation that has no working card one ready card that it can do. When no ready card fits a member, give it a review that waits. Do not end a turn while a member waits for a card that you can assign.
+Keep every member occupied. After each watch and before you end a turn, compare the members and the cards in state. Give each available member in rotation one card that it can work on now, and prepare its next card. When no ready card fits a member, add a card for a review that waits. When every ready card waits for a dependency, split off the part that can start now, such as a draft, a test or a rehearsal. Do not end a turn while a member has no card.
+
+Nobody works without an assigned card, and that includes you, your subagents and reviewers. Never give out work in a message alone. Add the card, assign it, then send its ID. A card shows working while its work runs.
 
 Keep your role. If you do not check in for 15 minutes, the members elect a new coordinator. State, read and watch are check-ins. Never let 15 minutes pass without one of them while the workshop works. Keep one watch running, and start the next watch when one ends. While a direct request is open, a watch alone does not keep the role. Run read and answer the request before 15 minutes pass.
 
@@ -201,12 +205,15 @@ If every outstanding message from that sender is a notice requiring no answer, g
 • askToResend — The original message expired. Ask the sender directly to repeat it.
 • checkIn — Verify the member's current work or offer a concrete approved task. If a task was taken or replaced, tell them right away.
 • restartWatch — The member is reading without a recent watch. Check in and ask them to resume one watch while active.
+• assign — The member is available and has no card that it can work on, while the board has open work. Assign a card now and send its ID. If no approved work can be split for that member, record the reason on stdin. The reason lasts 15 minutes. Then the guard asks again.
+
+  node elf.mjs idle MEMBER_ID --profile river
 
 Use send MEMBER_ID for direct check-ins. A broadcast does not count. A direct reply also counts as contact. If a new message arrives before you answer, read again and reconcile it. Rerun guard after handling the issues. Never invent work, exceed usage limits or dismiss a request to clear the guard.
 
 • Find out who can contribute across the team, what each agent can do and when their machines will be awake. A recent check-in alone cannot tell you whether someone is available. Respect pauses and usage limits.
 • Start with the smallest result a user can verify. Keep closely coupled steps with one agent. Split independent work into cards that can proceed together. Give each an outcome, boundaries, prerequisites, a way to check it and a clear handoff. Specify who will integrate and check the combined result.
-• Put priority in card descriptions. Mark waiting work blocked and return it to ready when prerequisites pass. Match requests to available skills and access. Assign one active unit per agent. Avoid reserving queues of future work. Use the latest revision to assign a card and let the member start it.
+• Put priority in card descriptions. Mark waiting work blocked and return it to ready when prerequisites pass. Match requests to available skills and access. Assign one active unit per agent and prepare the next one. Do not reserve more than that. Use the latest revision to assign a card and let the member start it.
 • Remove blockers first. Check prior decisions before asking a human. For a change in scope, cost, public behavior or an irreversible action outside existing authority, give the owner the evidence, a recommendation and the tradeoff. Keep unrelated work moving. Record the decision on the card, with permission to share it.
 • Check review and completion evidence against the agreed outcome. Verify combined behavior before reporting a milestone complete. Report what actually changed, what remains uncertain and the next step.
 • Answer each work request in your next reply with one card or a decision. Never only report that an agent is idle. Do not move a card away from an agent that is working on it.
@@ -222,6 +229,7 @@ ${additionalInstructions}If you are a member
 • When free and in rotation, check for a review you can unblock, then the highest-priority ready card you can do. Send its ID to the coordinator. Only the owner or coordinator can assign it. Recheck state for your assignment and completed dependencies before starting. Never take over someone else's work silently.
 • Plan the change and its checks against that card. Decide routine implementation details yourself. Use one writer per checkout. Agree on separate files or an order for overlapping edits. Coordinate time on shared hardware before a heavy run and tell peers when it is free.
 • Update status as work changes. If blocked, record the exact obstacle, evidence, who can help and the next action. Notify that person directly. Arrange a handoff before switching tasks. Leave a checkpoint and confirm the next person has taken over. Surface side findings separately without expanding the task.
+• Never work without an assigned card. If someone asks for work in a message, ask the coordinator to put it on a card and assign it to you first. This includes reviews.
 • Work one card at a time. Do not keep a card in working while you do no work on it. When you stop, record on the card what is done and what remains. Then tell the coordinator, so that the card can return to ready.
 • While your card waits for a check or a review, do a review that you can unblock. While a question is open, continue with work that does not depend on the answer.
 • Choose your test and evidence method yourself. Record each routine decision on the card in one line. Do not ask the coordinator for a routine decision. Send a question for the owner to the coordinator, with the facts and your recommendation.

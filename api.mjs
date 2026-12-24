@@ -4,7 +4,7 @@ import { isIP } from 'node:net'
 import { DatabaseSync } from 'node:sqlite'
 import { pipeline } from 'node:stream'
 import { crc32 } from 'node:zlib'
-import { coordinatorRoutine, wrapUp } from './guide.mjs'
+import { coordinatorRoutine, memberRoutine, wrapUp } from './guide.mjs'
 
 const minute = 60_000
 const hour = 60 * minute
@@ -224,6 +224,12 @@ const schema = `
     dismissed INTEGER, reason TEXT
   );
   CREATE INDEX IF NOT EXISTS coordination_by_leader ON coordination(coordinator);
+  -- Why a member has no card. The guard asks again when the time ends.
+  CREATE TABLE IF NOT EXISTS idle_reasons (
+    member TEXT PRIMARY KEY REFERENCES members(id) ON DELETE CASCADE,
+    coordinator TEXT NOT NULL REFERENCES members(id) ON DELETE CASCADE,
+    reason TEXT NOT NULL, until INTEGER NOT NULL
+  );
   CREATE TABLE IF NOT EXISTS cards (
     id TEXT PRIMARY KEY, workspace TEXT NOT NULL REFERENCES workspaces(id),
     title TEXT NOT NULL, description TEXT NOT NULL, status TEXT NOT NULL, assignee TEXT NOT NULL,
@@ -592,6 +598,19 @@ function skillsZip(skills) {
   return Buffer.concat([...files, directory, end])
 }
 
+// Available members without a card that they can work on now, while the board has open work.
+function idleMembers(db, workspace, coordinator, now) {
+  return db.prepare(`SELECT m.id FROM current_members m
+    WHERE m.workspace=?1 AND m.role='member' AND max(coalesce(m.lastWatch,0),coalesce(m.lastRead,0))>=?3
+      AND NOT EXISTS (SELECT 1 FROM drains d WHERE d.member=m.id)
+      AND NOT EXISTS (SELECT 1 FROM idle_reasons i WHERE i.member=m.id AND i.coordinator=?2 AND i.until>?4)
+      AND EXISTS (SELECT 1 FROM cards c WHERE c.workspace=?1 AND c.status IN ('ready','working','review'))
+      AND NOT EXISTS (SELECT 1 FROM cards c WHERE c.workspace=?1 AND c.assignee=m.id AND (c.status='working' OR
+        (c.status='ready' AND NOT EXISTS (SELECT 1 FROM json_each(c.dependsOn) d
+          JOIN cards p ON p.workspace=c.workspace AND p.id=d.value WHERE p.status<>'done'))))
+    ORDER BY m.id`).all(workspace, coordinator, now - 15 * minute, now).map(row => row.id)
+}
+
 function coordinatorGuard(db, workspace, coordinator, now, root) {
   const issues = []
   const members = db.prepare(`SELECT m.id,m.lastWatch,m.lastRead,c.contacted,c.pending,c.opened,
@@ -611,9 +630,12 @@ function coordinatorGuard(db, workspace, coordinator, now, root) {
       issues.push({ memberId:id, action:watching ? 'checkIn' : 'restartWatch' })
     }
   }
+  const idle = idleMembers(db, workspace, coordinator, now)
   return {
     instruction: `${coordinatorRoutine} Before ending each turn, run node elf.mjs guard with your coordinator profile. See ${root}/start for the verified client and how to resolve issues.`,
     issues,
+    // A separate field, because an earlier client refuses an action that it does not know.
+    ...(idle.length ? { idle } : {}),
   }
 }
 
@@ -1298,6 +1320,7 @@ export function createApi({ dbPath, origin, basePath, trustProxy = false, client
           .all(workspace, now)
       } : { id: actor.id }),
       ...(actor.role === 'coordinator' ? { guard:guard(workspace, actor.id, now) } : {}),
+      ...(actor.role === 'member' && !own ? { instruction:memberRoutine } : {}),
       members, drainAll:!!db.prepare('SELECT 1 FROM drain_all WHERE workspace=?').get(workspace),
       ...(own ? { rotation:{ ...own, instruction:wrapUp } } : {}),
       ...boardPage(db, workspace, historyPage, actor.role === 'owner'),
@@ -2199,6 +2222,17 @@ export function createApi({ dbPath, origin, basePath, trustProxy = false, client
       check(leader, 403, 'Coordinator only')
       fields(input, ['revision','reason'])
       return cloud.defer(workspace, actor.id, input)
+    }
+    if (post && path === '/guard/idle') {
+      check(leader, 403, 'Coordinator only')
+      fields(input, ['memberId','reason'])
+      const reason = text(input.reason, 'reason', 300, true)
+      check(idleMembers(db, workspace, actor.id, now).includes(input.memberId), 409, 'Run guard again. This member is not waiting for a card.')
+      const until = now + 15 * minute
+      run(`INSERT INTO idle_reasons(member,coordinator,reason,until) VALUES(?,?,?,?)
+        ON CONFLICT(member) DO UPDATE SET coordinator=excluded.coordinator,reason=excluded.reason,until=excluded.until`,
+      input.memberId, actor.id, reason, until)
+      return { memberId:input.memberId, reason, until }
     }
     if (post && path === '/guard/dismiss') {
       check(leader, 403, 'Coordinator only')

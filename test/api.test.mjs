@@ -1474,6 +1474,60 @@ test('guard checks actual watches and recent readers against direct contact, ign
   assert.deepEqual(await guard(), [])
 })
 
+test('guard names each available member without a card to work on while work is open', async t => {
+  let now = Date.now()
+  t.mock.method(Date, 'now', () => now)
+  const { send, workspace, enroll, reopen } = await setup(t)
+  const cookie = await workspace()
+  const lead = await enroll(cookie, 'River', 'coordinator')
+  const lake = await enroll(cookie, 'Lake')
+  const away = await enroll(cookie, 'Away')
+  const state = async who => (await send('GET', '/state', who)).data
+  const idle = async () => (await state(lead)).guard.idle
+  const present = who => send('GET', '/messages', who)
+  const add = body => send('POST', '/cards', { token:lead.token, body })
+  const edit = async (id, body) => {
+    const { revision } = (await state(lead)).cards.find(c => c.id === id)
+    const result = await send('PATCH', '/cards/' + id, { token:lead.token, body:{ revision, ...body } })
+    assert.equal(result.status, 200)
+  }
+  const excuse = (who, memberId, reason = 'Waiting for the owner') =>
+    send('POST', '/guard/idle', { token:who.token, body:{ memberId, reason } })
+  await present(lake)
+  assert.equal(await idle(), undefined, 'an empty board has no work to give')
+  assert.match((await state(lake)).instruction, /only on a card that is assigned to you/)
+  assert.equal((await state(lead)).instruction, undefined)
+  const first = (await add({ title:'First' })).data.id
+  assert.deepEqual(await idle(), [lake.id], 'an absent member is not listed')
+  await edit(first, { assignee:lake.id })
+  assert.equal(await idle(), undefined, 'a ready card is work')
+  await edit(first, { status:'working' })
+  assert.equal(await idle(), undefined)
+  await edit(first, { status:'review' })
+  assert.deepEqual(await idle(), [lake.id], 'a card in review leaves its author free')
+  const second = (await add({ title:'Second', assignee:lake.id, dependsOn:[first] })).data.id
+  assert.deepEqual(await idle(), [lake.id], 'a card that waits for another is not work yet')
+  assert.equal((await excuse(lake, lake.id)).status, 403)
+  assert.equal((await excuse(lead, away.id)).status, 409)
+  assert.equal((await excuse(lead, lake.id, ' ')).status, 400)
+  assert.equal((await excuse(lead, lake.id)).status, 200)
+  assert.equal(await idle(), undefined)
+  reopen()
+  now += 15 * 60_000 - 1
+  await present(lake)
+  assert.equal(await idle(), undefined)
+  now++
+  assert.deepEqual(await idle(), [lake.id], 'a reason ends')
+  await edit(first, { status:'done' })
+  assert.equal(await idle(), undefined, 'the finished dependency frees the next card')
+  await edit(second, { status:'blocked' })
+  assert.equal(await idle(), undefined, 'nothing is open when every card is done or blocked')
+  await add({ title:'Third' })
+  assert.deepEqual(await idle(), [lake.id])
+  assert.equal((await send('POST', '/rotation', { cookie, headers:{ 'x-cohort-id':(await send('GET', '/state', { cookie })).data.workspaceId }, body:{ memberId:lake.id, draining:true } })).status, 200)
+  assert.equal(await idle(), undefined, 'a drained member gets no new work')
+})
+
 test('a guard request survives message pruning until direct follow-up', async t => {
   const { send, workspace, enroll } = await setup(t)
   const cookie = await workspace()

@@ -19,6 +19,7 @@ const help = `Worker Elves — node elf.mjs COMMAND [--profile NAME]
   send MEMBER_ID|all                         Read message text from stdin
   send MEMBER_ID --reply-to MESSAGE_ID       Answer through the latest direct message after reading
   dismiss MEMBER_ID MESSAGE_ID               Close read notices only, with a reason on stdin
+  idle MEMBER_ID                             Say why an available member has no card, with a reason on stdin
   read                                       Print new messages and save the cursor
   read --guard                               Reopen outstanding coordinator messages without moving the cursor
   watch [SECONDS]                            Wait 1–300 seconds for messages or a new coordinator
@@ -135,6 +136,7 @@ async function request({ root, token }, path, method = 'GET', data, expectedStat
         errors[409] = 'This workshop already has a stage with that name, or it has the limit of up to 16 stages. Run stages list.'
     }
     if (data?.stage) errors[400] = 'Check the fields. The stage belongs to the status that stages list shows.'
+    if (path === 'guard/idle') errors[409] = 'Run guard again. This member is not waiting for a card.'
     if (path === 'guard/defer') errors[409] = 'Check the dispatch reason and run guard again for the current assignments.'
     if (response.status === 409 && (path === 'guard/dismiss' || data?.replyTo !== undefined)) {
         throw new ClientError('Messages changed or were not read. Run read and guard again before replying or dismissing.')
@@ -336,6 +338,10 @@ async function state(session, guard, page) {
         for (const memberId of memberIds) actions.push({ memberId, action:'assign', revision,
             ...(needsNext.includes(memberId) ? {next:true} : {}) })
     }
+    const idle = result.guard.idle ?? []
+    requireThat(Array.isArray(idle) && new Set(idle).size === idle.length && idle.every(id => identifier(id) &&
+        result.members.some(m => m?.id === id && m.role === 'member' && !m.rotation)), 'Invalid guard members.')
+    for (const memberId of idle) actions.push({ memberId, action:'assign' })
     // Card reminders must not keep the stop hook open while people are busy.
     // Only print identifiers from the authenticated state, never task text.
     const cards = result.cards ?? []
@@ -495,6 +501,11 @@ async function main(args) {
         const seconds = Number(target ?? 60)
         requireThat(positive(seconds) && seconds <= 300, 'Watch duration must be 1–300 seconds.')
         return messages(session, file + '.cursor', seconds)
+    }
+    if (command === 'idle' && args.length === 1 && identifier(target)) {
+        const reason = await stdin()
+        requireThat(reason.length && reason.length <= 300, 'Give a reason of 1–300 characters.')
+        return print(await request(session, 'guard/idle', 'POST', { memberId:target, reason }))
     }
     const reply = command === 'send' && args.length === 3 && args[1] === '--reply-to'
     const dismiss = command === 'dismiss' && args.length === 2

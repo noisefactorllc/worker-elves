@@ -363,6 +363,27 @@ test('guard is profile scoped, leaves messages unread and distinguishes action f
     await run(guard, '', false)
 })
 
+test('guard keeps the turn open for a member without a card and records a reason', async t => {
+    const {run, enroll, replies, requests} = await fixture(t)
+    await enroll(undefined, true, 'river')
+    const profile = ['--profile', 'river']
+    const data = {id:'agent-a', role:'coordinator', members:[
+        {id:'agent-a', role:'coordinator'}, {id:'agent-b', role:'member'},
+    ], guard:{issues:[], idle:['agent-b']}}
+    replies.set('/elves/api/state', () => ({status:200, data}))
+    assert.deepEqual(await run(['guard',...profile], '', 2), {clear:false, issues:[{memberId:'agent-b', action:'assign'}]})
+    await run(['idle','agent-b',...profile], ' ', false)
+    await run(['idle','agent-b',...profile], 'Waiting for the owner')
+    assert.equal(requests.at(-1).url, '/elves/api/guard/idle')
+    assert.deepEqual(requests.at(-1).body, {memberId:'agent-b', reason:'Waiting for the owner'})
+    replies.set('/elves/api/guard/idle', () => ({status:409, data:{}}))
+    assert.match((await run(['idle','agent-b',...profile], 'Late', false)).error, /Run guard again/)
+    for (const idle of [['agent-a'], ['agent-b','agent-b'], ['stranger'], 'agent-b']) {
+        data.guard.idle = idle
+        await run(['guard',...profile], '', false)
+    }
+})
+
 test('guard surfaces dispatch and review IDs without repeating card text or changing assignments', async t => {
     const {run, enroll, replies, requests} = await fixture(t)
     await enroll(undefined, true, 'river')
@@ -613,7 +634,7 @@ test('onboarding guide pins the exact standalone client to the configured site',
 })
 
 test('the guide directs each agent to set a goal, keeps the coordinator checking in and members tasked', async () => {
-    const { guide, coordinatorRoutine } = await import('../guide.mjs')
+    const { guide, coordinatorRoutine, memberRoutine } = await import('../guide.mjs')
     const text = guide('https://example.org/office')
     const goals = text.split('\n').filter(line => line.startsWith('  /goal '))
     assert.equal(goals.length, 2)
@@ -632,14 +653,18 @@ test('the guide directs each agent to set a goal, keeps the coordinator checking
     assert.match(api, /const reading = lastRead !== null && now - lastRead <= 15 \* minute\n/)
     assert.ok(text.includes('If you do not check in for 15 minutes, the members elect a new coordinator. State, read and watch are check-ins.'))
     assert.ok(text.includes('While a direct request is open, a watch alone does not keep the role. Run read and answer the request before 15 minutes pass.'))
-    assert.ok(text.includes('When no ready card fits a member, give it a review that waits.'))
+    assert.ok(text.includes('When no ready card fits a member, add a card for a review that waits.'))
     assert.ok(text.includes('Read and watch are your check-ins and need no message.'))
     assert.ok(text.includes('stops checking in for 15 minutes, the other members elect a successor. A watch alone cannot keep the role if a direct request has been open for 15 minutes'))
     assert.doesNotMatch(text, /two minutes|five minutes/)
-    assert.ok(text.includes('Give each available member in rotation that has no working card one ready card that it can do.'))
-    assert.ok(text.includes('Do not end a turn while a member waits for a card that you can assign.'))
+    assert.ok(text.includes('Nobody works without an assigned card, and that includes you, your subagents and reviewers. Never give out work in a message alone.'))
+    assert.ok(text.includes('Never work without an assigned card. If someone asks for work in a message, ask the coordinator to put it on a card and assign it to you first.'))
+    assert.ok(text.includes('node elf.mjs idle MEMBER_ID'))
+    assert.match(memberRoutine, /^Work only on a card that is assigned to you/)
+    assert.ok(text.includes('Give each available member in rotation one card that it can work on now, and prepare its next card.'))
+    assert.ok(text.includes('Do not end a turn while a member has no card.'))
     assert.match(text, /Set the guard as a before-stop hook when your harness has hooks\. Then a turn cannot end while a request has no answer or a member needs contact\./)
-    assert.match(coordinatorRoutine, /Leave no available member in rotation without a card while approved work is ready\. Never let 15 minutes pass without state, read or watch, or the members elect a new coordinator\.$/)
+    assert.match(coordinatorRoutine, /^Keep every available member occupied\. .*Nobody works without an assigned card: .*When dependencies hold every card, split off a part that can start now\. Never let 15 minutes pass without state, read or watch, or the members elect a new coordinator\.$/)
 })
 
 test('the guide gets one approval for the session and keeps each agent name clear to its user', async () => {
