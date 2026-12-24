@@ -804,10 +804,13 @@ function feedCard(db, feed, method, input, url) {
       card: card ? { id: card.id, title: card.title, status: card.status, revision: card.revision } : null }
   }
   // Without a name, the program reads the newest open card of each of its own names.
-  if (method === 'GET' && !url.searchParams.has('key')) {
-    return { open: db.prepare(`SELECT f.name AS key,n.last,c.id,c.title,c.status,c.revision,max(c.rowid) AS place
+  const openCards = () => db.prepare(`SELECT f.name AS key,n.last,c.id,c.title,c.status,c.revision,max(c.rowid) AS place
       FROM feed_cards f JOIN cards c ON c.id=f.card JOIN feed_names n ON n.feed=f.feed AND n.name=f.name
       WHERE f.feed=? AND c.status<>'done' GROUP BY f.name ORDER BY place`).all(feed.id)
+  // The version changes when a card enters or leaves the list.
+  const version = () => hash(JSON.stringify(openCards().map(({ key, id }) => [key, id])))
+  if (method === 'GET' && !url.searchParams.has('key')) {
+    return { version: version(), open: openCards()
       .map(({ key, last, id, title, status, revision }) => ({ key, last, card: { id, title, status, revision } })) }
   }
   if (method !== 'POST') {
@@ -820,7 +823,7 @@ function feedCard(db, feed, method, input, url) {
     changeCard(db, workspace, feed, 'DELETE', made.card, {}, new URL('?revision=' + read(made.card).revision, url))
     return answer('withdrawn', name)
   }
-  fields(input, ['key', 'title', 'description', 'from', 'to', 'dependsOn'])
+  fields(input, ['key', 'title', 'description', 'from', 'to', 'dependsOn', 'version'])
   const name = named(input.key)
   const point = (value, field) => {
     check(typeof value === 'string' && /^[\x21-\x7e]{1,100}$/.test(value), 400, 'Invalid ' + field)
@@ -831,6 +834,8 @@ function feedCard(db, feed, method, input, url) {
   const row = known(name)
   if (row?.last === to) return answer('repeat', name)
   if (row && from !== null && from !== row.last) return answer('gap', name)
+  // The program chose the dependencies from a list. Another run can have added a card since then.
+  if (Object.hasOwn(input, 'version') && input.version !== version()) return { ...answer('changed', name), version: version() }
   const dependsOn = input.dependsOn ?? []
   check(Array.isArray(dependsOn) && dependsOn.length <= 31, 400, 'Invalid dependencies')
   // A card can wait for the open card of another name of the same program.
@@ -875,7 +880,7 @@ function feedCard(db, feed, method, input, url) {
   db.prepare(`INSERT INTO feed_cards(card,feed,name,first,last,text) VALUES(?,?,?,?,?,?)
     ON CONFLICT(card) DO UPDATE SET last=excluded.last,text=excluded.text`)
     .run(card.id, feed.id, name, first, to, change && !change.title ? '' : digest(card))
-  return answer(change ? 'merged' : 'added', name)
+  return { ...answer(change ? 'merged' : 'added', name), ...(Object.hasOwn(input, 'version') ? { version: version() } : {}) }
 }
 
 // Finished cards by the date they were finished. A card from before the record has no date and comes last.

@@ -3890,6 +3890,15 @@ test('a card key lists its own open cards', async t => {
   await send('PATCH', '/cards/' + three.id, { ...lead, body: { revision: 2, status: 'done' } })
   await send('PATCH', '/cards/' + four.id, { ...lead, body: { revision: 1, status: 'done' } })
   assert.equal((await open()).length, 2)
+
+  // Two runs read the same list. The second one hears that it changed and adds nothing.
+  const { version } = (await send('GET', '/feed', { token: key })).data
+  const first = (await feed({ key: 'run-1', title: 'Run 1', to: '1', version })).data
+  assert.deepEqual([first.result, first.version === version], ['added', false])
+  const second = (await feed({ key: 'run-2', title: 'Run 2', to: '1', version })).data
+  assert.deepEqual([second.result, second.last, second.card, second.version], ['changed', null, null, first.version])
+  assert.equal((await feed({ key: 'run-1', title: 'Run 1', to: '1', version })).data.result, 'repeat')
+  assert.equal((await feed({ key: 'run-2', title: 'Run 2', to: '1', version: second.version, dependsOn: ['run-1'] })).data.result, 'added')
 })
 
 test('a card key withdraws only its own waiting card and names dependencies by its own names', async t => {
