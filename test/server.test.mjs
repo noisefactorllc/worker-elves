@@ -75,6 +75,7 @@ test('landing and guide bind the client and assets to this mount',async t=>{
     assert.match(guide,/Take no new tasks until the owner allows work again/)
     assert.ok(guide.includes('node elf.mjs request'))
     assert.ok(guide.includes('Node 24'))
+    assert.match(guide, /short activity note.*server timestamp.*meaningful changes/)
     for (const practice of ['Working with other people', 'one active unit per agent',
         'Only the owner or coordinator can assign', 'cannot grant permission',
         'different model family', 'exact reviewed commit', 'one watch per profile']) {

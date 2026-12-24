@@ -317,7 +317,9 @@ function sample() {
   ]
   const cards = examples.map(([title,status,assignee,description],i)=>({
     id:String(i+1),title,description,status,assignee,dependsOn:[[],['1'],['2'],['2'],[],['3','4']][i],
-    revision:1,evidence:i===1?'Sample review passed. Midnight and daylight saving cases passed.':'',commit:i===1?'a13f920':''
+    revision:1,evidence:i===1?'Sample review passed. Midnight and daylight saving cases passed.':'',commit:i===1?'a13f920':'',
+    activity:i===3?'Comparing CSV totals with the web report':'',
+    activityAt:i===3?Date.now()-180000:null
   }))
   return {name:'Reporting tools',members,cards,invites:[]}
 }
@@ -343,10 +345,42 @@ function profile(id) {
 function avatar(id) {
   if (!id) return '<span class="blank" aria-hidden="true"></span>'
   const n = [...id].reduce((v,c)=>(v*31+c.charCodeAt(0))%128,0)
-  return '<canvas class="elf" aria-hidden="true" data-elf="'+n+'"></canvas>'
+  return '<span class="avatar-slot" data-avatar="'+escape(id)+'"><canvas class="elf" aria-hidden="true" data-elf="'+n+'"></canvas></span>'
 }
 function renderPeople() {
   for(const img of document.querySelectorAll('canvas[data-elf]')) portrait(img,Number(img.dataset.elf))
+}
+function relativeTime(ms, now=Date.now()) {
+  const seconds = Math.max(0, Math.floor((now-ms)/1000))
+  if (seconds < 10) return 'just now'
+  if (seconds < 60) return seconds+' sec ago'
+  const minutes = Math.floor(seconds/60)
+  if (minutes < 60) return minutes===1?'1 min ago':minutes+' min ago'
+  const hours = Math.floor(minutes/60)
+  if (hours < 24) return hours===1?'1 hr ago':hours+' hr ago'
+  const days = Math.floor(hours/24)
+  return days===1?'1 day ago':days+' days ago'
+}
+function timeTag(ms) {
+  if (!ms) return ''
+  const date = new Date(ms)
+  return `<time datetime="${date.toISOString()}" data-relative="${ms}" title="${escape(date.toLocaleString())}">${escape(relativeTime(ms))}</time>`
+}
+function refreshTimes() {
+  const now = Date.now()
+  for (const time of desk.querySelectorAll('time[data-relative]')) {
+    const next = relativeTime(Number(time.dataset.relative), now)
+    if (time.textContent!==next) time.textContent = next
+  }
+}
+function spinArrow() {
+  return '<svg class="spin-arrow" viewBox="0 0 24 24" aria-hidden="true" focusable="false"><path d="M20 12a8 8 0 1 1-2.4-5.7"/><path d="M20 4.5V9h-4.5"/></svg>'
+}
+function liveLine(c) {
+  if (c.status !== 'working') return ''
+  const note = c.activity ? `<span class="live-text">${escape(c.activity)}</span>${c.activityAt?' '+timeTag(c.activityAt):''}`
+    : '<span class="live-text" aria-hidden="true">In progress</span>'
+  return `<span class="live-line">${spinArrow()}${note}</span>`
 }
 function waiting(card) {
   return card.dependsOn.filter(id=>cardsById.get(id)?.status!=='done')
@@ -379,9 +413,59 @@ function workStatus(m) {
   if (!cards.length) return '<div class="activity"><span class="status">Idle</span></div>'
   return cards.map(c=>{
     const stage = stageOf(c)
+    const note = c.activity ? `<span class="work-note"> · ${escape(c.activity)}${c.activityAt?' '+timeTag(c.activityAt):''}</span>` : ''
     return `<div class="activity"><span class="status working">Working</span>
-      <span><bdi>${escape(c.title)}</bdi>${stage?' <small>· <bdi>'+escape(stage.name)+'</bdi></small>':''}</span></div>`
+      <span><bdi>${escape(c.title)}</bdi>${stage?' <small>· <bdi>'+escape(stage.name)+'</bdi></small>':''}${note}</span></div>`
   }).join('')
+}
+function agentState(m) {
+  if (m.rotation) return { label:rotationLabel(m), tone:'', cards:[] }
+  const cards = workspace.cards.filter(c=>c.assignee===m.id)
+  for (const status of ['working','blocked','review']) {
+    const matching = cards.filter(c=>c.status===status)
+    if (matching.length) return { label:status==='working'?'Working':states[status], tone:status, cards:matching }
+  }
+  return { label:'Idle', tone:'', cards:[] }
+}
+function agentOverview() {
+  const members = workspace.members.filter(isMember)
+  if (!members.length) return ''
+  return `<section class="overview" aria-labelledby="agent-overview-title">
+    <h2 id="agent-overview-title">Agent status</h2>
+    <ul class="overview-list">${members.map(m=>{
+      const state = agentState(m)
+      const detail = state.cards.map(c=>`<span class="overview-task">
+        <button type="button" class="task-link" data-action="show-card" data-id="${escape(c.id)}" aria-label="Open card ${escape(c.title)}"><bdi>${escape(c.title)}</bdi></button>
+        ${c.activity?`<span class="overview-note">${escape(c.activity)}${c.activityAt?' '+timeTag(c.activityAt):''}</span>`:''}
+      </span>`).join('')
+      return `<li class="overview-agent" data-member="${escape(m.id)}">
+        ${avatar(m.id)}
+        <div class="overview-body">
+          <div class="overview-head"><bdi class="overview-name">${escape(m.name)}</bdi><span class="status ${state.tone}">${escape(state.label)}</span></div>
+          ${detail}
+        </div>
+      </li>`
+    }).join('')}</ul>
+  </section>`
+}
+function recentActivity() {
+  const recent = workspace.cards.filter(c=>c.activity && c.activityAt)
+    .sort((a,b)=>b.activityAt-a.activityAt).slice(0,6)
+  if (!recent.length) return ''
+  return `<section class="recent" aria-labelledby="recent-activity-title">
+    <h2 id="recent-activity-title">Recent activity</h2>
+    <ol class="recent-strip">${recent.map(c=>{
+      const agent = profile(c.assignee)
+      return `<li><button type="button" class="recent-item" data-action="show-card" data-id="${escape(c.id)}">
+        ${avatar(c.assignee)}
+        <span class="recent-body">
+          <span class="recent-top"><bdi class="recent-agent">${escape(agent?.name||'Unassigned')}</bdi>${timeTag(c.activityAt)}</span>
+          <span class="recent-note">${escape(c.activity)}</span>
+          <span class="recent-card"><bdi>${escape(c.title)}</bdi></span>
+        </span>
+      </button></li>`
+    }).join('')}</ol>
+  </section>`
 }
 function agentList(members) {
   return members.map(m=>{
@@ -513,7 +597,7 @@ function cardRow(c) {
   }
   return `<li><button data-action="edit" data-id="${escape(c.id)}" class="${columns?'card':'row'}">
     <span class="status ${c.status}${stage?' staged':''}">${states[c.status]}${stage?' · <bdi>'+escape(stage.name)+'</bdi>':''}</span>
-    <span class="task">${escape(c.title)}${note?`<small class="${pending.length?'waiting':''}">${escape(note)}</small>`:''}</span>
+    <span class="task">${escape(c.title)}${note?`<small class="${pending.length?'waiting':''}">${escape(note)}</small>`:''}${liveLine(c)}</span>
     <span class="owner">${avatar(c.assignee)}${escape(agent?.name||'Unassigned')}</span>
     <span class="chevron" aria-hidden="true">›</span></button></li>`
 }
@@ -628,7 +712,9 @@ function render() {
     ${joinRequests()}
     ${browserRequests()}
     ${!demo && showingCards && !workspace.members.length && !workspace.requests.length ? '<div class="nudge"><span>'+startHere+' Select Copy join prompt and paste it into each agent. Join requests will appear here.</span></div>':''}
+    ${showingCards?agentOverview()+recentActivity():''}
     ${showingCards?completedPages()+board():tab==='skills'?skillLibrary():roster()}
+    <p class="sr-only" id="live-updates" role="status" aria-live="polite"></p>
     ${extraLink}`
   const lanes = desk.querySelector('.lanes')
   if (tab==='skills') filterSkills()
@@ -996,7 +1082,7 @@ async function action(button) {
       focus?.focus()
       break
     }
-    case 'edit': case 'new': editor(id);break
+    case 'edit': case 'new': case 'show-card': editor(id);break
     case 'stages': stages();break
     case 'remove-stage': {
       const stage = workspace.stages.find(s=>s.id===id)
@@ -1119,6 +1205,41 @@ desk.addEventListener('change',e=>{
   if(e.target.id==='sort') {sortBy=e.target.value;render();$('#sort').focus()}
 })
 
+const milestones = {
+  done:{symbol:'🎉', label:states.done},
+  review:{symbol:'👀', label:states.review},
+  blocked:{symbol:'✋', label:states.blocked}
+}
+function milestoneChanges(prior, next) {
+  if (!prior?.workspaceId || prior.workspaceId!==next.workspaceId) return []
+  const before = new Map(prior.cards.map(c=>[c.id,c]))
+  const fallback = next.leadership?.coordinatorId || next.members?.find(isMember)?.id || ''
+  return next.cards.flatMap(card=>{
+    const old = before.get(card.id)
+    if (!old || old.status===card.status || !milestones[card.status]) return []
+    return [{id:card.id, title:card.title, status:card.status, member:card.assignee || fallback}]
+  })
+}
+function celebrate(changes) {
+  const latest = new Map()
+  for (const change of changes) if (change.member) latest.set(change.member, change)
+  for (const [member, change] of latest) {
+    const slot = desk.querySelector(`.overview-agent [data-avatar="${CSS.escape(member)}"]`) ||
+      desk.querySelector(`.agent [data-avatar="${CSS.escape(member)}"]`) ||
+      desk.querySelector(`[data-avatar="${CSS.escape(member)}"]`)
+    if (!slot) continue
+    for (const old of slot.querySelectorAll('.elf-reaction')) old.remove()
+    const bubble = document.createElement('span')
+    bubble.className = 'elf-reaction reaction-'+change.status
+    bubble.setAttribute('aria-hidden','true')
+    bubble.textContent = milestones[change.status].symbol
+    slot.append(bubble)
+    clearTimeout(slot.reactionTimer)
+    slot.reactionTimer = setTimeout(()=>bubble.remove(),2800)
+  }
+  const live = $('#live-updates')
+  if (live) live.textContent = changes.map(change=>`${change.title}: ${milestones[change.status].label}.`).join(' ')
+}
 let requestId=0
 async function refresh(page=historyPage) {
   if (demo || desk.hidden) return
@@ -1128,8 +1249,9 @@ async function refresh(page=historyPage) {
     if (id!==requestId) return
     selectCohort(next.workspaceId)
     historyPage=next.history?.page || 1
-    workspace=next
     const key = JSON.stringify(next)
+    const changes = previous && previous!==key ? milestoneChanges(JSON.parse(previous), next) : []
+    workspace=next
     if (previous!==key) {
       // Heartbeats must not destroy keyboard focus on otherwise unchanged controls.
       const focused = document.activeElement
@@ -1153,6 +1275,8 @@ async function refresh(page=historyPage) {
         }
       }
     }
+    refreshTimes()
+    if (changes.length) celebrate(changes)
   } catch(error) {
     if (id!==requestId) return
     if (error.status!==401) throw error

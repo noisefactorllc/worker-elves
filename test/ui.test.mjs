@@ -1388,3 +1388,128 @@ test('dashboard views, focus restoration and small-screen dialog error visibilit
     assert.ok(demoMetrics.errorBottom <= 568, `Expected #error bottom (${demoMetrics.errorBottom}) within 568px viewport`)
   })
 })
+
+test('live activity on the dashboard', async t => {
+  const browser = await launchBrowser(t)
+  await t.test('working cards drive the overview, strip, spinner and milestone reactions', async st => {
+    const { root } = await startApp(st)
+    const page = await browser.newPage(st)
+    await page.cdp('Emulation.setDeviceMetricsOverride', { width: 1440, height: 900, deviceScaleFactor: 1, mobile: false })
+    const code = await createLiveWorkspace(page, root)
+    const call = (path, body, method = 'POST') => page.eval(`(async () => {
+      const response = await fetch(${JSON.stringify(root + '/api/' + path)}, {
+        method: ${JSON.stringify(method)}, headers: {'Content-Type': 'application/json'}, body: ${JSON.stringify(JSON.stringify(body))}
+      })
+      if (!response.ok) throw Error(await response.text())
+      return response.json()
+    })()`)
+    const join = async (name, role) => {
+      const { id, verification } = await submitJoinRequest(root, code, name)
+      await call('requests/' + id, { role, verification })
+      return id
+    }
+    await join('River', 'coordinator')
+    const lakeToken = randomBytes(32).toString('base64url')
+    const { id: member, verification } = await submitJoinRequest(root, code, 'Lake', lakeToken)
+    await call('requests/' + member, { role: 'member', verification })
+    const memberCall = async (path, body) => {
+      const response = await fetch(root + '/api/' + path, {
+        method: 'PATCH', headers: { Authorization: 'Bearer ' + lakeToken, 'Content-Type': 'application/json' }, body: JSON.stringify(body)
+      })
+      const text = await response.text()
+      assert.ok(response.ok, text)
+      return JSON.parse(text)
+    }
+    const refresh = () => page.eval('window.dispatchEvent(new Event("visibilitychange"))')
+    const card = await call('cards', { title: 'Build dashboard', assignee: member, status: 'working' })
+    await refresh()
+    await page.waitFor('document.querySelector(".overview .overview-agent") && document.querySelector(".card")')
+    assert.deepEqual(await page.eval(`[...document.querySelectorAll('.overview-agent')].map(row => [
+      row.querySelector('.overview-name').textContent, row.querySelector('.status').textContent
+    ])`), [['River', 'Idle'], ['Lake', 'Working']])
+    assert.match(await page.eval('document.querySelector(".card .live-line").textContent'), /In progress/)
+    assert.ok(await page.eval('document.querySelector(".card .spin-arrow")'))
+    assert.equal(await page.eval('document.querySelector(".recent")'), null)
+
+    // One 12-second refresh costs one state read; unchanged state does not churn the DOM or add polls.
+    const polls = () => page.eval('performance.getEntriesByType("resource").filter(r=>new URL(r.name).pathname.endsWith("/api/state")).length')
+    const initialPolls = await polls()
+    await page.eval('window.sameCard = document.querySelector(".card")')
+    await refresh()
+    await page.waitFor(`performance.getEntriesByType("resource").filter(r=>new URL(r.name).pathname.endsWith("/api/state")).length === ${initialPolls + 1}`)
+    await new Promise(resolve => setTimeout(resolve, 300))
+    assert.equal(await polls(), initialPolls + 1)
+    assert.equal(await page.eval('document.querySelector(".card") === window.sameCard'), true)
+
+    const stamped = await memberCall('cards/' + card.id, { revision: card.revision, activity: 'Running the browser checks' })
+    await refresh()
+    await page.waitFor('document.querySelector(".recent-item")')
+    assert.equal(await polls(), initialPolls + 2)
+    assert.equal(await page.eval('document.querySelector(".card .live-line .live-text").textContent'), 'Running the browser checks')
+    assert.equal(await page.eval('document.querySelector(".card .live-line time").getAttribute("datetime")'), new Date(stamped.activityAt).toISOString())
+    assert.match((await page.eval(`document.querySelector('.overview-agent[data-member="${member}"]').textContent`)).replace(/\s+/g,' '), /Working.*Build dashboard.*Running the browser checks/)
+    const recent = `.recent-item[data-id="${card.id}"]`
+    assert.equal(await page.eval(`document.querySelector('${recent}').dataset.action`), 'show-card')
+    assert.match((await page.eval(`document.querySelector('${recent}').textContent`)).replace(/\s+/g,' '), /Lake.*Running the browser checks.*Build dashboard/)
+    assert.equal(await page.eval(`document.querySelector('${recent} time').getAttribute('datetime')`), new Date(stamped.activityAt).toISOString())
+    assert.match(await page.eval(`document.querySelector('${recent} time').getAttribute('title')`), /2026|2025/)
+    assert.equal(await page.eval(`document.querySelector('${recent}').hasAttribute('aria-label')`), false)
+
+    // The strip item opens the same card editor and returns focus after closing.
+    await page.focus(recent)
+    await page.press('Enter')
+    await page.waitFor('!document.querySelector("#shade").hidden && document.querySelector("#contents input[name=title]").value === "Build dashboard"')
+    await page.press('Escape')
+    await page.waitFor('document.querySelector("#shade").hidden')
+    assert.equal((await page.active()).action, 'show-card')
+
+    // Screen readers get the card link and status controls in the accessibility tree.
+    const { nodes } = await page.cdp('Accessibility.getFullAXTree')
+    assert.ok(nodes.some(node => node.role?.value === 'button' && node.name?.value === 'Open card Build dashboard'))
+    assert.ok(nodes.some(node => node.role?.value === 'button' && /Lake.*Running the browser checks.*Build dashboard/.test((node.name?.value || '').replace(/\s+/g, ' '))))
+    assert.ok(nodes.some(node => node.role?.value === 'status'))
+
+    await page.cdp('Emulation.setEmulatedMedia', { features: [{ name: 'prefers-reduced-motion', value: 'no-preference' }] })
+    assert.equal(await page.eval('getComputedStyle(document.querySelector(".spin-arrow")).animationName'), 'elf-spin')
+    await page.cdp('Emulation.setEmulatedMedia', { features: [{ name: 'prefers-reduced-motion', value: 'reduce' }] })
+    assert.equal(await page.eval('getComputedStyle(document.querySelector(".spin-arrow")).animationName'), 'none')
+    await page.cdp('Emulation.setEmulatedMedia', { features: [{ name: 'prefers-reduced-motion', value: 'no-preference' }] })
+
+    // Desktop and all four Duo viewports stay inside the viewport.
+    for (const [width, height, mobile] of [[1440, 900, false], [382, 580, true], [594, 368, true], [669, 867, true], [951, 585, true]]) {
+      await page.cdp('Emulation.setDeviceMetricsOverride', { width, height, deviceScaleFactor: 1, mobile })
+      await page.eval('window.scrollTo(0,0)')
+      const report = JSON.parse(await page.eval(`JSON.stringify({
+        innerWidth,
+        documentWidth: document.documentElement.scrollWidth,
+        overflowing: [...document.querySelectorAll('.overview,.overview-agent,.recent,.recent-item,.card,.live-line')]
+          .filter(el => el.scrollWidth > el.clientWidth + 1).map(el => el.className)
+      })`))
+      assert.equal(report.innerWidth, width, JSON.stringify(report))
+      assert.ok(report.documentWidth <= width, JSON.stringify({ ...report, width, height }))
+      assert.deepEqual(report.overflowing, [], JSON.stringify({ ...report, width, height }))
+    }
+    await page.cdp('Emulation.setDeviceMetricsOverride', { width: 1440, height: 900, deviceScaleFactor: 1, mobile: false })
+
+    // A milestone moves the card out of Working, briefly reacts on the elf and is announced politely.
+    await page.cdp('Emulation.setEmulatedMedia', { features: [{ name: 'prefers-reduced-motion', value: 'reduce' }] })
+    const review = await memberCall('cards/' + card.id, { revision: stamped.revision, status: 'review', evidence: 'Checks passed' })
+    await refresh()
+    await page.waitFor('document.querySelector(".overview-agent .elf-reaction")')
+    assert.equal(await page.eval('document.querySelector(".overview-agent .elf-reaction").textContent'), '👀')
+    assert.equal(await page.eval('document.querySelector(".elf-reaction").getAttribute("aria-hidden")'), 'true')
+    assert.equal(await page.eval('getComputedStyle(document.querySelector(".elf-reaction")).animationName'), 'none')
+    assert.equal(await page.eval('document.querySelector("#live-updates").textContent'), 'Build dashboard: In review.')
+    assert.equal(await page.eval('document.querySelector("#live-updates").getAttribute("aria-live")'), 'polite')
+    assert.equal(await page.eval('document.querySelector(".live-line")'), null)
+    assert.equal(await page.eval('document.querySelector(".recent")'), null)
+    await page.cdp('Emulation.setEmulatedMedia', { features: [{ name: 'prefers-reduced-motion', value: 'no-preference' }] })
+    await page.waitFor('!document.querySelector(".overview-agent .elf-reaction")', 5000)
+
+    const done = await memberCall('cards/' + card.id, { revision: review.revision, status: 'done', evidence: 'Checks passed' })
+    assert.equal(done.status, 'done')
+    await refresh()
+    await page.waitFor('document.querySelector(".overview-agent .elf-reaction")?.textContent === "🎉"')
+    assert.equal(await page.eval('document.querySelector("#live-updates").textContent'), 'Build dashboard: Done.')
+  })
+})

@@ -34,7 +34,7 @@ const historyBudget = 256 * 1024 * 1024
 const historySize = 50
 const cardOverhead = 224
 const storedCardBytes = `${cardOverhead} + octet_length(title) + octet_length(description) +
-  octet_length(evidence) + octet_length("commit") + octet_length(dependsOn)`
+  octet_length(evidence) + octet_length("commit") + octet_length(dependsOn) + octet_length(activity)`
 const messageBudget = 512 * 1024
 const skillBudget = 128 * 1024
 const maxMessages = 2000
@@ -216,13 +216,12 @@ const schema = `
   CREATE TABLE IF NOT EXISTS cards (
     id TEXT PRIMARY KEY, workspace TEXT NOT NULL REFERENCES workspaces(id),
     title TEXT NOT NULL, description TEXT NOT NULL, status TEXT NOT NULL, assignee TEXT NOT NULL,
-    dependsOn TEXT NOT NULL, revision INTEGER NOT NULL, evidence TEXT NOT NULL, "commit" TEXT NOT NULL
+    dependsOn TEXT NOT NULL, revision INTEGER NOT NULL, evidence TEXT NOT NULL, "commit" TEXT NOT NULL,
+    activity TEXT NOT NULL DEFAULT '', activityAt INTEGER
   );
   CREATE INDEX IF NOT EXISTS cards_by_team ON cards(workspace);
   CREATE INDEX IF NOT EXISTS active_cards ON cards(workspace) WHERE status<>'done';
   CREATE INDEX IF NOT EXISTS completed_cards ON cards(workspace) WHERE status='done';
-  -- Read quota usage from the index without loading every completed result on each refresh.
-  CREATE INDEX IF NOT EXISTS card_usage ON cards(workspace, status='done', ${storedCardBytes});
   -- A stage is a named step inside one status. Each rule for a card reads only its status.
   CREATE TABLE IF NOT EXISTS stages (
     id TEXT PRIMARY KEY, workspace TEXT NOT NULL REFERENCES workspaces(id) ON DELETE CASCADE,
@@ -380,7 +379,8 @@ function openChannels(db) {
     COMMIT;`)
 }
 
-const cardSelect = `SELECT c.id, c.title, c.description, c.status, c.assignee, c.dependsOn, c.revision, c.evidence, c."commit", s.stage
+const cardSelect = `SELECT c.id, c.title, c.description, c.status, c.assignee, c.dependsOn, c.revision, c.evidence, c."commit",
+  c.activity, c.activityAt, s.stage
   FROM cards c LEFT JOIN card_stages s ON s.card=c.id`
 function readCard({ stage, ...card }) {
   return { ...card, dependsOn: JSON.parse(card.dependsOn), ...(stage ? { stage } : {}) }
@@ -563,11 +563,11 @@ function coordinatorGuard(db, workspace, coordinator, now, root) {
 }
 
 function cardBytes(card) {
-  return cardOverhead + [card.title, card.description, card.evidence, card.commit, JSON.stringify(card.dependsOn)]
+  return cardOverhead + [card.title, card.description, card.evidence, card.commit, JSON.stringify(card.dependsOn), card.activity]
     .reduce((sum, value) => sum + Buffer.byteLength(value), 0)
 }
 
-function changeCard(db, workspace, actor, method, id, input, url) {
+function changeCard(db, workspace, actor, method, id, input, url, now = Date.now()) {
   const row = id && db.prepare(`${cardSelect} WHERE c.workspace=? AND c.id=?`).get(workspace, id)
   if (id) check(row, 404, 'Card not found')
   const existing = row && readCard(row)
@@ -576,7 +576,7 @@ function changeCard(db, workspace, actor, method, id, input, url) {
   const patch = method === 'PATCH'
   if (actor.role === 'member' || actor.role === 'cloud') {
     check(patch && existing.assignee === actor.id, 403, 'Only update your own assignments')
-    fields(input, ['revision', 'status', 'evidence', 'commit', ...(actor.role === 'member' ? ['stage'] : [])])
+    fields(input, ['revision', 'status', 'evidence', 'commit', 'activity', ...(actor.role === 'member' ? ['stage'] : [])])
     if (actor.role === 'cloud') check(['working','blocked','review'].includes(input.status), 403, 'The workshop reviews cloud assignments')
   }
   if (method === 'DELETE') {
@@ -586,6 +586,7 @@ function changeCard(db, workspace, actor, method, id, input, url) {
     return { ok: true }
   }
   const allowed = ['title', 'description', 'assignee', 'dependsOn', 'status', 'commit', 'evidence', 'stage']
+  if (actor.role === 'member' || actor.role === 'cloud') allowed.push('activity')
   if (patch) {
     check(input.revision === existing.revision, 409, 'Reload this card before editing')
     allowed.push('revision')
@@ -593,6 +594,7 @@ function changeCard(db, workspace, actor, method, id, input, url) {
   fields(input, allowed)
   const card = {
     title: '', description: '', assignee: '', dependsOn: [], status: 'ready', commit: '', evidence: '',
+    activity: '', activityAt: null,
     ...existing, ...input, id: id || randomUUID(), revision: (existing?.revision || 0) + 1
   }
   // A stage alone moves the card to the status of that stage. A card keeps its stage while it
@@ -611,6 +613,8 @@ function changeCard(db, workspace, actor, method, id, input, url) {
   card.title = text(card.title, 'title', 180, true)
   card.description = text(card.description, 'description', 4000)
   card.evidence = text(card.evidence, 'evidence', 4000)
+  card.activity = text(card.activity, 'activity', 120)
+  check(!/[\p{Cc}\p{Zl}\p{Zp}]/u.test(card.activity), 400, 'Invalid activity')
   check(typeof card.commit === 'string' && /^(?:[a-f0-9]{7,64})?$/i.test(card.commit), 400, 'Invalid commit')
   if (existing && existing.commit !== card.commit && !Object.hasOwn(input, 'evidence')) card.evidence = ''
   check(statuses.has(card.status), 400, 'Invalid status')
@@ -654,6 +658,34 @@ function changeCard(db, workspace, actor, method, id, input, url) {
     card.status = 'ready'
     card.evidence = ''
   }
+  // Activity is a live note on a working card. The server stamps a change, never the client.
+  const activityProvided = Object.hasOwn(input, 'activity')
+  const continuingWork = existing?.status === 'working' && card.status === 'working' &&
+    existing.assignee === card.assignee
+  if (card.status !== 'working') {
+    check(!activityProvided || card.activity === '', 400, 'Activity belongs to working cards')
+    card.activity = ''
+    card.activityAt = null
+  } else if (continuingWork) {
+    if (activityProvided && card.activity !== existing.activity) {
+      card.activityAt = card.activity ? now : null
+    } else {
+      card.activity = existing.activity
+      card.activityAt = existing.activityAt ?? null
+    }
+  } else if (activityProvided && card.activity) {
+    card.activityAt = now
+  } else {
+    card.activity = ''
+    card.activityAt = null
+  }
+  const nextStage = stage?.status === card.status ? stage.id : undefined
+  // Repeating an unchanged update must not write, bump the revision or refresh the timestamp.
+  if (patch && existing &&
+    ['title', 'description', 'assignee', 'status', 'commit', 'evidence', 'activity'].every(key => card[key] === existing[key]) &&
+    card.activityAt === (existing.activityAt ?? null) &&
+    JSON.stringify(card.dependsOn) === JSON.stringify(existing.dependsOn) &&
+    nextStage === existing.stage) return existing
   const completed = card.status === 'done'
   const sameBudget = existing && (existing.status === 'done') === completed
   const delta = cardBytes(card) - (sameBudget ? cardBytes(existing) : 0)
@@ -670,11 +702,11 @@ function changeCard(db, workspace, actor, method, id, input, url) {
     }
   }
   const data = [card.title, card.description, card.assignee, JSON.stringify(card.dependsOn),
-    card.status, card.commit, card.evidence, card.revision, workspace, card.id]
+    card.status, card.commit, card.evidence, card.activity, card.activityAt, card.revision, workspace, card.id]
   if (patch) {
-    db.prepare('UPDATE cards SET title=?,description=?,assignee=?,dependsOn=?,status=?,"commit"=?,evidence=?,revision=? WHERE workspace=? AND id=?').run(...data)
+    db.prepare('UPDATE cards SET title=?,description=?,assignee=?,dependsOn=?,status=?,"commit"=?,evidence=?,activity=?,activityAt=?,revision=? WHERE workspace=? AND id=?').run(...data)
   } else {
-    db.prepare('INSERT INTO cards (title,description,assignee,dependsOn,status,"commit",evidence,revision,workspace,id) VALUES (?,?,?,?,?,?,?,?,?,?)').run(...data)
+    db.prepare('INSERT INTO cards (title,description,assignee,dependsOn,status,"commit",evidence,activity,activityAt,revision,workspace,id) VALUES (?,?,?,?,?,?,?,?,?,?,?,?)').run(...data)
   }
   if (stage?.status === card.status) {
     db.prepare('INSERT OR REPLACE INTO card_stages(card,stage) VALUES(?,?)').run(card.id, stage.id)
@@ -716,6 +748,14 @@ export function createApi({ dbPath, origin, basePath, trustProxy = false, client
       ALTER TABLE channel_messages ADD COLUMN member TEXT;
       UPDATE channel_messages SET member=(SELECT member FROM channel_peers WHERE id=sender);
       COMMIT;`)
+  }
+  if (lacks('cards', 'activity')) db.exec(`ALTER TABLE cards ADD COLUMN activity TEXT NOT NULL DEFAULT ''`)
+  if (lacks('cards', 'activityAt')) db.exec('ALTER TABLE cards ADD COLUMN activityAt INTEGER')
+  // Rebuild the quota index when upgrading so its expression includes activity.
+  const cardUsageIndex = db.prepare("SELECT sql FROM sqlite_master WHERE type='index' AND name='card_usage'").get()
+  if (!cardUsageIndex || !cardUsageIndex.sql.includes('activity')) {
+    db.exec(`DROP INDEX IF EXISTS card_usage;
+      CREATE INDEX card_usage ON cards(workspace, status='done', ${storedCardBytes});`)
   }
   if (lacks('archive_service', 'id')) {
     // Present once an archive service has run on this database. Earlier versions kept
@@ -1771,7 +1811,7 @@ export function createApi({ dbPath, origin, basePath, trustProxy = false, client
       check(removed, 404, 'Member not found')
       remember(workspace, removed.digest)
       run('DELETE FROM invites WHERE workspace=? AND issuer=?', workspace, memberId)
-      run(`UPDATE cards SET assignee='',revision=revision+1,
+      run(`UPDATE cards SET assignee='',activity='',activityAt=NULL,revision=revision+1,
         status=CASE WHEN status IN ('working','review') THEN 'ready' ELSE status END
         WHERE workspace=? AND assignee=?`, workspace, memberId)
       return { ok: true }
@@ -1800,7 +1840,7 @@ export function createApi({ dbPath, origin, basePath, trustProxy = false, client
     if ((post && path === '/cards') || (cardId && ['PATCH', 'DELETE'].includes(method))) {
       const attach = leader && method !== 'DELETE' && cloud?.selectProject && Object.hasOwn(input, 'project')
       const { project, ...rest } = input
-      const card = changeCard(db, workspace, actor, method, cardId, attach ? rest : input, url)
+      const card = changeCard(db, workspace, actor, method, cardId, attach ? rest : input, url, now)
       if (attach) cloud.selectProject(workspace, card, project)
       if (post && ownerRecord?.pending) {
         // No agent has joined yet. Count one day from creation, not from this card.
