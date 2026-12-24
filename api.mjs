@@ -797,21 +797,28 @@ function feedCard(db, feed, method, input, url) {
     WHERE f.feed=? AND f.name=?${open ? " AND c.status<>'done'" : ''} ORDER BY c.rowid DESC LIMIT 1`).get(feed.id, name)
   const read = id => readCard(db.prepare(`${cardSelect} WHERE c.id=?`).get(id))
   const digest = card => hash(JSON.stringify([card.title, card.description]))
+  // A waiting card takes the next range of its name. Work on it has not started, and a text that a person
+  // edited has room for one more source line, which has at most 212 characters.
+  const waits = (made, card = read(made.card)) => !made.started && (digest(card) === made.text || card.description.length <= 3788)
   const answer = (result, name) => {
     const made = newest(name)
     const card = made && read(made.card)
     return { result, last: known(name)?.last ?? null,
-      card: card ? { id: card.id, title: card.title, status: card.status, revision: card.revision } : null }
+      card: card ? { id: card.id, title: card.title, status: card.status, revision: card.revision, waiting: waits(made, card) } : null }
   }
   // Without a name, the program reads the newest open card of each of its own names.
-  const openCards = () => db.prepare(`SELECT f.name AS key,n.last,c.id,c.title,c.status,c.revision,max(c.rowid) AS place
+  const openCards = () => db.prepare(`SELECT f.name AS key,n.last,f.card,f.text,f.started,max(c.rowid) AS place
       FROM feed_cards f JOIN cards c ON c.id=f.card JOIN feed_names n ON n.feed=f.feed AND n.name=f.name
       WHERE f.feed=? AND c.status<>'done' GROUP BY f.name ORDER BY place`).all(feed.id)
-  // The version changes when a card enters or leaves the list.
-  const version = () => hash(JSON.stringify(openCards().map(({ key, id }) => [key, id])))
+    .map(row => {
+      const card = read(row.card)
+      return { key: row.key, last: row.last,
+        card: { id: card.id, title: card.title, status: card.status, revision: card.revision, waiting: waits(row, card) } }
+    })
+  // The version changes when a card enters or leaves the list or stops waiting.
+  const version = () => hash(JSON.stringify(openCards().map(({ key, card }) => [key, card.id, card.waiting])))
   if (method === 'GET' && !url.searchParams.has('key')) {
-    return { version: version(), open: openCards()
-      .map(({ key, last, id, title, status, revision }) => ({ key, last, card: { id, title, status, revision } })) }
+    return { version: version(), open: openCards() }
   }
   if (method !== 'POST') {
     const name = named(url.searchParams.get('key'))
@@ -846,7 +853,7 @@ function feedCard(db, feed, method, input, url) {
   const source = (first, last) => 'Source: ' + (first ? first + '..' : '') + last
   const body = text(input.description ?? '', 'description', 4000)
   const waiting = newest(name)
-  const held = waiting && !waiting.started ? read(waiting.card) : null
+  const held = waiting && waits(waiting) ? read(waiting.card) : null
   let change
   if (held) {
     const line = source(waiting.first, to)
@@ -856,8 +863,6 @@ function feedCard(db, feed, method, input, url) {
     change.dependsOn = [...new Set([...held.dependsOn, ...wanted])]
     // Finished dependencies hold nothing back. They make room for new ones.
     if (change.dependsOn.length > 32) change.dependsOn = change.dependsOn.filter(id => read(id).status !== 'done')
-    // An edited text without room for the line stays as it is, and the range goes into a card of its own.
-    if (!change.title && change.description.length > 4000) change = null
   }
   let card, first
   if (change) {

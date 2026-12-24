@@ -3899,6 +3899,21 @@ test('a card key lists its own open cards', async t => {
   assert.deepEqual([second.result, second.last, second.card, second.version], ['changed', null, null, first.version])
   assert.equal((await feed({ key: 'run-1', title: 'Run 1', to: '1', version })).data.result, 'repeat')
   assert.equal((await feed({ key: 'run-2', title: 'Run 2', to: '1', version: second.version, dependsOn: ['run-1'] })).data.result, 'added')
+
+  // A waiting card takes the next range. When work on it starts, the list changes, and it stays so in Ready.
+  let list = (await send('GET', '/feed', { token: key })).data
+  assert.ok(list.open.every(row => row.card.waiting))
+  const next = { key: 'run-1', title: 'Run 1', to: '2', version: list.version }
+  await send('PATCH', '/cards/' + first.card.id, { ...lead, body: { revision: 1, status: 'working' } })
+  await send('PATCH', '/cards/' + first.card.id, { ...lead, body: { revision: 2, status: 'ready' } })
+  assert.equal((await feed(next)).data.result, 'changed')
+  list = (await send('GET', '/feed', { token: key })).data
+  assert.deepEqual(list.open.filter(row => !row.card.waiting).map(row => row.key), ['run-1'])
+  const third = (await feed({ ...next, version: list.version, dependsOn: ['run-2'] })).data
+  assert.deepEqual([third.result, third.card.waiting], ['added', true])
+  // A long text that a person wrote has no room, so that card does not wait for a range.
+  await send('PATCH', '/cards/' + third.card.id, { ...lead, body: { revision: 1, description: 'x'.repeat(3789) } })
+  assert.equal((await feed({ ...next, to: '3', version: third.version })).data.result, 'changed')
 })
 
 test('a card key withdraws only its own waiting card and names dependencies by its own names', async t => {
