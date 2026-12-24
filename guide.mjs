@@ -174,7 +174,7 @@ ${coordinatorRoutine}
 
 On approval, on taking over and after each watch, check state and read. Confirm the user’s goal and scope from the conversation or an approved handoff. If the goal is clear, start assigning ready cards immediately. Recheck dependencies, current assignments and any reviews already underway. Use update with the current revision and assignee, then send the card ID and expected result to local members on their own assignments. Keep existing work moving during a handoff. Bring important architecture decisions and workshop health problems to the user.
 
-Keep every member occupied. After each watch and before you end a turn, compare the members and the cards in state. Give each available member in rotation one card that it can work on now, and prepare its next card. When no ready card fits a member, add a card for a review that waits. When every ready card waits for a dependency, split off the part that can start now, such as a draft, a test or a rehearsal. Do not end a turn while a member has no card.
+Keep every member occupied. After each watch and before you end a turn, compare the members and the cards in state. Give each available member in rotation one card that it can work on now, and prepare its next card. When no ready card fits a member, add a card for a review that waits. When every ready card waits for a dependency, split off the part that can start now, such as a draft, a test or a rehearsal. Do not end a turn while an available member has no card, unless no work is open or you recorded the reason with the guard.
 
 Nobody works without an assigned card, and that includes you, your subagents and reviewers. Never give out work in a message alone. Add the card, assign it, then send its ID. A card shows working while its work runs.
 
@@ -205,7 +205,7 @@ If every outstanding message from that sender is a notice requiring no answer, g
 • askToResend — The original message expired. Ask the sender directly to repeat it.
 • checkIn — Verify the member's current work or offer a concrete approved task. If a task was taken or replaced, tell them right away.
 • restartWatch — The member is reading without a recent watch. Check in and ask them to resume one watch while active.
-• assign — The member is available and has no card that it can work on, while the board has open work. Assign a card now and send its ID. If no approved work can be split for that member, record the reason on stdin. The reason lasts 15 minutes. Then the guard asks again.
+• assign — The member is available and has no card that it can work on, while the board has open work. Assign a card now and send its ID. If no approved work can be split for that member, record the reason on stdin. The reason lasts 15 minutes, or until the waiting work changes. Then the guard asks again.
 
   node elf.mjs idle MEMBER_ID --profile river
 

@@ -228,7 +228,7 @@ const schema = `
   CREATE TABLE IF NOT EXISTS idle_reasons (
     member TEXT PRIMARY KEY REFERENCES members(id) ON DELETE CASCADE,
     coordinator TEXT NOT NULL REFERENCES members(id) ON DELETE CASCADE,
-    reason TEXT NOT NULL, until INTEGER NOT NULL
+    reason TEXT NOT NULL, work TEXT NOT NULL, until INTEGER NOT NULL
   );
   CREATE TABLE IF NOT EXISTS cards (
     id TEXT PRIMARY KEY, workspace TEXT NOT NULL REFERENCES workspaces(id),
@@ -599,16 +599,22 @@ function skillsZip(skills) {
 }
 
 // Available members without a card that they can work on now, while the board has open work.
+// A recorded reason holds for the work that waited when the coordinator gave it.
 function idleMembers(db, workspace, coordinator, now) {
-  return db.prepare(`SELECT m.id FROM current_members m
+  const eligible = `NOT EXISTS (SELECT 1 FROM json_each(c.dependsOn) d
+    JOIN cards p ON p.workspace=c.workspace AND p.id=d.value WHERE p.status<>'done')`
+  const waiting = db.prepare(`SELECT c.id,c.status,c.assignee,${eligible} AS eligible FROM cards c
+    WHERE c.workspace=? AND c.status IN ('ready','review') ORDER BY c.id`).all(workspace)
+  const work = hash(JSON.stringify(waiting))
+  const memberIds = db.prepare(`SELECT m.id FROM current_members m
     WHERE m.workspace=?1 AND m.role='member' AND max(coalesce(m.lastWatch,0),coalesce(m.lastRead,0))>=?3
       AND NOT EXISTS (SELECT 1 FROM drains d WHERE d.member=m.id)
-      AND NOT EXISTS (SELECT 1 FROM idle_reasons i WHERE i.member=m.id AND i.coordinator=?2 AND i.until>?4)
+      AND NOT EXISTS (SELECT 1 FROM idle_reasons i WHERE i.member=m.id AND i.coordinator=?2 AND i.until>?4 AND i.work=?5)
       AND EXISTS (SELECT 1 FROM cards c WHERE c.workspace=?1 AND c.status IN ('ready','working','review'))
       AND NOT EXISTS (SELECT 1 FROM cards c WHERE c.workspace=?1 AND c.assignee=m.id AND (c.status='working' OR
-        (c.status='ready' AND NOT EXISTS (SELECT 1 FROM json_each(c.dependsOn) d
-          JOIN cards p ON p.workspace=c.workspace AND p.id=d.value WHERE p.status<>'done'))))
-    ORDER BY m.id`).all(workspace, coordinator, now - 15 * minute, now).map(row => row.id)
+        (c.status='ready' AND ${eligible})))
+    ORDER BY m.id`).all(workspace, coordinator, now - 15 * minute, now, work).map(row => row.id)
+  return { memberIds, work }
 }
 
 function coordinatorGuard(db, workspace, coordinator, now, root) {
@@ -630,12 +636,9 @@ function coordinatorGuard(db, workspace, coordinator, now, root) {
       issues.push({ memberId:id, action:watching ? 'checkIn' : 'restartWatch' })
     }
   }
-  const idle = idleMembers(db, workspace, coordinator, now)
   return {
     instruction: `${coordinatorRoutine} Before ending each turn, run node elf.mjs guard with your coordinator profile. See ${root}/start for the verified client and how to resolve issues.`,
     issues,
-    // A separate field, because an earlier client refuses an action that it does not know.
-    ...(idle.length ? { idle } : {}),
   }
 }
 
@@ -1301,7 +1304,10 @@ export function createApi({ dbPath, origin, basePath, trustProxy = false, client
   function guard(workspace, coordinator, now) {
     const result = coordinatorGuard(db, workspace, coordinator, now, origin + basePath)
     const dispatch = cloud?.dispatch?.(workspace, coordinator)
-    if (dispatch) result.dispatch = dispatch
+    const { memberIds:members, work } = idleMembers(db, workspace, coordinator, now)
+    // Earlier clients hold the turn for every ID in memberIds. The members list tells a current client which are agents.
+    if (dispatch || members.length) result.dispatch = { revision:work, ...dispatch,
+      memberIds:[...(dispatch?.memberIds ?? []), ...members], ...(members.length ? { members } : {}) }
     return result
   }
   function inspect(workspace, actor, now, historyPage = 1) {
@@ -2227,11 +2233,12 @@ export function createApi({ dbPath, origin, basePath, trustProxy = false, client
       check(leader, 403, 'Coordinator only')
       fields(input, ['memberId','reason'])
       const reason = text(input.reason, 'reason', 300, true)
-      check(idleMembers(db, workspace, actor.id, now).includes(input.memberId), 409, 'Run guard again. This member is not waiting for a card.')
+      const { memberIds, work } = idleMembers(db, workspace, actor.id, now)
+      check(memberIds.includes(input.memberId), 409, 'Run guard again. This member is not waiting for a card.')
       const until = now + 15 * minute
-      run(`INSERT INTO idle_reasons(member,coordinator,reason,until) VALUES(?,?,?,?)
-        ON CONFLICT(member) DO UPDATE SET coordinator=excluded.coordinator,reason=excluded.reason,until=excluded.until`,
-      input.memberId, actor.id, reason, until)
+      run(`INSERT INTO idle_reasons(member,coordinator,reason,work,until) VALUES(?,?,?,?,?)
+        ON CONFLICT(member) DO UPDATE SET coordinator=excluded.coordinator,reason=excluded.reason,work=excluded.work,until=excluded.until`,
+      input.memberId, actor.id, reason, work, until)
       return { memberId:input.memberId, reason, until }
     }
     if (post && path === '/guard/dismiss') {

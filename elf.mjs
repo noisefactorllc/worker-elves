@@ -329,19 +329,16 @@ async function state(session, guard, page) {
     // Dispatch checks are mandatory. Never copy free text from state into a stop hook.
     const dispatch = result.guard.dispatch
     if (dispatch !== undefined) {
-        const { memberIds, revision, needsNext = [] } = dispatch ?? {}
+        const { memberIds, revision, needsNext = [], members = [] } = dispatch ?? {}
         requireThat(typeof revision === 'string' && /^[a-f0-9]{64}$/.test(revision) &&
             Array.isArray(memberIds) && memberIds.length && new Set(memberIds).size === memberIds.length &&
             memberIds.every(id => identifier(id) && id !== session.id &&
                 result.members.some(m => m?.id === id && !m.rotation)), 'Invalid guard dispatch.')
         requireThat(Array.isArray(needsNext) && needsNext.every(id=>memberIds.includes(id)), 'Invalid guard dispatch.')
-        for (const memberId of memberIds) actions.push({ memberId, action:'assign', revision,
+        requireThat(Array.isArray(members) && members.every(id=>memberIds.includes(id)), 'Invalid guard dispatch.')
+        for (const memberId of memberIds) actions.push(members.includes(memberId) ? { memberId, action:'assign' } : { memberId, action:'assign', revision,
             ...(needsNext.includes(memberId) ? {next:true} : {}) })
     }
-    const idle = result.guard.idle ?? []
-    requireThat(Array.isArray(idle) && new Set(idle).size === idle.length && idle.every(id => identifier(id) &&
-        result.members.some(m => m?.id === id && m.role === 'member' && !m.rotation)), 'Invalid guard members.')
-    for (const memberId of idle) actions.push({ memberId, action:'assign' })
     // Card reminders must not keep the stop hook open while people are busy.
     // Only print identifiers from the authenticated state, never task text.
     const cards = result.cards ?? []

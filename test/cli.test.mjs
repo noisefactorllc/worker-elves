@@ -369,7 +369,7 @@ test('guard keeps the turn open for a member without a card and records a reason
     const profile = ['--profile', 'river']
     const data = {id:'agent-a', role:'coordinator', members:[
         {id:'agent-a', role:'coordinator'}, {id:'agent-b', role:'member'},
-    ], guard:{issues:[], idle:['agent-b']}}
+    ], guard:{issues:[], dispatch:{memberIds:['agent-b'], members:['agent-b'], revision:'a'.repeat(64)}}}
     replies.set('/elves/api/state', () => ({status:200, data}))
     assert.deepEqual(await run(['guard',...profile], '', 2), {clear:false, issues:[{memberId:'agent-b', action:'assign'}]})
     await run(['idle','agent-b',...profile], ' ', false)
@@ -378,8 +378,8 @@ test('guard keeps the turn open for a member without a card and records a reason
     assert.deepEqual(requests.at(-1).body, {memberId:'agent-b', reason:'Waiting for the owner'})
     replies.set('/elves/api/guard/idle', () => ({status:409, data:{}}))
     assert.match((await run(['idle','agent-b',...profile], 'Late', false)).error, /Run guard again/)
-    for (const idle of [['agent-a'], ['agent-b','agent-b'], ['stranger'], 'agent-b']) {
-        data.guard.idle = idle
+    for (const members of [['agent-a'], ['stranger'], 'agent-b']) {
+        data.guard.dispatch.members = members
         await run(['guard',...profile], '', false)
     }
 })
@@ -662,7 +662,7 @@ test('the guide directs each agent to set a goal, keeps the coordinator checking
     assert.ok(text.includes('node elf.mjs idle MEMBER_ID'))
     assert.match(memberRoutine, /^Work only on a card that is assigned to you/)
     assert.ok(text.includes('Give each available member in rotation one card that it can work on now, and prepare its next card.'))
-    assert.ok(text.includes('Do not end a turn while a member has no card.'))
+    assert.ok(text.includes('Do not end a turn while an available member has no card, unless no work is open or you recorded the reason with the guard.'))
     assert.match(text, /Set the guard as a before-stop hook when your harness has hooks\. Then a turn cannot end while a request has no answer or a member needs contact\./)
     assert.match(coordinatorRoutine, /^Keep every available member occupied\. .*Nobody works without an assigned card: .*When dependencies hold every card, split off a part that can start now\. Never let 15 minutes pass without state, read or watch, or the members elect a new coordinator\.$/)
 })

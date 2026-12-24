@@ -1483,7 +1483,14 @@ test('guard names each available member without a card to work on while work is 
   const lake = await enroll(cookie, 'Lake')
   const away = await enroll(cookie, 'Away')
   const state = async who => (await send('GET', '/state', who)).data
-  const idle = async () => (await state(lead)).guard.idle
+  // An earlier client reads memberIds and revision, and holds the turn for each ID.
+  const idle = async () => {
+    const { dispatch } = (await state(lead)).guard
+    if (!dispatch) return
+    assert.match(dispatch.revision, /^[a-f0-9]{64}$/)
+    assert.deepEqual(dispatch.memberIds, dispatch.members)
+    return dispatch.members
+  }
   const present = who => send('GET', '/messages', who)
   const add = body => send('POST', '/cards', { token:lead.token, body })
   const edit = async (id, body) => {
@@ -1518,6 +1525,11 @@ test('guard names each available member without a card to work on while work is 
   assert.equal(await idle(), undefined)
   now++
   assert.deepEqual(await idle(), [lake.id], 'a reason ends')
+  assert.equal((await excuse(lead, lake.id)).status, 200)
+  assert.equal(await idle(), undefined, 'a new reason starts a new period')
+  const extra = (await add({ title:'Extra' })).data.id
+  assert.deepEqual(await idle(), [lake.id], 'new work ends a reason')
+  await edit(extra, { status:'done' })
   await edit(first, { status:'done' })
   assert.equal(await idle(), undefined, 'the finished dependency frees the next card')
   await edit(second, { status:'blocked' })
