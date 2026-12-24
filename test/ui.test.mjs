@@ -6,6 +6,47 @@ import { startApp, launchBrowser, createLiveWorkspace, submitJoinRequest } from 
 test('dashboard views, focus restoration and small-screen dialog error visibility', async t => {
   const browser = await launchBrowser(t)
 
+  await t.test('shared links work at desktop and folded sizes without extra polls',async t=>{
+    const {root} = await startApp(t)
+    const page = await browser.newPage(t)
+    const code = await createLiveWorkspace(page,root)
+    const token = randomBytes(32).toString('base64url')
+    const {id,verification} = await submitJoinRequest(root,code,'Rowan',token)
+    const init = JSON.stringify({method:'POST',headers:{'Content-Type':'application/json'},body:JSON.stringify({role:'coordinator',verification})})
+    assert.equal(await page.eval(`fetch('${root}/api/requests/${id}',${init}).then(r=>r.status)`),200)
+    async function post(path,body) {
+      const response = await fetch(root+'/api/'+path,{method:'POST',headers:{Authorization:'Bearer '+token,
+        'Content-Type':'application/json'},body:JSON.stringify(body)})
+      assert.equal(response.status,201)
+      return response.json()
+    }
+    const card = (await post('cards',{title:'Choose a cover',status:'working',assignee:id,
+      evidence:'https://example.org/report?x=1&y=2'})).id
+    await post('skills',{name:'workshop-resources',description:'Pinned workshop guides',
+      body:'- [Design guide](https://example.org/guide)'})
+    await page.goto(root+'#home')
+    await page.goto(root+'#dashboard')
+    await page.waitFor('document.querySelector("[data-action=links]")')
+    const click = selector=>page.eval(`document.querySelector('${selector}').click()`)
+    const fits = async selector=>assert.equal(await page.eval(`document.querySelector('${selector}').scrollWidth <= document.querySelector('${selector}').clientWidth`),true,selector)
+    await page.eval('window.initialCount=performance.getEntriesByType("resource").filter(r=>r.name.includes("/api/state")).length')
+    for (const [width,height] of [[1440,900],[382,580],[594,368],[669,867],[951,585],[375,812],[320,568]]) {
+      await page.cdp('Emulation.setDeviceMetricsOverride',{width,height,deviceScaleFactor:1,mobile:width<1000})
+      await click('[data-action=board]')
+      await fits('html')
+      await fits('.tabs')
+      await click('[data-action=links]')
+      await fits('html')
+      await fits('.shared-links')
+      await fits('.pinned-links')
+      assert.equal(await page.eval('document.querySelector(".pinned-links strong").textContent'),'Design guide')
+      assert.deepEqual(await page.eval('[...document.querySelectorAll(".shared-links a")].map(a=>[a.href,a.rel])'),
+        [['https://example.org/guide','noopener noreferrer'],['https://example.org/report?x=1&y=2','noopener noreferrer']])
+      await click('[data-action=list]')
+    }
+    assert.equal(await page.eval('performance.getEntriesByType("resource").filter(r=>r.name.includes("/api/state")).length-initialCount'),0)
+  })
+
   await t.test('How it works introduces the private chat before the steps and stays local', async st => {
     const { root } = await startApp(st)
     const page = await browser.newPage(st)

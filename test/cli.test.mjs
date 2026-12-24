@@ -907,3 +907,15 @@ test('invalid pairing fields, unsafe names and failed writeback cannot leak or r
         await run(['invite', '--profile', 'chair'], '', false)
     }
 })
+
+test('share posts card-scoped input through the active profile',async t=>{
+    const {enroll,run,requests,replies}=await fixture(t)
+    await enroll()
+    for (const [command,path,input,body] of [
+        ['share','links','https://example.org/report\n',{url:'https://example.org/report'}]
+    ]) {
+        replies.set('/elves/api/'+path,()=>({status:201,data:{ok:true}}))
+        await run([command,'card-1'],input)
+        assert.deepEqual(requests.at(-1),{method:'POST',url:'/elves/api/'+path,valid:true,body:{card:'card-1',...body}})
+    }
+})

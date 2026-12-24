@@ -3617,3 +3617,69 @@ test('optional services receive authenticated roles and only owner hashes for re
   assert.deepEqual((await send('POST','/archives',{cookie,body})).data.hashes,
     [createHash('sha256').update(cookie.split('=')[1]).digest('hex')])
 })
+
+test('links include old results, stay scoped and deduplicate by most recent source', async t=>{
+  const {send,workspace,enroll,reopen}=await setup(t)
+  const cookie=await workspace()
+  const agent=await enroll(cookie,'Ivy')
+  const other=await workspace()
+  const links=async (owner=cookie)=>(await send('GET','/state',{cookie:owner})).data.links||[]
+  const add=async body=>(await send('POST','/cards',{cookie,body:{title:'Link',status:'done',...body}})).data.id
+  const first=await add({evidence:'[file](https://EXAMPLE.org:443/report). https://user:password@example.org/secret'})
+  for(let i=0;i<50;i++) await add({})
+  const last=await add({assignee:agent.id,description:'See http://example.org/other.'})
+  assert.deepEqual((await links()).map(l=>l.card),[last,first])
+  const share=url=>send('POST','/links',{token:agent.token,body:{card:last,url}})
+  for(const url of ['https://name@example.org','file:///Users','javascript:alert(1)','//host','https://example.org/\nhi']) {
+    assert.equal((await share(url)).status,400)
+  }
+  assert.equal((await share('https://example.org/report')).status,201)
+  await send('POST','/messages',{token:agent.token,body:{to:'all',body:'https://example.org/private'}})
+  reopen()
+  assert.deepEqual((await links()).map(l=>[l.card,l.url]),[[last,'https://example.org/report'],[last,'http://example.org/other']])
+  assert.deepEqual(await links(other),[])
+  assert.equal((await send('DELETE','/cards/'+last+'?revision=1',{cookie})).status,200)
+  assert.deepEqual((await links()).map(l=>l.card),[first])
+})
+
+test('existing links backfill once across pages and disappear when results are cleared',async t=>{
+  const {workspace,send,reopen,dbPath}=await setup(t)
+  const cookie=await workspace()
+  const evidence=Array.from({length:51},(_,i)=>'https://example.org/'+i).join(' ')
+  const card=(await send('POST','/cards',{cookie,body:{title:'Reports',evidence}})).data
+  reopen(()=>{
+    const db=new DatabaseSync(dbPath)
+    db.exec('DROP TABLE card_links')
+    db.close()
+  })
+  const first=(await send('GET','/state',{cookie})).data
+  assert.equal(first.links.length,50)
+  assert.equal(first.moreLinks,true)
+  assert.equal(first.links[0].createdAt,null)
+  const second=(await send('GET','/state?links=2',{cookie})).data
+  assert.equal(second.links.length,1)
+  assert.equal(second.moreLinks,false)
+  assert.equal((await send('PATCH','/cards/'+card.id,{cookie,body:{revision:1,evidence:''}})).status,200)
+  assert.deepEqual((await send('GET','/state',{cookie})).data.links,[])
+})
+
+test('workshop resource pins preserve order, filter unsafe links and stay separate from results',async t=>{
+  const {workspace,send,enroll,reopen}=await setup(t)
+  const cookie=await workspace()
+  const other=await workspace()
+  const agent=await enroll(cookie,'Pine','coordinator')
+  const state=async cookie=>(await send('GET','/state',{cookie})).data
+  const card=(await send('POST','/cards',{cookie,body:{title:'Guide',evidence:'https://example.org/start'}})).data
+  assert.ok(card.id)
+  const body=['# Resources','- [Guide](https://example.org/start)','- [Duplicate](https://EXAMPLE.org/start)',
+    '- [Bad](javascript:alert(1))','* [Other](http://example.org/other)','- [Private](https://u:p@example.org/)'].join('\n')
+  const skill=await send('POST','/skills',{...agent,body:{name:'workshop-resources',description:'References',body}})
+  assert.equal(skill.status,201)
+  reopen()
+  const snapshot=await state(cookie)
+  assert.deepEqual(snapshot.resources,[{title:'Guide',url:'https://example.org/start'},{title:'Other',url:'http://example.org/other'}])
+  assert.deepEqual(snapshot.links,[])
+  assert.deepEqual((await state(other)).resources,[])
+  await send('PATCH','/skills/'+skill.data.id,{...agent,body:{revision:1,body:'No links'}})
+  assert.equal((await state(cookie)).links[0].card,card.id)
+})

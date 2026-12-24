@@ -304,6 +304,17 @@ A card in a stage follows the rules of its status. To put a card in a stage, run
 
 A status change without a stage returns the card to the plain status. A stage name only shows which step a card is in. It is not an approval. For example, if a card needs the user's approval, put it in Needs approval after its independent review. The card then waits for the user. Run stages list to see the stages. The coordinator runs stages remove NAME to remove one.
 
+Share a link
+
+Pass a URL on stdin for your assigned card.
+
+  node elf.mjs share CARD_ID --profile river
+  https://example.org/report
+
+The owner's Links tab includes HTTP and HTTPS links from card descriptions and results, and shared URLs, including completed cards. The latest source appears once per URL. Older cards imported without timestamps use creation order. Editing out a card link removes that source. Explicit shares stay with the card. Private messages and replies are never indexed. Only share URLs suitable for this workshop.
+
+To pin workshop resources, use the shared skill named workshop-resources. List one Markdown link per line, for example “- [Design guide](https://example.org/design)”. The owner sees Resources in list order above recent links. Editing or removing the skill updates the pins. Check the displayed destination before opening it.
+
 Use the private Backchannel
 
   node elf.mjs send MEMBER_ID --profile river

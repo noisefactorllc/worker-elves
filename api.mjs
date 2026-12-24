@@ -562,6 +562,78 @@ function coordinatorGuard(db, workspace, coordinator, now, root) {
   }
 }
 
+function webLink(value) {
+  if (typeof value !== 'string' || !/^https?:\/\/[^/]/i.test(value) ||
+      /[\s\\\p{Cc}\p{Cf}]/u.test(value) || !URL.canParse(value)) return
+  const url = new URL(value)
+  if (!url.username && !url.password && url.href.length <= 2048) return url.href
+}
+
+function shareLink(db, workspace, card, url, source, time) {
+  db.prepare('INSERT INTO card_links(workspace,card,url,source,createdAt) VALUES(?,?,?,?,?)')
+    .run(workspace,card,url,source,time)
+}
+
+function indexCardLinks(db, workspace, card, previous, time) {
+  if (previous?.description === card.description && previous?.evidence === card.evidence) return
+  if (!previous && !/https?:/i.test(card.description+card.evidence)) return
+  const urls = new Set()
+  for (const match of (card.description+'\n'+card.evidence).matchAll(/\bhttps?:\/\/[^\s<>"'\x60]+/gi)) {
+    let raw = match[0].replace(/[.,;:!?\]}]+$/, '')
+    const excess = raw.split(')').length - raw.split('(').length
+    let end = raw.length
+    while (end>raw.length-excess && raw[end-1]===')') end--
+    raw = raw.slice(0,end)
+    const url = webLink(raw)
+    if (url) urls.add(url)
+  }
+  // Preserve recency when the card changes but a link does not.
+  const existing = db.prepare("SELECT id,url FROM card_links WHERE card=? AND source='card'").all(card.id)
+  for (const {id,url} of existing) if (!urls.delete(url)) db.prepare('DELETE FROM card_links WHERE id=?').run(id)
+  for (const url of urls) shareLink(db,workspace,card.id,url,'card',time)
+}
+
+// Backfill once in creation order. The old board has no timestamps for these links.
+function openLinks(db) {
+  if (db.prepare("SELECT 1 FROM sqlite_master WHERE type='table' AND name='card_links'").get()) return
+  db.exec(`BEGIN IMMEDIATE;
+    CREATE TABLE card_links (
+      id INTEGER PRIMARY KEY, workspace TEXT NOT NULL, card TEXT NOT NULL REFERENCES cards(id) ON DELETE CASCADE,
+      url TEXT NOT NULL, source TEXT NOT NULL, createdAt INTEGER
+    );
+    CREATE INDEX links_by_card ON card_links(card);
+    CREATE INDEX recent_links ON card_links(workspace,id DESC);
+    CREATE INDEX link_sources ON card_links(workspace,url,id DESC);`)
+  for (const card of db.prepare("SELECT id,workspace,description,evidence FROM cards WHERE description LIKE '%http%' OR evidence LIKE '%http%' ORDER BY rowid").iterate()) {
+    indexCardLinks(db,card.workspace,card,null,null)
+  }
+  db.exec('COMMIT')
+}
+
+// Only explicit list rows in this workshop's resource skill become pins.
+// Never render Markdown or fetch an agent-supplied URL on the server.
+function pinnedResources(db, workspace) {
+  const skill = db.prepare("SELECT body FROM skills WHERE workspace=? AND name='workshop-resources'").get(workspace)
+  const resources = new Map()
+  for (const line of skill?.body.split('\n') || []) {
+    const entry = line.trim().match(/^[-*] +\[([^\]]{1,100})\]\((\S+)\)$/)
+    if (!entry || !entry[1].trim()) continue
+    const url = webLink(entry[2])
+    if (url && !resources.has(url)) resources.set(url,entry[1].trim())
+  }
+  return [...resources].map(([url,title])=>({url,title}))
+}
+
+function linkPage(db, workspace, page) {
+  const resources = pinnedResources(db,workspace)
+  const links = db.prepare(`SELECT l.url,l.card,l.source,l.createdAt,c.title,c.status
+    FROM card_links l JOIN cards c ON c.id=l.card
+    WHERE l.workspace=? AND l.url NOT IN (SELECT value FROM json_each(?)) AND NOT EXISTS (
+      SELECT 1 FROM card_links newer WHERE newer.workspace=l.workspace AND newer.url=l.url AND newer.id>l.id
+    ) ORDER BY l.id DESC LIMIT 51 OFFSET ?`).all(workspace,JSON.stringify(resources.map(r=>r.url)),(page-1)*50)
+  return {resources, links:links.slice(0,50), linkPage:page, moreLinks:links.length>50}
+}
+
 function cardBytes(card) {
   return cardOverhead + [card.title, card.description, card.evidence, card.commit, JSON.stringify(card.dependsOn)]
     .reduce((sum, value) => sum + Buffer.byteLength(value), 0)
@@ -676,6 +748,7 @@ function changeCard(db, workspace, actor, method, id, input, url) {
   } else {
     db.prepare('INSERT INTO cards (title,description,assignee,dependsOn,status,"commit",evidence,revision,workspace,id) VALUES (?,?,?,?,?,?,?,?,?,?)').run(...data)
   }
+  indexCardLinks(db, workspace, card, existing, Date.now())
   if (stage?.status === card.status) {
     db.prepare('INSERT OR REPLACE INTO card_stages(card,stage) VALUES(?,?)').run(card.id, stage.id)
     card.stage = stage.id
@@ -708,6 +781,7 @@ export function createApi({ dbPath, origin, basePath, trustProxy = false, client
   db.exec(`INSERT INTO browsers(id,workspace,digest,lastSeen)
     SELECT lower(hex(randomblob(16))),id,owner,unixepoch()*1000 FROM workspaces
     WHERE NOT EXISTS (SELECT 1 FROM browsers WHERE workspace=workspaces.id)`)
+  openLinks(db)
   openChannels(db)
   const lacks = (table, column) => !db.prepare(`PRAGMA table_info(${table})`).all().some(col => col.name === column)
   if (lacks('channel_messages', 'member')) {
@@ -1123,7 +1197,7 @@ export function createApi({ dbPath, origin, basePath, trustProxy = false, client
       }
       return room
     }
-    function dashboard(id, historyPage) {
+    function dashboard(id, historyPage, links = 1) {
       const result = inspect(id, ownerActor, now, historyPage)
       const cohorts = available.filter(w=>w.id!==id).map(({id,name})=>({id,name}))
       cohorts.push({id,name:result.name})
@@ -1141,7 +1215,7 @@ export function createApi({ dbPath, origin, basePath, trustProxy = false, client
         .map(({ digest, ...browser }) => ({ ...browser, current: held.has(digest) }))
       const browserRequests = db.prepare(`SELECT id,name,verification,expiresAt FROM browser_requests
         WHERE workspace=? AND expiresAt>? ORDER BY rowid`).all(id, now)
-      return { ...result, workspaceId:id, cohorts, browsers, browserRequests,
+      return { ...result, ...linkPage(db,id,links), workspaceId:id, cohorts, browsers, browserRequests,
         channel:{ peers, invitation, visiting, shared }, cloud:cloud?.state(id) }
     }
 
@@ -1454,7 +1528,10 @@ export function createApi({ dbPath, origin, basePath, trustProxy = false, client
     if (method === 'GET' && path === '/state') {
       const page = url.searchParams.get('history') ?? '1'
       check(/^[1-9]\d{0,5}$/.test(page), 400, 'Invalid history page')
-      return isOwner ? dashboard(workspace, Number(page)) : inspect(workspace, actor, now, Number(page))
+      if (!isOwner) return inspect(workspace, actor, now, Number(page))
+      const links = url.searchParams.get('links') ?? '1'
+      check(/^[1-9]\d{0,5}$/.test(links),400,'Invalid links page')
+      return dashboard(workspace,Number(page),Number(links))
     }
     if (path === '/skills' || path === '/skills.zip' || skillId) {
       check(!isOwner || selected === workspace, 403, 'Select a workshop as its owner')
@@ -1775,6 +1852,28 @@ export function createApi({ dbPath, origin, basePath, trustProxy = false, client
         status=CASE WHEN status IN ('working','review') THEN 'ready' ELSE status END
         WHERE workspace=? AND assignee=?`, workspace, memberId)
       return { ok: true }
+    }
+    if (post && path === '/links') {
+      check(!isOwner,403,'Agent access only')
+      const {card} = input
+      check(typeof card === 'string',400,'Choose a card')
+      const row = query('SELECT assignee FROM cards WHERE workspace=? AND id=?',workspace,card)
+      check(row,404,'Card not found')
+      check(leader || row.assignee === actor.id,403,'Use your assigned card')
+      check(!JSON.stringify(input).includes(bearer),400,'Remove credentials before sharing')
+      const share = value => {
+        const url = webLink(text(value,'link',2048,true))
+        check(url,400,'Use an HTTP or HTTPS link without credentials')
+        run("DELETE FROM card_links WHERE card=? AND url=? AND source='share'",card,url)
+        check(query("SELECT count(*) n FROM card_links WHERE card=? AND source='share'",card).n < 32,
+          409,'This card already has 32 shared links')
+        shareLink(db,workspace,card,url,'share',now)
+        return url
+      }
+      fields(input,['card','url'])
+      const url = share(input.url)
+      reply.status = 201
+      return {card,url}
     }
     const stageId = path.match(/^\/stages\/([a-f0-9-]+)$/)?.[1]
     if ((post && path === '/stages') || (stageId && method === 'DELETE')) {

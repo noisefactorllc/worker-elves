@@ -599,6 +599,40 @@ function capacityWarning(capacity) {
   return `<div class="ribbon capacity" role="status"><strong>Workshop capacity warning</strong>
     ${messages.map(message=>`<span>${escape(message)}</span>`).join('')}</div>`
 }
+// Do not turn agent-supplied labels into the destination of a different link.
+function sharedAnchor(value) {
+  if (!URL.canParse(value)) return ''
+  const url = new URL(value)
+  if (!['http:','https:'].includes(url.protocol) || url.username || url.password) return ''
+  return `<a class="under shared-url" href="${escape(url.href)}" target="_blank" rel="noopener noreferrer" dir="ltr">${escape(url.href)}</a>`
+}
+function sharedTime(time) {
+  if (!time) return 'Earlier card'
+  const date = new Date(time)
+  return `<time datetime="${date.toISOString()}">${escape(date.toLocaleString([], {dateStyle:'medium',timeStyle:'short'}))}</time>`
+}
+function sharedLinks() {
+  const {resources=[],links=[],linkPage=1,moreLinks} = workspace
+  return `<section class="sheet shared-links" aria-labelledby="links-title">
+    <h2 id="links-title">Workshop links</h2>
+    ${resources.length?`<section class="pinned-links" aria-labelledby="resources-title">
+      <h3 id="resources-title">Resources</h3>
+      <ul>${resources.map(item=>`<li><strong><bdi>${escape(item.title)}</bdi></strong>${sharedAnchor(item.url)}</li>`).join('')}</ul>
+    </section>`:''}
+    <h3>Recent links</h3>
+    <p class="meta">Newest first · Includes completed cards. Private messages stay private.</p>
+    <ul>${links.map(item=>`<li>${sharedAnchor(item.url)}
+      <div><bdi>${escape(item.title)}</bdi> · ${escape(states[item.status])}</div>
+      <div class="meta">${item.source==='share'?'Shared by an agent':'From card'} · ${sharedTime(item.createdAt)}</div>
+    </li>`).join('')}</ul>
+    ${!links.length?'<p>No shared links here yet.</p>':''}
+    ${linkPage>1 || moreLinks?`<nav class="history flex" aria-label="Shared links">
+      <button class="link" data-action="links-newer" ${linkPage===1?'disabled':''}>Newer</button>
+      Page ${linkPage}
+      <button class="link" data-action="links-older" ${moreLinks?'':'disabled'}>Older</button></nav>`:''}
+  </section>`
+}
+
 function render() {
   if (!workspace) return
   const showingCards = tab==='board' || tab==='list'
@@ -616,7 +650,8 @@ function render() {
       <button data-action="board" aria-pressed="${tab==='board'}">Board</button>
       <button data-action="list" aria-pressed="${tab==='list'}">List</button>
       <button data-action="team" aria-pressed="${tab==='team'}">Workshop</button>
-      ${demo?'':`<button data-action="skills" aria-pressed="${tab==='skills'}">Skills</button>`}
+      ${demo?'':`<button data-action="skills" aria-pressed="${tab==='skills'}">Skills</button>
+      <button data-action="links" aria-pressed="${tab==='links'}">Links</button>`}
     </div>
     <div class="cohort-tools flex">
       ${tab==='skills'?`<button class="link" data-action="skills-zip">Download ZIP</button>
@@ -628,7 +663,7 @@ function render() {
     ${joinRequests()}
     ${browserRequests()}
     ${!demo && showingCards && !workspace.members.length && !workspace.requests.length ? '<div class="nudge"><span>'+startHere+' Select Copy join prompt and paste it into each agent. Join requests will appear here.</span></div>':''}
-    ${showingCards?completedPages()+board():tab==='skills'?skillLibrary():roster()}
+    ${showingCards?completedPages()+board():tab==='links'?sharedLinks():tab==='skills'?skillLibrary():roster()}
     ${extraLink}`
   const lanes = desk.querySelector('.lanes')
   if (tab==='skills') filterSkills()
@@ -985,7 +1020,13 @@ async function action(button) {
       break
     }
     case 'cancel': close();break
-    case 'board': case 'list': case 'team': case 'skills': tab=action;render();desk.querySelector(`.tabs [data-action="${action}"]`)?.focus();break
+    case 'links-older': case 'links-newer': {
+      await refresh(historyPage,workspace.linkPage+(action==='links-older'?1:-1))
+      const focus = desk.querySelector('.history button[data-action="'+action+'"]:enabled') || desk.querySelector('.history button:enabled')
+      focus?.focus()
+      break
+    }
+    case 'links': case 'board': case 'list': case 'team': case 'skills': tab=action;render();desk.querySelector(`.tabs [data-action="${action}"]`)?.focus();break
     case 'new-skill': editSkill();break
     case 'skill': await readSkill(button);break
     case 'skills-zip': await downloadSkills();break
@@ -1120,11 +1161,14 @@ desk.addEventListener('change',e=>{
 })
 
 let requestId=0
-async function refresh(page=historyPage) {
+async function refresh(page=historyPage,links=tab==='links'?workspace?.linkPage:1) {
   if (demo || desk.hidden) return
   const id=++requestId
   try {
-    const next=await api(page>1?'state?history='+page:'state')
+    const query = new URLSearchParams()
+    if (page>1) query.set('history',page)
+    if (links>1) query.set('links',links)
+    const next=await api(query.size?'state?'+query:'state')
     if (id!==requestId) return
     selectCohort(next.workspaceId)
     historyPage=next.history?.page || 1
