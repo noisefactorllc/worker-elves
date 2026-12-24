@@ -3873,6 +3873,25 @@ test('a card key merges by name, ignores a repeat, reports a gap and keeps the e
   assert.equal((await feed({ ...card, to: 'z9' })).data.result, 'merged')
 })
 
+test('a card key lists its own open cards', async t => {
+  const { send, key, feed, lead, owner } = await feedSetup(t)
+  const one = (await feed({ key: 'one', title: 'One', to: '1' })).data.card
+  const two = (await feed({ key: 'two', title: 'Two', to: '1' })).data.card
+  // The list holds the newest open card of each name of this key and nothing else.
+  const open = async () => (await send('GET', '/feed', { token: key })).data.open
+  await send('POST', '/cards', { ...lead, body: { title: 'By hand' } })
+  const other = await send('POST', '/feeds', { ...owner, body: { name: 'Other' } })
+  await feed({ key: 'one', title: 'Foreign', to: '1' }, other.data.key)
+  assert.deepEqual(await open(), [{ key: 'one', last: '1', card: one }, { key: 'two', last: '1', card: two }])
+  const three = (await feed({ key: 'list', title: 'First', to: '1' })).data.card
+  await send('PATCH', '/cards/' + three.id, { ...lead, body: { revision: 1, status: 'working' } })
+  const four = (await feed({ key: 'list', title: 'Second', to: '2' })).data.card
+  assert.deepEqual((await open()).slice(2), [{ key: 'list', last: '2', card: four }])
+  await send('PATCH', '/cards/' + three.id, { ...lead, body: { revision: 2, status: 'done' } })
+  await send('PATCH', '/cards/' + four.id, { ...lead, body: { revision: 1, status: 'done' } })
+  assert.equal((await open()).length, 2)
+})
+
 test('a card key withdraws only its own waiting card and names dependencies by its own names', async t => {
   const { send, key, feed, cards, lead } = await feedSetup(t)
   const one = (await feed({ key: 'one', title: 'One', to: '1' })).data.card

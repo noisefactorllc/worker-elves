@@ -803,6 +803,13 @@ function feedCard(db, feed, method, input, url) {
     return { result, last: known(name)?.last ?? null,
       card: card ? { id: card.id, title: card.title, status: card.status, revision: card.revision } : null }
   }
+  // Without a name, the program reads the newest open card of each of its own names.
+  if (method === 'GET' && !url.searchParams.has('key')) {
+    return { open: db.prepare(`SELECT f.name AS key,n.last,c.id,c.title,c.status,c.revision,max(c.rowid) AS place
+      FROM feed_cards f JOIN cards c ON c.id=f.card JOIN feed_names n ON n.feed=f.feed AND n.name=f.name
+      WHERE f.feed=? AND c.status<>'done' GROUP BY f.name ORDER BY place`).all(feed.id)
+      .map(({ key, last, id, title, status, revision }) => ({ key, last, card: { id, title, status, revision } })) }
+  }
   if (method !== 'POST') {
     const name = named(url.searchParams.get('key'))
     if (method === 'GET') return answer(known(name) ? 'known' : 'unknown', name)
