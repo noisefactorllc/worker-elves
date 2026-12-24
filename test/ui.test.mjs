@@ -6,6 +6,29 @@ import { startApp, launchBrowser, createLiveWorkspace, submitJoinRequest } from 
 test('dashboard views, focus restoration and small-screen dialog error visibility', async t => {
   const browser = await launchBrowser(t)
 
+  await t.test('blocked cards link to evidence while preserving editable source',async t=>{
+    const {root} = await startApp(t)
+    const page = await browser.newPage(t)
+    await page.goto(root+'#demo')
+    const selector = '[data-action=edit][data-id="5"]'
+    await page.waitFor(`document.querySelector('${selector}')`)
+    const open = ()=>page.eval(`document.querySelector('${selector}').click()`)
+    await open()
+    const evidence = 'Report: https://example.org/review.\n<img src=x> https://user@example.org/private'
+    await page.eval(`document.querySelector('[name=evidence]').value=${JSON.stringify(evidence)}`)
+    await page.eval("document.querySelector('#contents .primary').click()")
+    await page.waitFor("document.querySelector('#shade').hidden")
+    assert.deepEqual(await page.eval('[...document.querySelectorAll(".attention-links a")].map(a=>a.href)'),['https://example.org/review'])
+    await open()
+    assert.equal(await page.eval('document.querySelector(".results-preview img")'),null)
+    assert.equal(await page.eval('document.querySelectorAll(".results-preview a").length'),1)
+    assert.equal(await page.eval('document.querySelector("[name=evidence]").value'),evidence)
+    for (const [width,height] of [[1440,900],[382,580],[594,368],[669,867],[951,585]]) {
+      await page.cdp('Emulation.setDeviceMetricsOverride',{width,height,deviceScaleFactor:1,mobile:width<1000})
+      assert.equal(await page.eval('document.querySelector("#dialog").scrollWidth <= document.querySelector("#dialog").clientWidth'),true)
+    }
+  })
+
   await t.test('How it works introduces the private chat before the steps and stays local', async st => {
     const { root } = await startApp(st)
     const page = await browser.newPage(st)

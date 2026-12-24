@@ -501,6 +501,29 @@ function stagesOf(status) {
 function stageOf(card) {
   return stagesOf(card.status).find(s=>s.id===card.stage)
 }
+function evidenceLink(href) {
+  if (!URL.canParse(href)) return
+  const url = new URL(href)
+  if (['http:','https:'].includes(url.protocol) && !url.username && !url.password) return url
+}
+function attentionLinks(card) {
+  if (card.status !== 'blocked') return ''
+  const links = new Map()
+  for (const line of [card.description, card.evidence].filter(Boolean).join('\n').split(/\r?\n/)) {
+    for (const match of line.matchAll(/https?:\/\/[^\s<>"']+/gi)) {
+      const href = match[0].replace(/[.,;!)\]]+$/, '')
+      const url = evidenceLink(href)
+      if (!url) continue
+      const label = line.slice(0,match.index).trim().match(/^([^:]{1,48}):$/)?.[1]
+      const filename = url.pathname.split('/').filter(Boolean).at(-1)
+      if (!links.has(href)) links.set(href,label || filename || url.hostname)
+    }
+  }
+  if (!links.size) return ''
+  const items = [...links].map(([href,label])=>
+    '<a href="'+escape(href)+'" target="_blank" rel="noopener noreferrer">'+escape(label)+'</a>')
+  return '<div class="attention-links" aria-label="Links for this card">'+items.join('')+'</div>'
+}
 function cardRow(c) {
   const agent = profile(c.assignee)
   const stage = stageOf(c)
@@ -515,7 +538,7 @@ function cardRow(c) {
     <span class="status ${c.status}${stage?' staged':''}">${states[c.status]}${stage?' · <bdi>'+escape(stage.name)+'</bdi>':''}</span>
     <span class="task">${escape(c.title)}${note?`<small class="${pending.length?'waiting':''}">${escape(note)}</small>`:''}</span>
     <span class="owner">${avatar(c.assignee)}${escape(agent?.name||'Unassigned')}</span>
-    <span class="chevron" aria-hidden="true">›</span></button></li>`
+    <span class="chevron" aria-hidden="true">›</span></button>${attentionLinks(c)}</li>`
 }
 function lane(status,stage) {
   const cards = workspace.cards.filter(c=>c.status===status && stageOf(c)===stage)
@@ -813,6 +836,19 @@ function stages() {
       if (cohort===selected && contents.contains(current)) stages()
     })
 }
+function resultsPreview(value) {
+  const lines = value.replace(/\\n/g, '\n').split(/\r?\n/)
+  return lines.filter(line=>line.trim()).map(line=>{
+    const parts = line.split(/(https?:\/\/[^\s<>"']+)/gi)
+    const content = parts.map((part,index)=>{
+      if (index%2===0) return escape(part)
+      const href = part.replace(/[.,;!)\]]+$/, '')
+      if (!evidenceLink(href)) return escape(part)
+      return `<a href="${escape(href)}" target="_blank" rel="noopener noreferrer">${escape(href)}</a>${escape(part.slice(href.length))}`
+    }).join('')
+    return '<p>'+content+'</p>'
+  }).join('')
+}
 function editor(id) {
   const card = workspace.cards.find(c=>c.id===id)
   const deps = [...cardsById.values()].filter(c=>c.id!==id)
@@ -834,7 +870,10 @@ function editor(id) {
       </details>`:''}
     <details ${card?.evidence||card?.commit?'open':''}><summary>Review and test evidence</summary>
       <label>Commit<input name="commit" pattern="[A-Fa-f0-9]{7,64}" value="${escape(card?.commit)}" placeholder="Commit hash"></label>
-      <label>Reported results<textarea rows="6" name="evidence" maxlength="4000">${escape(card?.evidence)}</textarea></label>
+      ${card?.evidence?`<section class="results-preview" aria-label="Reported results">
+        <h3>Reported results</h3>${resultsPreview(card.evidence)}
+      </section><details><summary>Edit reported results</summary>` : ''}
+      <label>Reported results<textarea rows="6" name="evidence" maxlength="4000">${escape(card?.evidence)}</textarea></label>${card?.evidence?'</details>':''}
       <p class="meta">Results are supplied by your team. Check the commit before accepting.</p>
     </details>`
   form(card?'Edit card':'New card',fields,card?'Save changes':'Add card',async data=>{

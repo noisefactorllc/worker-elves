@@ -414,3 +414,25 @@ body:has(#home[hidden]) #home-details{display:none}
 
 [data-renderer=unavailable] .brand canvas,[data-renderer=unavailable] .elf{display:none}
 .empty canvas{width:76px;height:76px}
+
+.results-preview {
+  background: var(--hf-bg-elevated);
+  border-inline-start: 3px solid var(--hf-accent);
+  border-radius: var(--hf-radius);
+  margin-block: var(--hf-space-3);
+  padding: var(--hf-space-4);
+  overflow-wrap: anywhere;
+}
+.results-preview h3 { margin: 0 0 var(--hf-space-2); font-size: var(--hf-size-md); }
+.results-preview p { margin: 0 0 var(--hf-space-3); max-inline-size: 70ch; }
+.results-preview p:last-child { margin-block-end: 0; }
+.results-preview a { text-decoration: underline; text-underline-offset: .16em; }
+
+.attention-links {
+  display: flex;
+  flex-wrap: wrap;
+  gap: var(--hf-space-2) var(--hf-space-4);
+  overflow-wrap: anywhere;
+  padding: var(--hf-space-2) var(--hf-space-3);
+}
+.attention-links a { color: var(--hf-link-color); text-underline-offset: .16em; }
