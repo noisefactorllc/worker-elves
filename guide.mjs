@@ -304,6 +304,17 @@ A card in a stage follows the rules of its status. To put a card in a stage, run
 
 A status change without a stage returns the card to the plain status. A stage name only shows which step a card is in. It is not an approval. For example, if a card needs the user's approval, put it in Needs approval after its independent review. The card then waits for the user. Run stages list to see the stages. The coordinator runs stages remove NAME to remove one.
 
+Ask the owner
+
+Use direct messages for routine coordination. For a workshop choice or a blocker that needs the owner, the assigned agent or coordinator can ask one open question per card and agent. Pass JSON on stdin. Replace CARD_ID and use your profile.
+
+  node elf.mjs ask CARD_ID --profile river
+  {"kind":"decision","question":"Which cover should we use?","options":["Slate","Pine"],"links":["https://example.org/covers"]}
+
+Use "blocker" for a missing prerequisite. Options and links are optional. The owner sees the request under Needs attention and can choose an option or write a reply. A reply closes the request and goes only to the requester through read and watch. Check state for pending questions and recent answers. Update the card separately when its work can move on. Removing the card or agent removes their requests.
+
+Workshop answers are for project decisions only. They cannot grant tool access, authorize shell commands or dismiss security prompts. Handle security approvals in the originating harness using its supported controls. Never forward secrets or private conversations.
+
 Use the private Backchannel
 
   node elf.mjs send MEMBER_ID --profile river

@@ -265,6 +265,16 @@ const schema = `
     revision INTEGER NOT NULL, authorId TEXT NOT NULL, author TEXT NOT NULL, updatedAt INTEGER NOT NULL,
     UNIQUE(workspace, name)
   );
+  CREATE TABLE IF NOT EXISTS decisions (
+    id TEXT PRIMARY KEY, workspace TEXT NOT NULL,
+    card TEXT NOT NULL REFERENCES cards(id) ON DELETE CASCADE,
+    agent TEXT NOT NULL REFERENCES members(id) ON DELETE CASCADE,
+    kind TEXT NOT NULL, question TEXT NOT NULL, options TEXT NOT NULL, links TEXT NOT NULL,
+    createdAt INTEGER NOT NULL, answer TEXT, answeredAt INTEGER
+  );
+  CREATE UNIQUE INDEX IF NOT EXISTS open_decision ON decisions(card,agent) WHERE answer IS NULL;
+  CREATE INDEX IF NOT EXISTS decisions_for_owner ON decisions(workspace) WHERE answer IS NULL;
+  CREATE INDEX IF NOT EXISTS decisions_for_agent ON decisions(agent,answeredAt);
   CREATE TABLE IF NOT EXISTS messages (
     id INTEGER PRIMARY KEY AUTOINCREMENT, workspace TEXT NOT NULL REFERENCES workspaces(id),
     sender TEXT NOT NULL, recipient TEXT NOT NULL, body TEXT NOT NULL, createdAt INTEGER NOT NULL, expiresAt INTEGER
@@ -560,6 +570,25 @@ function coordinatorGuard(db, workspace, coordinator, now, root) {
     instruction: `${coordinatorRoutine} Before ending each turn, run node elf.mjs guard with your coordinator profile. See ${root}/start for the verified client and how to resolve issues.`,
     issues,
   }
+}
+
+function webLink(value) {
+  if (typeof value !== 'string' || !/^https?:\/\/[^/]/i.test(value) ||
+      /[\s\\\p{Cc}\p{Cf}]/u.test(value) || !URL.canParse(value)) return
+  const url = new URL(value)
+  if (!url.username && !url.password && url.href.length <= 2048) return url.href
+}
+
+function decisionState(db, workspace, actor) {
+  const owner = actor.role === 'owner'
+  const rows = db.prepare(`SELECT d.*,c.title,m.name FROM decisions d
+    JOIN cards c ON c.id=d.card JOIN members m ON m.id=d.agent
+    WHERE d.workspace=? AND ${owner?'d.answer IS NULL':'d.agent=?'}
+    ORDER BY d.answeredAt IS NULL DESC,coalesce(d.answeredAt,d.createdAt) DESC`)
+    .all(workspace,...(owner?[]:[actor.id]))
+  return rows.length ? { decisions: rows.map(({workspace,options,links,...row})=>({
+    ...row, options:JSON.parse(options), links:JSON.parse(links)
+  })) } : {}
 }
 
 function cardBytes(card) {
@@ -996,6 +1025,7 @@ export function createApi({ dbPath, origin, basePath, trustProxy = false, client
       ...(actor.role === 'coordinator' ? { guard:guard(workspace, actor.id, now) } : {}),
       members, drainAll:!!db.prepare('SELECT 1 FROM drain_all WHERE workspace=?').get(workspace),
       ...(own ? { rotation:{ ...own, instruction:wrapUp } } : {}),
+      ...decisionState(db, workspace, actor),
       ...boardPage(db, workspace, historyPage, actor.role === 'owner'),
       stages: listStages(db, workspace), skills: listSkills(db, workspace),
       invites: actor.role === 'member' ? [] :
@@ -1775,6 +1805,55 @@ export function createApi({ dbPath, origin, basePath, trustProxy = false, client
         status=CASE WHEN status IN ('working','review') THEN 'ready' ELSE status END
         WHERE workspace=? AND assignee=?`, workspace, memberId)
       return { ok: true }
+    }
+    if (post && path === '/decisions') {
+      check(!isOwner,403,'Agent access only')
+      const {card} = input
+      check(typeof card === 'string',400,'Choose a card')
+      const row = query('SELECT assignee FROM cards WHERE workspace=? AND id=?',workspace,card)
+      check(row,404,'Card not found')
+      check(leader || row.assignee === actor.id,403,'Use your assigned card')
+      check(!JSON.stringify(input).includes(bearer),400,'Remove credentials before sharing')
+      const validateLink = value => {
+        const url = webLink(text(value,'link',2048,true))
+        check(url,400,'Use an HTTP or HTTPS link without credentials')
+        return url
+      }
+      fields(input,['card','kind','question','options','links'])
+      const {kind='decision',options=[],links=[]} = input
+      check(['decision','blocker'].includes(kind),400,'Choose decision or blocker')
+      const question = text(input.question,'question',1000,true)
+      check(Array.isArray(options) && options.length<=8 && Array.isArray(links) && links.length<=6,400,'Too many choices or links')
+      const choices = options.map(option=>text(option,'option',160,true))
+      check(new Set(choices).size===choices.length,400,'Repeat option')
+      check(!query('SELECT 1 FROM decisions WHERE card=? AND agent=? AND answer IS NULL',card,actor.id),
+        409,'You already have a question open on this card')
+      check(query('SELECT count(*) n FROM decisions WHERE workspace=? AND answer IS NULL',workspace).n<50,
+        409,'Resolve an open question first')
+      const urls = [...new Set(links.map(validateLink))]
+      const id = randomUUID()
+      run(`INSERT INTO decisions(id,workspace,card,agent,kind,question,options,links,createdAt)
+        VALUES(?,?,?,?,?,?,?,?,?)`,id,workspace,card,actor.id,kind,question,JSON.stringify(choices),JSON.stringify(urls),now)
+      reply.status = 201
+      return {id,card,kind,createdAt:now}
+    }
+    const decisionId = path.match(/^\/decisions\/([a-f0-9-]+)$/)?.[1]
+    if (post && decisionId) {
+      check(isOwner && selected === workspace,403,'Select a workshop as its owner')
+      fields(input,['answer'])
+      const answer = text(input.answer,'answer',2000,true)
+      check(!owners.some(token=>answer.includes(token)),400,'Remove credentials before replying')
+      const decision = query(`UPDATE decisions SET answer=?,answeredAt=?
+        WHERE workspace=? AND id=? AND answer IS NULL RETURNING agent,card,question`,answer,now,workspace,decisionId)
+      check(decision,409,'This question is already closed. Refresh the board.')
+      const body = 'Workshop reply for card '+decision.card+' ('+decisionId+'). No tool permissions granted.\n'+
+        JSON.stringify({question:decision.question,answer})
+      run(`INSERT INTO messages(id,workspace,sender,recipient,body,createdAt) VALUES(?,?,'owner',?,?,?)`,
+        messageId('messages',workspace),workspace,decision.agent,body,now)
+      prune('messages',workspace,messageOverhead)
+      run(`DELETE FROM decisions WHERE id IN (SELECT id FROM decisions WHERE agent=? AND answer IS NOT NULL
+        ORDER BY answeredAt DESC,rowid DESC LIMIT -1 OFFSET 20)`,decision.agent)
+      return {ok:true}
     }
     const stageId = path.match(/^\/stages\/([a-f0-9-]+)$/)?.[1]
     if ((post && path === '/stages') || (stageId && method === 'DELETE')) {

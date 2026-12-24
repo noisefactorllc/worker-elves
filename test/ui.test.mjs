@@ -6,6 +6,51 @@ import { startApp, launchBrowser, createLiveWorkspace, submitJoinRequest } from 
 test('dashboard views, focus restoration and small-screen dialog error visibility', async t => {
   const browser = await launchBrowser(t)
 
+  await t.test('decisions work at desktop and folded sizes without extra polls',async t=>{
+    const {root} = await startApp(t)
+    const page = await browser.newPage(t)
+    const code = await createLiveWorkspace(page,root)
+    const token = randomBytes(32).toString('base64url')
+    const {id,verification} = await submitJoinRequest(root,code,'Rowan',token)
+    const init = JSON.stringify({method:'POST',headers:{'Content-Type':'application/json'},body:JSON.stringify({role:'coordinator',verification})})
+    assert.equal(await page.eval(`fetch('${root}/api/requests/${id}',${init}).then(r=>r.status)`),200)
+    async function post(path,body) {
+      const response = await fetch(root+'/api/'+path,{method:'POST',headers:{Authorization:'Bearer '+token,
+        'Content-Type':'application/json'},body:JSON.stringify(body)})
+      assert.equal(response.status,201)
+      return response.json()
+    }
+    const card = (await post('cards',{title:'Choose a cover',status:'working',assignee:id,
+      evidence:'https://example.org/report?x=1&y=2'})).id
+    await post('decisions',{card,question:'Which design should we use?',options:['Slate','Pine <img src=x>'],links:['https://example.org/covers']})
+    await page.goto(root+'#home')
+    await page.goto(root+'#dashboard')
+    await page.waitFor('document.querySelector(".attention .shared-url")')
+    const click = selector=>page.eval(`document.querySelector('${selector}').click()`)
+    const fits = async selector=>assert.equal(await page.eval(`document.querySelector('${selector}').scrollWidth <= document.querySelector('${selector}').clientWidth`),true,selector)
+    await page.eval('window.initialCount=performance.getEntriesByType("resource").filter(r=>r.name.includes("/api/state")).length')
+    for (const [width,height] of [[1440,900],[382,580],[594,368],[669,867],[951,585],[375,812],[320,568]]) {
+      await page.cdp('Emulation.setDeviceMetricsOverride',{width,height,deviceScaleFactor:1,mobile:width<1000})
+      await click('[data-action=board]')
+      await fits('html')
+      await fits('.tabs')
+      await fits('.attention')
+      await click('[data-action=list]')
+      await click('[data-action=respond]')
+      await fits('#dialog')
+      assert.equal(await page.eval('document.querySelector(".choices img") === null'),true)
+      await page.press('Escape')
+    }
+    assert.equal(await page.eval('performance.getEntriesByType("resource").filter(r=>r.name.includes("/api/state")).length-initialCount'),0)
+    await click('[data-action=respond]')
+    await click('.choices input')
+    await click('#contents .primary')
+    await page.waitFor('document.querySelector("#shade").hidden && !document.querySelector(".attention")')
+    const inbox = await (await fetch(root+'/api/messages',{headers:{Authorization:'Bearer '+token}})).json()
+    assert.equal(inbox.messages.at(-1).from,'owner')
+    assert.match(inbox.messages.at(-1).body,/Slate/)
+  })
+
   await t.test('How it works introduces the private chat before the steps and stays local', async st => {
     const { root } = await startApp(st)
     const page = await browser.newPage(st)

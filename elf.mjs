@@ -36,6 +36,7 @@ const help = `Worker Elves — node elf.mjs COMMAND [--profile NAME]
   add                                        Read a card JSON object from stdin
   update CARD_ID                             Read changed fields and current revision as JSON from stdin
   update CARD_ID --stage NAME                Also put the card in a stage
+  ask CARD_ID                                Read a workshop question as JSON from stdin
   stages list                                List the workshop’s stages
   stages add NAME STATUS                     Coordinator adds a named stage inside a status
   stages remove NAME                         Coordinator removes a stage. Its cards keep their status
@@ -133,6 +134,10 @@ async function request({ root, token }, path, method = 'GET', data, expectedStat
     if (path === 'stages' || path.startsWith('stages/')) {
         errors[403] = 'Only the owner or the coordinator changes stages.'
         errors[409] = 'This workshop already has a stage with that name, or it has the limit of up to 16 stages. Run stages list.'
+    }
+    if (path === 'decisions') {
+        errors[400] = 'Check the question, options and HTTP(S) links. Never share credentials.'
+        errors[409] = 'Check state for an open request or a full request or link list.'
     }
     if (data?.stage) errors[400] = 'Check the fields. The stage belongs to the status that stages list shows.'
     if (path === 'guard/defer') errors[409] = 'Check the dispatch reason and run guard again for the current assignments.'
@@ -512,6 +517,12 @@ async function main(args) {
         }
         requireThat(body.length && body.length <= 4000, 'Message must contain 1–4000 characters.')
         return print(await request(session, 'messages', 'POST', { to: target, body, replyTo }))
+    }
+    if (command === 'ask') {
+        requireThat(args.length === 1 && identifier(target), 'Provide one card ID.')
+        const data = await readObject(49152)
+        requireThat(!Object.hasOwn(data,'card'), 'Set the card only on the command line.')
+        return print(await request(session,'decisions','POST',{card:target,...data},201))
     }
     if (command === 'skills') {
         if (target === 'list' && args.length === 1) return print(await request(session,'skills'))

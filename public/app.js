@@ -520,7 +520,8 @@ function cardRow(c) {
 function lane(status,stage) {
   const cards = workspace.cards.filter(c=>c.status===status && stageOf(c)===stage)
   const id = 'lane-'+escape(stage?.id || status)
-  const label = stage ? `<span class="stage"><bdi>${escape(stage.name)}</bdi> <small>${states[status]}</small></span>` : states[status]
+  const label = stage ? `<span class="stage"><bdi>${escape(stage.name)}</bdi> <small>${states[status]}</small></span>` :
+    status==='blocked' && workspace.decisions?.length ? 'Blocked cards' : states[status]
   return `<section class="lane" aria-labelledby="${id}">
     <h2 class="status ${status}" id="${id}">${label} <span>${cards.length}</span></h2>
     ${cards.length?`<ul>${cards.map(cardRow).join('')}</ul>`:'<p class="meta">No cards</p>'}
@@ -599,6 +600,61 @@ function capacityWarning(capacity) {
   return `<div class="ribbon capacity" role="status"><strong>Workshop capacity warning</strong>
     ${messages.map(message=>`<span>${escape(message)}</span>`).join('')}</div>`
 }
+// Do not turn agent-supplied labels into the destination of a different link.
+function sharedAnchor(value) {
+  if (!URL.canParse(value)) return ''
+  const url = new URL(value)
+  if (!['http:','https:'].includes(url.protocol) || url.username || url.password) return ''
+  return `<a class="under shared-url" href="${escape(url.href)}" target="_blank" rel="noopener noreferrer" dir="ltr">${escape(url.href)}</a>`
+}
+function sharedTime(time) {
+  if (!time) return 'Earlier card'
+  const date = new Date(time)
+  return `<time datetime="${date.toISOString()}">${escape(date.toLocaleString([], {dateStyle:'medium',timeStyle:'short'}))}</time>`
+}
+function decisionDetails(item) {
+  const kind = item.kind==='blocker'?'Blocker':'Decision'
+  return `<div class="question">
+    <div class="meta">${kind} · <bdi>${escape(item.name)}</bdi> · ${sharedTime(item.createdAt)}</div>
+    <h3><bdi>${escape(item.question)}</bdi></h3>
+    <div>Card · <bdi>${escape(item.title)}</bdi></div>
+    ${item.links.map(sharedAnchor).join('')}
+  </div>`
+}
+function attention() {
+  const pending = workspace.decisions || []
+  if (!pending.length) return ''
+  return `<section class="sheet attention" aria-labelledby="attention-title">
+    <h2 id="attention-title">Needs attention · ${pending.length}</h2>
+    <ul>${pending.map(item=>`<li>${decisionDetails(item)}
+      <button class="primary" data-action="respond" data-id="${escape(item.id)}"
+        aria-label="Respond to ${escape(item.name)} about ${escape(item.title)}">Respond</button></li>`).join('')}</ul>
+    <p class="meta">Workshop decisions only. Use the originating app for security approvals.</p>
+  </section>`
+}
+function respond(id) {
+  const item = workspace.decisions?.find(row=>row.id===id)
+  if (!item || demo) return
+  const cohort = workspace.workspaceId
+  form('Reply to '+item.name,`
+    ${decisionDetails(item)}
+    ${item.options.length?`<fieldset class="choices"><legend>Choose an answer or write your own</legend>
+      ${item.options.map((option,index)=>`<label><input type="radio" name="choice" value="${index}"><bdi>${escape(option)}</bdi></label>`).join('')}
+      <label><input type="radio" name="choice" value="" checked>Write my own</label>
+    </fieldset>`:''}
+    <label>${item.options.length?'Your reply or additional details':'Your reply'}<textarea name="answer" rows="3" maxlength="2000"></textarea></label>
+    <p class="meta">Only this agent receives your reply. Sending closes the request and leaves the card status unchanged. Security approvals stay in the originating app.</p>`,
+    'Send reply',async data=>{
+      const choice = data.get('choice')
+      const answer = [choice ? item.options[Number(choice)] : '',data.get('answer').trim()].filter(Boolean).join('\n')
+      if (!answer || answer.length>2000) throw Error('Choose or write an answer of up to 2,000 characters.')
+      await api('decisions/'+encodeURIComponent(id),'POST',{answer},cohort)
+      if (selected!==cohort) return
+      close()
+      notice('Reply sent to '+item.name+'.')
+      await refresh()
+    },'<button type="button" class="link" data-action="cancel">Cancel</button>')
+}
 function render() {
   if (!workspace) return
   const showingCards = tab==='board' || tab==='list'
@@ -628,7 +684,7 @@ function render() {
     ${joinRequests()}
     ${browserRequests()}
     ${!demo && showingCards && !workspace.members.length && !workspace.requests.length ? '<div class="nudge"><span>'+startHere+' Select Copy join prompt and paste it into each agent. Join requests will appear here.</span></div>':''}
-    ${showingCards?completedPages()+board():tab==='skills'?skillLibrary():roster()}
+    ${showingCards?attention()+completedPages()+board():tab==='skills'?skillLibrary():roster()}
     ${extraLink}`
   const lanes = desk.querySelector('.lanes')
   if (tab==='skills') filterSkills()
@@ -985,6 +1041,7 @@ async function action(button) {
       break
     }
     case 'cancel': close();break
+    case 'respond': respond(id);break
     case 'board': case 'list': case 'team': case 'skills': tab=action;render();desk.querySelector(`.tabs [data-action="${action}"]`)?.focus();break
     case 'new-skill': editSkill();break
     case 'skill': await readSkill(button);break
@@ -1133,7 +1190,7 @@ async function refresh(page=historyPage) {
     if (previous!==key) {
       // Heartbeats must not destroy keyboard focus on otherwise unchanged controls.
       const focused = document.activeElement
-      const row = ['edit','skill'].includes(focused.dataset.action) ? captureFocus(focused) : null
+      const row = ['edit','skill','respond'].includes(focused.dataset.action) ? captureFocus(focused) : null
       const at = row ? -1 : [...desk.querySelectorAll('button,a,select')].indexOf(focused)
       render()
       if (row) {

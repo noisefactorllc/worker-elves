@@ -3617,3 +3617,41 @@ test('optional services receive authenticated roles and only owner hashes for re
   assert.deepEqual((await send('POST','/archives',{cookie,body})).data.hashes,
     [createHash('sha256').update(cookie.split('=')[1]).digest('hex')])
 })
+
+test('owner decisions survive reopen and deliver one private answer to the original requester', async t=>{
+  const {send,workspace,enroll,reopen}=await setup(t)
+  const cookie=await workspace()
+  const agent=await enroll(cookie,'Pine')
+  const peer=await enroll(cookie,'Moss')
+  const owner=async()=> (await send('GET','/state',{cookie})).data
+  const headers={'X-Cohort-Id':(await owner()).workspaceId}
+  const card=(await send('POST','/cards',{cookie,body:{title:'Cover',assignee:agent.id}})).data.id
+  const body={card,question:'Pick a cover?',options:['Pine','Slate'],links:['https://example.org/cover']}
+  const ask=(token,fields={})=>send('POST','/decisions',{token,body:{...body,...fields}})
+  assert.equal((await ask(peer.token)).status,403)
+  for (const fields of [{kind:'approval'},{question:' '},{options:['A',' A']},{links:['javascript:alert(1)']},{agent:peer.id}]) {
+    assert.equal((await ask(agent.token,fields)).status,400)
+  }
+  const request=await ask(agent.token)
+  assert.equal(request.status,201)
+  assert.equal((await ask(agent.token)).status,409)
+  reopen()
+  const {decisions}=await owner()
+  assert.equal(decisions[0].id,request.data.id)
+  assert.equal(decisions[0].agent,agent.id)
+  assert.deepEqual(decisions[0].options,body.options)
+  const path='/decisions/'+request.data.id
+  const answer={answer:'Pine'}
+  assert.equal((await send('POST',path,{token:peer.token,body:answer})).status,403)
+  assert.equal((await send('POST',path,{cookie,body:answer})).status,403)
+  assert.equal((await send('POST',path,{cookie,headers,body:answer})).status,200)
+  assert.equal((await send('POST',path,{cookie,headers,body:answer})).status,409)
+  assert.equal((await owner()).decisions?.length||0,0)
+  const messages=async token=>(await send('GET','/messages',{token})).data.messages
+  const replies=(await messages(agent.token)).filter(m=>m.from==='owner')
+  assert.equal(replies.length,1)
+  assert.ok(replies[0].body.includes(card) && replies[0].body.includes('Pine'))
+  assert.deepEqual(await messages(peer.token),[])
+  assert.equal((await send('GET','/state',{token:agent.token})).data.decisions[0].answer,'Pine')
+  assert.equal((await send('GET','/state',{token:peer.token})).data.decisions,undefined)
+})
