@@ -1,7 +1,10 @@
 import assert from 'node:assert/strict'
 import test from 'node:test'
 import { once } from 'node:events'
-import { readFile } from 'node:fs/promises'
+import { spawnSync } from 'node:child_process'
+import { mkdtemp, readFile, rename, rm, writeFile } from 'node:fs/promises'
+import { tmpdir } from 'node:os'
+import { join } from 'node:path'
 import { createHash } from 'node:crypto'
 import { makeServer } from '../server.mjs'
 
@@ -239,4 +242,67 @@ test('an installed client extension is covered by both digest checks',async t=>{
   const home=await landing.text()
   assert.ok(home.includes(sha(body)))
   assert.match(home,/<h2 id="how-title">[\s\S]*<\/section>\s*<figure>Installed video<\/figure>\s*<footer class="companies">/)
+})
+
+test('the health check fails while the database file cannot be read, and recovers',async t=>{
+  const dir=await mkdtemp(join(tmpdir(),'up-'))
+  t.after(()=>rm(dir,{recursive:true,force:true}))
+  const dbPath=join(dir,'channel.sqlite')
+  const server=makeServer({origin,basePath:'/elves',dbPath,version:'test'})
+  server.listen(0,'127.0.0.1')
+  await once(server,'listening')
+  t.after(()=>new Promise(resolve=>server.close(resolve)))
+  const up=async(expected,status)=>{
+    for (const path of ['/up','/elves/up']) {
+      const reply=await fetch('http://127.0.0.1:'+server.address().port+path)
+      assert.equal(reply.status,expected)
+      assert.equal(reply.headers.get('cache-control'),'no-store')
+      assert.deepEqual(await reply.json(),{status,service:'agent-channel-public',version:'test'})
+    }
+  }
+  await up(200,'ok')
+  // The server stays up with its own connection open in each of these cases.
+  await rename(dbPath,dbPath+'.away')
+  await up(503,'error')
+  const log=await readFile(dbPath+'-wal')
+  await writeFile(dbPath,'')
+  await up(503,'error')
+  assert.deepEqual(await readFile(dbPath+'-wal'),log,'keep the log that can hold the newest writes')
+  await rm(dbPath)
+  await rename(dbPath+'.away',dbPath)
+  await up(200,'ok')
+  // Move the log into the file first. Until then the log holds the header that readers use.
+  const flush=spawnSync(process.execPath,['--input-type=module','-e',`
+    import {DatabaseSync} from 'node:sqlite'
+    const db=new DatabaseSync(process.argv[1])
+    process.exit(db.prepare('PRAGMA wal_checkpoint(TRUNCATE)').get().busy)`,dbPath],{encoding:'utf8',timeout:10000})
+  assert.equal(flush.status,0,flush.stderr)
+  // Damage the header from another process. Closing the file in this one would drop SQLite's locks.
+  const swap=hex=>{
+    const run=spawnSync(process.execPath,['-e',`
+      const fs=require('node:fs'),file=fs.openSync(process.argv[1],'r+'),old=Buffer.alloc(16)
+      fs.readSync(file,old,0,16,0)
+      fs.writeSync(file,Buffer.from(process.argv[2],'hex'),0,16,0)
+      process.stdout.write(old.toString('hex'))`,dbPath,hex],{encoding:'utf8',timeout:10000})
+    assert.equal(run.status,0,run.stderr)
+    return run.stdout
+  }
+  const copy=spawnSync('cp',[dbPath,dbPath+'.copy'],{timeout:10000})
+  assert.equal(copy.status,0)
+  const header=swap('ff'.repeat(16))
+  // Repair it even after a failure. The server cannot close on a damaged file.
+  try { await up(503,'error') } finally { swap(header) }
+  await up(200,'ok')
+  // Empty the same file in place, then put its bytes back.
+  const bytes=await readFile(dbPath+'.copy')
+  const fill=data=>{
+    const run=spawnSync(process.execPath,['-e',`
+      const fs=require('node:fs'),file=fs.openSync(process.argv[1],'r+')
+      fs.ftruncateSync(file,0)
+      fs.writeSync(file,fs.readFileSync(0))`,dbPath],{input:data,timeout:10000})
+    assert.equal(run.status,0,String(run.stderr))
+  }
+  fill('')
+  try { await up(503,'error') } finally { fill(bytes) }
+  await up(200,'ok')
 })

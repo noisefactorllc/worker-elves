@@ -1,5 +1,5 @@
 import { createHash, createHmac, randomBytes, randomInt, randomUUID } from 'node:crypto'
-import { openSync, closeSync } from 'node:fs'
+import { openSync, closeSync, statSync } from 'node:fs'
 import { isIP } from 'node:net'
 import { DatabaseSync } from 'node:sqlite'
 import { pipeline } from 'node:stream'
@@ -1988,7 +1988,26 @@ export function createApi({ dbPath, origin, basePath, trustProxy = false, client
   }
 
   function close() {
-    try { cloud?.close(); maintain(Date.now(), true) } finally { db.close() }
+    try { cloud?.close(); maintain(Date.now(), true) } finally {
+      if (probe !== db) probe.close()
+      db.close()
+    }
   }
-  return { handle, close, cloud }
+  // The main connection answers from its page cache after the file is lost or damaged. This one
+  // caches nothing. Keep it open: a new connection to an empty replacement deletes the live log.
+  const file = dbPath === ':memory:' ? null : statSync(dbPath)
+  const probe = file ? new DatabaseSync(dbPath, { readOnly: true }) : db
+  if (file) probe.exec('PRAGMA cache_size=0')
+  const readable = probe.prepare('SELECT 1 FROM workspaces LIMIT 1')
+  function ready() {
+    try {
+      if (file) {
+        const { dev, ino, size } = statSync(dbPath)
+        if (dev !== file.dev || ino !== file.ino || !size) return false
+      }
+      readable.get()
+      return true
+    } catch { return false }
+  }
+  return { handle, close, ready, cloud }
 }

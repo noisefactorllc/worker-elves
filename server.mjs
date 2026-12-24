@@ -65,6 +65,10 @@ export function makeServer({ origin, basePath = '', dbPath, version = 'local', t
       const file = files.get(rel)
       if (!file) return res.writeHead(404).end('Not found')
       if (!['GET','HEAD'].includes(req.method)) return res.writeHead(405, {Allow:'GET, HEAD'}).end()
+      if (rel === '/up' && !api.ready()) {
+        res.writeHead(503, {'Content-Type':'application/json'})
+        return res.end(req.method === 'HEAD' ? undefined : JSON.stringify({status:'error', service:'agent-channel-public', version}))
+      }
       res.setHeader('Cache-Control', file.cache)
       res.setHeader('ETag', file.etag)
       res.setHeader('Content-Type', file.mime)
