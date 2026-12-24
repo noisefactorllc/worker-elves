@@ -586,7 +586,10 @@ function changeCard(db, workspace, actor, method, id, input, url, now = Date.now
     return { ok: true }
   }
   const allowed = ['title', 'description', 'assignee', 'dependsOn', 'status', 'commit', 'evidence', 'stage']
-  if (actor.role === 'member' || actor.role === 'cloud') allowed.push('activity')
+  const ownCoordinatorCard = actor.role === 'coordinator' && (patch
+    ? existing.assignee === actor.id && (!Object.hasOwn(input, 'assignee') || input.assignee === actor.id)
+    : input.assignee === actor.id)
+  if (actor.role === 'member' || actor.role === 'cloud' || ownCoordinatorCard) allowed.push('activity')
   if (patch) {
     check(input.revision === existing.revision, 409, 'Reload this card before editing')
     allowed.push('revision')
@@ -680,7 +683,8 @@ function changeCard(db, workspace, actor, method, id, input, url, now = Date.now
     card.activityAt = null
   }
   const nextStage = stage?.status === card.status ? stage.id : undefined
-  // Repeating an unchanged update must not write, bump the revision or refresh the timestamp.
+  // Repeating an unchanged update skips the card write, revision bump and timestamp refresh
+  // (the authenticated request itself can still renew workspace expiration above).
   if (patch && existing &&
     ['title', 'description', 'assignee', 'status', 'commit', 'evidence', 'activity'].every(key => card[key] === existing[key]) &&
     card.activityAt === (existing.activityAt ?? null) &&

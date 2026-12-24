@@ -1512,4 +1512,87 @@ test('live activity on the dashboard', async t => {
     await page.waitFor('document.querySelector(".overview-agent .elf-reaction")?.textContent === "🎉"')
     assert.equal(await page.eval('document.querySelector("#live-updates").textContent'), 'Build dashboard: Done.')
   })
+
+  await t.test('recent activity focus survives reorder and removal, and live region stays mounted', async st => {
+    const { root } = await startApp(st)
+    const page = await browser.newPage(st)
+    await page.cdp('Emulation.setDeviceMetricsOverride', { width: 1440, height: 900, deviceScaleFactor: 1, mobile: false })
+    const code = await createLiveWorkspace(page, root)
+    const call = (path, body, method = 'POST') => page.eval(`(async () => {
+      const response = await fetch(${JSON.stringify(root + '/api/' + path)}, {
+        method: ${JSON.stringify(method)}, headers: {'Content-Type': 'application/json'}, body: ${JSON.stringify(JSON.stringify(body))}
+      })
+      if (!response.ok) throw Error(await response.text())
+      return response.json()
+    })()`)
+    const leadToken = randomBytes(32).toString('base64url')
+    const { id: lead, verification: vLead } = await submitJoinRequest(root, code, 'River', leadToken)
+    await call('requests/' + lead, { role: 'coordinator', verification: vLead })
+    const lakeToken = randomBytes(32).toString('base64url')
+    const { id: member, verification: vLake } = await submitJoinRequest(root, code, 'Lake', lakeToken)
+    await call('requests/' + member, { role: 'member', verification: vLake })
+    const agentPatch = async (token, path, body) => {
+      const response = await fetch(root + '/api/' + path, {
+        method: 'PATCH', headers: { Authorization: 'Bearer ' + token, 'Content-Type': 'application/json' }, body: JSON.stringify(body)
+      })
+      const text = await response.text()
+      assert.ok(response.ok, text)
+      return JSON.parse(text)
+    }
+    const refresh = () => page.eval('window.dispatchEvent(new Event("visibilitychange"))')
+
+    const cardA = await call('cards', { title: 'Lead work', assignee: lead, status: 'working' })
+    const cardB = await call('cards', { title: 'Member work', assignee: member, status: 'working' })
+    const a1 = await agentPatch(leadToken, 'cards/' + cardA.id, { revision: cardA.revision, activity: 'Step one' })
+    await new Promise(resolve => setTimeout(resolve, 10))
+    const b1 = await agentPatch(lakeToken, 'cards/' + cardB.id, { revision: cardB.revision, activity: 'Step two' })
+    await refresh()
+    await page.waitFor('document.querySelectorAll(".recent-item").length === 2')
+    assert.deepEqual(
+      await page.eval('[...document.querySelectorAll(".recent-item")].map(el => el.dataset.id)'),
+      [cardB.id, cardA.id]
+    )
+
+    // Capture the mounted live region node and focus the second Recent activity button (cardA).
+    await page.eval('window.__liveNode = document.getElementById("live-updates")')
+    await page.focus(`.recent-item[data-id="${cardA.id}"]`)
+    await new Promise(resolve => setTimeout(resolve, 10))
+    const a2 = await agentPatch(leadToken, 'cards/' + cardA.id, { revision: a1.revision, activity: 'Step one updated' })
+    await refresh()
+    await page.waitFor(`document.querySelector(".recent-item")?.dataset.id === ${JSON.stringify(cardA.id)}`)
+    const afterReorder = JSON.parse(await page.eval(`JSON.stringify({
+      id: document.activeElement?.dataset?.id || '',
+      inRecent: Boolean(document.activeElement?.closest('.recent')),
+      inOverview: Boolean(document.activeElement?.closest('.overview')),
+      sameLive: document.getElementById('live-updates') === window.__liveNode
+    })`))
+    assert.deepEqual(afterReorder, { id: cardA.id, inRecent: true, inOverview: false, sameLive: true })
+
+    // Remove cardA from Recent activity (moves to review): focus falls back to remaining recent item (cardB),
+    // and the same live-region element stays mounted with the milestone announcement.
+    await agentPatch(leadToken, 'cards/' + cardA.id, { revision: a2.revision, status: 'review', evidence: 'Done' })
+    await refresh()
+    await page.waitFor('document.querySelectorAll(".recent-item").length === 1')
+    const afterFirstRemoval = JSON.parse(await page.eval(`JSON.stringify({
+      id: document.activeElement?.dataset?.id || '',
+      inRecent: Boolean(document.activeElement?.closest('.recent')),
+      sameLive: document.getElementById('live-updates') === window.__liveNode,
+      liveText: document.getElementById('live-updates')?.textContent || ''
+    })`))
+    assert.deepEqual(afterFirstRemoval, {
+      id: cardB.id, inRecent: true, sameLive: true, liveText: 'Lead work: In review.'
+    })
+
+    // Remove the last Recent activity item (cardB): focus falls back to the active tab, never BODY.
+    await agentPatch(lakeToken, 'cards/' + cardB.id, { revision: b1.revision, status: 'review', evidence: 'Done' })
+    await refresh()
+    await page.waitFor('!document.querySelector(".recent")')
+    const afterAllRemoved = JSON.parse(await page.eval(`JSON.stringify({
+      tag: document.activeElement?.tagName || '',
+      inTabs: Boolean(document.activeElement?.closest('.tabs')),
+      pressed: document.activeElement?.getAttribute('aria-pressed') || '',
+      sameLive: document.getElementById('live-updates') === window.__liveNode
+    })`))
+    assert.deepEqual(afterAllRemoved, { tag: 'BUTTON', inTabs: true, pressed: 'true', sameLive: true })
+  })
 })

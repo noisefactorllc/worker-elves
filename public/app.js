@@ -104,18 +104,26 @@ function report(error) {
   el.hidden = false
   el.scrollIntoView({block:'nearest'})
 }
+function surfaceOf(el) {
+  if (el.closest('.recent')) return '.recent'
+  if (el.closest('.overview')) return '.overview'
+  return ''
+}
 function captureFocus(el) {
   if (!el || el === document.body) return null
   if (!desk.contains(el)) return {el}
   const {action, id} = el.dataset
-  const same = action ? [...desk.querySelectorAll('button')].filter(item => item.dataset.action === action) : []
-  return {el, inDesk:true, action, id, index:same.indexOf(el)}
+  const surface = surfaceOf(el)
+  const root = surface ? desk.querySelector(surface) : desk
+  const same = action && root ? [...root.querySelectorAll('button')].filter(item => item.dataset.action === action) : []
+  return {el, inDesk:true, action, id, surface, index:same.indexOf(el)}
 }
 function findOpener(target) {
   if (!target) return null
   if (target.el?.isConnected && !target.el.disabled && !target.el.closest('[hidden]')) return target.el
   if (!target.inDesk || desk.hidden || !target.action) return null
-  const same = [...desk.querySelectorAll('button')].filter(item => item.dataset.action === target.action)
+  const root = target.surface ? desk.querySelector(target.surface) : desk
+  const same = root ? [...root.querySelectorAll('button')].filter(item => item.dataset.action === target.action) : []
   if (target.id !== undefined) {
     const exact = same.find(item => item.dataset.id === target.id)
     if (exact) return exact
@@ -714,7 +722,6 @@ function render() {
     ${!demo && showingCards && !workspace.members.length && !workspace.requests.length ? '<div class="nudge"><span>'+startHere+' Select Copy join prompt and paste it into each agent. Join requests will appear here.</span></div>':''}
     ${showingCards?agentOverview()+recentActivity():''}
     ${showingCards?completedPages()+board():tab==='skills'?skillLibrary():roster()}
-    <p class="sr-only" id="live-updates" role="status" aria-live="polite"></p>
     ${extraLink}`
   const lanes = desk.querySelector('.lanes')
   if (tab==='skills') filterSkills()
@@ -1255,7 +1262,7 @@ async function refresh(page=historyPage) {
     if (previous!==key) {
       // Heartbeats must not destroy keyboard focus on otherwise unchanged controls.
       const focused = document.activeElement
-      const row = ['edit','skill'].includes(focused.dataset.action) ? captureFocus(focused) : null
+      const row = ['edit','skill','show-card'].includes(focused.dataset.action) ? captureFocus(focused) : null
       const at = row ? -1 : [...desk.querySelectorAll('button,a,select')].indexOf(focused)
       render()
       if (row) {

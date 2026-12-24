@@ -1761,6 +1761,18 @@ test('working cards publish bounded stamped activity without writes for unchange
   assert.equal((await send('DELETE', '/members/' + other.id, { cookie })).status, 200)
   const removed = await stored()
   assert.deepEqual([removed.status, removed.assignee, removed.activity, removed.activityAt], ['ready', '', '', null])
+
+  // Coordinator can publish activity on its own working card, but never on another agent's card.
+  const own = (await send('POST', '/cards', { ...lead, body: { title: 'Lead task', assignee: lead.id, status: 'working' } })).data
+  const ownNote = await send('PATCH', '/cards/' + own.id, { ...lead, body: { revision: own.revision, activity: 'Triaging queue' } })
+  assert.equal(ownNote.status, 200)
+  assert.equal(ownNote.data.activity, 'Triaging queue')
+  assert.ok(ownNote.data.activityAt >= before)
+  const ownRepeat = await send('PATCH', '/cards/' + own.id, { ...lead, body: { revision: ownNote.data.revision, activity: 'Triaging queue' } })
+  assert.equal(ownRepeat.status, 200)
+  assert.deepEqual([ownRepeat.data.revision, ownRepeat.data.activityAt], [ownNote.data.revision, ownNote.data.activityAt])
+  // Coordinator cannot set activity while reassigning to another member.
+  assert.equal((await send('PATCH', '/cards/' + own.id, { ...lead, body: { revision: ownNote.data.revision, assignee: member.id, activity: 'For member' } })).status, 400)
 })
 
 test('an upgrade adds activity columns and rebuilds the quota index for old cards', async t => {
