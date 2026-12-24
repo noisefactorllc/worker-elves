@@ -55,6 +55,10 @@ function shortCode() {
 }
 const statuses = new Set(['ready', 'working', 'blocked', 'review', 'done'])
 const maxStages = 16
+const maxFeeds = 4
+// Cards of one key that wait for a start, and the names that a key can keep.
+const feedWaiting = 500
+const feedNames = 20_000
 const needsDependencies = status => ['working', 'review', 'done'].includes(status)
 
 class Problem extends Error {
@@ -250,6 +254,30 @@ const schema = `
   );
   CREATE INDEX IF NOT EXISTS changes_by_card ON card_changes(card,id);
   CREATE INDEX IF NOT EXISTS changes_by_team ON card_changes(workspace,id,${storedChangeBytes});
+  -- A card key belongs to a program that can only add cards. The row of each name outlives its card,
+  -- so the program can ask how far the board has followed its source.
+  CREATE TABLE IF NOT EXISTS feeds (
+    id TEXT PRIMARY KEY, workspace TEXT NOT NULL REFERENCES workspaces(id) ON DELETE CASCADE,
+    name TEXT NOT NULL, digest TEXT NOT NULL UNIQUE, lastUsed INTEGER
+  );
+  CREATE INDEX IF NOT EXISTS feeds_by_team ON feeds(workspace);
+  CREATE TABLE IF NOT EXISTS feed_names (
+    feed TEXT NOT NULL REFERENCES feeds(id) ON DELETE CASCADE, name TEXT NOT NULL, last TEXT NOT NULL,
+    PRIMARY KEY (feed,name)
+  );
+  -- The text is a digest of what the program wrote, so an edit by a person is seen.
+  CREATE TABLE IF NOT EXISTS feed_cards (
+    card TEXT PRIMARY KEY REFERENCES cards(id) ON DELETE CASCADE ON UPDATE CASCADE,
+    feed TEXT NOT NULL REFERENCES feeds(id) ON DELETE CASCADE, name TEXT NOT NULL,
+    first TEXT NOT NULL, last TEXT NOT NULL, text TEXT NOT NULL, started INTEGER NOT NULL DEFAULT 0
+  );
+  CREATE INDEX IF NOT EXISTS feed_cards_by_name ON feed_cards(feed,name);
+  CREATE INDEX IF NOT EXISTS waiting_feed_cards ON feed_cards(feed) WHERE started=0;
+  -- A card that has left Ready once stays with the people who worked on it.
+  CREATE TRIGGER IF NOT EXISTS start_feed_card AFTER UPDATE OF status,evidence,"commit" ON cards
+    WHEN NEW.status<>'ready' OR NEW.evidence<>'' OR NEW."commit"<>'' BEGIN
+    UPDATE feed_cards SET started=1 WHERE card=NEW.id AND started=0;
+  END;
   CREATE TABLE IF NOT EXISTS drain_all (
     workspace TEXT PRIMARY KEY REFERENCES workspaces(id) ON DELETE CASCADE
   );
@@ -707,7 +735,7 @@ function changeCard(db, workspace, actor, method, id, input, url) {
 
 // The triggers record a change without its author. The name stays readable after an agent leaves.
 function nameActor(db, workspace, actor, card, revision) {
-  const name = actor.role === 'owner' ? 'Owner' : db.prepare('SELECT name FROM members WHERE id=?').get(actor.id)?.name ?? ''
+  const name = actor.role === 'owner' ? 'Owner' : actor.role === 'feed' ? actor.name : db.prepare('SELECT name FROM members WHERE id=?').get(actor.id)?.name ?? ''
   const row = db.prepare("UPDATE card_changes SET actor=? WHERE card=? AND revision=? AND actor='' RETURNING id").get(name, card, revision)
   if (row && row.id % 64 === 0) trimRecord(db, workspace)
 }
@@ -724,6 +752,94 @@ function trimRecord(db, workspace) {
   db.prepare(`DELETE FROM card_changes WHERE workspace=? AND id<=(SELECT id FROM (
     SELECT id, sum(${storedChangeBytes}) OVER (ORDER BY id DESC) AS used FROM card_changes WHERE workspace=?)
     WHERE used>? ORDER BY id DESC LIMIT 1)`).run(workspace, workspace, recordBudget)
+}
+
+// A program with a card key names each card and the range of its source, for example two commits.
+// The range goes on where the last one ended. Each answer holds that end, also after a refusal.
+function feedCard(db, feed, method, input, url) {
+  const { workspace } = feed
+  const named = value => {
+    check(typeof value === 'string' && /^[\x21-\x7e]{1,200}$/.test(value), 400, 'Invalid key')
+    return value
+  }
+  const known = name => db.prepare('SELECT last FROM feed_names WHERE feed=? AND name=?').get(feed.id, name)
+  // The newest card of a name. An earlier one can still be in progress.
+  const newest = (name, open = false) => db.prepare(`SELECT f.* FROM feed_cards f JOIN cards c ON c.id=f.card
+    WHERE f.feed=? AND f.name=?${open ? " AND c.status<>'done'" : ''} ORDER BY c.rowid DESC LIMIT 1`).get(feed.id, name)
+  const read = id => readCard(db.prepare(`${cardSelect} WHERE c.id=?`).get(id))
+  const digest = card => hash(JSON.stringify([card.title, card.description]))
+  const answer = (result, name) => {
+    const made = newest(name)
+    const card = made && read(made.card)
+    return { result, last: known(name)?.last ?? null,
+      card: card ? { id: card.id, title: card.title, status: card.status, revision: card.revision } : null }
+  }
+  if (method !== 'POST') {
+    const name = named(url.searchParams.get('key'))
+    if (method === 'GET') return answer(known(name) ? 'known' : 'unknown', name)
+    const made = newest(name)
+    check(made, 404, 'Card not found')
+    check(!made.started, 409, 'Work on this card has started')
+    check(digest(read(made.card)) === made.text, 409, 'Someone edited this card')
+    changeCard(db, workspace, feed, 'DELETE', made.card, {}, new URL('?revision=' + read(made.card).revision, url))
+    return answer('withdrawn', name)
+  }
+  fields(input, ['key', 'title', 'description', 'from', 'to', 'dependsOn'])
+  const name = named(input.key)
+  const point = (value, field) => {
+    check(typeof value === 'string' && /^[\x21-\x7e]{1,100}$/.test(value), 400, 'Invalid ' + field)
+    return value
+  }
+  const to = point(input.to, 'to')
+  const from = Object.hasOwn(input, 'from') ? point(input.from, 'from') : null
+  const row = known(name)
+  if (row?.last === to) return answer('repeat', name)
+  if (row && from !== null && from !== row.last) return answer('gap', name)
+  const dependsOn = input.dependsOn ?? []
+  check(Array.isArray(dependsOn) && dependsOn.length <= 31, 400, 'Invalid dependencies')
+  // A card can wait for the open card of another name of the same program.
+  const wanted = dependsOn.map(key => {
+    check(known(named(key)) && key !== name, 400, 'Invalid dependencies')
+    return newest(key, true)?.card
+  }).filter(Boolean)
+  const source = (first, last) => 'Source: ' + (first ? first + '..' : '') + last
+  const body = text(input.description ?? '', 'description', 4000)
+  const waiting = newest(name)
+  const held = waiting && !waiting.started ? read(waiting.card) : null
+  let change
+  if (held) {
+    const line = source(waiting.first, to)
+    // The last writer of a text that a person edited is that person. Then only the source line follows.
+    change = digest(held) === waiting.text ? { title: input.title, description: (body + '\n\n' + line).trim() }
+      : { description: [...held.description.split('\n').filter(l => l !== source(waiting.first, waiting.last)), line].join('\n').trim() }
+    change.dependsOn = [...new Set([...held.dependsOn, ...wanted])]
+    // Finished dependencies hold nothing back. They make room for new ones.
+    if (change.dependsOn.length > 32) change.dependsOn = change.dependsOn.filter(id => read(id).status !== 'done')
+    // An edited text without room for the line stays as it is, and the range goes into a card of its own.
+    if (!change.title && change.description.length > 4000) change = null
+  }
+  let card, first
+  if (change) {
+    first = waiting.first
+    card = changeCard(db, workspace, feed, 'PATCH', held.id, { revision: held.revision, ...change }, url)
+  } else {
+    check(db.prepare('SELECT count(*) AS n FROM feed_cards WHERE feed=? AND started=0').get(feed.id).n < feedWaiting,
+      409, 'Too many cards of this key wait for a start')
+    check(row || db.prepare('SELECT count(*) AS n FROM feed_names WHERE feed=?').get(feed.id).n < feedNames,
+      409, 'This key has no room for another name')
+    // The new card follows the open one of the same name.
+    const open = newest(name, true)
+    if (open) wanted.push(open.card)
+    first = from ?? ''
+    card = changeCard(db, workspace, feed, 'POST', null, {
+      title: input.title, description: (body + '\n\n' + source(first, to)).trim(), dependsOn: [...new Set(wanted)]
+    }, url)
+  }
+  db.prepare('INSERT OR REPLACE INTO feed_names(feed,name,last) VALUES(?,?,?)').run(feed.id, name, to)
+  db.prepare(`INSERT INTO feed_cards(card,feed,name,first,last,text) VALUES(?,?,?,?,?,?)
+    ON CONFLICT(card) DO UPDATE SET last=excluded.last,text=excluded.text`)
+    .run(card.id, feed.id, name, first, to, change && !change.title ? '' : digest(card))
+  return answer(change ? 'merged' : 'added', name)
 }
 
 // Finished cards by the date they were finished. A card from before the record has no date and comes last.
@@ -782,6 +898,7 @@ export function createApi({ dbPath, origin, basePath, trustProxy = false, client
   const joins = limiter(128, hour, workspaceKeys)
   const ownerWrites = limiter(90, minute, workspaceKeys)
   const actorWrites = limiter(90, minute, actorKeys)
+  const feedCalls = limiter(120, minute, actorKeys)
   const workspaceWrites = limiter(240, minute, workspaceKeys)
   if (dbPath !== ':memory:') closeSync(openSync(dbPath, 'a', 0o600))
   const db = new DatabaseSync(dbPath)
@@ -1225,7 +1342,8 @@ export function createApi({ dbPath, origin, basePath, trustProxy = false, client
         .map(({ digest, ...browser }) => ({ ...browser, current: held.has(digest) }))
       const browserRequests = db.prepare(`SELECT id,name,verification,expiresAt FROM browser_requests
         WHERE workspace=? AND expiresAt>? ORDER BY rowid`).all(id, now)
-      return { ...result, workspaceId:id, cohorts, browsers, browserRequests,
+      const feeds = db.prepare('SELECT id,name,lastUsed FROM feeds WHERE workspace=? ORDER BY rowid').all(id)
+      return { ...result, workspaceId:id, cohorts, browsers, browserRequests, feeds,
         channel:{ peers, invitation, visiting, shared }, cloud:cloud?.state(id) }
     }
 
@@ -1247,6 +1365,13 @@ export function createApi({ dbPath, origin, basePath, trustProxy = false, client
     function renew(workspace) {
       if (joined(workspace)) run(`UPDATE workspaces SET expires=? WHERE id=? AND pending=0
         AND EXISTS (SELECT 1 FROM cards WHERE workspace=?)`, now + retention, workspace, workspace)
+    }
+
+    // A board without its last card has the short deadline of an empty one.
+    function shorten(workspace) {
+      if (query('SELECT 1 FROM cards WHERE workspace=?', workspace)) return
+      run('DELETE FROM activity WHERE workspace=?', workspace)
+      run('UPDATE workspaces SET expires=min(expires,?) WHERE id=?', now + day, workspace)
     }
 
     function addMember(workspace, id, name, role, digest, pending) {
@@ -1313,6 +1438,7 @@ export function createApi({ dbPath, origin, basePath, trustProxy = false, client
       check(!query(`SELECT 1 FROM workspaces WHERE owner=$digest OR recovery=$digest
         UNION ALL SELECT 1 FROM invites WHERE digest=$digest
         UNION ALL SELECT 1 FROM members WHERE digest=$digest
+        UNION ALL SELECT 1 FROM feeds WHERE digest=$digest
         UNION ALL SELECT 1 FROM requests WHERE digest=$digest
         UNION ALL SELECT 1 FROM channel_peers WHERE digest=$digest
         UNION ALL SELECT 1 FROM browsers WHERE digest=$digest
@@ -1445,6 +1571,19 @@ export function createApi({ dbPath, origin, basePath, trustProxy = false, client
       return joinChannel(null,digest,...labels)
     }
 
+    // A card key opens this one route. It is no member, so every other route refuses it.
+    if (bearer && path === '/feed') {
+      const feed = query(`SELECT f.id,f.workspace,f.name,f.lastUsed FROM feeds f JOIN workspaces w ON w.id=f.workspace
+        WHERE f.digest=? AND w.expires>?`, hash(bearer), now)
+      check(feed, 401, 'Invalid token')
+      check(['GET', 'POST', 'DELETE'].includes(method), 405, 'Method not allowed')
+      feedCalls(feed.id)
+      if (!(feed.lastUsed > now - minute)) run('UPDATE feeds SET lastUsed=? WHERE id=?', now, feed.id)
+      const result = feedCard(db, { ...feed, role: 'feed' }, method, input, url)
+      if (method === 'DELETE') shorten(feed.workspace)
+      else if (['added', 'merged'].includes(result.result)) renew(feed.workspace)
+      return result
+    }
     const actor = bearer
       ? query(`SELECT m.id,m.name,m.workspace,m.role,m.lastSeen,m.joinedAfter,w.expires FROM current_members m JOIN workspaces w
           ON m.workspace=w.id WHERE m.digest=? AND m.role IN ('member','coordinator') AND w.expires>?`, hash(bearer), now)
@@ -1881,6 +2020,34 @@ export function createApi({ dbPath, origin, basePath, trustProxy = false, client
       run("UPDATE card_changes SET actor='Owner' WHERE workspace=? AND at>=? AND actor=''", workspace, now)
       return { ok: true }
     }
+    const feedId = path.match(/^\/feeds\/([a-f0-9-]+)$/)?.[1]
+    if ((post && path === '/feeds') || (feedId && (post || method === 'DELETE'))) {
+      check(isOwner && selected === workspace, 403, 'Only the owner can change card keys')
+      check(!ownerRecord.pending, 409, 'Approve an agent first')
+      const old = feedId && query('SELECT digest FROM feeds WHERE workspace=? AND id=?', workspace, feedId)
+      if (old) remember(workspace, old.digest)
+      if (method === 'DELETE') {
+        // The cards stay on the board.
+        check(run('DELETE FROM feeds WHERE workspace=? AND id=?', workspace, feedId).changes, 404, 'Card key not found')
+        return { ok: true }
+      }
+      const key = issue()
+      if (feedId) {
+        // The program keeps its names and the ends of its sources.
+        fields(input, [])
+        check(run('UPDATE feeds SET digest=?,lastUsed=NULL WHERE workspace=? AND id=?', hash(key), workspace, feedId).changes, 404, 'Card key not found')
+        return { id: feedId, key }
+      }
+      fields(input, ['name'])
+      const name = displayName(input.name, 'name', 40)
+      const others = db.prepare('SELECT name FROM feeds WHERE workspace=?').all(workspace)
+      check(!others.some(other => other.name.normalize('NFKC').toLowerCase() === name.toLowerCase()), 409, 'This workshop already has a card key with that name.')
+      check(others.length < maxFeeds, 409, 'Card key limit reached')
+      const id = randomUUID()
+      run('INSERT INTO feeds(id,workspace,name,digest) VALUES(?,?,?,?)', id, workspace, name, hash(key))
+      reply.status = 201
+      return { id, name, key }
+    }
     const stageId = path.match(/^\/stages\/([a-f0-9-]+)$/)?.[1]
     if ((post && path === '/stages') || (stageId && method === 'DELETE')) {
       check(isOwner || leader, 403, 'Only the owner or the coordinator can change stages')
@@ -1918,10 +2085,7 @@ export function createApi({ dbPath, origin, basePath, trustProxy = false, client
       if (post) {
         if (!ownerRecord?.pending) renew(workspace)
         reply.status = 201
-      } else if (method === 'DELETE' && !query('SELECT 1 FROM cards WHERE workspace=?', workspace)) {
-        run('DELETE FROM activity WHERE workspace=?', workspace)
-        run('UPDATE workspaces SET expires=min(expires,?) WHERE id=?', now + day, workspace)
-      }
+      } else if (method === 'DELETE') shorten(workspace)
       return card
     }
     if (post && path === '/guard/defer' && cloud?.defer) {

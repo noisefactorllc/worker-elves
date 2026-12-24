@@ -829,8 +829,11 @@ function settings() {
   form('Workspace settings',`
     <label>Name<input required name="name" value="${escape(workspace.name)}" maxlength="100"></label>
     ${extension?.settings || ''}
+    <h3>Card keys</h3>
+    <p>A program with a card key can add cards to this board and do nothing else.</p>
+    <button type="button" class="under" data-action="feeds">${workspace.feeds?.length?'Manage card keys':'Create a card key'}</button>
     <h3>Move dashboard access</h3>
-    <p>This browser holds the owner cookie. New workspaces last an hour. Approve an agent or save a card within the first hour. If no agent joins, the workspace expires 24 hours after you create it, even with cards. An empty board expires 24 hours after the first agent joins${extension?.expiryNote || ' or you remove the last card.'} With at least one card, the workspace expires after 30 days without activity from you or an agent. Open the dashboard at least once every 365 days to renew this browser's cookie. Before clearing cookies or switching devices, make a one-time code. Open Dashboard on the new device and choose “Use a transfer code”. Every signed-in browser will lose access.</p>
+    <p>This browser holds the owner cookie. New workspaces last an hour. Approve an agent or save a card within the first hour. If no agent joins, the workspace expires 24 hours after you create it, even with cards. An empty board expires 24 hours after the first agent joins${extension?.expiryNote || ' or you remove the last card.'} With at least one card, the workspace expires after 30 days without activity from you, an agent or a program with a card key. Open the dashboard at least once every 365 days to renew this browser's cookie. Before clearing cookies or switching devices, make a one-time code. Open Dashboard on the new device and choose “Use a transfer code”. Every signed-in browser will lose access.</p>
     <p>Only this workshop moves. Its coordinator leaves the Backchannel. ${workspace.channel?.shared?'Your other workshops keep the room and its history.':'Transfer permanently deletes its hosted Coordinator Backchannel and message history.'}</p>
     ${extension?.transferNote || ''}
     <button type="button" class="under" data-action="transfer">Create transfer code</button>`,
@@ -858,6 +861,29 @@ function sampleEdit(card, fields) {
   if (card) Object.assign(card,fields)
   else all.push({...fields,id:crypto.randomUUID(),revision:1})
   render()
+}
+function feeds() {
+  const list = workspace.feeds || []
+  const rows = list.map(feed=>`<li class="person"><span class="task"><bdi>${escape(feed.name)}</bdi> <small>${feed.lastUsed?'Last used '+escape(dateAndTime(feed.lastUsed)):'Not used yet'}</small></span>
+    <span class="flex"><button type="button" class="link" data-action="replace-feed" data-id="${escape(feed.id)}">Replace key</button>
+    <button type="button" class="link danger" data-action="remove-feed" data-id="${escape(feed.id)}">Remove</button></span></li>`).join('')
+  form('Card keys',`<p class="meta">A program with a card key can add cards, and change or withdraw its own cards that nobody has started. It cannot read messages or other cards.</p>
+    ${rows?`<ul class="stages">${rows}</ul>`:'<p>No card keys yet.</p>'}
+    <label>Name of the program<input required name="name" maxlength="40" autocomplete="off"></label>`,'Create key',async data=>{
+      const cohort = workspace.workspaceId
+      const {name,key} = await api('feeds','POST',{name:data.get('name')},cohort)
+      if (cohort===selected) showKey(name,key)
+      refresh().catch(report)
+    })
+}
+function showKey(name,key) {
+  // The key is on the page before anything else can fail.
+  show('Key for '+name,`<p>Copy this key now. It is shown only once. Store it where only the program can read it.</p>
+    <input aria-label="Card key" readonly>
+    <p>The program sends each card as JSON to <code>${escape(root)}/api/feed</code> with the header <code>Authorization: Bearer KEY</code>.</p>`)
+  const input = contents.querySelector('input')
+  input.value = key
+  input.select()
 }
 function stages() {
   const list = workspace.stages || []
@@ -1076,6 +1102,24 @@ async function action(button) {
     case 'finished': await finishedCard(id,button);break
     case 'edit': case 'new': editor(id);break
     case 'stages': stages();break
+    case 'feeds': feeds();break
+    case 'replace-feed': {
+      const feed = workspace.feeds.find(f=>f.id===id)
+      if (feed) form('Replace key?',`<p>The present key of <bdi>${escape(feed.name)}</bdi> stops working at once. Its cards stay.</p>`,'Replace key',async()=>{
+        const {key} = await api('feeds/'+id,'POST',{},workspace.workspaceId)
+        showKey(feed.name,key)
+        refresh().catch(report)
+      },'<button type="button" class="link" data-action="cancel">Cancel</button>')
+      break
+    }
+    case 'remove-feed': {
+      const feed = workspace.feeds.find(f=>f.id===id)
+      if (feed) confirmRemoval('Remove card key?',feed.name+' can no longer add cards. Its cards stay on the board.',async()=>{
+        await api('feeds/'+id,'DELETE',undefined,workspace.workspaceId)
+        await refresh()
+      })
+      break
+    }
     case 'remove-stage': {
       const stage = workspace.stages.find(s=>s.id===id)
       if (stage) confirmRemoval('Remove stage?','Cards in '+stage.name+' return to '+states[stage.status]+'.',async()=>{

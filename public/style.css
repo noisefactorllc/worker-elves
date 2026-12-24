@@ -245,6 +245,7 @@ ul{padding:0;margin:0;list-style:none}
 .skills .row{grid-template-columns:minmax(0,1fr) minmax(0,28%) 18px;padding-inline:var(--hf-space-1);overflow-wrap:anywhere}
 .skills ul,#no-skills{margin-top:var(--hf-space-4)}
 #skill-search{margin-top:var(--hf-space-4-half)}
+.stages .person .flex{gap:var(--hf-space-3)}
 .record .row{grid-template-columns:minmax(0,1fr) minmax(0,24%) 190px 18px;padding-inline:var(--hf-space-1);overflow-wrap:anywhere}
 .changes{display:grid;gap:var(--hf-space-3);padding:0;list-style:none}
 .changes li{border-left:2px solid var(--hf-border-subtle);padding-left:var(--hf-space-3);overflow-wrap:anywhere}

@@ -3096,7 +3096,7 @@ test('workspace settings describe the board deadlines and owner cookie in the RE
     'Approve an agent or save a card within the first hour.',
     `If no agent joins, the workspace expires ${unusedHours} hours after you create it, even with cards.`,
     `An empty board expires ${emptyHours} hours after the first agent joins or you remove the last card.`,
-    `With at least one card, the workspace expires after ${idleDays} days without activity from you or an agent.`,
+    `With at least one card, the workspace expires after ${idleDays} days without activity from you, an agent or a program with a card key.`,
     `Open the dashboard at least once every ${cookieDays} days to renew the cookie.`
   ]
   for (const fact of facts) assert.ok(readme.includes(fact), fact)
@@ -3662,8 +3662,8 @@ test('optional services receive authenticated roles and only owner hashes for re
     [createHash('sha256').update(cookie.split('=')[1]).digest('hex')])
 })
 
-async function recordSetup(t) {
-  const context = await setup(t)
+async function recordSetup(t, options) {
+  const context = await setup(t, options)
   const db = new DatabaseSync(context.dbPath)
   db.exec('PRAGMA foreign_keys=ON')
   t.after(() => db.close())
@@ -3817,4 +3817,188 @@ test('an older board gets the finish date and the record in place', async t => {
   const { data } = await send('GET', '/record', { cookie })
   assert.deepEqual(data.cards.map(c => [c.id, Object.hasOwn(c, 'finishedAt')]), [[card.id, false]])
   assert.equal(sql('SELECT count(*) AS n FROM card_changes').n, 0)
+})
+
+async function feedSetup(t, options) {
+  const context = await recordSetup(t, options)
+  const { send, workspace, enroll } = context
+  const cookie = await workspace()
+  const lead = await enroll(cookie, 'Lead', 'coordinator'), river = await enroll(cookie, 'River')
+  const { workspaceId } = (await send('GET', '/state', { cookie })).data
+  const owner = { cookie, headers: { 'x-cohort-id': workspaceId } }
+  const made = await send('POST', '/feeds', { ...owner, body: { name: 'Intake' } })
+  assert.equal(made.status, 201)
+  const feed = async (body, token = made.data.key, headers = {}) => send('POST', '/feed', { token, body, headers })
+  const cards = async () => (await send('GET', '/state', { cookie })).data.cards
+  return { ...context, cookie, owner, lead, river, key: made.data.key, id: made.data.id, feed, cards }
+}
+
+test('a card key merges by name, ignores a repeat, reports a gap and keeps the end of a finished source', async t => {
+  const { send, key, feed, cards, lead, cookie } = await feedSetup(t)
+  const card = { key: 'port:qt', title: 'Port to Qt', description: 'Files: a.glsl' }
+  const added = (await feed({ ...card, from: 'a1', to: 'b2' })).data
+  assert.deepEqual([added.result, added.last, added.card.status, added.card.revision], ['added', 'b2', 'ready', 1])
+  assert.deepEqual((await feed({ ...card, title: 'Other', from: 'a1', to: 'b2' })).data, { ...added, result: 'repeat' })
+  assert.deepEqual((await feed({ ...card, from: 'c3', to: 'd4' })).data, { ...added, result: 'gap' })
+  const merged = (await feed({ ...card, title: 'Port both', description: 'Files: a.glsl b.glsl', from: 'b2', to: 'c3' })).data
+  assert.deepEqual([merged.result, merged.last, merged.card.id, merged.card.title], ['merged', 'c3', added.card.id, 'Port both'])
+  assert.equal((await cards())[0].description, 'Files: a.glsl b.glsl\n\nSource: a1..c3')
+  assert.equal((await send('GET', `/cards/${added.card.id}/changes`, { cookie })).data.changes.at(-1).actor, 'Intake')
+
+  // The coordinator edits the waiting card. Later pushes keep that text and move only the source line.
+  const patch = async body => (await send('PATCH', '/cards/' + added.card.id, { ...lead, body })).data
+  await patch({ revision: 2, description: 'Do a.glsl first.\n\nSource: a1..c3' })
+  for (const [from, to] of [['c3', 'd4'], ['d4', 'e5']]) assert.equal((await feed({ ...card, from, to })).data.result, 'merged')
+  assert.equal((await cards())[0].description, 'Do a.glsl first.\n\nSource: a1..e5')
+  assert.equal((await cards())[0].title, 'Port both')
+
+  // Work starts. The next range becomes a card that waits for this one.
+  await patch({ revision: 5, status: 'working' })
+  const next = (await feed({ ...card, from: 'e5', to: 'f6' })).data
+  assert.equal(next.result, 'added')
+  assert.notEqual(next.card.id, added.card.id)
+  assert.deepEqual((await cards()).find(c => c.id === next.card.id).dependsOn, [added.card.id])
+  await patch({ revision: 6, status: 'done' })
+  await send('PATCH', '/cards/' + next.card.id, { ...lead, body: { revision: 1, status: 'done' } })
+  assert.equal((await feed({ ...card, from: 'e5', to: 'f6' })).data.result, 'repeat')
+  const known = await send('GET', '/feed?key=port:qt', { token: key })
+  assert.deepEqual([known.data.result, known.data.last, known.data.card.status], ['known', 'f6', 'done'])
+  assert.equal((await feed({ ...card, from: 'b2', to: 'c3' })).data.result, 'gap')
+  assert.deepEqual((await feed({ ...card, from: 'f6', to: 'g7' })).data.result, 'added')
+  assert.equal((await send('GET', '/feed?key=nothing', { token: key })).data.result, 'unknown')
+  // Without a start the program says that the source does not continue.
+  assert.equal((await feed({ ...card, to: 'z9' })).data.result, 'merged')
+})
+
+test('a card key withdraws only its own waiting card and names dependencies by its own names', async t => {
+  const { send, key, feed, cards, lead } = await feedSetup(t)
+  const one = (await feed({ key: 'one', title: 'One', to: '1' })).data.card
+  const two = (await feed({ key: 'two', title: 'Two', to: '1', dependsOn: ['one'] })).data.card
+  assert.deepEqual((await cards()).find(c => c.id === two.id).dependsOn, [one.id])
+  for (const dependsOn of [['none'], ['three'], [one.id], 'one']) {
+    assert.equal((await feed({ key: 'three', title: 'Three', to: '1', dependsOn })).status, 400)
+  }
+  const withdraw = name => send('DELETE', '/feed?key=' + name, { token: key })
+  assert.equal((await withdraw('one')).status, 409)
+  const gone = await withdraw('two')
+  assert.deepEqual([gone.status, gone.data], [200, { result: 'withdrawn', last: '1', card: null }])
+  assert.equal((await withdraw('two')).status, 404)
+  assert.equal((await feed({ key: 'two', title: 'Two', to: '1' })).data.result, 'repeat')
+  await send('PATCH', '/cards/' + one.id, { ...lead, body: { revision: 1, status: 'working' } })
+  assert.equal((await withdraw('one')).status, 409)
+  assert.equal((await cards()).length, 1)
+})
+
+test('a card key does nothing else, and stops when it is replaced or removed', async t => {
+  const { send, workspace, key, id, feed, cards, lead, river, owner, cookie, sql } = await feedSetup(t)
+  const own = (await feed({ key: 'one', title: 'One', to: '1' })).data.card
+  const token = { token: key }
+  for (const [method, path, body] of [['GET', '/state'], ['GET', '/messages'], ['POST', '/messages', { to: lead.id, body: 'Hi' }],
+    ['GET', '/record'], ['GET', `/cards/${own.id}/changes`], ['POST', '/cards', { title: 'X' }], ['PATCH', '/cards/' + own.id, { revision: 1, status: 'done' }],
+    ['DELETE', `/cards/${own.id}?revision=1`], ['DELETE', '/members/' + river.id], ['GET', '/skills'], ['POST', '/stages', { name: 'S', status: 'done' }],
+    ['POST', '/feeds', { name: 'Y' }], ['DELETE', '/feeds/' + id], ['POST', '/pairing', {}], ['PATCH', '/workspace', { name: 'Z' }], ['GET', '/channel']]) {
+    assert.equal((await send(method, path, { ...token, body })).status, 401, method + ' ' + path)
+  }
+  // The key cannot set what a person decides, or the fields of another writer.
+  for (const field of [{ status: 'done' }, { assignee: river.id }, { evidence: 'x' }, { stage: '' }, { revision: 1 }]) {
+    assert.equal((await feed({ key: 'one', title: 'One', to: '2', ...field })).status, 400)
+  }
+  // Agents and strangers cannot make or use a key. Another key does not see this one's names.
+  for (const who of [lead, river]) assert.equal((await send('POST', '/feeds', { token: who.token, body: { name: 'Mine' } })).status, 403)
+  assert.equal((await send('GET', '/feed?key=one', { token: lead.token })).status, 401)
+  assert.equal((await send('GET', '/feed?key=one', { cookie })).status, 404)
+  const second = (await send('POST', '/feeds', { ...owner, body: { name: 'Second' } })).data
+  assert.equal((await send('GET', '/feed?key=one', { token: second.key })).data.result, 'unknown')
+  assert.equal((await send('DELETE', '/feed?key=one', { token: second.key })).status, 404)
+  assert.equal((await send('POST', '/feeds', { ...owner, body: { name: 'intake' } })).status, 409)
+  const stranger = await workspace()
+  assert.notEqual((await send('DELETE', '/feeds/' + id, { cookie: stranger })).status, 200)
+  // The key itself is never stored or listed.
+  const state = JSON.stringify((await send('GET', '/state', { cookie })).data)
+  assert.ok(!state.includes(key) && state.includes('"Intake"'))
+  assert.equal(sql('SELECT digest FROM feeds WHERE id=?', id).digest, createHash('sha256').update(key).digest('hex'))
+  assert.equal(JSON.stringify((await send('GET', '/state', { token: lead.token })).data).includes('Intake'), false)
+
+  const fresh = (await send('POST', '/feeds/' + id, { ...owner, body: {} })).data.key
+  assert.equal((await feed({ key: 'one', title: 'One', to: '2' })).status, 401)
+  assert.equal((await feed({ key: 'one', title: 'One', from: '1', to: '2' }, fresh)).data.result, 'merged')
+  assert.equal((await send('DELETE', '/feeds/' + id, owner)).status, 200)
+  assert.equal((await feed({ key: 'one', title: 'One', to: '3' }, fresh)).status, 401)
+  assert.equal(sql('SELECT count(*) AS n FROM recent_keys').n >= 2, true)
+  assert.equal((await cards()).length, 1)
+})
+
+test('a card key has a limit of waiting cards and an allowance of its own', async t => {
+  const { send, feed, key, id, sql, cookie, lead } = await feedSetup(t)
+  await feed({ key: 'first', title: 'First', to: '1' })
+  sql(`WITH RECURSIVE n(i) AS (SELECT 1 UNION ALL SELECT i+1 FROM n WHERE i<499)
+    INSERT INTO cards(id,workspace,title,description,status,assignee,dependsOn,revision,evidence,"commit")
+    SELECT 'f'||i,(SELECT workspace FROM feeds WHERE id=?),'t','','ready','','[]',1,'','' FROM n RETURNING id`, id)
+  sql("INSERT INTO feed_cards(card,feed,name,first,last,text) SELECT id,?,id,'','1','' FROM cards WHERE id LIKE 'f%' AND length(id)<5 RETURNING name", id)
+  assert.equal((await feed({ key: 'more', title: 'More', to: '1' })).status, 409)
+  assert.equal((await feed({ key: 'first', title: 'First', from: '1', to: '2' })).data.result, 'merged')
+  assert.equal((await send('POST', '/cards', { ...lead, body: { title: 'By hand' } })).status, 201)
+  let last
+  for (let i = 0; i < 125 && last !== 429; i++) last = (await send('GET', '/feed?key=first', { token: key })).status
+  assert.equal(last, 429)
+  assert.equal((await send('GET', '/state', { cookie })).status, 200)
+})
+
+test('a card key keeps its board alive, spends no allowance of the members and leaves started work alone', async t => {
+  const { send, feed, key, cookie, lead, river, cards, owner, sql } = await feedSetup(t, { trustProxy: true })
+  const day = 24 * 60 * 60_000, expiry = () => (sql('SELECT max(expires) AS at FROM workspaces').at - Date.now()) / day
+  assert.ok(expiry() <= 1)
+  const one = (await feed({ key: 'a', title: 'A1', to: '1' })).data.card
+  assert.ok(expiry() > 29)
+  assert.equal((await send('DELETE', '/feed?key=a', { token: key })).status, 200)
+  assert.ok(expiry() <= 1)
+  assert.equal((await cards()).length, 0)
+
+  // Work began and went back to Ready. The program can neither withdraw it nor change it.
+  const first = (await feed({ key: 'a', title: 'A1', description: 'Files: a', from: '1', to: '2' })).data.card
+  assert.notEqual(first.id, one.id)
+  const patch = async (id, body) => (await send('PATCH', '/cards/' + id, { ...lead, body })).data
+  await patch(first.id, { revision: 1, status: 'working', evidence: 'Half done' })
+  await patch(first.id, { revision: 2, status: 'ready' })
+  assert.equal((await send('DELETE', '/feed?key=a', { token: key })).status, 409)
+  const second = (await feed({ key: 'a', title: 'A2', from: '2', to: '3' })).data
+  assert.equal(second.result, 'added')
+  // The follow-up leaves. Its name still holds the card that is open.
+  assert.equal((await send('DELETE', '/feed?key=a', { token: key })).data.card.id, first.id)
+  const third = (await feed({ key: 'a', title: 'A3', from: '3', to: '4' })).data.card
+  const b = (await feed({ key: 'b', title: 'B', to: '1', dependsOn: ['a'] })).data.card
+  const depends = async id => (await cards()).find(c => c.id === id).dependsOn
+  assert.deepEqual([await depends(third.id), await depends(b.id)], [[first.id], [third.id]])
+
+  // An assignment is not an edit of the text.
+  await patch(b.id, { revision: 1, assignee: river.id })
+  await feed({ key: 'b', title: 'B two', description: 'Files: a b', from: '1', to: '2' })
+  const merged = (await cards()).find(c => c.id === b.id)
+  assert.deepEqual([merged.title, merged.description, merged.assignee], ['B two', 'Files: a b\n\nSource: 2', river.id])
+  // An edited text that has no room for the source line stays whole.
+  await patch(b.id, { revision: merged.revision, description: 'x'.repeat(4000) })
+  assert.equal((await feed({ key: 'b', title: 'B three', from: '2', to: '3' })).data.result, 'added')
+  assert.equal((await cards()).find(c => c.id === b.id).description.length, 4000)
+
+  // The follow-up can leave. The card that a person edited stays.
+  assert.equal((await send('DELETE', '/feed?key=b', { token: key })).status, 200)
+  assert.equal((await send('DELETE', '/feed?key=b', { token: key })).status, 409)
+
+  // Dependencies that are done make room for new ones.
+  for (let round = 0; round < 2; round++) {
+    const names = Array.from({ length: 20 }, (_, i) => `d${round}-${i}`)
+    for (const name of names) await feed({ key: name, title: name, to: '1' })
+    assert.equal((await feed({ key: 'many', title: 'Many', to: String(round), dependsOn: names })).status, 200)
+    for (const c of await cards()) if (/^d\d/.test(c.title) && c.status !== 'done') {
+      sql("UPDATE cards SET status='done',revision=revision+1 WHERE id=?", c.id)
+    }
+  }
+  // Two busy keys leave the members their own allowance.
+  const other = (await send('POST', '/feeds', { ...owner, body: { name: 'Second' } })).data.key
+  const from = address => ({ 'x-forwarded-for': address })
+  for (let i = 0; i < 121; i++) await Promise.all([[key, '192.0.2.1'], [other, '192.0.2.2']]
+    .map(([token, address]) => feed({ key: 'a', title: 'A', to: '4' }, token, from(address))))
+  assert.equal((await feed({ key: 'a', title: 'A', to: '4' }, other, from('192.0.2.2'))).status, 429)
+  assert.equal((await send('POST', '/cards', { ...lead, body: { title: 'By hand' } })).status, 201)
+  assert.equal((await send('GET', '/state', { cookie })).status, 200)
 })
