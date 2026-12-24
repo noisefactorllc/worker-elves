@@ -182,7 +182,7 @@ test('dashboard views, focus restoration and small-screen dialog error visibilit
     assert.deepEqual((await page.eval(groups))[1], ['In progress 2', '4', '5'])
   })
 
-  await t.test('board and list retain active cards and older completed dependencies across pages', async st => {
+  await t.test('the board shows the latest finished cards and the record keeps every one with its dates', async st => {
     const {root}=await startApp(st)
     const page=await browser.newPage(st)
     await page.cdp('Emulation.setDeviceMetricsOverride', {width:320,height:640,deviceScaleFactor:1,mobile:true})
@@ -193,25 +193,76 @@ test('dashboard views, focus restoration and small-screen dialog error visibilit
         if(!response.ok) throw Error(await response.text())
         return response.json()
       }
-      const first=await add({title:'First',status:'done',evidence:'Original'})
+      const zero=await add({title:'Zero',status:'done'})
+      const first=await add({title:'First',description:'Why <b>first</b>',status:'done',evidence:'Original',commit:'abcdef1',dependsOn:[zero.id]})
       for(let i=0;i<50;i++)await add({title:'Done '+i,status:'done'})
       await add({title:'Next',dependsOn:[first.id]})
+      const last=await add({title:'Begun first'})
+      window.lateCard=last.id
       window.dispatchEvent(new Event('visibilitychange'))
     })()`)
-    await page.waitFor('document.querySelector(".history")')
+    await page.waitFor('document.querySelectorAll(".card").length===12')
+    // The card that was finished last comes first.
+    await page.eval(`fetch('${root}/api/cards/'+lateCard,{method:'PATCH',headers:{'Content-Type':'application/json'},body:JSON.stringify({revision:1,status:'done'})})
+      .then(()=>window.dispatchEvent(new Event('visibilitychange')))`)
+    await page.waitFor('document.querySelectorAll(".card").length===11')
+    assert.equal(await page.eval('document.querySelector("#lane-done ~ ul .task").textContent'),'Begun first')
     assert.equal(await page.eval('document.documentElement.scrollWidth'),320)
-    assert.equal(await page.eval('document.querySelectorAll(".card").length'),51)
+    assert.equal(await page.eval('document.querySelectorAll("#lane-done ~ ul .task")[1].textContent'),'Done 49')
     await page.eval('document.querySelector(".card").click()')
     assert.equal(await page.eval('document.querySelector("[name=dependsOn]:checked").parentNode.textContent'),'First')
     await page.press('Escape')
-    await page.eval('document.querySelector("[data-action=older]").click()')
-    await page.waitFor('document.querySelectorAll(".card").length===2')
     await page.eval('document.querySelector("[data-action=list]").click()')
-    await page.eval('[...document.querySelectorAll(".row")].find(r=>r.textContent.includes("First")).click()')
-    assert.equal(await page.eval('document.querySelector("[name=evidence]").value'),'Original')
+    assert.equal(await page.eval('document.querySelectorAll(".row").length'),11)
+
+    await page.eval('document.querySelector(".board > [data-action=record]").click()')
+    await page.waitFor('document.querySelectorAll(".record .row").length===50')
+    assert.equal(await page.eval('document.activeElement.dataset.action'),'record')
+    assert.match(await page.eval('document.querySelector(".record .row").textContent'),/^\s*Begun first/)
+    await page.eval('document.querySelector("[data-action=older]").click()')
+    await page.waitFor('document.querySelectorAll(".record .row").length===3')
+    assert.equal(await page.eval('document.activeElement.dataset.action'),'newer')
+    await page.eval('document.querySelectorAll(".record .row")[1].click()')
+    await page.waitFor('document.querySelector(".changes li")')
+    for (const width of [320,1280]) {
+      await page.cdp('Emulation.setDeviceMetricsOverride', {width,height:640,deviceScaleFactor:1,mobile:width===320})
+      assert.equal(await page.eval('document.querySelector("#dialog").scrollWidth<=document.querySelector("#dialog").clientWidth'),true)
+      assert.equal(await page.eval('document.documentElement.scrollWidth'),width)
+    }
+    assert.equal(await page.eval('document.querySelector("#contents pre").textContent'),'Why <b>first</b>')
+    assert.match(await page.eval('document.querySelector(".changes li").textContent'),/Owner\s*Status: Done\s*Commit: abcdef1\s*Reported results\s*Original/)
+    // An edit keeps a dependency that the board no longer loads.
+    await page.eval('document.querySelector("#edit-finished").click()')
+    await page.eval('document.querySelector("[name=title]").value="First again"')
+    await page.eval('document.querySelector("#contents form").requestSubmit()')
+    await page.waitFor('document.querySelector("#shade").hidden')
+    await page.waitFor('[...document.querySelectorAll(".record .task")].some(e=>e.textContent==="First again")')
+    const saved=await page.eval(`fetch('${root}/api/record?page=2').then(r=>r.json()).then(r=>r.cards[1].dependsOn.length)`)
+    assert.equal(saved,1)
+    // An edit of the same length changes no total. The page still shows it.
+    await page.eval('document.querySelectorAll(".record .row")[1].click()')
+    await page.eval('document.querySelector("#edit-finished").click()')
+    await page.eval('document.querySelector("[name=title]").value="First AGAIN"')
+    await page.eval('document.querySelector("#contents form").requestSubmit()')
+    await page.waitFor('[...document.querySelectorAll(".record .task")].some(e=>e.textContent==="First AGAIN")')
+    // A click on Newer wins over a refresh that is on its way, whichever answer comes last.
+    await page.eval(`window.plainFetch=window.fetch;window.fetch=async(...a)=>{const r=await plainFetch(...a);await new Promise(d=>setTimeout(d,String(a[0]).endsWith('page=2')?250:120));return r};
+      window.dispatchEvent(new Event('visibilitychange'));setTimeout(()=>document.querySelector('[data-action=newer]').click(),40)`)
+    await page.waitFor('document.querySelectorAll(".record .row").length===50')
+    await new Promise(resolve=>setTimeout(resolve,700))
+    assert.equal(await page.eval('document.querySelectorAll(".record .row").length'),50)
+    await page.eval('window.fetch=window.plainFetch;document.querySelector("[data-action=older]").click()')
+    await page.waitFor('document.querySelectorAll(".record .row").length===3')
+    // An unchanged refresh leaves the page alone.
+    await page.eval('window.sameRow=document.querySelector(".record .row");window.dispatchEvent(new Event("visibilitychange"))')
+    await new Promise(resolve=>setTimeout(resolve,300))
+    assert.equal(await page.eval('window.sameRow.isConnected'),true)
+    // The history of an open card loads only when it is opened.
+    await page.eval('document.querySelector("[data-action=board]").click()')
+    await page.eval('document.querySelector(".card").click()')
+    await page.eval('document.querySelector("#card-history summary").click()')
+    await page.waitFor('document.querySelector("#card-history .changes li")?.textContent.includes("Status: Ready")')
     await page.press('Escape')
-    await page.eval('document.querySelector("[data-action=newer]").click()')
-    await page.waitFor('document.querySelectorAll(".row").length===51')
   })
 
   await t.test('a mobile dashboard refresh preserves the visible column and focused task', async st => {

@@ -19,12 +19,13 @@ const startHere = 'Start each trusted coding agent in its own copy of your share
 let workspace, sampleWorkspace, demo, tab, sortBy = 'status', generation = 0, timer, polling, previous, focusBack, opener, busy = false
 // Selection is per tab. Only the independent HttpOnly grants convey access.
 const selectionKey = 'elves.cohort.' + base
-let selected, skillSearch = '', historyPage = 1
+let selected, skillSearch = '', record
+const latestDone = 10
 try { selected = sessionStorage.getItem(selectionKey) } catch {}
 function selectCohort(id) {
   if (selected !== id) {
     skillSearch = ''
-    historyPage = 1
+    record = null
   }
   selected = id
   try {
@@ -517,23 +518,82 @@ function cardRow(c) {
     <span class="owner">${avatar(c.assignee)}${escape(agent?.name||'Unassigned')}</span>
     <span class="chevron" aria-hidden="true">›</span></button></li>`
 }
+// The finished cards that the board shows, latest first. A card from before its date was kept comes last.
+const latest = cards => demo ? cards : cards.map((c,i)=>[c,i])
+  .sort(([a,i],[b,j])=>(b.finishedAt||0)-(a.finishedAt||0) || j-i).slice(0,latestDone).map(([c])=>c)
 function lane(status,stage) {
-  const cards = workspace.cards.filter(c=>c.status===status && stageOf(c)===stage)
+  const all = workspace.cards.filter(c=>c.status===status && stageOf(c)===stage)
+  const cards = status==='done' ? latest(all) : all
+  // Older finished cards are in the record.
+  const more = status==='done' && (cards.length<all.length || workspace.history)
   const id = 'lane-'+escape(stage?.id || status)
   const label = stage ? `<span class="stage"><bdi>${escape(stage.name)}</bdi> <small>${states[status]}</small></span>` : states[status]
   return `<section class="lane" aria-labelledby="${id}">
     <h2 class="status ${status}" id="${id}">${label} <span>${cards.length}</span></h2>
-    ${cards.length?`<ul>${cards.map(cardRow).join('')}</ul>`:'<p class="meta">No cards</p>'}
+    ${cards.length?`<ul>${cards.map(cardRow).join('')}</ul>`:`<p class="meta">${more?'No recent cards':'No cards'}</p>`}
+    ${more?'<button class="link" data-action="record">All finished cards</button>':''}
   </section>`
 }
-function completedPages() {
-  if (!workspace.history) return ''
-  const {page,pages,total} = workspace.history
-  return `<nav class="history flex" aria-label="Completed cards">
-    <span class="meta" aria-live="polite">${total} completed · Page ${page} of ${pages}</span>
-    <button class="link" data-action="newer" ${page===1?'disabled':''}>Newer</button>
-    <button class="link" data-action="older" ${page===pages?'disabled':''}>Older</button>
-  </nav>`
+const dateAndTime = at => new Date(at).toLocaleString([],{dateStyle:'medium',timeStyle:'short'})
+// Newer and Older win over a refresh in the background.
+let recordRequest = 0, recordWaiting = 0
+async function loadRecord(page=1) {
+  const cohort = workspace.workspaceId
+  const request = ++recordRequest
+  recordWaiting++
+  try {
+    const next = await api('record?page='+page,'GET',undefined,cohort)
+    if (cohort===selected && request===recordRequest) record = next
+  } finally { recordWaiting-- }
+}
+function recordView() {
+  if (!record) return '<section class="sheet"><h2>Record</h2><p role="status">Loading finished cards…</p></section>'
+  const {cards,page,pages,total} = record
+  if (!total) return '<section class="sheet"><h2>Record</h2><p class="empty">Finished cards will appear here with the date of each change.</p></section>'
+  return `<section class="sheet record"><h2>Record</h2>
+    <p class="meta">Every finished card, latest first.</p>
+    <ul>${cards.map(c=>`<li><button class="row" data-action="finished" data-id="${escape(c.id)}">
+      <span class="task">${escape(c.title)}${stageOf(c)?`<small><bdi>${escape(stageOf(c).name)}</bdi></small>`:''}</span>
+      <span class="owner">${avatar(c.assignee)}${escape(profile(c.assignee)?.name||'Unassigned')}</span>
+      <span class="meta">${c.finishedAt?`<time datetime="${new Date(c.finishedAt).toISOString()}">${escape(dateAndTime(c.finishedAt))}</time>`:'No date'}</span>
+      <span class="chevron" aria-hidden="true">›</span></button></li>`).join('')}</ul>
+    ${pages>1?`<nav class="history flex" aria-label="Finished cards">
+      <span class="meta" aria-live="polite">${total} finished · Page ${page} of ${pages}</span>
+      <button class="link" data-action="newer" ${page===1?'disabled':''}>Newer</button>
+      <button class="link" data-action="older" ${page===pages?'disabled':''}>Older</button></nav>`:''}
+  </section>`
+}
+function changeList(changes) {
+  if (!changes.length) return '<p class="meta">No dated changes. The last ones are from before this record started.</p>'
+  return '<ol class="changes">'+changes.map(c=>{
+    const lines = []
+    if (c.status) lines.push('Status: '+states[c.status])
+    if (c.stage!==undefined) lines.push(c.stage?'Stage: '+c.stage:'Left its stage')
+    if (c.assignee!==undefined) lines.push(c.assignee?'Agent: '+c.assignee:'Unassigned')
+    if (c.commit!==undefined) lines.push(c.commit?'Commit: '+c.commit:'Commit cleared')
+    if (c.evidence==='') lines.push('Results cleared')
+    return `<li><p class="meta"><time datetime="${new Date(c.at).toISOString()}">${escape(dateAndTime(c.at))}</time> · <bdi>${escape(c.actor||'Worker Elves')}</bdi></p>
+      ${lines.map(line=>`<p>${escape(line)}</p>`).join('')}
+      ${c.evidence?`<details><summary>Reported results</summary><pre class="skill-body">${escape(c.evidence)}</pre></details>`:''}</li>`
+  }).join('')+'</ol>'
+}
+async function fillChanges(id) {
+  const place = $('#changes')
+  const cohort = workspace.workspaceId
+  let markup
+  try { markup = changeList((await api('cards/'+id+'/changes','GET',undefined,cohort)).changes) }
+  catch (error) { markup = '<p class="meta">'+escape(error.message)+'</p>' }
+  if (contents.contains(place)) place.innerHTML = markup
+}
+function finishedCard(id,button) {
+  const card = record.cards.find(c=>c.id===id)
+  show(card.title,`<p class="meta">Done${stageOf(card)?' · '+escape(stageOf(card).name):''}${card.finishedAt?' · '+escape(dateAndTime(card.finishedAt)):''} · ${escape(profile(card.assignee)?.name||'Unassigned')}${card.commit?' · Commit '+escape(card.commit):''}</p>
+    ${card.description?`<h3>Description</h3><pre class="skill-body">${escape(card.description)}</pre>`:''}
+    ${card.evidence?`<h3>Reported results</h3><pre class="skill-body">${escape(card.evidence)}</pre>`:''}
+    <h3>History</h3><div id="changes"><p role="status">Loading…</p></div>
+    <div class="form-end"><button class="primary" id="edit-finished">Edit card</button></div>`,button)
+  $('#edit-finished').onclick=()=>editor(id,card)
+  return fillChanges(id)
 }
 function board() {
   if (!workspace.cards.length) return `<section class="sheet empty"><canvas width="80" height="80" data-elf="128" aria-hidden="true"></canvas><h2>What’s the first task?</h2>
@@ -541,13 +601,16 @@ function board() {
     <button class="pill" data-action="new">Create your first card</button></section>`
   if (tab==='board') return `<section class="board lanes${workspace.stages?.length?' staged':''}" aria-label="Tasks by status">${
     Object.keys(states).flatMap(status=>[lane(status),...stagesOf(status).map(stage=>lane(status,stage))]).join('')}</section>`
-  const cards = [...workspace.cards]
+  const finished = workspace.cards.filter(c=>c.status==='done')
+  const shown = latest(finished)
+  const cards = [...workspace.cards.filter(c=>c.status!=='done'),...shown]
+  if (sortBy==='created') cards.sort((a,b)=>workspace.cards.indexOf(a)-workspace.cards.indexOf(b))
   const order = ['blocked','working','review','ready','done']
   if (sortBy==='status') cards.sort((a,b)=>order.indexOf(a.status)-order.indexOf(b.status))
   else if (sortBy==='agent') cards.sort((a,b)=>(profile(a.assignee)?.name||'').localeCompare(profile(b.assignee)?.name||''))
   return `<section class="sheet board">
     <div class="sort"><span>Tasks</span><label>Sort by <select id="sort">${options({status:'Status',agent:'Agent',created:'Created'},sortBy)}</select></label></div>
-    <ul>${cards.map(cardRow).join('')}</ul></section>`
+    <ul>${cards.map(cardRow).join('')}</ul>${shown.length<finished.length || workspace.history?'<button class="link" data-action="record">All finished cards</button>':''}</section>`
 }
 function attribution(skill) {
   const author = skill.authorId==='owner' ? 'Owner' : 'Agent <bdi>'+escape(skill.author)+'</bdi>'
@@ -616,6 +679,7 @@ function render() {
       <button data-action="board" aria-pressed="${tab==='board'}">Board</button>
       <button data-action="list" aria-pressed="${tab==='list'}">List</button>
       <button data-action="team" aria-pressed="${tab==='team'}">Workshop</button>
+      ${demo?'':`<button data-action="record" aria-pressed="${tab==='record'}">Record</button>`}
       ${demo?'':`<button data-action="skills" aria-pressed="${tab==='skills'}">Skills</button>`}
     </div>
     <div class="cohort-tools flex">
@@ -628,13 +692,13 @@ function render() {
     ${joinRequests()}
     ${browserRequests()}
     ${!demo && showingCards && !workspace.members.length && !workspace.requests.length ? '<div class="nudge"><span>'+startHere+' Select Copy join prompt and paste it into each agent. Join requests will appear here.</span></div>':''}
-    ${showingCards?completedPages()+board():tab==='skills'?skillLibrary():roster()}
+    ${showingCards?board():tab==='record'?recordView():tab==='skills'?skillLibrary():roster()}
     ${extraLink}`
   const lanes = desk.querySelector('.lanes')
   if (tab==='skills') filterSkills()
   if (lanes && scrollLeft) lanes.scrollLeft = scrollLeft
   renderPeople()
-  previous = JSON.stringify(workspace)
+  previous = view()
 }
 
 function options(values,current) {
@@ -813,8 +877,8 @@ function stages() {
       if (cohort===selected && contents.contains(current)) stages()
     })
 }
-function editor(id) {
-  const card = workspace.cards.find(c=>c.id===id)
+function editor(id,given) {
+  const card = workspace.cards.find(c=>c.id===id) || given
   const deps = [...cardsById.values()].filter(c=>c.id!==id)
   const agents = Object.fromEntries(workspace.members.filter(m=>!m.rotation || m.id===card?.assignee)
     .map(m=>[m.id,(extension?.name(m) || m.name)+(m.rotation?' · '+rotationLabel(m):'')]))
@@ -836,12 +900,14 @@ function editor(id) {
       <label>Commit<input name="commit" pattern="[A-Fa-f0-9]{7,64}" value="${escape(card?.commit)}" placeholder="Commit hash"></label>
       <label>Reported results<textarea rows="6" name="evidence" maxlength="4000">${escape(card?.evidence)}</textarea></label>
       <p class="meta">Results are supplied by your team. Check the commit before accepting.</p>
-    </details>`
+    </details>
+    ${card && !demo?'<details id="card-history"><summary>History</summary><div id="changes"><p role="status">Loading…</p></div></details>':''}`
   form(card?'Edit card':'New card',fields,card?'Save changes':'Add card',async data=>{
     const fields = Object.fromEntries(data)
     fields.title = fields.title.trim()
     if (!fields.title) throw Error('Enter a card title.')
-    fields.dependsOn = data.getAll('dependsOn')
+    // A dependency that this page did not load stays.
+    fields.dependsOn = [...data.getAll('dependsOn'),...(card?.dependsOn || []).filter(key=>!cardsById.has(key))]
     if (card && fields.commit!==card.commit && fields.evidence && fields.evidence===card.evidence) {
       throw Error('Clear or update the evidence for this commit.')
     }
@@ -857,6 +923,7 @@ function editor(id) {
     }
   },card?'<button type="button" id="remove-card" class="link danger">Remove card</button>':'')
   if (!card) contents.querySelector('select[name="assignee"]').value = ''
+  if (card && !demo) $('#card-history').addEventListener('toggle',()=>fillChanges(id),{once:true})
   if (card) $('#remove-card').onclick=()=>confirmRemoval('Remove card?',card.title,async()=>{
     if (demo) {
       if (workspace.cards.some(c=>c.dependsOn.includes(id))) throw Error('Another card depends on this one.')
@@ -990,12 +1057,23 @@ async function action(button) {
     case 'skill': await readSkill(button);break
     case 'skills-zip': await downloadSkills();break
     case 'older': case 'newer': {
-      await refresh(historyPage+(action==='older'?1:-1))
+      await loadRecord(record.page+(action==='older'?1:-1))
+      if (tab!=='record') break
+      render()
       const same = desk.querySelector('.history button[data-action="'+action+'"]:enabled')
       const focus = same || desk.querySelector('.history button:enabled')
       focus?.focus()
       break
     }
+    case 'record': {
+      tab = 'record'
+      render()
+      desk.querySelector('.tabs [data-action="record"]')?.focus()
+      await loadRecord()
+      if (tab==='record') { render(); desk.querySelector('.tabs [data-action="record"]')?.focus() }
+      break
+    }
+    case 'finished': await finishedCard(id,button);break
     case 'edit': case 'new': editor(id);break
     case 'stages': stages();break
     case 'remove-stage': {
@@ -1119,21 +1197,29 @@ desk.addEventListener('change',e=>{
   if(e.target.id==='sort') {sortBy=e.target.value;render();$('#sort').focus()}
 })
 
+// What the page shows. A redraw is needed only when this differs.
+const view = () => JSON.stringify([workspace,tab==='record' ? record : null])
 let requestId=0
-async function refresh(page=historyPage) {
+async function refresh() {
   if (demo || desk.hidden) return
   const id=++requestId
   try {
-    const next=await api(page>1?'state?history='+page:'state')
+    const next=await api('state')
     if (id!==requestId) return
     selectCohort(next.workspaceId)
-    historyPage=next.history?.page || 1
     workspace=next
-    const key = JSON.stringify(next)
-    if (previous!==key) {
+    if (tab==='record' && !recordWaiting) {
+      // An open page of the record shows its own changes. The state holds only the latest cards.
+      const request = recordRequest
+      const page = record?.page || 1
+      const fresh = await api('record?page='+page,'GET',undefined,next.workspaceId)
+      if (id!==requestId) return
+      if (request===recordRequest && tab==='record') record = fresh
+    }
+    if (previous!==view()) {
       // Heartbeats must not destroy keyboard focus on otherwise unchanged controls.
       const focused = document.activeElement
-      const row = ['edit','skill'].includes(focused.dataset.action) ? captureFocus(focused) : null
+      const row = ['edit','skill','finished'].includes(focused.dataset.action) ? captureFocus(focused) : null
       const at = row ? -1 : [...desk.querySelectorAll('button,a,select')].indexOf(focused)
       render()
       if (row) {

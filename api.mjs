@@ -32,9 +32,14 @@ const cardBudget = 32 * 1024 * 1024
 const maxActiveCards = 5000
 const historyBudget = 256 * 1024 * 1024
 const historySize = 50
+// Dated changes have a limit of their own. The oldest entries leave first, so a full record never stops work.
+const recordBudget = 32 * 1024 * 1024
+const changeOverhead = 160
 const cardOverhead = 224
 const storedCardBytes = `${cardOverhead} + octet_length(title) + octet_length(description) +
   octet_length(evidence) + octet_length("commit") + octet_length(dependsOn)`
+const storedChangeBytes = `${changeOverhead} + octet_length(coalesce(evidence,'')) + octet_length(coalesce("commit",'')) +
+  octet_length(coalesce(assignee,'')) + octet_length(coalesce(stage,'')) + octet_length(actor)`
 const messageBudget = 512 * 1024
 const skillBudget = 128 * 1024
 const maxMessages = 2000
@@ -235,9 +240,16 @@ const schema = `
   );
   CREATE INDEX IF NOT EXISTS cards_by_stage ON card_stages(stage);
   -- A card that changes status leaves a stage of its earlier status, whatever changed it.
-  CREATE TRIGGER IF NOT EXISTS leave_stage AFTER UPDATE OF status ON cards WHEN NEW.status<>OLD.status BEGIN
-    DELETE FROM card_stages WHERE card=NEW.id AND NEW.status<>(SELECT status FROM stages WHERE id=card_stages.stage);
-  END;
+  -- Each change of a card with its date. Triggers write it, so no writer can leave it out.
+  -- An empty actor is a change that the service made itself.
+  CREATE TABLE IF NOT EXISTS card_changes (
+    id INTEGER PRIMARY KEY AUTOINCREMENT, workspace TEXT NOT NULL,
+    card TEXT NOT NULL REFERENCES cards(id) ON DELETE CASCADE ON UPDATE CASCADE,
+    at INTEGER NOT NULL, actor TEXT NOT NULL DEFAULT '', revision INTEGER NOT NULL,
+    status TEXT, stage TEXT, assignee TEXT, evidence TEXT, "commit" TEXT
+  );
+  CREATE INDEX IF NOT EXISTS changes_by_card ON card_changes(card,id);
+  CREATE INDEX IF NOT EXISTS changes_by_team ON card_changes(workspace,id,${storedChangeBytes});
   CREATE TABLE IF NOT EXISTS drain_all (
     workspace TEXT PRIMARY KEY REFERENCES workspaces(id) ON DELETE CASCADE
   );
@@ -380,15 +392,20 @@ function openChannels(db) {
     COMMIT;`)
 }
 
-const cardSelect = `SELECT c.id, c.title, c.description, c.status, c.assignee, c.dependsOn, c.revision, c.evidence, c."commit", s.stage
+const cardSelect = `SELECT c.id, c.title, c.description, c.status, c.assignee, c.dependsOn, c.revision, c.evidence, c."commit", c.finishedAt, s.stage
   FROM cards c LEFT JOIN card_stages s ON s.card=c.id`
-function readCard({ stage, ...card }) {
-  return { ...card, dependsOn: JSON.parse(card.dependsOn), ...(stage ? { stage } : {}) }
+function readCard({ stage, finishedAt, ...card }) {
+  return { ...card, dependsOn: JSON.parse(card.dependsOn), ...(stage ? { stage } : {}), ...(finishedAt ? { finishedAt } : {}) }
 }
 
 function cardUsage(db, workspace, completed) {
   return db.prepare(`SELECT count(*) AS count, coalesce(sum(${storedCardBytes}),0) AS used
     FROM cards WHERE workspace=? AND (status='done')=?`).get(workspace, Number(completed))
+}
+
+// A brief list leaves out the long texts. A client that edits a card must read the full state.
+function brief({ description, evidence, ...card }) {
+  return card
 }
 
 function boardPage(db, workspace, requested, owner) {
@@ -408,11 +425,11 @@ function boardPage(db, workspace, requested, owner) {
   }
   const pages = Math.max(1, Math.ceil(total / historySize))
   const page = Math.min(requested, pages)
-  // Page completed work by creation order. The board and guard always see every active card.
+  // Page completed work from the latest finished. A card from before its date was kept comes last. The board and guard always see every active card.
   const cards = db.prepare(`${cardSelect} WHERE c.rowid IN (
     SELECT rowid FROM cards WHERE workspace=? AND status<>'done'
     UNION ALL SELECT rid FROM (SELECT rowid AS rid FROM cards WHERE workspace=? AND status='done'
-      ORDER BY rowid DESC LIMIT ? OFFSET ?)
+      ORDER BY finishedAt DESC, rowid DESC LIMIT ? OFFSET ?)
     ) ORDER BY c.rowid`).all(workspace, workspace, historySize, (page - 1) * historySize).map(readCard)
   if (pages === 1) return { ...result, cards }
   const visible = new Set(cards.map(c => c.id))
@@ -680,8 +697,73 @@ function changeCard(db, workspace, actor, method, id, input, url) {
     db.prepare('INSERT OR REPLACE INTO card_stages(card,stage) VALUES(?,?)').run(card.id, stage.id)
     card.stage = stage.id
   } else db.prepare('DELETE FROM card_stages WHERE card=?').run(card.id)
+  if (existing?.stage !== card.stage) recordStage(db, workspace, card)
+  nameActor(db, workspace, actor, card.id, card.revision)
+  const { finishedAt } = db.prepare('SELECT finishedAt FROM cards WHERE id=?').get(card.id)
+  if (finishedAt) card.finishedAt = finishedAt
+  else delete card.finishedAt
   return card
 }
+
+// The triggers record a change without its author. The name stays readable after an agent leaves.
+function nameActor(db, workspace, actor, card, revision) {
+  const name = actor.role === 'owner' ? 'Owner' : db.prepare('SELECT name FROM members WHERE id=?').get(actor.id)?.name ?? ''
+  const row = db.prepare("UPDATE card_changes SET actor=? WHERE card=? AND revision=? AND actor='' RETURNING id").get(name, card, revision)
+  if (row && row.id % 64 === 0) trimRecord(db, workspace)
+}
+
+function recordStage(db, workspace, card) {
+  const name = card.stage ? db.prepare('SELECT name FROM stages WHERE id=?').get(card.stage).name : ''
+  const { changes } = db.prepare('UPDATE card_changes SET stage=? WHERE card=? AND revision=?').run(name, card.id, card.revision)
+  if (!changes) db.prepare('INSERT INTO card_changes(workspace,card,at,revision,stage) VALUES(?,?,?,?,?)')
+    .run(workspace, card.id, Date.now(), card.revision, name)
+}
+
+function trimRecord(db, workspace) {
+  // Add up from the newest change. Everything older than the limit leaves.
+  db.prepare(`DELETE FROM card_changes WHERE workspace=? AND id<=(SELECT id FROM (
+    SELECT id, sum(${storedChangeBytes}) OVER (ORDER BY id DESC) AS used FROM card_changes WHERE workspace=?)
+    WHERE used>? ORDER BY id DESC LIMIT 1)`).run(workspace, workspace, recordBudget)
+}
+
+// Finished cards by the date they were finished. A card from before the record has no date and comes last.
+function recordPage(db, workspace, requested) {
+  const { total } = db.prepare("SELECT count(*) AS total FROM cards WHERE workspace=? AND status='done'").get(workspace)
+  const pages = Math.max(1, Math.ceil(total / historySize))
+  const page = Math.min(requested, pages)
+  const cards = db.prepare(`${cardSelect} WHERE c.workspace=? AND c.status='done'
+    ORDER BY c.finishedAt DESC, c.rowid DESC LIMIT ? OFFSET ?`)
+    .all(workspace, historySize, (page - 1) * historySize).map(readCard)
+  return { cards, page, pages, total }
+}
+
+// These need the finishedAt column, which an older database gets after the schema.
+const recordSchema = `
+  CREATE INDEX IF NOT EXISTS finished_cards ON cards(workspace,finishedAt) WHERE status='done';
+  CREATE TRIGGER IF NOT EXISTS record_new_card AFTER INSERT ON cards BEGIN
+    INSERT INTO card_changes(workspace,card,at,revision,status,assignee,evidence,"commit")
+      VALUES(NEW.workspace,NEW.id,unixepoch('subsec')*1000,NEW.revision,NEW.status,
+        (SELECT name FROM members WHERE id=NEW.assignee),nullif(NEW.evidence,''),nullif(NEW."commit",''));
+    UPDATE cards SET finishedAt=unixepoch('subsec')*1000 WHERE id=NEW.id AND status='done' AND finishedAt IS NULL;
+  END;
+  -- A null field did not change. An empty one was cleared. Names stay readable after a member leaves.
+  CREATE TRIGGER IF NOT EXISTS record_card_change AFTER UPDATE OF status,assignee,evidence,"commit" ON cards
+    WHEN NEW.status<>OLD.status OR NEW.assignee<>OLD.assignee OR NEW.evidence<>OLD.evidence OR NEW."commit"<>OLD."commit"
+  BEGIN
+    INSERT INTO card_changes(workspace,card,at,revision,status,stage,assignee,evidence,"commit")
+      VALUES(NEW.workspace,NEW.id,unixepoch('subsec')*1000,NEW.revision,
+        CASE WHEN NEW.status<>OLD.status THEN NEW.status END,
+        CASE WHEN EXISTS (SELECT 1 FROM card_stages c JOIN stages s ON s.id=c.stage WHERE c.card=NEW.id AND s.status<>NEW.status) THEN '' END,
+        CASE WHEN NEW.assignee<>OLD.assignee THEN coalesce((SELECT name FROM members WHERE id=NEW.assignee),'') END,
+        CASE WHEN NEW.evidence<>OLD.evidence THEN NEW.evidence END,
+        CASE WHEN NEW."commit"<>OLD."commit" THEN NEW."commit" END);
+    -- A stage belongs to one status. A card that changes its status leaves the stage.
+    DELETE FROM card_stages WHERE card=NEW.id AND NEW.status<>(SELECT status FROM stages WHERE id=card_stages.stage);
+    UPDATE cards SET finishedAt=CASE WHEN NEW.status='done' THEN unixepoch('subsec')*1000 END
+      WHERE id=NEW.id AND NEW.status<>OLD.status;
+  END;
+  DROP TRIGGER IF EXISTS leave_stage;
+`
 
 export function createApi({ dbPath, origin, basePath, trustProxy = false, clientHash, cloudFactory }) {
   const secure = new URL(origin).protocol === 'https:'
@@ -710,6 +792,8 @@ export function createApi({ dbPath, origin, basePath, trustProxy = false, client
     WHERE NOT EXISTS (SELECT 1 FROM browsers WHERE workspace=workspaces.id)`)
   openChannels(db)
   const lacks = (table, column) => !db.prepare(`PRAGMA table_info(${table})`).all().some(col => col.name === column)
+  if (lacks('cards', 'finishedAt')) db.exec('ALTER TABLE cards ADD COLUMN finishedAt INTEGER')
+  db.exec(recordSchema)
   if (lacks('channel_messages', 'member')) {
     // An agent's name follows it to each message that it sent. A guest has no member ID.
     db.exec(`BEGIN IMMEDIATE;
@@ -1460,7 +1544,21 @@ export function createApi({ dbPath, origin, basePath, trustProxy = false, client
     if (method === 'GET' && path === '/state') {
       const page = url.searchParams.get('history') ?? '1'
       check(/^[1-9]\d{0,5}$/.test(page), 400, 'Invalid history page')
-      return isOwner ? dashboard(workspace, Number(page)) : inspect(workspace, actor, now, Number(page))
+      const state = isOwner ? dashboard(workspace, Number(page)) : inspect(workspace, actor, now, Number(page))
+      if (url.searchParams.get('brief') === '1') state.cards = state.cards.map(brief)
+      return state
+    }
+    if (method === 'GET' && path === '/record') {
+      const page = url.searchParams.get('page') ?? '1'
+      check(/^[1-9]\d{0,5}$/.test(page), 400, 'Invalid record page')
+      return recordPage(db, workspace, Number(page))
+    }
+    const changesOf = method === 'GET' && path.match(/^\/cards\/([a-f0-9-]+)\/changes$/)?.[1]
+    if (changesOf) {
+      check(query('SELECT 1 FROM cards WHERE workspace=? AND id=?', workspace, changesOf), 404, 'Card not found')
+      return { changes: db.prepare(`SELECT at,actor,revision,status,stage,assignee,evidence,"commit" FROM card_changes
+        WHERE card=? ORDER BY id DESC LIMIT 200`).all(changesOf)
+        .map(row => Object.fromEntries(Object.entries(row).filter(([, value]) => value !== null))) }
     }
     if (path === '/skills' || path === '/skills.zip' || skillId) {
       check(!isOwner || selected === workspace, 403, 'Select a workshop as its owner')
@@ -1780,6 +1878,7 @@ export function createApi({ dbPath, origin, basePath, trustProxy = false, client
       run(`UPDATE cards SET assignee='',revision=revision+1,
         status=CASE WHEN status IN ('working','review') THEN 'ready' ELSE status END
         WHERE workspace=? AND assignee=?`, workspace, memberId)
+      run("UPDATE card_changes SET actor='Owner' WHERE workspace=? AND at>=? AND actor=''", workspace, now)
       return { ok: true }
     }
     const stageId = path.match(/^\/stages\/([a-f0-9-]+)$/)?.[1]
@@ -1787,6 +1886,9 @@ export function createApi({ dbPath, origin, basePath, trustProxy = false, client
       check(isOwner || leader, 403, 'Only the owner or the coordinator can change stages')
       if (method === 'DELETE') {
         // The cards of the stage keep their status and their revision.
+        run(`INSERT INTO card_changes(workspace,card,at,actor,revision,stage)
+          SELECT c.workspace,c.id,?,?,c.revision,'' FROM card_stages l JOIN cards c ON c.id=l.card WHERE c.workspace=? AND l.stage=?`,
+        now, isOwner ? 'Owner' : actor.name, workspace, stageId)
         check(run('DELETE FROM stages WHERE workspace=? AND id=?', workspace, stageId).changes, 404, 'Stage not found')
         return { ok: true }
       }

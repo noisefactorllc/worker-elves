@@ -1681,7 +1681,8 @@ test('an upgrade adds stages to an existing board without changing its cards', a
   const card = (await send('POST', '/cards', { ...lead, body: { title: 'Before' } })).data
   reopen(() => {
     const db = new DatabaseSync(dbPath)
-    try { db.exec('DROP TRIGGER leave_stage; DROP TABLE card_stages; DROP TABLE stages') } finally { db.close() }
+    try { db.exec(`DROP TRIGGER record_card_change; DROP TABLE card_stages; DROP TABLE stages;
+      CREATE TRIGGER leave_stage AFTER UPDATE OF status ON cards BEGIN SELECT 1; END`) } finally { db.close() }
   })
   const state = (await send('GET', '/state', lead)).data
   assert.deepEqual(state.stages, [])
@@ -3659,4 +3660,161 @@ test('optional services receive authenticated roles and only owner hashes for re
   assert.equal((await send('POST','/archives',{token,body})).status,403)
   assert.deepEqual((await send('POST','/archives',{cookie,body})).data.hashes,
     [createHash('sha256').update(cookie.split('=')[1]).digest('hex')])
+})
+
+async function recordSetup(t) {
+  const context = await setup(t)
+  const db = new DatabaseSync(context.dbPath)
+  db.exec('PRAGMA foreign_keys=ON')
+  t.after(() => db.close())
+  return { ...context, sql: (text, ...values) => db.prepare(text).get(...values) }
+}
+
+test('every change of a card is dated and names its author, also after the author leaves', async t => {
+  const { send, workspace, enroll, sql } = await recordSetup(t)
+  const cookie = await workspace()
+  const lead = await enroll(cookie, 'Lead', 'coordinator'), river = await enroll(cookie, 'River')
+  const asLead = { token: lead.token }, asRiver = { token: river.token }, start = Date.now() - 1
+  const stage = (await send('POST', '/stages', { cookie, body: { name: 'Waiting', status: 'blocked' } })).data
+  const patch = async (who, card, body) => {
+    const r = await send('PATCH', '/cards/' + card.id, { ...who, body: { revision: card.revision, ...body } })
+    assert.equal(r.status, 200, JSON.stringify(r.data))
+    return r.data
+  }
+  let card = (await send('POST', '/cards', { cookie, body: { title: 'One' } })).data
+  card = await patch(asLead, card, { assignee: river.id })
+  card = await patch(asRiver, card, { status: 'working' })
+  card = await patch(asRiver, card, { evidence: 'First result' })
+  card = await patch(asLead, card, { stage: stage.id })
+  card = await patch(asLead, card, { stage: '' })
+  card = await patch(asLead, card, { title: 'Only the title' })
+  card = await patch(asLead, card, { status: 'done', commit: 'abcdef1', evidence: 'Checked' })
+  const read = async (who = { cookie }) => (await send('GET', `/cards/${card.id}/changes`, who)).data.changes
+  const changes = await read()
+  assert.ok(changes.every((c, i) => c.at >= start && c.at <= Date.now() + 1 && (!i || c.at <= changes[i - 1].at)))
+  assert.deepEqual(changes.map(({ at, revision, ...c }) => c), [
+    { actor: 'Lead', status: 'done', evidence: 'Checked', commit: 'abcdef1' },
+    { actor: 'Lead', stage: '' },
+    { actor: 'Lead', status: 'blocked', stage: 'Waiting' },
+    { actor: 'River', evidence: 'First result' },
+    { actor: 'River', status: 'working' },
+    { actor: 'Lead', assignee: 'River' },
+    { actor: 'Owner', status: 'ready' }
+  ])
+  assert.deepEqual(await read(asRiver), changes)
+
+  let other = (await send('POST', '/cards', { cookie, body: { title: 'Two', assignee: river.id, dependsOn: [card.id] } })).data
+  assert.equal((await send('DELETE', '/members/' + river.id, { cookie })).status, 200)
+  const left = (await send('GET', `/cards/${other.id}/changes`, { cookie })).data.changes
+  assert.deepEqual(left.map(({ actor, assignee }) => [actor, assignee]), [['Owner', ''], ['Owner', 'River']])
+  // The removal itself is the newest change of the first card. Earlier ones keep their author.
+  assert.deepEqual((await read()).slice(0, 5).map(c => c.actor), ['Owner', 'Lead', 'Lead', 'Lead', 'River'])
+
+  // Another cohort sees neither the card nor its record.
+  const stranger = await workspace()
+  assert.equal((await send('GET', `/cards/${card.id}/changes`, { cookie: stranger })).status, 404)
+  assert.equal((await send('GET', '/record', { cookie: stranger })).data.total, 0)
+  // A service that writes the database directly is recorded without an author.
+  sql("UPDATE cards SET status='blocked',revision=revision+1 WHERE id=?", other.id)
+  assert.equal((await send('GET', `/cards/${other.id}/changes`, { cookie })).data.changes[0].actor, '')
+  assert.equal((await send('DELETE', `/cards/${other.id}?revision=${other.revision + 2}`, { cookie })).status, 200)
+  assert.equal(sql('SELECT count(*) AS n FROM card_changes WHERE card=?', other.id).n, 0)
+})
+
+test('the record lists finished cards by date, with original dates and undated cards last', async t => {
+  const { send, workspace, enroll, sql } = await recordSetup(t)
+  const cookie = await workspace()
+  await enroll(cookie, 'Lead', 'coordinator')
+  const add = async title => (await send('POST', '/cards', { cookie, body: { title, status: 'done', evidence: 'E ' + title } })).data
+  const cards = []
+  for (let i = 0; i < 52; i++) cards.push(await add('Card ' + i))
+  await send('POST', '/cards', { cookie, body: { title: 'Open', dependsOn: [cards[0].id] } })
+  const old = Date.UTC(2026, 2, 4)
+  sql('UPDATE cards SET finishedAt=? WHERE id=?', old, cards[51].id)
+  sql('UPDATE cards SET finishedAt=NULL WHERE id=?', cards[50].id)
+  const first = (await send('GET', '/record', { cookie })).data
+  assert.deepEqual([first.cards.length, first.page, first.pages, first.total], [50, 1, 2, 52])
+  assert.equal(first.cards[0].id, cards[49].id)
+  const second = (await send('GET', '/record?page=9', { cookie })).data
+  assert.deepEqual([second.page, second.cards.map(c => [c.id, c.finishedAt])], [2, [[cards[51].id, old], [cards[50].id, undefined]]])
+  assert.equal(second.cards[0].evidence, 'E Card 51')
+  assert.equal((await send('GET', '/record?page=0', { cookie })).status, 400)
+
+  const full = (await send('GET', '/state', { cookie })).data
+  const brief = (await send('GET', '/state?brief=1', { cookie })).data
+  assert.ok(full.cards.every(c => typeof c.evidence === 'string' && typeof c.description === 'string'))
+  assert.deepEqual(brief.cards, full.cards.map(({ description, evidence, ...c }) => c))
+})
+
+test('a full record drops its oldest changes and never stops work', async t => {
+  const { send, workspace, sql } = await recordSetup(t)
+  const cookie = await workspace(), other = await workspace()
+  await send('POST', '/cards', { cookie: other, body: { title: 'Elsewhere' } })
+  const card = (await send('POST', '/cards', { cookie, body: { title: 'Busy' } })).data
+  const { workspace: id } = sql('SELECT workspace FROM cards WHERE id=?', card.id)
+  // Each text takes 16,000 bytes of the 32 MiB.
+  sql(`WITH RECURSIVE n(i) AS (SELECT 1 UNION ALL SELECT i+1 FROM n WHERE i<2200)
+    INSERT INTO card_changes(workspace,card,at,actor,revision,evidence) SELECT ?,?,i,'x',0,printf('%.*c',16000,'e') FROM n`, id, card.id)
+  let current = card
+  for (let i = 0; i < 64; i++) {
+    const r = await send('PATCH', '/cards/' + card.id, { cookie, body: { revision: current.revision, evidence: 'Step ' + i } })
+    assert.equal(r.status, 200)
+    current = r.data
+  }
+  const { used, oldest } = sql('SELECT sum(octet_length(evidence)) AS used, min(at) AS oldest FROM card_changes WHERE workspace=?', id)
+  assert.ok(used <= 32 * 1024 * 1024 && used > 30 * 1024 * 1024)
+  assert.ok(oldest > 1)
+  const { changes } = (await send('GET', `/cards/${card.id}/changes`, { cookie })).data
+  assert.deepEqual([changes.length, changes[0].evidence], [200, 'Step 63'])
+  assert.equal(sql("SELECT count(*) AS n FROM card_changes WHERE workspace<>?", id).n, 1)
+})
+
+test('a card has its finish date while it is done, and each way out of a stage is recorded', async t => {
+  const { send, workspace, sql } = await recordSetup(t)
+  const cookie = await workspace()
+  const post = async (path, body) => (await send('POST', path, { cookie, body })).data
+  const early = await post('/cards', { title: 'Early' })
+  for (let i = 0; i < 51; i++) await post('/cards', { title: 'Later ' + i, status: 'done' })
+  sql('UPDATE cards SET finishedAt=finishedAt-60000')
+  let card = (await send('PATCH', '/cards/' + early.id, { cookie, body: { revision: 1, status: 'done' } })).data
+  assert.ok(card.finishedAt > Date.now() - 60000 && card.finishedAt <= Date.now() + 1)
+  // The card that was finished last is on the first page, however old it is.
+  const page = async () => (await send('GET', '/state', { cookie })).data.cards.find(c => c.id === early.id)
+  assert.equal((await page()).finishedAt, card.finishedAt)
+  sql('DELETE FROM card_changes WHERE card=?', early.id)
+  assert.equal((await send('GET', '/record', { cookie })).data.cards[0].id, early.id)
+  card = (await send('PATCH', '/cards/' + early.id, { cookie, body: { revision: card.revision, status: 'review' } })).data
+  assert.equal(Object.hasOwn(card, 'finishedAt'), false)
+  assert.equal(Object.hasOwn(await page(), 'finishedAt'), false)
+
+  const stage = await post('/stages', { name: 'QA', status: 'review' })
+  const newest = async () => {
+    const { at, ...change } = (await send('GET', `/cards/${early.id}/changes`, { cookie })).data.changes[0]
+    return change
+  }
+  card = (await send('PATCH', '/cards/' + early.id, { cookie, body: { revision: card.revision, stage: stage.id } })).data
+  // A service writes the status directly.
+  sql("UPDATE cards SET status='blocked',revision=revision+1 WHERE id=?", early.id)
+  assert.deepEqual(await newest(), { actor: '', revision: 5, status: 'blocked', stage: '' })
+  assert.equal(sql('SELECT count(*) AS n FROM card_stages').n, 0)
+  card = (await send('PATCH', '/cards/' + early.id, { cookie, body: { revision: 5, status: 'review', stage: stage.id } })).data
+  assert.deepEqual(await newest(), { actor: 'Owner', revision: 6, status: 'review', stage: 'QA' })
+  assert.equal((await send('DELETE', '/stages/' + stage.id, { cookie })).status, 200)
+  assert.deepEqual(await newest(), { actor: 'Owner', revision: 6, stage: '' })
+})
+
+test('an older board gets the finish date and the record in place', async t => {
+  const { send, workspace, reopen, sql, dbPath } = await recordSetup(t)
+  const cookie = await workspace()
+  const card = (await send('POST', '/cards', { cookie, body: { title: 'Old', status: 'done' } })).data
+  reopen(() => {
+    const db = new DatabaseSync(dbPath)
+    try {
+      db.exec(`DROP TRIGGER record_new_card; DROP TRIGGER record_card_change; DROP TABLE card_changes;
+        DROP INDEX finished_cards; ALTER TABLE cards DROP COLUMN finishedAt`)
+    } finally { db.close() }
+  })
+  const { data } = await send('GET', '/record', { cookie })
+  assert.deepEqual(data.cards.map(c => [c.id, Object.hasOwn(c, 'finishedAt')]), [[card.id, false]])
+  assert.equal(sql('SELECT count(*) AS n FROM card_changes').n, 0)
 })
