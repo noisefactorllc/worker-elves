@@ -266,6 +266,13 @@ test('dashboard views, focus restoration and small-screen dialog error visibilit
     assert.equal(await page.eval('document.documentElement.scrollWidth'),320)
     await page.waitFor('document.querySelectorAll(".record .row").length===3')
     assert.equal(await page.eval('document.activeElement.dataset.action'),'newer')
+    // A change by somebody else updates the chart, and keeps the open table and the focus.
+    await page.eval(`(()=>{const s=document.querySelector(".weekly summary");s.parentNode.open=true;s.focus()})()`)
+    await page.eval(`fetch('${root}/api/cards',{method:'POST',headers:{'Content-Type':'application/json'},body:JSON.stringify({title:'Another'})})
+      .then(()=>window.dispatchEvent(new Event('visibilitychange')))`)
+    await page.waitFor('document.querySelector(".weekly tbody td").textContent==="2"')
+    assert.equal(await page.eval('document.querySelector(".weekly details").open'),true)
+    assert.equal(await page.eval('document.activeElement.tagName'),'SUMMARY')
     await page.eval('document.querySelectorAll(".record .row")[1].click()')
     await page.waitFor('document.querySelector(".changes li")')
     for (const width of [320,1280]) {

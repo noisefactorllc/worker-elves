@@ -3754,7 +3754,7 @@ test('a full record drops its oldest changes and never stops work', async t => {
   const { workspace: id } = sql('SELECT workspace FROM cards WHERE id=?', card.id)
   // Each text takes 16,000 bytes of the 32 MiB.
   sql(`WITH RECURSIVE n(i) AS (SELECT 1 UNION ALL SELECT i+1 FROM n WHERE i<2200)
-    INSERT INTO card_changes(workspace,card,at,actor,revision,evidence) SELECT ?,?,i,'x',0,printf('%.*c',16000,'e') FROM n`, id, card.id)
+    INSERT INTO card_changes(workspace,card,at,actor,revision,evidence) SELECT ?,?,i,'x',1,printf('%.*c',16000,'e') FROM n`, id, card.id)
   let current = card
   for (let i = 0; i < 64; i++) {
     const r = await send('PATCH', '/cards/' + card.id, { cookie, body: { revision: current.revision, evidence: 'Step ' + i } })
@@ -4065,4 +4065,33 @@ test('the weekly flow counts every card once in each week and follows it from st
   assert.deepEqual(moves, [[], ['done,ready,1', 'ready,working,1'], ['ready,done,1', 'working,done,1']])
   assert.deepEqual(await flow(other), [])
   assert.equal((await send('GET', '/record/flow')).status, 401)
+})
+
+test('a card that is older than its history keeps its place in the past weeks', async t => {
+  const { send, workspace, reopen, sql, dbPath } = await recordSetup(t)
+  const cookie = await workspace()
+  const add = async (title, status) => (await send('POST', '/cards', { cookie, body: { title, status } })).data
+  const still = await add('Still'), moved = await add('Moved'), old = await add('Old', 'done')
+  reopen(() => {
+    const db = new DatabaseSync(dbPath)
+    try {
+      db.exec(`DROP TRIGGER record_new_card; DROP TRIGGER record_card_change; DROP TABLE card_changes;
+        DROP INDEX finished_cards; ALTER TABLE cards DROP COLUMN finishedAt`)
+    } finally { db.close() }
+  })
+  // The history starts with the state of each open card. That entry is not a change.
+  assert.equal(sql('SELECT count(*) AS n FROM card_changes').n, 2)
+  assert.deepEqual((await send('GET', `/cards/${still.id}/changes`, { cookie })).data.changes, [])
+  assert.equal(sql('SELECT count(*) AS n FROM card_changes WHERE card=?', old.id).n, 0)
+  sql('UPDATE card_changes SET at=at-15*86400000 RETURNING id')
+  assert.equal((await send('PATCH', '/cards/' + moved.id, { cookie, body: { revision: 1, status: 'working' } })).status, 200)
+  const flow = async () => (await send('GET', '/record/flow', { cookie })).data.weeks.map(w => w.cards)
+  const weeks = [{ ready: 2 }, { ready: 2 }, { ready: 1, working: 1 }]
+  assert.deepEqual(await flow(), weeks)
+  // A second start adds nothing.
+  reopen()
+  assert.equal(sql('SELECT count(*) AS n FROM card_changes').n, 3)
+  // The limit of the history can remove the entry of a card that does not move.
+  sql('DELETE FROM card_changes WHERE card=? RETURNING id', still.id)
+  assert.deepEqual(await flow(), weeks)
 })

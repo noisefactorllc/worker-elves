@@ -248,6 +248,7 @@ const schema = `
   -- A card that changes status leaves a stage of its earlier status, whatever changed it.
   -- Each change of a card with its date. Triggers write it, so no writer can leave it out.
   -- An empty actor is a change that the service made itself.
+  -- Revision 0 is the state in which this history found an older card.
   CREATE TABLE IF NOT EXISTS card_changes (
     id INTEGER PRIMARY KEY AUTOINCREMENT, workspace TEXT NOT NULL,
     card TEXT NOT NULL REFERENCES cards(id) ON DELETE CASCADE ON UPDATE CASCADE,
@@ -880,19 +881,27 @@ const week = 7 * 24 * 60 * minute
 function weeklyFlow(db, workspace, now, weeks = 12) {
   const cards = new Map()
   const at = index => now - (weeks - index) * week
-  const track = id => cards.get(id) ?? cards.set(id, { states: Array(weeks + 1).fill(''), finished: new Set(), next: 0, status: '' }).get(id)
+  const track = (id, status) => cards.get(id) ??
+    cards.set(id, { states: Array(weeks + 1).fill(''), finished: new Set(), next: 0, status, recorded: false }).get(id)
+  // The history has a limit. A card whose entries are gone had its state at least since the oldest one that is left.
+  const started = db.prepare('SELECT at FROM card_changes WHERE workspace=? ORDER BY id LIMIT 1').get(workspace)?.at ?? now
+  const keep = (seen, until) => {
+    for (; seen.next <= weeks && at(seen.next) < until; seen.next++) {
+      if (seen.recorded || at(seen.next) >= started) seen.states[seen.next] = seen.status
+    }
+  }
   for (const { card, at: time, status } of db.prepare(`SELECT card,at,status FROM card_changes
     WHERE workspace=? AND status IS NOT NULL ORDER BY id`).iterate(workspace)) {
-    const seen = track(card)
-    while (seen.next <= weeks && at(seen.next) < time) seen.states[seen.next++] = seen.status
+    const seen = track(card, '')
+    keep(seen, time)
     // A second entry for a finished card, such as one from an import, does not finish it again.
-    if (status === 'done' && seen.status !== 'done') seen.finished.add(seen.next)
+    if (status === 'done' && seen.status !== 'done') seen.finished.add(Math.min(seen.next, weeks))
     seen.status = status
+    seen.recorded = true
   }
-  // The board knows the state of today, also for a card that is older than its history.
   for (const { id, status, finishedAt } of db.prepare('SELECT id,status,finishedAt FROM cards WHERE workspace=?').iterate(workspace)) {
-    const seen = track(id)
-    while (seen.next <= weeks) seen.states[seen.next++] = seen.status
+    const seen = track(id, status)
+    keep(seen, Infinity)
     if (status === 'done' && !seen.finished.size && finishedAt) {
       for (let i = 0; i <= weeks; i++) if (at(i) >= finishedAt) seen.states[i] = 'done'
       seen.finished.add(Math.max(0, Math.ceil(weeks - (now - finishedAt) / week)))
@@ -945,6 +954,9 @@ const recordSchema = `
       WHERE id=NEW.id AND NEW.status<>OLD.status;
   END;
   DROP TRIGGER IF EXISTS leave_stage;
+  INSERT INTO card_changes(workspace,card,at,revision,status)
+    SELECT workspace,id,unixepoch('subsec')*1000,0,status FROM cards WHERE status<>'done'
+      AND NOT EXISTS (SELECT 1 FROM card_changes WHERE card=cards.id AND status IS NOT NULL);
 `
 
 export function createApi({ dbPath, origin, basePath, trustProxy = false, clientHash, cloudFactory }) {
@@ -965,6 +977,7 @@ export function createApi({ dbPath, origin, basePath, trustProxy = false, client
   const ownerWrites = limiter(90, minute, workspaceKeys)
   const actorWrites = limiter(90, minute, actorKeys)
   const feedCalls = limiter(120, minute, actorKeys)
+  const flowCalls = limiter(60, minute, workspaceKeys)
   const workspaceWrites = limiter(240, minute, workspaceKeys)
   if (dbPath !== ':memory:') closeSync(openSync(dbPath, 'a', 0o600))
   const db = new DatabaseSync(dbPath)
@@ -1758,12 +1771,15 @@ export function createApi({ dbPath, origin, basePath, trustProxy = false, client
       check(/^[1-9]\d{0,5}$/.test(page), 400, 'Invalid record page')
       return recordPage(db, workspace, Number(page))
     }
-    if (method === 'GET' && path === '/record/flow') return weeklyFlow(db, workspace, now)
+    if (method === 'GET' && path === '/record/flow') {
+      flowCalls(workspace)
+      return weeklyFlow(db, workspace, now)
+    }
     const changesOf = method === 'GET' && path.match(/^\/cards\/([a-f0-9-]+)\/changes$/)?.[1]
     if (changesOf) {
       check(query('SELECT 1 FROM cards WHERE workspace=? AND id=?', workspace, changesOf), 404, 'Card not found')
       return { changes: db.prepare(`SELECT at,actor,revision,status,stage,assignee,evidence,"commit" FROM card_changes
-        WHERE card=? ORDER BY id DESC LIMIT 200`).all(changesOf)
+        WHERE card=? AND revision>0 ORDER BY id DESC LIMIT 200`).all(changesOf)
         .map(row => Object.fromEntries(Object.entries(row).filter(([, value]) => value !== null))) }
     }
     if (path === '/skills' || path === '/skills.zip' || skillId) {

@@ -19,7 +19,7 @@ const startHere = 'Start each trusted coding agent in its own copy of your share
 let workspace, sampleWorkspace, demo, tab, sortBy = 'status', generation = 0, timer, polling, previous, focusBack, opener, busy = false
 // Selection is per tab. Only the independent HttpOnly grants convey access.
 const selectionKey = 'elves.cohort.' + base
-let selected, skillSearch = '', record, flow
+let selected, skillSearch = '', record, flow, flowCards
 const latestDone = 10
 try { selected = sessionStorage.getItem(selectionKey) } catch {}
 function selectCohort(id) {
@@ -540,13 +540,17 @@ const dateAndTime = at => new Date(at).toLocaleString([],{dateStyle:'medium',tim
 // Newer and Older win over a refresh in the background.
 let recordRequest = 0, recordWaiting = 0
 async function loadRecord(page=1) {
-  const cohort = workspace.workspaceId
+  const {workspaceId:cohort,cards} = workspace
   const request = ++recordRequest
   recordWaiting++
   try {
     const [next,weekly] = await Promise.all([api('record?page='+page,'GET',undefined,cohort),
       page===1 ? api('record/flow','GET',undefined,cohort) : flow])
-    if (cohort===selected && request===recordRequest) { record = next; flow = weekly }
+    if (cohort===selected && request===recordRequest) {
+      record = next
+      flow = weekly
+      if (page===1) flowCards = JSON.stringify([cards,next.total])
+    }
   } finally { recordWaiting-- }
 }
 function recordView() {
@@ -711,11 +715,14 @@ function capacityWarning(capacity) {
   return `<div class="ribbon capacity" role="status"><strong>Workshop capacity warning</strong>
     ${messages.map(message=>`<span>${escape(message)}</span>`).join('')}</div>`
 }
+let drawnFlow
 function render() {
   if (!workspace) return
   const showingCards = tab==='board' || tab==='list'
   const scrollLeft = previous && desk.querySelector('.lanes')?.scrollLeft
   const flowLeft = desk.querySelector('.flow-scroll')?.scrollLeft
+  const numbers = desk.querySelector('.weekly details')?.open
+  const reading = drawnFlow===flow && desk.querySelector('.flow-note')?.textContent
   membersById = new Map(workspace.members.map(m=>[m.id,m]))
   cardsById = new Map(workspace.cards.map(c=>[c.id,c]))
   for (const c of workspace.history?.dependencies || []) cardsById.set(c.id,{...c,status:'done'})
@@ -749,7 +756,12 @@ function render() {
   if (lanes && scrollLeft) lanes.scrollLeft = scrollLeft
   // On a narrow screen the latest weeks come first.
   const chart = desk.querySelector('.flow-scroll')
-  if (chart) chart.scrollLeft = flowLeft ?? chart.scrollWidth
+  if (chart) {
+    chart.scrollLeft = flowLeft ?? chart.scrollWidth
+    desk.querySelector('.weekly details').open = !!numbers
+    if (reading) desk.querySelector('.flow-note').textContent = reading
+  }
+  drawnFlow = flow
   renderPeople()
   previous = view()
 }
@@ -1296,7 +1308,7 @@ desk.addEventListener('change',e=>{
 })
 
 // What the page shows. A redraw is needed only when this differs.
-const view = () => JSON.stringify([workspace,tab==='record' ? record : null])
+const view = () => JSON.stringify([workspace,tab==='record' ? [record,flow] : null])
 let requestId=0
 async function refresh() {
   if (demo || desk.hidden) return
@@ -1312,13 +1324,20 @@ async function refresh() {
       const page = record?.page || 1
       const fresh = await api('record?page='+page,'GET',undefined,next.workspaceId)
       if (id!==requestId) return
-      if (request===recordRequest && tab==='record') record = fresh
+      // The chart takes more work than the list, so it is loaded again only after a card changed.
+      const cards = JSON.stringify([next.cards,fresh.total])
+      const weekly = cards===flowCards ? flow : await api('record/flow','GET',undefined,next.workspaceId).catch(()=>null)
+      if (id!==requestId) return
+      if (request===recordRequest && tab==='record') {
+        record = fresh
+        if (weekly) { flow = weekly; flowCards = cards }
+      }
     }
     if (previous!==view()) {
       // Heartbeats must not destroy keyboard focus on otherwise unchanged controls.
       const focused = document.activeElement
       const row = ['edit','skill','finished'].includes(focused.dataset.action) ? captureFocus(focused) : null
-      const at = row ? -1 : [...desk.querySelectorAll('button,a,select')].indexOf(focused)
+      const at = row ? -1 : [...desk.querySelectorAll('button,a,select,summary')].indexOf(focused)
       render()
       if (row) {
         findOpener(row)?.focus({preventScroll:true})
@@ -1329,7 +1348,7 @@ async function refresh() {
           input.setSelectionRange(focused.selectionStart,focused.selectionEnd)
         } else desk.querySelector('.tabs [aria-pressed=true]')?.focus()
       } else if (at >= 0) {
-        const replacement = desk.querySelectorAll('button,a,select')[at]
+        const replacement = desk.querySelectorAll('button,a,select,summary')[at]
         if (replacement && replacement.dataset.id===focused.dataset.id &&
             replacement.dataset.role===focused.dataset.role && replacement.dataset.verification===focused.dataset.verification &&
             replacement.dataset.action===focused.dataset.action && replacement.tagName===focused.tagName) {
