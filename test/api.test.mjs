@@ -4026,3 +4026,43 @@ test('a card for any cloud worker waits as Ready and never belongs to a person',
   sql("DELETE FROM members WHERE id='w1' RETURNING id")
   assert.equal(sql('SELECT assignee FROM cards WHERE id=?', waits.id).assignee, '')
 })
+
+test('the weekly flow counts every card once in each week and follows it from state to state', async t => {
+  const { send, workspace, sql } = await recordSetup(t)
+  const cookie = await workspace(), other = await workspace()
+  const flow = async (who = cookie) => (await send('GET', '/record/flow', { cookie: who })).data.weeks
+  assert.deepEqual(await flow(), [])
+  const add = async (title, history) => {
+    const { id } = (await send('POST', '/cards', { cookie, body: { title } })).data
+    sql('DELETE FROM card_changes WHERE card=? RETURNING id', id)
+    for (const [days, status] of history) {
+      sql(`INSERT INTO card_changes(workspace,card,at,revision,status) SELECT workspace,id,?,1,? FROM cards WHERE id=? RETURNING id`,
+        Date.now() - days * 86400000, status, id)
+    }
+    sql('DROP TRIGGER IF EXISTS record_card_change')
+    sql('UPDATE cards SET status=? WHERE id=? RETURNING id', history.at(-1)?.[1] ?? 'ready', id)
+    return id
+  }
+  // One week alone.
+  await add('New', [[1, 'ready']])
+  let weeks = await flow()
+  assert.deepEqual(weeks.map(w => [w.cards, w.moves]), [[{ ready: 1 }, []]])
+  assert.ok(Math.abs(weeks[0].until - Date.now()) < 60000)
+
+  await add('Steady', [[20, 'ready'], [13, 'working'], [12, 'blocked'], [10, 'working'], [2, 'done']])
+  await add('Twice', [[17, 'done'], [4, 'done']])
+  // Finished, opened again and finished again in later weeks.
+  await add('Again', [[20, 'done'], [9, 'ready'], [3, 'done']])
+  // Finished before the first week of the chart.
+  await add('Old', [[200, 'ready'], [150, 'done']])
+  // A card without history counts from today.
+  await add('Unknown', [])
+  weeks = await flow()
+  assert.deepEqual(weeks.map(w => w.cards), [
+    { ready: 1, done: 2 }, { working: 1, ready: 1 }, { ready: 2, done: 2 },
+  ])
+  const moves = weeks.map(w => w.moves.map(m => [m.from, m.to, m.cards].join()).sort())
+  assert.deepEqual(moves, [[], ['done,ready,1', 'ready,working,1'], ['ready,done,1', 'working,done,1']])
+  assert.deepEqual(await flow(other), [])
+  assert.equal((await send('GET', '/record/flow')).status, 401)
+})

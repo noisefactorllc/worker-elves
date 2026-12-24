@@ -19,13 +19,13 @@ const startHere = 'Start each trusted coding agent in its own copy of your share
 let workspace, sampleWorkspace, demo, tab, sortBy = 'status', generation = 0, timer, polling, previous, focusBack, opener, busy = false
 // Selection is per tab. Only the independent HttpOnly grants convey access.
 const selectionKey = 'elves.cohort.' + base
-let selected, skillSearch = '', record
+let selected, skillSearch = '', record, flow
 const latestDone = 10
 try { selected = sessionStorage.getItem(selectionKey) } catch {}
 function selectCohort(id) {
   if (selected !== id) {
     skillSearch = ''
-    record = null
+    record = flow = null
   }
   selected = id
   try {
@@ -544,15 +544,16 @@ async function loadRecord(page=1) {
   const request = ++recordRequest
   recordWaiting++
   try {
-    const next = await api('record?page='+page,'GET',undefined,cohort)
-    if (cohort===selected && request===recordRequest) record = next
+    const [next,weekly] = await Promise.all([api('record?page='+page,'GET',undefined,cohort),
+      page===1 ? api('record/flow','GET',undefined,cohort) : flow])
+    if (cohort===selected && request===recordRequest) { record = next; flow = weekly }
   } finally { recordWaiting-- }
 }
 function recordView() {
   if (!record) return '<section class="sheet"><h2>Record</h2><p role="status">Loading finished cards…</p></section>'
   const {cards,page,pages,total} = record
-  if (!total) return '<section class="sheet"><h2>Record</h2><p class="empty">Finished cards will appear here with the date of each change.</p></section>'
-  return `<section class="sheet record"><h2>Record</h2>
+  if (!total) return flowView()+'<section class="sheet"><h2>Record</h2><p class="empty">Finished cards will appear here with the date of each change.</p></section>'
+  return `${flowView()}<section class="sheet record"><h2>Record</h2>
     <p class="meta">Every finished card, latest first.</p>
     <ul>${cards.map(c=>`<li><button class="row" data-action="finished" data-id="${escape(c.id)}">
       <span class="task">${escape(c.title)}${stageOf(c)?`<small><bdi>${escape(stageOf(c).name)}</bdi></small>`:''}</span>
@@ -565,6 +566,52 @@ function recordView() {
       <button class="link" data-action="older" ${page===pages?'disabled':''}>Older</button></nav>`:''}
   </section>`
 }
+const count = n => n+(n===1?' card':' cards')
+const shortDay = at => new Date(at).toLocaleDateString([],{month:'short',day:'numeric'})
+// Each column is the end of a week. The bands are as wide as the number of cards.
+function flowView() {
+  const weeks = flow?.weeks
+  if (!weeks?.length) return ''
+  const keys = Object.keys(states)
+  const width = 960, height = 240, bar = 14, gap = 3
+  const sum = w => keys.reduce((n,k)=>n+(w.cards[k]||0),0)
+  const scale = (height-gap*(keys.length-1))/Math.max(...weeks.map(sum))
+  const x = i => weeks.length===1 ? 24 : 24+i*(width-48-bar)/(weeks.length-1)
+  const places = weeks.map(w=>{
+    let y = height-keys.reduce((n,k)=>n+(w.cards[k]?w.cards[k]*scale+gap:0),-gap)
+    return Object.fromEntries(keys.filter(k=>w.cards[k]).map(k=>{
+      const place = {y,out:y,in:y,size:w.cards[k]*scale}
+      y += place.size+gap
+      return [k,place]
+    }))
+  })
+  const order = (a,b)=>keys.indexOf(a.from)-keys.indexOf(b.from) || keys.indexOf(a.to)-keys.indexOf(b.to)
+  const bands = weeks.flatMap((w,i)=>[...w.moves].sort(order).map(m=>{
+    const from = places[i-1][m.from], to = places[i][m.to], size = m.cards*scale
+    const x1 = x(i-1)+bar, x2 = x(i), middle = (x1+x2)/2, y1 = from.out, y2 = to.in
+    from.out += size
+    to.in += size
+    const text = `${count(m.cards)} ${m.from===m.to?'stayed '+states[m.to]:'went from '+states[m.from]+' to '+states[m.to]} in the week to ${shortDay(w.until)}`
+    return `<path class="flow-${m.from}" data-flow="${escape(text)}" d="M${x1} ${y1}C${middle} ${y1} ${middle} ${y2} ${x2} ${y2}v${size}C${middle} ${y2+size} ${middle} ${y1+size} ${x1} ${y1+size}z"/>`
+  }))
+  const bars = weeks.flatMap((w,i)=>Object.entries(places[i]).map(([k,p])=>
+    `<rect class="flow-${k}" data-flow="${escape(`${count(w.cards[k])} ${k==='done'?'finished in the week to':states[k]+' on'} ${shortDay(w.until)}`)}" x="${x(i)}" y="${p.y}" width="${bar}" height="${Math.max(p.size,1.5)}" rx="2"/>`))
+  const shown = keys.filter(k=>weeks.some(w=>w.cards[k]))
+  return `<section class="sheet weekly"><h2>Weekly flow</h2>
+    <p class="meta">The cards in each state at the end of a week. Finished cards leave after their week.</p>
+    <ul class="legend flex">${shown.map(k=>`<li class="flex"><span class="flow-${k}" aria-hidden="true"></span>${states[k]}</li>`).join('')}</ul>
+    <div class="flow-scroll"><svg viewBox="0 0 ${width} ${height+26}" role="img" aria-label="Weekly flow of cards. The numbers are in the table below.">
+      <g class="bands">${bands.join('')}</g>${bars.join('')}
+      ${weeks.map((w,i)=>`<text x="${x(i)+bar/2}" y="${height+20}" text-anchor="middle">${escape(shortDay(w.until))}</text>`).join('')}</svg></div>
+    <p class="meta flow-note" aria-live="polite">Point at a band or tap it to read its number.</p>
+    <details><summary>Show the numbers</summary><div class="flow-scroll"><table><thead><tr><th scope="col">Week to</th>${shown.map(k=>`<th scope="col">${states[k]}</th>`).join('')}</tr></thead>
+      <tbody>${[...weeks].reverse().map(w=>`<tr><th scope="row">${escape(shortDay(w.until))}</th>${shown.map(k=>`<td>${w.cards[k]||0}</td>`).join('')}</tr>`).join('')}</tbody></table></div></details>
+  </section>`
+}
+for (const type of ['pointerover','click']) desk.addEventListener(type,e=>{
+  const mark = e.target.closest?.('[data-flow]')
+  if (mark) desk.querySelector('.flow-note').textContent = mark.dataset.flow+'.'
+})
 function changeList(changes) {
   if (!changes.length) return '<p class="meta">No dated changes. The last ones are from before this record started.</p>'
   return '<ol class="changes">'+changes.map(c=>{
@@ -668,6 +715,7 @@ function render() {
   if (!workspace) return
   const showingCards = tab==='board' || tab==='list'
   const scrollLeft = previous && desk.querySelector('.lanes')?.scrollLeft
+  const flowLeft = desk.querySelector('.flow-scroll')?.scrollLeft
   membersById = new Map(workspace.members.map(m=>[m.id,m]))
   cardsById = new Map(workspace.cards.map(c=>[c.id,c]))
   for (const c of workspace.history?.dependencies || []) cardsById.set(c.id,{...c,status:'done'})
@@ -699,6 +747,9 @@ function render() {
   const lanes = desk.querySelector('.lanes')
   if (tab==='skills') filterSkills()
   if (lanes && scrollLeft) lanes.scrollLeft = scrollLeft
+  // On a narrow screen the latest weeks come first.
+  const chart = desk.querySelector('.flow-scroll')
+  if (chart) chart.scrollLeft = flowLeft ?? chart.scrollWidth
   renderPeople()
   previous = view()
 }

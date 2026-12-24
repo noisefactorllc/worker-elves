@@ -258,6 +258,12 @@ test('dashboard views, focus restoration and small-screen dialog error visibilit
     assert.equal(await page.eval('document.activeElement.dataset.action'),'record')
     assert.match(await page.eval('document.querySelector(".record .row").textContent'),/^\s*Begun first/)
     await page.eval('document.querySelector("[data-action=older]").click()')
+    // The chart, its table and the reading of one band.
+    assert.equal(await page.eval('document.querySelectorAll(".weekly rect").length'),2)
+    assert.equal(await page.eval('[...document.querySelectorAll(".weekly tbody tr:first-child td")].map(e=>e.textContent).join()'),'1,53')
+    await page.eval('document.querySelector(".weekly rect.flow-done").dispatchEvent(new MouseEvent("click",{bubbles:true}))')
+    assert.match(await page.eval('document.querySelector(".flow-note").textContent'),/^53 cards finished in the week to /)
+    assert.equal(await page.eval('document.documentElement.scrollWidth'),320)
     await page.waitFor('document.querySelectorAll(".record .row").length===3')
     assert.equal(await page.eval('document.activeElement.dataset.action'),'newer')
     await page.eval('document.querySelectorAll(".record .row")[1].click()')

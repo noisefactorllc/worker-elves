@@ -255,6 +255,7 @@ const schema = `
     status TEXT, stage TEXT, assignee TEXT, evidence TEXT, "commit" TEXT
   );
   CREATE INDEX IF NOT EXISTS changes_by_card ON card_changes(card,id);
+  CREATE INDEX IF NOT EXISTS changes_of_status ON card_changes(workspace,id,card,at,status) WHERE status IS NOT NULL;
   CREATE INDEX IF NOT EXISTS changes_by_team ON card_changes(workspace,id,${storedChangeBytes});
   -- A card key belongs to a program that can only add cards. The row of each name outlives its card,
   -- so the program can ask how far the board has followed its source.
@@ -871,6 +872,48 @@ function recordPage(db, workspace, requested) {
     ORDER BY c.finishedAt DESC, c.rowid DESC LIMIT ? OFFSET ?`)
     .all(workspace, historySize, (page - 1) * historySize).map(readCard)
   return { cards, page, pages, total }
+}
+
+// The state of every card at the end of each of the last weeks, and the moves between two of them.
+// A finished card counts in the week in which it was finished. Then it leaves the chart.
+const week = 7 * 24 * 60 * minute
+function weeklyFlow(db, workspace, now, weeks = 12) {
+  const cards = new Map()
+  const at = index => now - (weeks - index) * week
+  const track = id => cards.get(id) ?? cards.set(id, { states: Array(weeks + 1).fill(''), finished: new Set(), next: 0, status: '' }).get(id)
+  for (const { card, at: time, status } of db.prepare(`SELECT card,at,status FROM card_changes
+    WHERE workspace=? AND status IS NOT NULL ORDER BY id`).iterate(workspace)) {
+    const seen = track(card)
+    while (seen.next <= weeks && at(seen.next) < time) seen.states[seen.next++] = seen.status
+    // A second entry for a finished card, such as one from an import, does not finish it again.
+    if (status === 'done' && seen.status !== 'done') seen.finished.add(seen.next)
+    seen.status = status
+  }
+  // The board knows the state of today, also for a card that is older than its history.
+  for (const { id, status, finishedAt } of db.prepare('SELECT id,status,finishedAt FROM cards WHERE workspace=?').iterate(workspace)) {
+    const seen = track(id)
+    while (seen.next <= weeks) seen.states[seen.next++] = seen.status
+    if (status === 'done' && !seen.finished.size && finishedAt) {
+      for (let i = 0; i <= weeks; i++) if (at(i) >= finishedAt) seen.states[i] = 'done'
+      seen.finished.add(Math.max(0, Math.ceil(weeks - (now - finishedAt) / week)))
+    }
+    seen.states[weeks] = status
+  }
+  const result = Array.from({ length: weeks }, (_, i) => ({ until: at(i + 1), cards: {}, moves: [] }))
+  for (const { states, finished } of cards.values()) {
+    const shown = states.map((state, i) => state === 'done' && !finished.has(i) ? '' : state)
+    for (let i = 1; i <= weeks; i++) {
+      if (!shown[i]) continue
+      const column = result[i - 1]
+      column.cards[shown[i]] = (column.cards[shown[i]] || 0) + 1
+      if (i === 1 || !shown[i - 1]) continue
+      const move = column.moves.find(m => m.from === shown[i - 1] && m.to === shown[i])
+      if (move) move.cards++
+      else column.moves.push({ from: shown[i - 1], to: shown[i], cards: 1 })
+    }
+  }
+  const first = result.findIndex(column => Object.keys(column.cards).length)
+  return { weeks: first < 0 ? [] : result.slice(first) }
 }
 
 // These need the finishedAt column, which an older database gets after the schema.
@@ -1715,6 +1758,7 @@ export function createApi({ dbPath, origin, basePath, trustProxy = false, client
       check(/^[1-9]\d{0,5}$/.test(page), 400, 'Invalid record page')
       return recordPage(db, workspace, Number(page))
     }
+    if (method === 'GET' && path === '/record/flow') return weeklyFlow(db, workspace, now)
     const changesOf = method === 'GET' && path.match(/^\/cards\/([a-f0-9-]+)\/changes$/)?.[1]
     if (changesOf) {
       check(query('SELECT 1 FROM cards WHERE workspace=? AND id=?', workspace, changesOf), 404, 'Card not found')
