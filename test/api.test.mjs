@@ -3337,6 +3337,31 @@ test('a network that runs claimed workshops can still open new ones', async t =>
   assert.equal((await open(office + '9')).status, 429)
 })
 
+test('claimed workshops have a ceiling per network and across related IPv6 networks', async t => {
+  const { send, reopen, dbPath } = await setup(t, { trustProxy: true })
+  const open = ip => send('POST', '/workspace', { body: {}, headers: { 'x-forwarded-for': ip } })
+  const claim = async ip => {
+    const result = await open(ip)
+    assert.equal(result.status, 201)
+    assert.equal((await send('POST', '/cards', { cookie: result.cookie, body: { title: 'Plan' } })).status, 201)
+  }
+  for (let i = 0; i < 32; i++) {
+    if (i % 4 === 0) reopen()
+    await claim('192.0.2.7')
+  }
+  reopen()
+  assert.equal((await open('192.0.2.7')).status, 429)
+  for (let n = 1; n <= 64; n++) await claim('2001:db8:c:' + n.toString(16) + '::1')
+  assert.equal((await open('2001:db8:c:ffff::1')).status, 429)
+  assert.equal((await open('2001:db8:d::1')).status, 201)
+  const db = new DatabaseSync(dbPath)
+  try {
+    db.exec('UPDATE workspaces SET expires=0 WHERE rowid=(SELECT max(rowid) FROM workspaces WHERE pending=0)')
+  } finally { db.close() }
+  await claim('2001:db8:c:fffe::1')
+  assert.equal((await open('2001:db8:c:fffd::1')).status, 429)
+})
+
 test('related IPv6 networks share an allocation ceiling that releases on expiry', async t => {
   const { send, dbPath, reopen } = await setup(t, { trustProxy: true })
   const open = ip => send('POST', '/workspace', { body: {}, headers: { 'x-forwarded-for': ip } })

@@ -1293,19 +1293,22 @@ export function createApi({ dbPath, origin, basePath, trustProxy = false, client
         checkCapacity()
         check(query('SELECT count(*) AS n FROM workspaces WHERE pending=1').n < maxPending, 503, 'Pending workspace capacity reached')
         // Reserve the slot at creation. An agent join or owner transfer can
-        // come from another network. Only unclaimed workshops hold a slot, so
-        // a team on one network can run several; active capacity bounds the rest.
+        // come from another network. Unclaimed and claimed workshops have
+        // separate ceilings, so a team on one network can run several.
+        const allocated = (column, key) => query(`SELECT count(*) FILTER (WHERE w.pending=1) AS pending,
+          count(*) FILTER (WHERE w.pending=0) AS claimed
+          FROM admissions a JOIN workspaces w ON w.id=a.workspace WHERE a.${column}=?`, key)
         const network = createHmac('sha256', salt).update(ip).digest()
-        const held = `SELECT count(*) AS n FROM admissions a JOIN workspaces w ON w.id=a.workspace
-          WHERE w.pending=1 AND a.`
-        check(query(held + 'network=?', network).n < 4,
+        const byNetwork = allocated('network', network)
+        check(byNetwork.pending < 4 && byNetwork.claimed < 32,
           429, 'Too many requests. Please try later.')
         // A single IPv6 allocation may contain many /64s. Bound its total
         // separately without storing a plain address or changing IPv4 limits.
         let prefix = null
         if (ip.includes(':')) {
           prefix = createHmac('sha256', salt).update(ip.slice(0, ip.lastIndexOf(':'))).digest()
-          check(query(held + 'prefix=?', prefix).n < 16,
+          const byPrefix = allocated('prefix', prefix)
+          check(byPrefix.pending < 16 && byPrefix.claimed < 64,
             429, 'Too many requests. Please try later.')
         }
         workspace = randomUUID()
