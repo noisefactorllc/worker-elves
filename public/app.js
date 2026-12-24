@@ -338,8 +338,10 @@ const extension = extraLink ? (await import('./extension.js')).default({
 function isMember(m) {
   return m.role==='member' || m.role==='coordinator'
 }
+// A card can wait for any cloud worker. The first free one takes it.
+const cloudGroup = {id:'cloud',name:'Any cloud worker'}
 function profile(id) {
-  return membersById.get(id)
+  return id===cloudGroup.id ? cloudGroup : membersById.get(id)
 }
 function avatar(id) {
   if (!id) return '<span class="blank" aria-hidden="true"></span>'
@@ -908,6 +910,7 @@ function editor(id,given) {
   const deps = [...cardsById.values()].filter(c=>c.id!==id)
   const agents = Object.fromEntries(workspace.members.filter(m=>!m.rotation || m.id===card?.assignee)
     .map(m=>[m.id,(extension?.name(m) || m.name)+(m.rotation?' · '+rotationLabel(m):'')]))
+  if (workspace.members.some(m=>m.role==='cloud') || card?.assignee===cloudGroup.id) agents[cloudGroup.id] = cloudGroup.name
   // One control sets the status and the stage. Each stage follows its status.
   const steps = Object.fromEntries(Object.entries(states).flatMap(([status,label])=>
     [[status,label],...stagesOf(status).map(stage=>[stage.id,label+' · '+stage.name])]))

@@ -4002,3 +4002,27 @@ test('a card key keeps its board alive, spends no allowance of the members and l
   assert.equal((await send('POST', '/cards', { ...lead, body: { title: 'By hand' } })).status, 201)
   assert.equal((await send('GET', '/state', { cookie })).status, 200)
 })
+
+test('a card for any cloud worker waits as Ready and never belongs to a person', async t => {
+  const { send, workspace, enroll, sql } = await recordSetup(t)
+  const cookie = await workspace()
+  const lead = await enroll(cookie, 'Lead', 'coordinator'), river = await enroll(cookie, 'River')
+  const add = body => send('POST', '/cards', { ...lead, body: { title: 'Any', assignee: 'cloud', ...body } })
+  assert.equal((await add()).status, 409)
+  const { workspaceId } = (await send('GET', '/state', { cookie })).data
+  sql("INSERT INTO members(id,workspace,name,role,lastSeen,digest) VALUES('w1',?,'Ash','cloud',1,'w1') RETURNING id", workspaceId)
+  let card = (await add({ status: 'working' })).data
+  assert.deepEqual([card.status, card.assignee], ['ready', 'cloud'])
+  const patch = async (body, who = lead) => send('PATCH', '/cards/' + card.id, { ...who, body: { revision: card.revision, ...body } })
+  assert.equal((await patch({ status: 'working' }, river)).status, 403)
+  // A card that waits for an approval keeps its address.
+  card = (await patch({ status: 'blocked' })).data
+  assert.equal(card.assignee, 'cloud')
+  card = (await patch({ status: 'done' })).data
+  assert.equal(card.assignee, '')
+  const { changes } = (await send('GET', `/cards/${card.id}/changes`, { cookie })).data
+  assert.deepEqual(changes.map(c => c.assignee), ['', undefined, 'Any cloud worker'])
+  const waits = (await add()).data
+  sql("DELETE FROM members WHERE id='w1' RETURNING id")
+  assert.equal(sql('SELECT assignee FROM cards WHERE id=?', waits.id).assignee, '')
+})

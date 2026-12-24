@@ -56,6 +56,8 @@ function shortCode() {
 const statuses = new Set(['ready', 'working', 'blocked', 'review', 'done'])
 const maxStages = 16
 const maxFeeds = 4
+// The assignee of a card that any cloud worker can take.
+const cloudGroup = 'cloud'
 // Cards of one key that wait for a start, and the names that a key can keep.
 const feedWaiting = 500
 const feedNames = 20_000
@@ -277,6 +279,12 @@ const schema = `
   CREATE TRIGGER IF NOT EXISTS start_feed_card AFTER UPDATE OF status,evidence,"commit" ON cards
     WHEN NEW.status<>'ready' OR NEW.evidence<>'' OR NEW."commit"<>'' BEGIN
     UPDATE feed_cards SET started=1 WHERE card=NEW.id AND started=0;
+  END;
+  -- Without its last cloud worker, a workshop gets the cards of the group back.
+  CREATE TRIGGER IF NOT EXISTS empty_group AFTER DELETE ON members
+    WHEN OLD.role='cloud' AND NOT EXISTS (SELECT 1 FROM members WHERE workspace=OLD.workspace AND role='cloud')
+  BEGIN
+    UPDATE cards SET assignee='',revision=revision+1 WHERE workspace=OLD.workspace AND assignee='cloud' AND status<>'done';
   END;
   CREATE TABLE IF NOT EXISTS drain_all (
     workspace TEXT PRIMARY KEY REFERENCES workspaces(id) ON DELETE CASCADE
@@ -619,8 +627,11 @@ function changeCard(db, workspace, actor, method, id, input, url) {
   const dependents = () => db.prepare(`SELECT DISTINCT c.status FROM cards c, json_each(c.dependsOn) d
     WHERE c.workspace=? AND d.value=?`).all(workspace, id)
   const patch = method === 'PATCH'
+  let taken = false
   if (actor.role === 'member' || actor.role === 'cloud') {
-    check(patch && existing.assignee === actor.id, 403, 'Only update your own assignments')
+    // A cloud worker takes a Ready card of the group. One transaction gives it to one worker.
+    taken = actor.role === 'cloud' && patch && existing.assignee === cloudGroup && existing.status === 'ready' && input.status === 'working'
+    check(patch && (taken || existing.assignee === actor.id), 403, 'Only update your own assignments')
     fields(input, ['revision', 'status', 'evidence', 'commit', ...(actor.role === 'member' ? ['stage'] : [])])
     if (actor.role === 'cloud') check(['working','blocked','review'].includes(input.status), 403, 'The workshop reviews cloud assignments')
   }
@@ -660,8 +671,17 @@ function changeCard(db, workspace, actor, method, id, input, url) {
   if (existing && existing.commit !== card.commit && !Object.hasOwn(input, 'evidence')) card.evidence = ''
   check(statuses.has(card.status), 400, 'Invalid status')
   check(typeof card.assignee === 'string', 400, 'Invalid assignee')
-  const assignee = card.assignee && db.prepare('SELECT role FROM members WHERE workspace=? AND id=?').get(workspace, card.assignee)
-  check(!card.assignee || assignee, 400, 'Invalid assignee')
+  if (taken) card.assignee = actor.id
+  let assignee
+  if (card.assignee === cloudGroup) {
+    check(db.prepare("SELECT 1 FROM members WHERE workspace=? AND role='cloud'").get(workspace), 409, 'This workshop has no cloud workers')
+    // The group holds only cards that wait. Work belongs to one worker.
+    if (card.status === 'working') card.status = 'ready'
+    else if (card.status === 'review' || card.status === 'done') card.assignee = ''
+  } else if (card.assignee) {
+    assignee = db.prepare('SELECT role FROM members WHERE workspace=? AND id=?').get(workspace, card.assignee)
+    check(assignee, 400, 'Invalid assignee')
+  }
   // A Ready reservation is not active work. Keep it queued, but never
   // start it during a drain, even from a stale client or a direct API call.
   if (assignee && db.prepare('SELECT 1 FROM drains WHERE member=?').get(card.assignee)) {
@@ -856,21 +876,24 @@ function recordPage(db, workspace, requested) {
 // These need the finishedAt column, which an older database gets after the schema.
 const recordSchema = `
   CREATE INDEX IF NOT EXISTS finished_cards ON cards(workspace,finishedAt) WHERE status='done';
-  CREATE TRIGGER IF NOT EXISTS record_new_card AFTER INSERT ON cards BEGIN
+  DROP TRIGGER IF EXISTS record_new_card;
+  DROP TRIGGER IF EXISTS record_card_change;
+  CREATE TRIGGER record_new_card AFTER INSERT ON cards BEGIN
     INSERT INTO card_changes(workspace,card,at,revision,status,assignee,evidence,"commit")
       VALUES(NEW.workspace,NEW.id,unixepoch('subsec')*1000,NEW.revision,NEW.status,
-        (SELECT name FROM members WHERE id=NEW.assignee),nullif(NEW.evidence,''),nullif(NEW."commit",''));
+        CASE NEW.assignee WHEN 'cloud' THEN 'Any cloud worker' ELSE (SELECT name FROM members WHERE id=NEW.assignee) END,nullif(NEW.evidence,''),nullif(NEW."commit",''));
     UPDATE cards SET finishedAt=unixepoch('subsec')*1000 WHERE id=NEW.id AND status='done' AND finishedAt IS NULL;
   END;
   -- A null field did not change. An empty one was cleared. Names stay readable after a member leaves.
-  CREATE TRIGGER IF NOT EXISTS record_card_change AFTER UPDATE OF status,assignee,evidence,"commit" ON cards
+  CREATE TRIGGER record_card_change AFTER UPDATE OF status,assignee,evidence,"commit" ON cards
     WHEN NEW.status<>OLD.status OR NEW.assignee<>OLD.assignee OR NEW.evidence<>OLD.evidence OR NEW."commit"<>OLD."commit"
   BEGIN
     INSERT INTO card_changes(workspace,card,at,revision,status,stage,assignee,evidence,"commit")
       VALUES(NEW.workspace,NEW.id,unixepoch('subsec')*1000,NEW.revision,
         CASE WHEN NEW.status<>OLD.status THEN NEW.status END,
         CASE WHEN EXISTS (SELECT 1 FROM card_stages c JOIN stages s ON s.id=c.stage WHERE c.card=NEW.id AND s.status<>NEW.status) THEN '' END,
-        CASE WHEN NEW.assignee<>OLD.assignee THEN coalesce((SELECT name FROM members WHERE id=NEW.assignee),'') END,
+        CASE WHEN NEW.assignee<>OLD.assignee THEN CASE NEW.assignee WHEN 'cloud' THEN 'Any cloud worker'
+          ELSE coalesce((SELECT name FROM members WHERE id=NEW.assignee),'') END END,
         CASE WHEN NEW.evidence<>OLD.evidence THEN NEW.evidence END,
         CASE WHEN NEW."commit"<>OLD."commit" THEN NEW."commit" END);
     -- A stage belongs to one status. A card that changes its status leaves the stage.
