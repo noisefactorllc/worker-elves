@@ -122,8 +122,8 @@ const credential = value => typeof value === 'string' && /^[A-Za-z0-9_.-]{20,256
 const identifier = value => typeof value === 'string' && /^[A-Za-z0-9_-]{1,128}$/.test(value)
 const positive = value => Number.isSafeInteger(value) && value > 0
 
-async function request({ root, token }, path, method = 'GET', data, expectedStatus, remaining = Infinity) {
-    const headers = { Accept: 'application/json', Authorization: 'Bearer ' + token }
+async function request({ root, token }, path, method = 'GET', data, expectedStatus, remaining = Infinity, extraHeaders) {
+    const headers = { Accept: 'application/json', Authorization: 'Bearer ' + token, ...extraHeaders }
     if (data) headers['Content-Type'] = 'application/json'
     const body = JSON.stringify(data)
     requireThat(!body?.includes(token), 'Remove credentials before sending.')
@@ -325,7 +325,7 @@ async function invite(session) {
 
 async function poll(session, path, watch) {
     // Retry just the interrupted GET, including the refresh after a vote.
-    async function read() {
+    async function read(allowHold = true) {
         if (!watch?.deadline) return request(session, path)
         const initialDelay = 500
         let delay = initialDelay
@@ -333,8 +333,11 @@ async function poll(session, path, watch) {
         // Only retries share the remaining time. The usual final poll can finish.
         let remaining
         for (;;) {
+            const budget = watch.deadline - Date.now()
+            const hold = allowHold && !final && watch.longPoll ? Math.min(10000, Math.max(0, budget - 1000)) : 0
+            const extraHeaders = hold > 0 ? { 'X-Watch-Wait': String(hold) } : undefined
             try {
-                return await request(session, path, 'GET', undefined, undefined, remaining)
+                return await request(session, path, 'GET', undefined, undefined, remaining, extraHeaders)
             } catch (error) {
                 remaining = watch.deadline - Date.now()
                 if (final || !(error instanceof TemporaryError) || remaining <= 0) throw error
@@ -347,7 +350,7 @@ async function poll(session, path, watch) {
             }
         }
     }
-    let result = await read()
+    let result = await read(true)
     if (watch) watch.first ??= result.leadership
     // Concurrent proposals can race. Refresh the term and candidate before
     // trying again, and always report the server's resulting role.
@@ -357,7 +360,7 @@ async function poll(session, path, watch) {
             positive(term) && identifier(ballot) && election && ballot === (election.candidate ?? session.id),
             'Invalid coordinator ballot.')
         const vote = await request(session, 'votes', 'POST', { term, candidate:ballot })
-        result = await read()
+        result = await read(false)
         if (vote.ok) break
     }
     return result
@@ -473,10 +476,11 @@ async function messages(session, path, seconds, review = false, channel = false)
     let after = review ? 0 : cursor(path)
     const mode = seconds ? 'watch=1&' : review ? 'guard=1&' : ''
     const unread = []
-    const watch = seconds ? { deadline } : {}
+    const watch = seconds ? { deadline, longPoll: !channel } : {}
     for (;;) {
+        const start = Date.now()
         const query = 'messages?' + mode + 'after=' + after
-        const { messages, role, leadership, peerId, rotation, dispatchRequired, replyRequired } = channel
+        const { messages, role, leadership, peerId, rotation, dispatchRequired, replyRequired, events, held } = channel
             ? await request(session, 'channel/' + query) : await poll(session, query, watch)
         if (channel) {
             watch.peer ??= peerId
@@ -486,6 +490,17 @@ async function messages(session, path, seconds, review = false, channel = false)
         if (!channel && rotation) status.rotation = rotation
         if (!channel && role==='coordinator' && dispatchRequired===true) status.dispatchRequired=true
         if (!channel && role==='coordinator' && replyRequired===true) status.replyRequired=true
+        let validEvents
+        if (!channel && events !== undefined) {
+            requireThat(Array.isArray(events) && events.length <= 50, 'Invalid watch events.')
+            validEvents = events.map(ev => {
+                const { cardId, kind, revision } = ev ?? {}
+                requireThat(identifier(cardId) && ['review', 'blocked', 'assigned', 'feed_added', 'feed_merged'].includes(kind) && positive(revision),
+                    'Invalid watch event.')
+                return { cardId, kind, revision }
+            })
+            if (validEvents.length) status.events = validEvents
+        }
         requireThat(Array.isArray(messages) && messages.length <= 100, 'Invalid messages response.')
         for (const item of messages) {
             requireThat(positive(item?.id) && item.id > after, 'Invalid message order.')
@@ -506,11 +521,19 @@ async function messages(session, path, seconds, review = false, channel = false)
         const changed = watch.first?.coordinatorId !== leadership?.coordinatorId
         const resend = changed && !channel && role==='member' && leadership?.resend===true && !!leadership.coordinatorId
         const pending = resend || status.replyRequired===true || status.dispatchRequired===true ||
+            Boolean(validEvents?.length) ||
             messages.some(item => item.from !== (channel ? peerId : session.id))
         if (pending || changed) return print({ pending, ...status })
         const wait = deadline - Date.now()
         if (wait <= 0) return print({ pending: false, ...status })
-        if (messages.length < 100) await sleep(Math.min(wait, 10000))
+        if (messages.length < 100) {
+            if (held === true) {
+                const elapsed = Date.now() - start
+                if (elapsed < 250) await sleep(Math.min(wait, 250 - elapsed))
+            } else {
+                await sleep(Math.min(wait, 10000))
+            }
+        }
     }
 }
 

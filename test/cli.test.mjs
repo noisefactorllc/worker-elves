@@ -41,7 +41,7 @@ async function fixture(t, delayed = false) {
             return res.end(JSON.stringify({ error: req.headers.authorization }))
         }
         if (replies.has(url)) {
-            const { status, data, date } = replies.get(url)(bearer)
+            const { status, data, date } = replies.get(url)(bearer, req.headers)
             if (date) res.setHeader('Date', date)
             res.statusCode = status
             return res.end(JSON.stringify(data))
@@ -1274,4 +1274,38 @@ test('guard enforces continuous work and polling for members while keeping drain
         ...base, memberGuard: { issues: [{ action: 'unknown' }], watchRequired: true }
     } }))
     await run(['guard', ...profile], '', false)
+})
+
+test('workshop watch sends bounded X-Watch-Wait, skips 10s sleep when held, and wakes on validated board events', async t => {
+    const { run, enroll, replies } = await fixture(t)
+    await enroll(undefined, true, 'lead')
+    const profile = ['--profile', 'lead']
+    const waits = []
+    let polls = 0
+    replies.set('/elves/api/messages?watch=1&after=0', (_bearer, headers) => {
+        waits.push(headers['x-watch-wait'])
+        if (++polls === 1) return { status: 200, data: { messages: [], held: true, role: 'coordinator', leadership: { term: 1, coordinatorId: 'agent-a' } } }
+        return { status: 200, data: {
+            messages: [], held: true, role: 'coordinator', leadership: { term: 1, coordinatorId: 'agent-a' },
+            events: [{ cardId: 'card-42', kind: 'review', revision: 3 }]
+        } }
+    })
+    const started = Date.now()
+    const woke = await run(['watch', '30', ...profile])
+    assert.ok(Date.now() - started < 3000, 'held watch should not add 10s sleep between polls')
+    assert.deepEqual(woke, {
+        pending: true,
+        role: 'coordinator',
+        leadership: { term: 1, coordinatorId: 'agent-a' },
+        events: [{ cardId: 'card-42', kind: 'review', revision: 3 }]
+    })
+    assert.equal(polls, 2)
+    assert.ok(waits.every(w => Number(w) > 0 && Number(w) <= 10000), JSON.stringify(waits))
+
+    // Malformed watch events are rejected locally.
+    replies.set('/elves/api/messages?watch=1&after=0', () => ({ status: 200, data: {
+        messages: [], held: true, role: 'coordinator', leadership: { term: 1, coordinatorId: 'agent-a' },
+        events: [{ cardId: 'card-42', kind: 'injected', revision: 3 }]
+    } }))
+    await run(['watch', '5', ...profile], '', false)
 })

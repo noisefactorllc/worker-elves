@@ -43,7 +43,7 @@ async function setup(t, { secure = false, trustProxy = false, cloudFactory } = {
     api.close()
     rmSync(dir, { recursive: true })
   })
-  async function send(method, path, { body, cookie, token, headers = {}, raw } = {}) {
+  async function send(method, path, { body, cookie, token, headers = {}, raw, signal } = {}) {
     const requestHeaders = { ...headers }
     if (token) requestHeaders.authorization = 'Bearer ' + token
     if (cookie) requestHeaders.cookie = cookie
@@ -51,7 +51,7 @@ async function setup(t, { secure = false, trustProxy = false, cloudFactory } = {
     if (!token && method !== 'GET' && !Object.hasOwn(headers, 'origin')) requestHeaders.origin = origin
     if (!requestHeaders.origin) delete requestHeaders.origin
     const r = await fetch(local + prefix + path, {
-      method, headers: requestHeaders, body: body !== undefined ? JSON.stringify(body) : raw
+      method, headers: requestHeaders, body: body !== undefined ? JSON.stringify(body) : raw, signal
     })
     assert.match(r.headers.get('cache-control'), /no-store/)
     if (r.headers.get('content-type') === 'application/zip') {
@@ -5128,4 +5128,204 @@ test('memberGuard enforces continuous work, immediate card requests, unread read
   assert.deepEqual(drained.issues, [])
   assert.equal(drained.watchRequired, false)
   assert.match(drained.instruction, /Take no new tasks/)
+})
+
+test('state exposes lastWatch, lastRead and server-derived watching status from current_members', async t => {
+  let now = Date.now()
+  t.mock.method(Date, 'now', () => now)
+  const { send, workspace, enroll, reopen } = await setup(t)
+  const cookie = await workspace()
+  const lead = await enroll(cookie, 'Lead', 'coordinator')
+  const worker = await enroll(cookie, 'Worker')
+  const memberOf = async (auth, id) => (await send('GET', '/state', auth)).data.members.find(m => m.id === id)
+
+  const initial = await memberOf({ cookie }, worker.id)
+  assert.equal(initial.lastWatch, null)
+  assert.equal(initial.lastRead, null)
+  assert.equal(initial.watching, false)
+
+  // Watching updates lastWatch and watching=true without touching lastRead.
+  now += 5000
+  await send('GET', '/messages?watch=1', worker)
+  const watching = await memberOf({ cookie }, worker.id)
+  assert.equal(watching.lastWatch, now)
+  assert.equal(watching.lastRead, null)
+  assert.equal(watching.watching, true)
+
+  // Reading updates lastRead without overwriting lastWatch, and survives restart.
+  now += 10_000
+  await send('GET', '/messages', worker)
+  const readNow = now
+  const afterRead = await memberOf(lead, worker.id)
+  assert.equal(afterRead.lastWatch, readNow - 10_000)
+  assert.equal(afterRead.lastRead, readNow)
+  assert.equal(afterRead.watching, true)
+  reopen()
+  const persisted = await memberOf({ cookie }, worker.id)
+  assert.equal(persisted.lastWatch, readNow - 10_000)
+  assert.equal(persisted.lastRead, readNow)
+  assert.equal(persisted.watching, true)
+
+  // After >45s without watch, watching becomes false while keeping exact timestamps.
+  now += 36_000
+  const silent = await memberOf({ cookie }, worker.id)
+  assert.equal(silent.lastWatch, readNow - 10_000)
+  assert.equal(silent.lastRead, readNow)
+  assert.equal(silent.watching, false)
+})
+
+test('card transitions and change-only feed updates emit coalesced watch events without polluting chat', async t => {
+  const { send, workspace, enroll } = await setup(t)
+  const cookie = await workspace()
+  const lead = await enroll(cookie, 'Lead', 'coordinator')
+  const worker = await enroll(cookie, 'Worker')
+  const other = await enroll(cookie, 'Other')
+  const workspaceId = (await send('GET', '/state', { cookie })).data.workspaceId
+  const owner = { cookie, headers: { 'x-cohort-id': workspaceId } }
+
+  // Coordinator assigns Ready card -> member receives one assigned watch event, zero chat messages.
+  const card = (await send('POST', '/cards', { ...lead, body: { title: 'Task A', assignee: worker.id } })).data
+  assert.deepEqual((await send('GET', '/messages', worker)).data.messages, [])
+  assert.deepEqual((await send('GET', '/messages?watch=1', worker)).data.events, [
+    { cardId: card.id, kind: 'assigned', revision: 1 }
+  ])
+  // Consumed once on watch.
+  assert.equal((await send('GET', '/messages?watch=1', worker)).data.events, undefined)
+
+  // Reassigning away clears stale assigned event for previous assignee.
+  const c2 = (await send('POST', '/cards', { ...lead, body: { title: 'Task B', assignee: worker.id } })).data
+  await send('PATCH', '/cards/' + c2.id, { ...lead, body: { revision: c2.revision, assignee: other.id } })
+  assert.equal((await send('GET', '/messages?watch=1', worker)).data.events, undefined)
+  assert.deepEqual((await send('GET', '/messages?watch=1', other)).data.events, [
+    { cardId: c2.id, kind: 'assigned', revision: 2 }
+  ])
+
+  // Member moves card working -> review -> blocked: coalesced into one latest event for coordinator; evidence-only edit creates none.
+  const w1 = (await send('PATCH', '/cards/' + card.id, { ...worker, body: { revision: card.revision, status: 'working' } })).data
+  assert.equal((await send('GET', '/messages?watch=1', lead)).data.events, undefined)
+  const r1 = (await send('PATCH', '/cards/' + card.id, { ...worker, body: { revision: w1.revision, status: 'review', evidence: 'Check' } })).data
+  const b1 = (await send('PATCH', '/cards/' + card.id, { ...worker, body: { revision: r1.revision, status: 'blocked', evidence: 'Stuck' } })).data
+  const b2 = (await send('PATCH', '/cards/' + card.id, { ...worker, body: { revision: b1.revision, evidence: 'Still stuck' } })).data
+  assert.deepEqual((await send('GET', '/messages?watch=1', lead)).data.events, [
+    { cardId: card.id, kind: 'blocked', revision: b1.revision }
+  ])
+  assert.deepEqual((await send('GET', '/messages', lead)).data.messages, [])
+  // Unchanged-status edit produces no new watch event; coordinator self-transition produces none.
+  await send('PATCH', '/cards/' + card.id, { ...worker, body: { revision: b2.revision, evidence: 'Details' } })
+  assert.equal((await send('GET', '/messages?watch=1', lead)).data.events, undefined)
+  const ownCard = (await send('POST', '/cards', { ...lead, body: { title: 'Own', status: 'review' } })).data
+  assert.equal((await send('GET', '/messages?watch=1', lead)).data.events, undefined)
+
+  // Moving a card to done clears pending watch events.
+  await send('PATCH', '/cards/' + ownCard.id, { ...lead, body: { revision: ownCard.revision, status: 'ready', assignee: worker.id } })
+  await send('PATCH', '/cards/' + ownCard.id, { ...lead, body: { revision: ownCard.revision + 1, status: 'done' } })
+  assert.equal((await send('GET', '/messages?watch=1', worker)).data.events, undefined)
+
+  // Decision answers wake via existing owner message path with no duplicate watch_events.
+  const dec = (await send('POST', '/decisions', { ...lead, body: { title: 'Ship?', options: ['Yes', 'No'] } })).data
+  await send('POST', '/decisions/' + dec.id + '/answer', { ...owner, body: { revision: 1, choice: 0, requestId: 'req-watch-01' } })
+  const leadWatch = (await send('GET', '/messages?watch=1', lead)).data
+  assert.equal(leadWatch.events, undefined)
+  assert.equal(leadWatch.messages.filter(m => m.from === 'owner').length, 1)
+
+  // Quiet change-only feed alerts: added and merged emit watch events; repeat stays silent.
+  const feedKey = (await send('POST', '/feeds', { ...owner, body: { name: 'Monitor' } })).data.key
+  const added = await send('POST', '/feed', { token: feedKey, body: { key: 'health', title: 'Alert', description: 'Check', to: 'v1' } })
+  assert.equal(added.data.result, 'added')
+  assert.deepEqual((await send('GET', '/messages?watch=1', lead)).data.events, [
+    { cardId: added.data.card.id, kind: 'feed_added', revision: 1 }
+  ])
+  const repeat = await send('POST', '/feed', { token: feedKey, body: { key: 'health', title: 'Alert', description: 'Check', to: 'v1' } })
+  assert.equal(repeat.data.result, 'repeat')
+  assert.equal((await send('GET', '/messages?watch=1', lead)).data.events, undefined)
+  const merged = await send('POST', '/feed', { token: feedKey, body: { key: 'health', title: 'Alert 2', description: 'Update', from: 'v1', to: 'v2' } })
+  assert.equal(merged.data.result, 'merged')
+  assert.deepEqual((await send('GET', '/messages?watch=1', lead)).data.events, [
+    { cardId: merged.data.card.id, kind: 'feed_merged', revision: 2 }
+  ])
+})
+
+test('bounded watch long-poll wakes on messages, card transitions, revocation and shutdown cleanly', async t => {
+  const { send, workspace, enroll, reopen } = await setup(t)
+  const cookie = await workspace()
+  const lead = await enroll(cookie, 'Lead', 'coordinator')
+  const worker = await enroll(cookie, 'Worker')
+  const workspaceId = (await send('GET', '/state', { cookie })).data.workspaceId
+  const owner = { cookie, headers: { 'x-cohort-id': workspaceId } }
+
+  // Invalid wait parameters are refused with 400.
+  assert.equal((await send('GET', '/messages?wait=500', lead)).status, 400)
+  assert.equal((await send('GET', '/messages?guard=1&wait=500', lead)).status, 400)
+  assert.equal((await send('GET', '/messages?watch=1&wait=-1', lead)).status, 400)
+  assert.equal((await send('GET', '/messages?watch=1&wait=abc', lead)).status, 400)
+
+  // Idle long-poll holds for its bounded duration and returns held=true.
+  const idleStart = Date.now()
+  const idle = await send('GET', '/messages?watch=1&wait=120', lead)
+  assert.equal(idle.status, 200)
+  assert.equal(idle.data.held, true)
+  assert.deepEqual(idle.data.messages, [])
+  assert.ok(Date.now() - idleStart >= 90)
+
+  // Long-poll via X-Watch-Wait wakes immediately when a direct message arrives.
+  const msgStart = Date.now()
+  const waitMsg = send('GET', '/messages?watch=1&after=0', { ...lead, headers: { 'x-watch-wait': '5000' } })
+  await new Promise(r => setTimeout(r, 40))
+  const sent = (await send('POST', '/messages', { ...worker, body: { to: lead.id, body: 'Ping' } })).data
+  const wokeMsg = await waitMsg
+  assert.equal(wokeMsg.status, 200)
+  assert.equal(wokeMsg.data.held, true)
+  assert.equal(wokeMsg.data.messages.at(-1).id, sent.id)
+  assert.ok(Date.now() - msgStart < 2000)
+
+  // ReplyRequired returns immediately without waiting even when wait=5000 is requested.
+  await send('GET', '/messages', lead)
+  const immediateStart = Date.now()
+  const immediate = await send('GET', '/messages?watch=1&after=' + sent.id + '&wait=5000', lead)
+  assert.equal(immediate.data.replyRequired, true)
+  assert.equal(immediate.data.held, undefined)
+  assert.ok(Date.now() - immediateStart < 1000)
+  await send('POST', '/messages', { ...lead, body: { to: worker.id, replyTo: sent.id, body: 'Ack' } })
+
+  // Long-poll wakes immediately on card review transition without waiting 5s.
+  const card = (await send('POST', '/cards', { ...lead, body: { title: 'Build', assignee: worker.id, status: 'working' } })).data
+  await send('GET', '/messages?watch=1', worker)
+  const cardStart = Date.now()
+  const waitCard = send('GET', '/messages?watch=1&after=' + sent.id + '&wait=5000', lead)
+  await new Promise(r => setTimeout(r, 40))
+  await send('PATCH', '/cards/' + card.id, { ...worker, body: { revision: card.revision, status: 'review', evidence: 'Done' } })
+  const wokeCard = await waitCard
+  assert.equal(wokeCard.status, 200)
+  assert.equal(wokeCard.data.held, true)
+  assert.deepEqual(wokeCard.data.events, [{ cardId: card.id, kind: 'review', revision: 2 }])
+  assert.ok(Date.now() - cardStart < 2000)
+
+  // Reauthorization after wake: removing a waiting member wakes immediately with 401.
+  const revokeStart = Date.now()
+  const waitRevoke = send('GET', '/messages?watch=1&after=9000000000000000&wait=5000', worker)
+  await new Promise(r => setTimeout(r, 40))
+  assert.equal((await send('DELETE', '/members/' + worker.id, owner)).status, 200)
+  const revoked = await waitRevoke
+  assert.equal(revoked.status, 401)
+  assert.ok(Date.now() - revokeStart < 2000)
+
+  // Client abort during long-poll cleans up without synthetic activity or hanging shutdown.
+  const ac = new AbortController()
+  const beforeAbort = (await send('GET', '/state', { cookie })).data.members.find(m => m.id === lead.id).lastWatch
+  const aborted = send('GET', '/messages?watch=1&after=9000000000000000&wait=5000', { ...lead, signal: ac.signal })
+  await new Promise(r => setTimeout(r, 40))
+  ac.abort()
+  await assert.rejects(aborted)
+  await new Promise(r => setTimeout(r, 40))
+  const afterAbort = (await send('GET', '/state', { cookie })).data.members.find(m => m.id === lead.id).lastWatch
+  assert.ok(afterAbort >= beforeAbort)
+
+  // Server shutdown wakes an active long-poll cleanly without hanging.
+  const shutdownStart = Date.now()
+  const waitClose = send('GET', '/messages?watch=1&after=9000000000000000&wait=5000', lead)
+  await new Promise(r => setTimeout(r, 40))
+  reopen()
+  const closedResp = await waitClose
+  assert.equal(closedResp.status, 200)
+  assert.ok(Date.now() - shutdownStart < 2000)
 })

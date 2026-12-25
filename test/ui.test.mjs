@@ -1784,4 +1784,56 @@ test('dashboard views, focus restoration and small-screen dialog error visibilit
     await page.eval('window.dispatchEvent(new Event("visibilitychange"))')
     await page.waitFor(`/Seen by River/.test(document.querySelector('[data-decision-id="${d1.id}"]')?.textContent || '')`)
   })
+
+  await t.test('Workshop shows Watching vs Silent liveness without re-rendering Board on timestamp churn', async st => {
+    const { root } = await startApp(st, '/elves')
+    const page = await browser.newPage(st)
+    await page.cdp('Emulation.setDeviceMetricsOverride', { width: 320, height: 568, deviceScaleFactor: 1, mobile: true })
+    const code = await createLiveWorkspace(page, root)
+    const leadToken = randomBytes(32).toString('base64url')
+    const peerToken = randomBytes(32).toString('base64url')
+    const enroll = async (name, token, role) => {
+      const req = await fetch(root + '/api/requests', {
+        method: 'POST',
+        headers: { 'Content-Type': 'application/json', Authorization: 'Bearer ' + token },
+        body: JSON.stringify({ name, code }),
+      }).then(r => r.json())
+      await page.eval(`fetch('${root}/api/requests/${req.id}', { method: 'POST', headers: { 'Content-Type': 'application/json' }, body: JSON.stringify({ role: '${role}', verification: '${req.verification}' }) })`)
+    }
+    await enroll('River', leadToken, 'coordinator')
+    await enroll('Lake', peerToken, 'member')
+    await page.eval('window.dispatchEvent(new Event("visibilitychange"))')
+
+    await page.focus('.tabs [data-action=team]')
+    await page.press('Enter')
+    await page.waitFor('document.querySelectorAll(".agent").length===2')
+    const metaOf = name => page.eval(`[...document.querySelectorAll(".agent")].find(el=>el.querySelector("h3").textContent===${JSON.stringify(name)})?.querySelector(".meta")?.textContent`)
+    assert.match(await metaOf('Lake'), /Member · Checked in just now · Not watching · Never read/)
+    assert.ok(await page.eval('[...document.querySelectorAll(".agent")].every(el=>el.scrollWidth<=el.clientWidth)'))
+
+    // Lake starts watching -> Workshop shows Watching.
+    const w = await fetch(root + '/api/messages?watch=1', { headers: { Authorization: 'Bearer ' + peerToken } })
+    assert.equal(w.status, 200)
+    await page.eval('window.dispatchEvent(new Event("visibilitychange"))')
+    await page.waitFor('/Watching/.test([...document.querySelectorAll(".agent")].find(el=>el.querySelector("h3").textContent==="Lake")?.querySelector(".meta")?.textContent || "")')
+    assert.match(await metaOf('Lake'), /Member · Checked in just now · Watching/)
+    assert.ok(await page.eval('[...document.querySelectorAll(".agent")].every(el=>el.scrollWidth<=el.clientWidth)'))
+
+    // On Board tab, repeated watch polls (raw timestamp churn) do not re-render Board DOM.
+    const added = await fetch(root + '/api/cards', {
+      method: 'POST',
+      headers: { 'Content-Type': 'application/json', Authorization: 'Bearer ' + leadToken },
+      body: JSON.stringify({ title: 'First task' }),
+    })
+    assert.equal(added.status, 201)
+    await page.eval('window.dispatchEvent(new Event("visibilitychange"))')
+    await page.focus('.tabs [data-action=board]')
+    await page.press('Enter')
+    await page.waitFor('document.querySelector(".board.lanes")')
+    await page.eval('document.querySelector(".board.lanes").dataset.marker = "kept"')
+    await fetch(root + '/api/messages?watch=1', { headers: { Authorization: 'Bearer ' + leadToken } })
+    await page.eval('window.dispatchEvent(new Event("visibilitychange"))')
+    await new Promise(r => setTimeout(r, 150))
+    assert.equal(await page.eval('document.querySelector(".board.lanes").dataset.marker'), 'kept')
+  })
 })

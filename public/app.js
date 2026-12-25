@@ -397,8 +397,13 @@ function agentList(members) {
     const age = Math.floor((Date.now()-m.lastSeen)/60000)
     const when = age<1 ? 'Checked in just now' : age<60 ? 'Seen '+age+' min ago' : 'Seen '+new Date(m.lastSeen).toLocaleDateString()
     const lead = m.role==='coordinator'
+    const drained = m.rotation?.status==='drained'
+    const watching = Boolean(m.watching)
+    const readAge = m.lastRead ? Math.floor((Date.now()-m.lastRead)/60000) : null
+    const readNote = m.lastRead ? (readAge<1 ? 'Read just now' : readAge<60 ? 'Read '+readAge+' min ago' : 'Read '+new Date(m.lastRead).toLocaleDateString()) : 'Never read'
+    const liveness = demo || drained ? '' : watching ? ' · Watching' : (m.lastWatch ? ' · Silent · ' : ' · Not watching · ') + readNote
     return `<li class="person agent">${avatar(m.id)}<div><h3><bdi>${escape(m.name)}</bdi></h3>
-      <span class="meta">${lead?'<strong>Coordinator</strong>':'Member'}${m.rotation?' · <strong>'+rotationLabel(m)+'</strong>':''} · ${when}</span>
+      <span class="meta">${lead?'<strong>Coordinator</strong>':'Member'}${m.rotation?' · <strong>'+rotationLabel(m)+'</strong>':''} · ${when}${liveness}</span>
       ${workStatus(m)}</div>
       <div class="agent-actions">
         ${renameControl(m)}
@@ -1584,7 +1589,15 @@ desk.addEventListener('change',e=>{
 })
 
 // What the page shows. A redraw is needed only when this differs.
-const view = () => JSON.stringify([workspace,tab==='record' ? [record,flow] : null])
+const memberView = m => {
+  if (tab!=='team') return { ...m, lastSeen:0, lastWatch:0, lastRead:0, watching:false }
+  const age = Math.floor((Date.now()-m.lastSeen)/60000)
+  const seen = age<1 ? 'now' : age<60 ? age : new Date(m.lastSeen).toLocaleDateString()
+  const readAge = m.lastRead ? Math.floor((Date.now()-m.lastRead)/60000) : null
+  const read = m.lastRead ? (readAge<1 ? 'now' : readAge<60 ? readAge : new Date(m.lastRead).toLocaleDateString()) : 'never'
+  return { ...m, lastSeen:seen, lastWatch:Boolean(m.lastWatch), lastRead:read }
+}
+const view = () => JSON.stringify([workspace && { ...workspace, members:(workspace.members || []).map(memberView) }, tab==='record' ? [record,flow] : null])
 let requestId=0
 async function refresh() {
   if (demo || desk.hidden) return
