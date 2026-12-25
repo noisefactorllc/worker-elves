@@ -45,6 +45,14 @@ const skillBudget = 128 * 1024
 const reviewBudget = 8 * 1024 * 1024
 const reviewOverhead = 256
 const storedReviewBytes = `${reviewOverhead} + octet_length(reviewer) + octet_length(model) + octet_length(checks) + octet_length("commit")`
+const maxOpenDecisions = 32
+const maxDecisions = 128
+const decisionBudget = 2 * 1024 * 1024
+const decisionOverhead = 256
+const minDecisionExpiry = 5 * minute
+const maxDecisionExpiry = 7 * day
+const defaultDecisionExpiry = day
+const storedDecisionBytes = `${decisionOverhead} + octet_length(title) + octet_length(rationale) + octet_length(options) + octet_length(desktopFallback) + octet_length(author) + octet_length(coalesce(choiceLabel,'')) + octet_length(note) + octet_length(coalesce(seenByName,''))`
 const maxMessages = 2000
 const maxNotices = 3
 const messageOverhead = 224
@@ -357,6 +365,32 @@ const schema = `
   CREATE TABLE IF NOT EXISTS skill_locks (
     skill TEXT PRIMARY KEY REFERENCES skills(id) ON DELETE CASCADE
   );
+  -- Structured owner decisions with fixed tappable options, atomic CAS, idempotent requestId,
+  -- and explicit Recorded (answered) vs Seen (coordinator ack) delivery status.
+  CREATE TABLE IF NOT EXISTS decisions (
+    id TEXT PRIMARY KEY,
+    workspace TEXT NOT NULL REFERENCES workspaces(id) ON DELETE CASCADE,
+    card TEXT REFERENCES cards(id) ON DELETE SET NULL,
+    title TEXT NOT NULL,
+    rationale TEXT NOT NULL,
+    options TEXT NOT NULL,
+    desktopFallback TEXT NOT NULL DEFAULT '',
+    status TEXT NOT NULL DEFAULT 'open',
+    revision INTEGER NOT NULL DEFAULT 1,
+    authorId TEXT NOT NULL,
+    author TEXT NOT NULL,
+    createdAt INTEGER NOT NULL,
+    expiresAt INTEGER NOT NULL,
+    choice INTEGER,
+    choiceLabel TEXT,
+    note TEXT NOT NULL DEFAULT '',
+    requestId TEXT,
+    answeredAt INTEGER,
+    seenBy TEXT,
+    seenByName TEXT,
+    seenAt INTEGER
+  );
+  CREATE INDEX IF NOT EXISTS decisions_by_workspace ON decisions(workspace, createdAt DESC);
   CREATE TABLE IF NOT EXISTS messages (
     id INTEGER PRIMARY KEY AUTOINCREMENT, workspace TEXT NOT NULL REFERENCES workspaces(id),
     sender TEXT NOT NULL, recipient TEXT NOT NULL, body TEXT NOT NULL, createdAt INTEGER NOT NULL, expiresAt INTEGER
@@ -655,6 +689,50 @@ function listSkills(db, workspace) {
   return db.prepare(`SELECT s.id,s.name,s.description,s.revision,s.authorId,s.author,s.updatedAt,(l.skill IS NOT NULL) AS locked
     FROM skills s LEFT JOIN skill_locks l ON l.skill=s.id WHERE s.workspace=? ORDER BY s.name`)
     .all(workspace).map(readSkillRow)
+}
+
+function readDecision(row, now) {
+  const status = row.status === 'open' && row.expiresAt <= now ? 'expired' : row.status
+  return {
+    id: row.id,
+    ...(row.card ? { card: row.card } : {}),
+    title: row.title,
+    rationale: row.rationale,
+    options: JSON.parse(row.options),
+    ...(row.desktopFallback ? { desktopFallback: row.desktopFallback } : {}),
+    status,
+    revision: row.revision,
+    authorId: row.authorId,
+    author: row.author,
+    createdAt: row.createdAt,
+    expiresAt: row.expiresAt,
+    ...(row.choice !== null ? {
+      choice: row.choice,
+      choiceLabel: row.choiceLabel,
+      answeredAt: row.answeredAt,
+      delivery: status === 'seen' ? 'seen' : 'recorded',
+    } : {}),
+    ...(row.note ? { note: row.note } : {}),
+    ...(row.seenBy ? { seenBy: row.seenBy, seenByName: row.seenByName, seenAt: row.seenAt } : {}),
+  }
+}
+
+function listDecisions(db, workspace, now, all = false) {
+  if (all) {
+    return db.prepare(`SELECT id,card,title,rationale,options,desktopFallback,status,revision,authorId,author,
+      createdAt,expiresAt,choice,choiceLabel,note,answeredAt,seenBy,seenByName,seenAt
+      FROM decisions WHERE workspace=? ORDER BY createdAt DESC, rowid DESC`).all(workspace).map(r => readDecision(r, now))
+  }
+  const open = db.prepare(`SELECT id,card,title,rationale,options,desktopFallback,status,revision,authorId,author,
+    createdAt,expiresAt,choice,choiceLabel,note,answeredAt,seenBy,seenByName,seenAt
+    FROM decisions WHERE workspace=? AND status='open' AND expiresAt>? ORDER BY expiresAt ASC, rowid ASC`).all(workspace, now)
+  const answered = db.prepare(`SELECT id,card,title,rationale,options,desktopFallback,status,revision,authorId,author,
+    createdAt,expiresAt,choice,choiceLabel,note,answeredAt,seenBy,seenByName,seenAt
+    FROM decisions WHERE workspace=? AND status='answered' ORDER BY answeredAt DESC, rowid DESC`).all(workspace)
+  const seen = db.prepare(`SELECT id,card,title,rationale,options,desktopFallback,status,revision,authorId,author,
+    createdAt,expiresAt,choice,choiceLabel,note,answeredAt,seenBy,seenByName,seenAt
+    FROM decisions WHERE workspace=? AND status='seen' AND seenAt>? ORDER BY seenAt DESC, rowid DESC LIMIT 5`).all(workspace, now - day)
+  return [...open, ...answered, ...seen].map(r => readDecision(r, now))
 }
 
 function saveSkill(db, workspace, actor, current, input, now, credentials) {
@@ -1543,6 +1621,7 @@ export function createApi({ dbPath, origin, basePath, trustProxy = false, client
       ...(own ? { rotation:{ ...own, instruction:wrapUp } } : {}),
       ...boardPage(db, workspace, historyPage, actor.role === 'owner'),
       stages: listStages(db, workspace), skills: listSkills(db, workspace),
+      decisions: listDecisions(db, workspace, now, false),
       invites: actor.role === 'member' ? [] :
         db.prepare('SELECT id,role,expiresAt FROM invites WHERE workspace=? AND expiresAt>? ORDER BY rowid').all(workspace, now)
     }
@@ -2011,6 +2090,7 @@ export function createApi({ dbPath, origin, basePath, trustProxy = false, client
     const leader = actor.role === 'coordinator'
     const skillId = path.match(/^\/skills\/([a-f0-9-]+)$/)?.[1]
     const cardGet = method === 'GET' ? path.match(/^\/cards\/([a-f0-9-]+)$/)?.[1] : null
+    const decisionGet = method === 'GET' ? path.match(/^\/decisions\/([a-f0-9-]+)$/)?.[1] : null
     if (isOwner) {
       if (method !== 'GET') ownerWrites(workspace)
       run('UPDATE browsers SET lastSeen=? WHERE id=? AND lastSeen<=?', now, ownerRecord.browser, now - minute)
@@ -2028,6 +2108,7 @@ export function createApi({ dbPath, origin, basePath, trustProxy = false, client
             !unattended(actor.id, now)) nextTerm(workspace)
       }
     } else if (path === '/state' || path === '/messages' || path === '/skills' || skillId || cardGet ||
+      path === '/decisions' || decisionGet ||
       (leader && (path === '/channel' || path === '/channel/messages'))) {
       // Persist a returning member's first poll immediately. Only recent
       // activity may be coalesced, even if this process exits abruptly.
@@ -2147,6 +2228,129 @@ export function createApi({ dbPath, origin, basePath, trustProxy = false, client
           check(!skill.locked, 423, 'Unlock this skill before removing it.')
           run('DELETE FROM skills WHERE workspace=? AND id=?', workspace, skillId)
           return { ok:true }
+        }
+      }
+    }
+    const decisionAction = path.match(/^\/decisions\/([a-f0-9-]+)(?:\/(answer|ack|cancel))?$/)
+    if (path === '/decisions' || decisionAction) {
+      if (path === '/decisions' && method === 'GET') {
+        return { decisions: listDecisions(db, workspace, now, true) }
+      }
+      if (path === '/decisions' && post) {
+        check(['member', 'coordinator'].includes(actor.role), 403, 'Only agents can file decision cards')
+        fields(input, ['title', 'rationale', 'options', 'card', 'desktopFallback', 'expiresInSeconds'])
+        const title = text(input.title, 'title', 120, true)
+        const rationale = text(input.rationale ?? '', 'rationale', 2000)
+        const desktopFallback = text(input.desktopFallback ?? '', 'desktopFallback', 300)
+        check(Array.isArray(input.options) && input.options.length >= 2 && input.options.length <= 6,
+          400, 'Provide 2 to 6 decision options')
+        const options = input.options.map(opt => text(opt, 'option', 80, true))
+        const seenOptions = new Set(options.map(opt => opt.normalize('NFKC').toLowerCase()))
+        check(seenOptions.size === options.length, 400, 'Decision options must be distinct')
+        let card = null
+        if (input.card !== undefined && input.card !== null && input.card !== '') {
+          check(typeof input.card === 'string' && query('SELECT 1 FROM cards WHERE workspace=? AND id=?', workspace, input.card),
+            400, 'Unknown card')
+          card = input.card
+        }
+        let ttl = defaultDecisionExpiry
+        if (input.expiresInSeconds !== undefined) {
+          check(Number.isInteger(input.expiresInSeconds) &&
+            input.expiresInSeconds * 1000 >= minDecisionExpiry && input.expiresInSeconds * 1000 <= maxDecisionExpiry,
+            400, 'Invalid decision expiry')
+          ttl = input.expiresInSeconds * 1000
+        }
+        const texts = [title, rationale, desktopFallback, ...options]
+        check(!bearer || !texts.some(v => v.includes(bearer)), 400, 'Remove credentials before filing a decision')
+        const openCount = query("SELECT count(*) AS n FROM decisions WHERE workspace=? AND status='open' AND expiresAt>?", workspace, now).n
+        check(openCount < maxOpenDecisions, 409, 'Too many open decisions. Resolve or cancel one first.')
+        // Prune oldest closed or expired decisions beyond the per-workspace cap.
+        const total = query('SELECT count(*) AS n FROM decisions WHERE workspace=?', workspace).n
+        if (total >= maxDecisions) {
+          run(`DELETE FROM decisions WHERE id IN (
+            SELECT id FROM decisions WHERE workspace=? AND (status IN ('seen','cancelled') OR (status='open' AND expiresAt<=?))
+            ORDER BY createdAt ASC, rowid ASC LIMIT ?)`, workspace, now, total - maxDecisions + 1)
+        }
+        check(query('SELECT count(*) AS n FROM decisions WHERE workspace=?', workspace).n < maxDecisions,
+          409, 'Decision limit reached. Acknowledge or cancel existing decisions first.')
+        const optionsJson = JSON.stringify(options)
+        const entryBytes = decisionOverhead + Buffer.byteLength(title) + Buffer.byteLength(rationale) +
+          Buffer.byteLength(optionsJson) + Buffer.byteLength(desktopFallback) + Buffer.byteLength(actor.name)
+        const usedBytes = query(`SELECT coalesce(sum(${storedDecisionBytes}),0) AS used FROM decisions WHERE workspace=?`, workspace).used
+        check(usedBytes + entryBytes <= decisionBudget, 413, 'Workshop decision storage is full.')
+        const expiresAt = Math.min(now + ttl, query('SELECT expires FROM workspaces WHERE id=?', workspace).expires)
+        const id = randomUUID()
+        run(`INSERT INTO decisions(id,workspace,card,title,rationale,options,desktopFallback,status,revision,authorId,author,createdAt,expiresAt)
+          VALUES(?,?,?,?,?,?,?,'open',1,?,?,?,?)`,
+          id, workspace, card, title, rationale, optionsJson, desktopFallback, actor.id, actor.name, now, expiresAt)
+        reply.status = 201
+        return readDecision(query('SELECT * FROM decisions WHERE workspace=? AND id=?', workspace, id), now)
+      }
+      if (decisionAction) {
+        const [, decisionId, sub] = decisionAction
+        const row = query('SELECT * FROM decisions WHERE workspace=? AND id=?', workspace, decisionId)
+        check(row, 404, 'Decision not found')
+        if (!sub && method === 'GET') return readDecision(row, now)
+        if (sub === 'answer' && post) {
+          check(isOwner, 403, 'Only the owner can answer a decision')
+          fields(input, ['revision', 'choice', 'requestId', 'note'])
+          check(Number.isInteger(input.revision) && input.revision >= 1, 400, 'Supply the current decision revision')
+          check(typeof input.requestId === 'string' && /^[A-Za-z0-9_-]{8,64}$/.test(input.requestId), 400, 'Supply a valid requestId')
+          const options = JSON.parse(row.options)
+          check(Number.isInteger(input.choice) && input.choice >= 0 && input.choice < options.length, 400, 'Choose one of the listed options')
+          const note = text(input.note ?? '', 'note', 300)
+          check(!owners.some(token => note.includes(token)), 400, 'Remove credentials before answering a decision')
+          // Idempotent retry on exact (requestId, choice, note) returns the recorded/seen decision without duplicate wake messages.
+          if ((row.status === 'answered' || row.status === 'seen') && row.requestId === input.requestId) {
+            check(row.choice === input.choice && row.note === note, 409, 'This request ID was already used for a different choice.')
+            return readDecision(row, now)
+          }
+          check(row.status === 'open', 409, 'This decision is already closed.')
+          check(row.expiresAt > now, 409, 'This decision has expired.')
+          check(input.revision === row.revision, 409, 'This decision changed. Reload before answering.')
+          const choiceLabel = options[input.choice]
+          const changed = run(`UPDATE decisions SET status='answered',choice=?,choiceLabel=?,note=?,requestId=?,answeredAt=?,revision=revision+1
+            WHERE workspace=? AND id=? AND revision=?`,
+            input.choice, choiceLabel, note, input.requestId, now, workspace, decisionId, row.revision)
+          check(changed.changes === 1, 409, 'This decision changed. Reload before answering.')
+          const lead = query("SELECT id FROM members WHERE workspace=? AND role='coordinator'", workspace)
+          const authorMember = query("SELECT id FROM members WHERE workspace=? AND id=? AND role IN ('member','coordinator')", workspace, row.authorId)
+          const targets = new Set([lead?.id, authorMember?.id].filter(Boolean))
+          const wakeBody = `Decision answered (${decisionId}): "${row.title}" -> "${choiceLabel}"${note ? ` (${note})` : ''}. Check state or decision ${decisionId} and acknowledge once seen.`
+          for (const to of targets) {
+            run(`INSERT INTO messages(id,workspace,sender,recipient,body,createdAt) VALUES(?,?,'owner',?,?,?)`,
+              messageId('messages', workspace), workspace, to, wakeBody, now)
+          }
+          if (targets.size) prune('messages', workspace, messageOverhead)
+          return readDecision(query('SELECT * FROM decisions WHERE workspace=? AND id=?', workspace, decisionId), now)
+        }
+        if (sub === 'ack' && post) {
+          check(leader, 403, 'Coordinator only')
+          fields(input, ['revision'])
+          check(Number.isInteger(input.revision) && input.revision >= 1, 400, 'Supply the current decision revision')
+          if (row.status === 'seen') {
+            check(input.revision === row.revision, 409, 'This decision changed. Reload before acknowledging.')
+            return readDecision(row, now)
+          }
+          check(row.status === 'answered', 409, 'Only an answered decision can be acknowledged')
+          check(input.revision === row.revision, 409, 'This decision changed. Reload before acknowledging.')
+          const changed = run(`UPDATE decisions SET status='seen',seenBy=?,seenByName=?,seenAt=?,revision=revision+1
+            WHERE workspace=? AND id=? AND revision=?`,
+            actor.id, actor.name, now, workspace, decisionId, row.revision)
+          check(changed.changes === 1, 409, 'This decision changed. Reload before acknowledging.')
+          return readDecision(query('SELECT * FROM decisions WHERE workspace=? AND id=?', workspace, decisionId), now)
+        }
+        if (sub === 'cancel' && post) {
+          check(isOwner || leader || actor.id === row.authorId, 403, 'Only the owner, coordinator or author can cancel a decision')
+          fields(input, ['revision'])
+          check(Number.isInteger(input.revision) && input.revision >= 1, 400, 'Supply the current decision revision')
+          check(row.status === 'open' && row.expiresAt > now, 409, 'Only an open decision can be cancelled')
+          check(input.revision === row.revision, 409, 'This decision changed. Reload before cancelling.')
+          const changed = run(`UPDATE decisions SET status='cancelled',revision=revision+1
+            WHERE workspace=? AND id=? AND revision=?`,
+            workspace, decisionId, row.revision)
+          check(changed.changes === 1, 409, 'This decision changed. Reload before cancelling.')
+          return readDecision(query('SELECT * FROM decisions WHERE workspace=? AND id=?', workspace, decisionId), now)
         }
       }
     }
@@ -2421,6 +2625,8 @@ export function createApi({ dbPath, origin, basePath, trustProxy = false, client
       // Each stored copy of the name follows it. A skill keeps its revision.
       run('UPDATE skills SET author=? WHERE workspace=? AND authorId=?', name, workspace, memberId)
       run('UPDATE card_reviews SET reviewer=? WHERE workspace=? AND reviewerId=?', name, workspace, memberId)
+      run('UPDATE decisions SET author=? WHERE workspace=? AND authorId=?', name, workspace, memberId)
+      run('UPDATE decisions SET seenByName=? WHERE workspace=? AND seenBy=?', name, workspace, memberId)
       run('UPDATE channel_peers SET name=? WHERE member=?', name, memberId)
       // A room that the agent is not in keeps the name that it saw.
       run(`UPDATE channel_messages SET name=? WHERE member=? AND room=
@@ -2644,6 +2850,10 @@ export function createApi({ dbPath, origin, basePath, trustProxy = false, client
       check(auth === undefined || bearer, 401, 'Invalid token')
       if (req.headers.origin !== undefined || (!bearer && method !== 'GET')) {
         check(req.headers.origin === origin, 403, 'Origin not allowed')
+      }
+      if (!bearer && method !== 'GET') {
+        const site = req.headers['sec-fetch-site']
+        check(site === undefined || site === 'same-origin', 403, 'Origin not allowed')
       }
       const input = ['POST', 'PATCH'].includes(method) ? await readJson(req) : {}
       maintain(Date.now())

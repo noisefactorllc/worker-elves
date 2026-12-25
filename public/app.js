@@ -448,6 +448,37 @@ function browserRequests() {
       <button class="link danger" data-action="deny-browser" data-id="${escape(r.id)}">Deny</button></div>
     </li>`).join('')}</ul></section>`
 }
+function decisionCards() {
+  if (demo) return ''
+  const items = (workspace.decisions || []).filter(d => d.status === 'open' || d.status === 'answered' || d.status === 'seen')
+  if (!items.length) return ''
+  const rows = items.map(d => {
+    const linked = d.card && cardsById.get(d.card)?.title
+    if (d.status !== 'open') {
+      const delivery = d.status === 'seen'
+        ? `Seen by <bdi>${escape(d.seenByName || 'coordinator')}</bdi>`
+        : 'Recorded · waiting for coordinator'
+      return `<li class="decision-card decision-recorded" data-decision-id="${escape(d.id)}">
+        <div class="decision-head">
+          <h3><bdi>${escape(d.title)}</bdi></h3>
+          <span class="meta">${linked ? `Card: <bdi>${escape(linked)}</bdi> · ` : ''}Choice: <strong><bdi>${escape(d.choiceLabel)}</bdi></strong>${d.note ? ` · <bdi>${escape(d.note)}</bdi>` : ''} · ${delivery}</span>
+        </div></li>`
+    }
+    return `<li class="decision-card" data-decision-id="${escape(d.id)}">
+      <div class="decision-head">
+        <h3><bdi>${escape(d.title)}</bdi></h3>
+        <span class="meta">${linked ? `Card: <bdi>${escape(linked)}</bdi> · ` : ''}Asked by <bdi>${escape(d.author)}</bdi> · Expires at ${escape(expiry(d.expiresAt))}</span>
+      </div>
+      ${d.rationale ? `<p class="decision-rationale"><bdi>${escape(d.rationale)}</bdi></p>` : ''}
+      ${d.desktopFallback ? `<p class="decision-desktop"><strong>Finish on desktop:</strong> <bdi>${escape(d.desktopFallback)}</bdi></p>` : ''}
+      <div class="decision-options">
+        ${d.options.map((opt, idx) => `<button class="${idx===0?'primary':'pill'}" data-action="answer-decision" data-id="${escape(d.id)}" data-revision="${d.revision}" data-choice="${idx}"><bdi>${escape(opt)}</bdi></button>`).join('')}
+        <button class="link danger" data-action="cancel-decision" data-id="${escape(d.id)}" data-revision="${d.revision}">Cancel</button>
+      </div></li>`
+  }).join('')
+  return `<section class="sheet requests decisions"><h2>Decisions</h2>
+    <ul>${rows}</ul></section>`
+}
 function browserName(b) {
   return b.name ?? 'First browser'
 }
@@ -779,6 +810,7 @@ function render() {
     </div></div>
     ${joinRequests()}
     ${browserRequests()}
+    ${decisionCards()}
     ${!demo && showingCards && !workspace.members.length && !workspace.requests.length ? '<div class="nudge"><span>'+startHere+' Select Copy join prompt and paste it into each agent. Join requests will appear here.</span></div>':''}
     ${showingCards?board():tab==='record'?recordView():tab==='skills'?skillLibrary():roster()}
     ${extraLink}`
@@ -1152,6 +1184,40 @@ async function copyFrom(button, target) {
   reportCopy(button, ok)
 }
 
+const decisionRequests = new Map()
+function newRequestId() {
+  return crypto.randomUUID?.() || Array.from(crypto.getRandomValues(new Uint8Array(16)), b => b.toString(16).padStart(2, '0')).join('')
+}
+async function handleDecision(button) {
+  if (demo || busy || !desk.contains(button)) return
+  const { action, id, revision, choice } = button.dataset
+  const cohort = workspace.workspaceId
+  const version = generation
+  const rev = Number(revision)
+  const key = `${cohort}:${id}:${rev}:${action}:${choice ?? ''}`
+  let reqId = decisionRequests.get(key)
+  if (action === 'answer-decision' && !reqId) {
+    if (decisionRequests.size >= 64) decisionRequests.clear()
+    reqId = newRequestId()
+    decisionRequests.set(key, reqId)
+  }
+  busy = true
+  requestId++
+  try {
+    if (action === 'answer-decision') {
+      await api('decisions/' + encodeURIComponent(id) + '/answer', 'POST', { revision: rev, choice: Number(choice), requestId: reqId }, cohort)
+    } else {
+      await api('decisions/' + encodeURIComponent(id) + '/cancel', 'POST', { revision: rev }, cohort)
+    }
+    decisionRequests.delete(key)
+  } catch (error) {
+    if (error.status === 409) decisionRequests.delete(key)
+    if (cohort === selected) throw error
+  } finally {
+    busy = false
+    if (version === generation) await refresh()
+  }
+}
 async function decide(button) {
   const inDialog = contents.contains(button)
   if (demo || busy || (!desk.contains(button) && !inDialog)) return
@@ -1338,6 +1404,7 @@ async function action(button) {
     case 'settings': settings();break
     case 'invite': await invite(button);break
     case 'approve': case 'deny': case 'approve-browser': case 'deny-browser': await decide(button);break
+    case 'answer-decision': case 'cancel-decision': await handleDecision(button);break
     case 'explain': explain();break
     case 'drain': case 'allow-work': {
       if (demo || busy || !desk.contains(button)) break
@@ -1545,6 +1612,7 @@ async function refresh() {
         const replacement = desk.querySelectorAll('button,a,select,summary')[at]
         if (replacement && replacement.dataset.id===focused.dataset.id &&
             replacement.dataset.role===focused.dataset.role && replacement.dataset.verification===focused.dataset.verification &&
+            replacement.dataset.choice===focused.dataset.choice &&
             replacement.dataset.action===focused.dataset.action && replacement.tagName===focused.tagName) {
           replacement.focus({preventScroll:true})
         }

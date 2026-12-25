@@ -1052,3 +1052,39 @@ test('join surfaces server-assigned numbered name and pairing state accepts rena
     const after = await run(['state', '--profile', 'm3'])
     assert.equal(after.members[0].name, 'Morgan 3')
 })
+
+test('decision card subcommands file, list, read, ack, cancel and surface unackedDecisions in guard', async t => {
+    const { root, run, enroll, replies, requests } = await fixture(t)
+    await enroll(root)
+    const created = { id: 'dec-1', title: 'Ship', options: ['Now', 'Later'], status: 'open', revision: 1 }
+    const answered = { ...created, status: 'answered', choice: 0, choiceLabel: 'Now', delivery: 'recorded', revision: 2 }
+    const seen = { ...answered, status: 'seen', delivery: 'seen', revision: 3 }
+    replies.set('/elves/api/decisions', () => ({ status: 201, data: created }))
+    assert.deepEqual(await run(['decide'], JSON.stringify({ title: 'Ship', options: ['Now', 'Later'] })), created)
+    replies.set('/elves/api/decisions', () => ({ status: 200, data: { decisions: [answered] } }))
+    assert.deepEqual(await run(['decisions']), { decisions: [answered] })
+    replies.set('/elves/api/decisions/dec-1', () => ({ status: 200, data: answered }))
+    assert.deepEqual(await run(['decision', 'dec-1']), answered)
+    replies.set('/elves/api/decisions/dec-1/ack', () => ({ status: 200, data: seen }))
+    assert.deepEqual(await run(['ack', 'dec-1', '2']), seen)
+    assert.deepEqual(requests.at(-1).body, { revision: 2 })
+    replies.set('/elves/api/decisions/dec-1/cancel', () => ({ status: 200, data: { ...created, status: 'cancelled', revision: 2 } }))
+    assert.equal((await run(['cancel-decision', 'dec-1', '1'])).status, 'cancelled')
+    replies.set('/elves/api/state', () => ({ status: 200, data: {
+        id: 'agent-a', role: 'coordinator', members: [{ id: 'agent-a', role: 'coordinator', name: 'Morgan' }],
+        cards: [], decisions: [answered], guard: { issues: [] },
+    } }))
+    assert.deepEqual(await run(['guard']), { clear: true, unackedDecisions: ['dec-1'] })
+    const help = await new Promise(resolve => {
+        const proc = spawn(process.execPath, [client, '--help'])
+        let out = ''
+        proc.stdout.on('data', chunk => { out += chunk })
+        proc.on('close', () => resolve(out))
+    })
+    assert.match(help, /\n  decide +File an owner decision card JSON object from stdin\n/)
+    assert.match(help, /\n  ack DECISION_ID REVISION +Coordinator acknowledges a recorded owner decision\n/)
+    const { guide } = await import('../guide.mjs')
+    const text = guide('https://example.org/office')
+    assert.ok(text.includes('node elf.mjs decide --profile river'))
+    assert.ok(text.includes('node elf.mjs ack DECISION_ID REVISION --profile river'))
+})

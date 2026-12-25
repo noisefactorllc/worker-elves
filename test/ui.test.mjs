@@ -1697,4 +1697,65 @@ test('dashboard views, focus restoration and small-screen dialog error visibilit
     await page.waitFor('document.querySelector("#toggle-skill-lock")?.textContent === "Lock skill" && !!document.querySelector("#edit-skill")')
     await page.waitFor('!/Locked/.test(document.querySelector(".skills [data-action=skill] .meta")?.textContent || "")')
   })
+
+  await t.test('phone-first decision cards record answers atomically and show Recorded then Seen by coordinator', async st => {
+    const { root } = await startApp(st)
+    const page = await browser.newPage(st)
+    await page.cdp('Emulation.setDeviceMetricsOverride', { width: 375, height: 812, deviceScaleFactor: 2, mobile: true })
+    await createLiveWorkspace(page, root)
+
+    // Enroll a coordinator via API using the browser session's pairing code.
+    const pairing = await page.eval(`fetch('${root}/api/pairing', { method: 'POST', headers: { 'Content-Type': 'application/json' }, body: '{}' }).then(r => r.json())`)
+    const token = randomBytes(32).toString('base64url')
+    const req = await fetch(root + '/api/requests', {
+      method: 'POST',
+      headers: { 'Content-Type': 'application/json', Authorization: 'Bearer ' + token },
+      body: JSON.stringify({ name: 'River', code: pairing.code }),
+    }).then(r => r.json())
+    await page.eval(`fetch('${root}/api/requests/${req.id}', { method: 'POST', headers: { 'Content-Type': 'application/json' }, body: JSON.stringify({ role: 'coordinator', verification: '${req.verification}' }) })`)
+
+    // Coordinator files two decision cards (one with HTML-escaping check and desktop fallback).
+    const d1 = await fetch(root + '/api/decisions', {
+      method: 'POST',
+      headers: { 'Content-Type': 'application/json', Authorization: 'Bearer ' + token },
+      body: JSON.stringify({
+        title: 'Choose deploy target <img src=x onerror=alert(1)>',
+        rationale: 'Staging is green; ready to pick rollout.',
+        options: ['Canary', 'Production'],
+        desktopFallback: 'Complete hardware key tap on desktop if prompted.',
+      }),
+    }).then(r => r.json())
+    const d2 = await fetch(root + '/api/decisions', {
+      method: 'POST',
+      headers: { 'Content-Type': 'application/json', Authorization: 'Bearer ' + token },
+      body: JSON.stringify({ title: 'Optional cleanup', options: ['Run', 'Skip'] }),
+    }).then(r => r.json())
+    assert.ok(d1.id && d2.id)
+
+    await page.eval('window.dispatchEvent(new Event("visibilitychange"))')
+    await page.waitFor(`document.querySelector('.decisions [data-decision-id="${d1.id}"]')`)
+    // Verify HTML is safely escaped and tap target meets 44px mobile touch size.
+    assert.equal(await page.eval('document.querySelectorAll(".decisions img").length'), 0)
+    assert.match(await page.eval(`document.querySelector('[data-decision-id="${d1.id}"] .decision-desktop').textContent`), /Finish on desktop: Complete hardware key tap/)
+    const btnHeight = await page.eval(`document.querySelector('[data-decision-id="${d1.id}"] [data-action="answer-decision"]').getBoundingClientRect().height`)
+    assert.ok(btnHeight >= 44, 'Decision option tap target should be at least 44px, got ' + btnHeight)
+
+    // Tap first option -> Recorded · waiting for coordinator.
+    await page.eval(`document.querySelector('[data-decision-id="${d1.id}"] [data-action="answer-decision"][data-choice="0"]').click()`)
+    await page.waitFor(`/Recorded · waiting for coordinator/.test(document.querySelector('[data-decision-id="${d1.id}"]')?.textContent || '')`)
+
+    // Cancel second decision cleanly.
+    await page.eval(`document.querySelector('[data-decision-id="${d2.id}"] [data-action="cancel-decision"]').click()`)
+    await page.waitFor(`!document.querySelector('[data-decision-id="${d2.id}"]')`)
+
+    // Coordinator acks d1 -> dashboard updates to Seen by River.
+    const ack = await fetch(root + '/api/decisions/' + d1.id + '/ack', {
+      method: 'POST',
+      headers: { 'Content-Type': 'application/json', Authorization: 'Bearer ' + token },
+      body: JSON.stringify({ revision: 2 }),
+    })
+    assert.equal(ack.status, 200)
+    await page.eval('window.dispatchEvent(new Event("visibilitychange"))')
+    await page.waitFor(`/Seen by River/.test(document.querySelector('[data-decision-id="${d1.id}"]')?.textContent || '')`)
+  })
 })

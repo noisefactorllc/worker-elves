@@ -4893,3 +4893,131 @@ test('colliding agent names on signup receive an appended integer instead of err
   const names = (await send('GET', '/state', { token: first.token })).data.members.map(m => m.name)
   assert.ok(names.includes('Agent 3') && names.includes('Model 4 2') && names.includes('🤖'.repeat(31) + ' 2'))
 })
+
+test('structured decision cards enforce CAS, idempotent requestId, Recorded vs Seen ack, owner wakes and Fetch Metadata', async t => {
+  const { send, workspace, enroll, reopen, dbPath } = await setup(t)
+  const cookie = await workspace()
+  const lead = await enroll(cookie, 'Lead', 'coordinator')
+  const member = await enroll(cookie, 'Member')
+  const stranger = await workspace()
+
+  // Strict Sec-Fetch-Site check on cookie-authenticated writes.
+  assert.equal((await send('POST', '/cards', {
+    cookie, headers: { 'sec-fetch-site': 'cross-site' }, body: { title: 'Forged' }
+  })).status, 403)
+  const card = (await send('POST', '/cards', {
+    cookie, headers: { 'sec-fetch-site': 'same-origin' }, body: { title: 'Release policy' }
+  })).data
+  assert.ok(card.id)
+
+  // Validation: owner cannot file; need 2..6 distinct options; no credentials; valid card.
+  assert.equal((await send('POST', '/decisions', { cookie, body: { title: 'X', options: ['A', 'B'] } })).status, 403)
+  assert.equal((await send('POST', '/decisions', { ...member, body: { title: 'X', options: ['Only one'] } })).status, 400)
+  assert.equal((await send('POST', '/decisions', { ...member, body: { title: 'X', options: ['1','2','3','4','5','6','7'] } })).status, 400)
+  assert.equal((await send('POST', '/decisions', { ...member, body: { title: 'X', options: ['Ship', 'ship'] } })).status, 400)
+  assert.equal((await send('POST', '/decisions', { ...member, body: { title: 'Leak ' + member.token, options: ['A', 'B'] } })).status, 400)
+  assert.equal((await send('POST', '/decisions', { ...member, body: { title: 'X', card: '00000000-0000-4000-8000-000000000000', options: ['A', 'B'] } })).status, 400)
+
+  // Member files a decision card with rationale, desktopFallback, and linked card.
+  const created = await send('POST', '/decisions', { ...member, body: {
+    title: 'Publish release channel',
+    rationale: 'Both checks passed; choose rollout channel.',
+    options: ['Canary first', 'Stable now', 'Hold'],
+    card: card.id,
+    desktopFallback: 'Approve hardware signing prompt on desktop if needed.',
+    expiresInSeconds: 3600,
+  } })
+  assert.equal(created.status, 201)
+  const d = created.data
+  assert.equal(d.status, 'open')
+  assert.equal(d.revision, 1)
+  assert.equal(d.card, card.id)
+  assert.equal(d.desktopFallback, 'Approve hardware signing prompt on desktop if needed.')
+  assert.equal('delivery' in d, false)
+
+  // Cohort isolation on read, answer, ack, cancel.
+  assert.equal((await send('GET', '/decisions/' + d.id, { cookie: stranger })).status, 404)
+  assert.equal((await send('POST', '/decisions/' + d.id + '/answer', { ...lead, body: { revision: 1, choice: 0, requestId: 'req-lead-1' } })).status, 403)
+  assert.equal((await send('POST', '/decisions/' + d.id + '/ack', { ...lead, body: { revision: 1 } })).status, 409)
+
+  // Stale revision rejected (409); invalid choice rejected (400); cross-site rejected (403).
+  assert.equal((await send('POST', '/decisions/' + d.id + '/answer', { cookie, body: { revision: 2, choice: 0, requestId: 'req-stale-1' } })).status, 409)
+  assert.equal((await send('POST', '/decisions/' + d.id + '/answer', { cookie, body: { revision: 1, choice: 9, requestId: 'req-bad-1' } })).status, 400)
+  assert.equal((await send('POST', '/decisions/' + d.id + '/answer', {
+    cookie, headers: { 'sec-fetch-site': 'cross-site' }, body: { revision: 1, choice: 0, requestId: 'req-xsite-1' }
+  })).status, 403)
+
+  // Owner answers atomically -> Recorded, wakes coordinator AND authoring member once.
+  const answered = await send('POST', '/decisions/' + d.id + '/answer', {
+    cookie, body: { revision: 1, choice: 0, requestId: 'req-mobile-001', note: 'Watch metrics' }
+  })
+  assert.equal(answered.status, 200)
+  assert.equal(answered.data.status, 'answered')
+  assert.equal(answered.data.delivery, 'recorded')
+  assert.equal(answered.data.choice, 0)
+  assert.equal(answered.data.choiceLabel, 'Canary first')
+  assert.equal(answered.data.note, 'Watch metrics')
+  assert.equal(answered.data.revision, 2)
+
+  // Exact idempotent double-tap retry succeeds with 200 and sends NO duplicate wake message.
+  const retry = await send('POST', '/decisions/' + d.id + '/answer', {
+    cookie, body: { revision: 1, choice: 0, requestId: 'req-mobile-001', note: 'Watch metrics' }
+  })
+  assert.equal(retry.status, 200)
+  assert.equal(retry.data.revision, 2)
+  // Conflicting second device or same requestId with different choice -> 409.
+  assert.equal((await send('POST', '/decisions/' + d.id + '/answer', {
+    cookie, body: { revision: 1, choice: 1, requestId: 'req-mobile-001', note: 'Watch metrics' }
+  })).status, 409)
+  assert.equal((await send('POST', '/decisions/' + d.id + '/answer', {
+    cookie, body: { revision: 1, choice: 1, requestId: 'req-desktop-002' }
+  })).status, 409)
+
+  // Verify single owner wake message reached both coordinator and authoring member.
+  const leadMsgs = (await send('GET', '/messages?after=0', lead)).data.messages.filter(m => m.from === 'owner')
+  const memberMsgs = (await send('GET', '/messages?after=0', member)).data.messages.filter(m => m.from === 'owner')
+  assert.equal(leadMsgs.length, 1)
+  assert.equal(memberMsgs.length, 1)
+  assert.match(leadMsgs[0].body, /Canary first/)
+
+  // Member cannot ack (403); coordinator ack transitions Recorded -> Seen with CAS.
+  assert.equal((await send('POST', '/decisions/' + d.id + '/ack', { ...member, body: { revision: 2 } })).status, 403)
+  assert.equal((await send('POST', '/decisions/' + d.id + '/ack', { ...lead, body: { revision: 1 } })).status, 409)
+  const seen = await send('POST', '/decisions/' + d.id + '/ack', { ...lead, body: { revision: 2 } })
+  assert.equal(seen.status, 200)
+  assert.equal(seen.data.status, 'seen')
+  assert.equal(seen.data.delivery, 'seen')
+  assert.equal(seen.data.seenBy, lead.id)
+  assert.equal(seen.data.seenByName, 'Lead')
+  assert.equal(seen.data.revision, 3)
+
+  // Late idempotent retry from phone even after coordinator ack still returns 200 seen cleanly.
+  const lateRetry = await send('POST', '/decisions/' + d.id + '/answer', {
+    cookie, body: { revision: 1, choice: 0, requestId: 'req-mobile-001', note: 'Watch metrics' }
+  })
+  assert.equal(lateRetry.status, 200)
+  assert.equal(lateRetry.data.delivery, 'seen')
+
+  // Member rename updates author and seenByName; deleting linked card unlinks card cleanly; state persists across restart.
+  assert.equal((await send('PATCH', '/members/' + lead.id, { ...lead, body: { name: 'Captain' } })).status, 200)
+  assert.equal((await send('DELETE', `/cards/${card.id}?revision=${card.revision}`, { cookie })).status, 200)
+  reopen()
+  const afterRestart = (await send('GET', '/decisions/' + d.id, { cookie })).data
+  assert.equal(afterRestart.seenByName, 'Captain')
+  assert.equal('card' in afterRestart, false)
+
+  // Cancel and expiry semantics.
+  const d2 = (await send('POST', '/decisions', { ...lead, body: { title: 'Cancelable', options: ['Yes', 'No'] } })).data
+  assert.equal((await send('POST', '/decisions/' + d2.id + '/cancel', { ...member, body: { revision: 1 } })).status, 403)
+  const cancelled = await send('POST', '/decisions/' + d2.id + '/cancel', { cookie, body: { revision: 1 } })
+  assert.equal(cancelled.status, 200)
+  assert.equal(cancelled.data.status, 'cancelled')
+  assert.equal((await send('POST', '/decisions/' + d2.id + '/answer', { cookie, body: { revision: 2, choice: 0, requestId: 'req-cancel-1' } })).status, 409)
+
+  const d3 = (await send('POST', '/decisions', { ...lead, body: { title: 'Expiring', options: ['Go', 'Stop'] } })).data
+  const db = new DatabaseSync(dbPath)
+  try { db.prepare('UPDATE decisions SET expiresAt=? WHERE id=?').run(Date.now() - 1000, d3.id) } finally { db.close() }
+  assert.equal((await send('GET', '/decisions/' + d3.id, { cookie })).data.status, 'expired')
+  assert.equal((await send('POST', '/decisions/' + d3.id + '/answer', { cookie, body: { revision: 1, choice: 0, requestId: 'req-exp-1' } })).status, 409)
+  assert.equal((await send('POST', '/decisions/' + d3.id + '/cancel', { cookie, body: { revision: 1 } })).status, 409)
+})

@@ -40,6 +40,11 @@ const help = `Worker Elves — node elf.mjs COMMAND [--profile NAME]
   update CARD_ID --stage NAME                Also put the card in a stage
   review CARD_ID                             Record an independent review verdict from stdin
   reviews CARD_ID                            List review policy, authors and verdicts for a card
+  decisions                                  List the workshop’s owner decision cards
+  decision DECISION_ID                       Read one decision card by ID
+  decide                                     File an owner decision card JSON object from stdin
+  ack DECISION_ID REVISION                   Coordinator acknowledges a recorded owner decision
+  cancel-decision DECISION_ID REVISION       Cancel an open owner decision card
   stages list                                List the workshop’s stages
   stages add NAME STATUS                     Coordinator adds a named stage inside a status
   stages remove NAME                         Coordinator removes a stage. Its cards keep their status
@@ -138,6 +143,10 @@ async function request({ root, token }, path, method = 'GET', data, expectedStat
     if (/^cards\/[^/]+\/reviews$/.test(path)) {
         errors[403] = 'Only an independent member or coordinator who did not author this card can record a review verdict.'
         errors[409] = 'Check the card revision, status, result and review limit in the current state.'
+    }
+    if (path === 'decisions' || path.startsWith('decisions/')) {
+        errors[403] = 'Check your role for this decision action.'
+        errors[409] = 'Reload decisions and check the current status, revision and open decision limit.'
     }
     if (path === 'stages' || path.startsWith('stages/')) {
         errors[403] = 'Only the owner or the coordinator changes stages.'
@@ -366,7 +375,14 @@ async function state(session, guard, page, brief = false) {
     const unassignedReady = cards.filter(c => available && c.status === 'ready' && c.assignee === '' &&
         Array.isArray(c.dependsOn) && c.dependsOn.every(id => done.has(id))).map(c => c.id)
     const inReview = cards.filter(c => c.status === 'review').map(c => c.id)
-    const reminders = { ...(unassignedReady.length ? {unassignedReady} : {}), ...(inReview.length ? {inReview} : {}) }
+    const decisions = result.decisions ?? []
+    requireThat(Array.isArray(decisions) && decisions.every(d => identifier(d?.id)), 'Invalid guard decisions.')
+    const unackedDecisions = decisions.filter(d => d.status === 'answered').map(d => d.id)
+    const reminders = {
+        ...(unassignedReady.length ? {unassignedReady} : {}),
+        ...(inReview.length ? {inReview} : {}),
+        ...(unackedDecisions.length ? {unackedDecisions} : {}),
+    }
     if (!actions.length && result.guard.watchRequired === true) actions.push({action:'watch'})
     if (!actions.length) return print({ clear:true, ...reminders })
     console.error(JSON.stringify({ clear:false, issues:actions, ...reminders }))
@@ -490,6 +506,21 @@ async function main(args) {
     }
     if (command === 'card' && args.length === 1 && identifier(target)) {
         return print(await request(session, 'cards/' + target))
+    }
+    if (command === 'decisions' && !args.length) {
+        return print(await request(session, 'decisions'))
+    }
+    if (command === 'decision' && args.length === 1 && identifier(target)) {
+        return print(await request(session, 'decisions/' + target))
+    }
+    if (command === 'decide' && !args.length) {
+        return print(await request(session, 'decisions', 'POST', await readObject(), 201))
+    }
+    if ((command === 'ack' || command === 'cancel-decision') && args.length === 2 && identifier(target)) {
+        const revision = Number(args[1])
+        requireThat(positive(revision), 'Use the current decision revision from state or decisions.')
+        const sub = command === 'ack' ? '/ack' : '/cancel'
+        return print(await request(session, 'decisions/' + target + sub, 'POST', { revision }))
     }
     if (command === 'step-down' && args.length === 1) {
         const term = Number(target)
