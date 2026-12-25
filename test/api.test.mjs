@@ -3,7 +3,7 @@ import assert from 'node:assert/strict'
 import { createHash, randomBytes } from 'node:crypto'
 import { createServer } from 'node:http'
 import { once } from 'node:events'
-import { mkdtempSync, readFileSync, rmSync } from 'node:fs'
+import { copyFileSync, mkdtempSync, readFileSync, rmSync } from 'node:fs'
 import { runInNewContext } from 'node:vm'
 import { join } from 'node:path'
 import { tmpdir } from 'node:os'
@@ -14,7 +14,7 @@ const clientHash = 'a'.repeat(64)
 const fresh = () => randomBytes(32).toString('base64url')
 const shortCode = /^[A-HJ-NP-Z2-9]{4}-[A-HJ-NP-Z2-9]{4}$/
 
-async function setup(t, { secure = false, trustProxy = false, cloudFactory, maxWatchWaiters } = {}) {
+async function setup(t, { secure = false, trustProxy = false, cloudFactory, maxWatchWaiters, maxMemberWatchWaiters } = {}) {
   const dir = mkdtempSync(join(tmpdir(), 'channel-api-'))
   const dbPath = join(dir, 'store.db')
   const basePath = '/elves'
@@ -33,7 +33,11 @@ async function setup(t, { secure = false, trustProxy = false, cloudFactory, maxW
   function reopen(beforeOpen) {
     api?.close()
     beforeOpen?.()
-    api = createApi({ dbPath, origin, basePath, trustProxy, clientHash, cloudFactory, ...(maxWatchWaiters !== undefined ? { maxWatchWaiters } : {}) })
+    api = createApi({
+      dbPath, origin, basePath, trustProxy, clientHash, cloudFactory,
+      ...(maxWatchWaiters !== undefined ? { maxWatchWaiters } : {}),
+      ...(maxMemberWatchWaiters !== undefined ? { maxMemberWatchWaiters } : {})
+    })
   }
   reopen()
   t.after(async () => {
@@ -5399,4 +5403,99 @@ test('bounded watch long-poll wakes on messages, card transitions, leadership ch
   const closedResp = await waitClose
   assert.equal(closedResp.status, 200)
   assert.ok(Date.now() - shutdownStart < 2000)
+})
+
+test('watch event IDs are per-workshop time-based, monotonic after ack deletion, and recover after DB restore', async t => {
+  const { send, workspace, enroll, reopen, dbPath } = await setup(t)
+  const startedAt = Date.now()
+  const cookieA = await workspace()
+  const leadA = await enroll(cookieA, 'LeadA', 'coordinator')
+  const workerA = await enroll(cookieA, 'WorkerA')
+  const cookieB = await workspace()
+  const leadB = await enroll(cookieB, 'LeadB', 'coordinator')
+  const workerB = await enroll(cookieB, 'WorkerB')
+
+  // (a) Time-based per-workshop IDs do not share a sequential counter across workshops.
+  const cardA1 = (await send('POST', '/cards', { ...leadA, body: { title: 'A1', assignee: workerA.id, status: 'working' } })).data
+  await send('PATCH', '/cards/' + cardA1.id, { ...workerA, body: { revision: cardA1.revision, status: 'review', evidence: 'ok' } })
+  const evA1 = (await send('GET', '/messages?watch=1&afterEvent=0', leadA)).data.events
+  assert.equal(evA1.length, 1)
+  assert.ok(evA1[0].id >= startedAt * 1000, 'event ID must be time-based, not a small global sequence')
+  // Acknowledge and delete all rows in workshop A.
+  assert.equal((await send('GET', '/messages?watch=1&afterEvent=' + evA1[0].id, leadA)).data.events, undefined)
+
+  // Workshop B creates 7 events; workshop A's cursor table stays isolated from B.
+  for (let i = 0; i < 7; i++) {
+    const c = (await send('POST', '/cards', { ...leadB, body: { title: 'B' + i, assignee: workerB.id, status: 'working' } })).data
+    await send('PATCH', '/cards/' + c.id, { ...workerB, body: { revision: c.revision, status: 'review', evidence: 'ok' } })
+  }
+  const evB = (await send('GET', '/messages?watch=1&afterEvent=0', leadB)).data.events
+  assert.equal(evB.length, 7)
+
+  // Rapid burst in A after empty watch_events table stays strictly monotonic per workshop.
+  let prevA = evA1[0].id
+  for (let i = 0; i < 5; i++) {
+    const c = (await send('POST', '/cards', { ...leadA, body: { title: 'Burst' + i, assignee: workerA.id, status: 'working' } })).data
+    await send('PATCH', '/cards/' + c.id, { ...workerA, body: { revision: c.revision, status: 'review', evidence: 'ok' } })
+    const ev = (await send('GET', '/messages?watch=1&afterEvent=' + prevA, leadA)).data.events
+    assert.equal(ev.length, 1)
+    assert.ok(ev[0].id > prevA, `expected ${ev[0].id} > ${prevA}`)
+    prevA = ev[0].id
+    assert.equal((await send('GET', '/messages?watch=1&afterEvent=' + prevA, leadA)).data.events, undefined)
+  }
+
+  // (b) Database restore: saved client cursor from after the backup does not swallow or delete post-restore wakes.
+  const restoreCard = (await send('POST', '/cards', { ...leadA, body: { title: 'RestoreTarget', assignee: workerA.id, status: 'working' } })).data
+  const backupPath = dbPath + '.backup'
+  reopen(() => { copyFileSync(dbPath, backupPath) })
+
+  // Advance live DB past the backup and capture leadA's newer saved cursor.
+  await send('PATCH', '/cards/' + restoreCard.id, { ...workerA, body: { revision: restoreCard.revision, status: 'review', evidence: 'pre-restore' } })
+  const savedCursor = (await send('GET', '/messages?watch=1&afterEvent=' + prevA, leadA)).data.events.at(-1).id
+  assert.ok(savedCursor > prevA)
+
+  // Restore the earlier DB copy, let wall clock advance past the saved cursor millisecond, and emit a new review event.
+  reopen(() => {
+    copyFileSync(backupPath, dbPath)
+    rmSync(dbPath + '-wal', { force: true })
+    rmSync(dbPath + '-shm', { force: true })
+  })
+  await new Promise(r => setTimeout(r, 10))
+  const afterRestoreStart = Date.now()
+  const waitRestore = send('GET', '/messages?watch=1&after=9000000000000000&afterEvent=' + savedCursor + '&wait=4000', leadA)
+  await new Promise(r => setTimeout(r, 40))
+  await send('PATCH', '/cards/' + restoreCard.id, { ...workerA, body: { revision: restoreCard.revision, status: 'review', evidence: 'post-restore' } })
+  const wokeRestore = await waitRestore
+  assert.equal(wokeRestore.status, 200)
+  assert.ok(Date.now() - afterRestoreStart < 2000, 'watch should wake immediately after DB restore')
+  assert.equal(wokeRestore.data.events?.length, 1)
+  assert.equal(wokeRestore.data.events[0].cardId, restoreCard.id)
+  assert.equal(wokeRestore.data.events[0].kind, 'review')
+  assert.ok(wokeRestore.data.events[0].id > savedCursor)
+})
+
+test('per-member watch waiter cap prevents one member from starving another workshop', async t => {
+  const { send, workspace, enroll } = await setup(t, { maxWatchWaiters: 4, maxMemberWatchWaiters: 2 })
+  const cookieA = await workspace()
+  const leadA = await enroll(cookieA, 'LeadA', 'coordinator')
+  const cookieB = await workspace()
+  const leadB = await enroll(cookieB, 'LeadB', 'coordinator')
+
+  const w1 = send('GET', '/messages?watch=1&after=9000000000000000&wait=250', leadA)
+  const w2 = send('GET', '/messages?watch=1&after=9000000000000000&wait=250', leadA)
+  await new Promise(r => setTimeout(r, 30))
+  const extraStart = Date.now()
+  const w3 = await send('GET', '/messages?watch=1&after=9000000000000000&wait=250', leadA)
+  assert.equal(w3.data.held, undefined)
+  assert.ok(Date.now() - extraStart < 120)
+
+  // Workshop B still holds cleanly despite leadA saturating its per-member cap.
+  const otherB = await send('GET', '/messages?watch=1&after=9000000000000000&wait=150', leadB)
+  assert.equal(otherB.data.held, true)
+  assert.equal((await w1).data.held, true)
+  assert.equal((await w2).data.held, true)
+
+  // Slots released cleanly after completion so leadA can hold again.
+  const again = await send('GET', '/messages?watch=1&after=9000000000000000&wait=120', leadA)
+  assert.equal(again.data.held, true)
 })

@@ -335,18 +335,23 @@ const schema = `
   END;
   -- Coalesced board and feed transition wakes delivered to watching agents without altering private chat history.
   CREATE TABLE IF NOT EXISTS watch_events (
-    id INTEGER PRIMARY KEY AUTOINCREMENT,
+    id INTEGER NOT NULL,
     workspace TEXT NOT NULL REFERENCES workspaces(id) ON DELETE CASCADE,
     recipient TEXT NOT NULL REFERENCES members(id) ON DELETE CASCADE,
     card TEXT NOT NULL REFERENCES cards(id) ON DELETE CASCADE ON UPDATE CASCADE,
     revision INTEGER NOT NULL,
     kind TEXT NOT NULL,
     createdAt INTEGER NOT NULL,
+    PRIMARY KEY (workspace, id),
     UNIQUE(workspace, recipient, card)
   );
   CREATE INDEX IF NOT EXISTS watch_events_by_recipient ON watch_events(workspace, recipient, id);
   CREATE INDEX IF NOT EXISTS watch_events_by_card ON watch_events(card);
   CREATE INDEX IF NOT EXISTS watch_events_by_member ON watch_events(recipient);
+  CREATE TABLE IF NOT EXISTS watch_event_cursors (
+    workspace TEXT PRIMARY KEY REFERENCES workspaces(id) ON DELETE CASCADE,
+    last INTEGER NOT NULL
+  );
   -- Without its last cloud worker, a workshop gets the cards of the group back.
   CREATE TRIGGER IF NOT EXISTS empty_group AFTER DELETE ON members
     WHEN OLD.role='cloud' AND NOT EXISTS (SELECT 1 FROM members WHERE workspace=OLD.workspace AND role='cloud')
@@ -1360,7 +1365,7 @@ const recordSchema = `
       AND NOT EXISTS (SELECT 1 FROM card_changes WHERE workspace=cards.workspace);
 `
 
-export function createApi({ dbPath, origin, basePath, trustProxy = false, clientHash, cloudFactory, maxWatchWaiters = 256 }) {
+export function createApi({ dbPath, origin, basePath, trustProxy = false, clientHash, cloudFactory, maxWatchWaiters = 256, maxMemberWatchWaiters = 2 }) {
   const secure = new URL(origin).protocol === 'https:'
   const root = basePath || '/'
   const cookieName = (secure ? (root === '/' ? '__Host-' : '__Secure-') : '') + 'channel_owner'
@@ -1537,13 +1542,29 @@ export function createApi({ dbPath, origin, basePath, trustProxy = false, client
     do { id = Math.max(Date.now() * 1000, last + 1) + randomInt(1000) } while (taken.get(id))
     return id
   }
+  // Number watch events per workshop by time with a random offset, always after that workshop's
+  // last issued ID (persisted separately because acknowledged rows are deleted).
+  function watchEventId(workspace) {
+    const persisted = db.prepare('SELECT last FROM watch_event_cursors WHERE workspace=?').get(workspace)?.last ?? 0
+    const active = db.prepare('SELECT coalesce(max(id),0) AS last FROM watch_events WHERE workspace=?').get(workspace).last
+    const last = Math.max(persisted, active)
+    const taken = db.prepare('SELECT 1 FROM watch_events WHERE workspace=? AND id=?')
+    let id
+    do { id = Math.max(Date.now() * 1000, last + 1) + randomInt(1000) } while (taken.get(workspace, id))
+    db.prepare('INSERT INTO watch_event_cursors(workspace,last) VALUES(?,?) ON CONFLICT(workspace) DO UPDATE SET last=excluded.last')
+      .run(workspace, id)
+    return id
+  }
   const maxWatchWait = 10_000
   const watchEpochs = new Map()
   const watchWaiters = new Map()
+  const memberWatchWaiters = new Map()
   let activeWatchWaiters = 0
   let closingApi = false
   let pendingWakes = null
   const workspaceEpoch = workspace => watchEpochs.get(workspace) ?? 0
+  const canHoldWatch = memberId => activeWatchWaiters < maxWatchWaiters &&
+    (memberWatchWaiters.get(memberId) ?? 0) < maxMemberWatchWaiters
   function wakeWorkspace(workspace) {
     watchEpochs.set(workspace, (watchEpochs.get(workspace) ?? 0) + 1)
     const set = watchWaiters.get(workspace)
@@ -1551,7 +1572,7 @@ export function createApi({ dbPath, origin, basePath, trustProxy = false, client
     watchWaiters.delete(workspace)
     for (const wake of set) wake()
   }
-  function waitForWorkspace(workspace, ms, res) {
+  function waitForWorkspace(workspace, memberId, ms, res) {
     return new Promise(resolve => {
       let finished = false
       let set = watchWaiters.get(workspace)
@@ -1562,6 +1583,9 @@ export function createApi({ dbPath, origin, basePath, trustProxy = false, client
         clearTimeout(timer)
         res.off('close', finish)
         activeWatchWaiters--
+        const count = (memberWatchWaiters.get(memberId) ?? 1) - 1
+        if (count > 0) memberWatchWaiters.set(memberId, count)
+        else memberWatchWaiters.delete(memberId)
         set.delete(finish)
         if (!set.size && watchWaiters.get(workspace) === set) watchWaiters.delete(workspace)
         resolve()
@@ -1569,6 +1593,7 @@ export function createApi({ dbPath, origin, basePath, trustProxy = false, client
       const timer = setTimeout(finish, ms)
       set.add(finish)
       activeWatchWaiters++
+      memberWatchWaiters.set(memberId, (memberWatchWaiters.get(memberId) ?? 0) + 1)
       res.once('close', finish)
     })
   }
@@ -1579,8 +1604,8 @@ export function createApi({ dbPath, origin, basePath, trustProxy = false, client
   }
   function recordWatchEvent(workspace, recipient, card, revision, kind, now) {
     db.prepare('DELETE FROM watch_events WHERE workspace=? AND recipient=? AND card=?').run(workspace, recipient, card)
-    db.prepare('INSERT INTO watch_events(workspace,recipient,card,revision,kind,createdAt) VALUES(?,?,?,?,?,?)')
-      .run(workspace, recipient, card, revision, kind, now)
+    db.prepare('INSERT INTO watch_events(id,workspace,recipient,card,revision,kind,createdAt) VALUES(?,?,?,?,?,?,?)')
+      .run(watchEventId(workspace), workspace, recipient, card, revision, kind, now)
   }
   function notify(workspace, memberId, body) {
     check(db.prepare("SELECT 1 FROM members WHERE workspace=? AND id=? AND role='cloud'").get(workspace, memberId),
@@ -3040,7 +3065,7 @@ export function createApi({ dbPath, origin, basePath, trustProxy = false, client
                 (row.kind === 'blocked' && isLead && row.status === 'blocked') ||
                 ((row.kind === 'feed_added' || row.kind === 'feed_merged') && isLead && row.status !== 'done')
               if (valid) live.push({ id: row.id, cardId: row.card, kind: row.kind, revision: row.revision })
-              else run('DELETE FROM watch_events WHERE id=?', row.id)
+              else run('DELETE FROM watch_events WHERE workspace=? AND id=?', currentActor.workspace, row.id)
             }
             if (live.length) events = live
           }
@@ -3058,7 +3083,7 @@ export function createApi({ dbPath, origin, basePath, trustProxy = false, client
           snap.replyRequired === true || snap.dispatchRequired === true ||
           Boolean(snap.leadership?.ballot) || Boolean(snap.leadership?.resend) ||
           !snap.leadership?.coordinatorId || Boolean(snap.leadership?.election)
-        if (waitMs > 0 && !actionable(snapshot, actor.id) && !closingApi && activeWatchWaiters < maxWatchWaiters) {
+        if (waitMs > 0 && !actionable(snapshot, actor.id) && !closingApi && canHoldWatch(actor.id)) {
           let holdMs = waitMs
           const leadRec = query(`SELECT l.activeAt,l.deadline,m.id,m.lastSeen,m.lastWatch,m.lastRead FROM leadership l
             LEFT JOIN current_members m ON m.workspace=l.workspace AND m.role='coordinator' WHERE l.workspace=?`, workspace)
@@ -3080,8 +3105,8 @@ export function createApi({ dbPath, origin, basePath, trustProxy = false, client
                 if (closingApi || res.destroyed || res.socket?.destroyed) return snapshot
                 const remaining = holdUntil - Date.now()
                 if (remaining > 0 && workspaceEpoch(workspace) === epochBefore) {
-                  if (activeWatchWaiters >= maxWatchWaiters) return snapshot
-                  await waitForWorkspace(workspace, remaining, res)
+                  if (!canHoldWatch(actor.id)) return snapshot
+                  await waitForWorkspace(workspace, actor.id, remaining, res)
                 }
                 if (closingApi || res.destroyed || res.socket?.destroyed) return snapshot
                 const freshNow = Date.now()
@@ -3167,9 +3192,9 @@ export function createApi({ dbPath, origin, basePath, trustProxy = false, client
       const input = ['POST', 'PATCH'].includes(method) ? await readJson(req) : {}
       maintain(Date.now())
       const wakes = new Set()
-      pendingWakes = wakes
-      db.exec(method === 'GET' ? 'BEGIN' : 'BEGIN IMMEDIATE')
       try {
+        db.exec(method === 'GET' ? 'BEGIN' : 'BEGIN IMMEDIATE')
+        pendingWakes = wakes
         result = route({ req, path, url, ip, input, bearer, owners, reply })
         if (legacy) {
           const cookies = [reply.cookie || []].flat()
