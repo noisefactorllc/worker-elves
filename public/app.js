@@ -533,7 +533,7 @@ function roster() {
     ${electionStatus()}
     ${rotationTools()}
     ${members.length ? '<ul>'+agentList(members)+'</ul>' : !workspace.requests.length ? '<p class="empty">Paste the prompt into a trusted coding agent. Join requests will appear here.</p>':''}
-    ${pending ? '<h3>Invitations</h3><ul>'+pending+'</ul>':''}</section>`+(extension?.panel() || '')+channelPanel()+browserList()
+    ${pending ? '<h3>Invitations</h3><ul>'+pending+'</ul>':''}</section>`+(extension?.panel() || '')+channelPanel()+browserList()+(extension?.footer?.() || '')
 }
 // A stage is a named step inside one status. A card is in a stage only while it has that status.
 function stagesOf(status) {
