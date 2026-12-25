@@ -5038,7 +5038,7 @@ test('structured decision cards enforce CAS, idempotent requestId, Recorded vs S
 test('memberGuard enforces continuous work, immediate card requests, unread reads and polling without leaking coordinator guard', async t => {
   let now = Date.now()
   t.mock.method(Date, 'now', () => now)
-  const { send, workspace, enroll, reopen } = await setup(t)
+  const { send, workspace, enroll, reopen, dbPath } = await setup(t)
   const cookie = await workspace()
   const lead = await enroll(cookie, 'Lead', 'coordinator')
   const worker = await enroll(cookie, 'Worker')
@@ -5049,7 +5049,34 @@ test('memberGuard enforces continuous work, immediate card requests, unread read
   assert.equal((await send('GET', '/state', lead)).data.memberGuard, undefined)
   assert.equal((await send('GET', '/state', worker)).data.guard, undefined)
 
-  // Newly joined worker with an eligible unassigned Ready card must request it immediately and stay on watch.
+  // Empty board: member stays on watch without looping requestCard after a coordinator reply.
+  assert.deepEqual((await mg()).issues, [])
+  assert.equal((await mg()).watchRequired, true)
+  const early = (await send('POST', '/messages', { ...worker, body: { to: lead.id, body: 'Ready when work opens' } })).data
+  await send('GET', '/messages', lead)
+  await send('POST', '/messages', { ...lead, body: { to: worker.id, replyTo: early.id, body: 'Stand by on watch' } })
+  assert.deepEqual((await mg()).issues, [{ action: 'read' }])
+  // An oversized cursor cannot silence future unread messages.
+  await send('GET', '/messages?after=999999999999999', worker)
+  assert.deepEqual((await mg()).issues, [])
+  await send('POST', '/messages', { ...lead, body: { to: worker.id, body: 'Follow-up' } })
+  assert.deepEqual((await mg()).issues, [{ action: 'read' }])
+  await send('GET', '/messages', worker)
+  assert.deepEqual((await mg()).issues, [])
+  assert.equal((await mg()).watchRequired, true)
+
+  // Pre-upgrade fallback without member_reads falls back to lastRead cleanly.
+  now += 1000
+  await send('POST', '/messages', { ...lead, body: { to: worker.id, body: 'Before upgrade' } })
+  reopen(() => {
+    const db = new DatabaseSync(dbPath)
+    try { db.exec('DROP TABLE member_reads') } finally { db.close() }
+  })
+  assert.deepEqual((await mg()).issues, [{ action: 'read' }])
+  await send('GET', '/messages', worker)
+  assert.deepEqual((await mg()).issues, [])
+
+  // Newly open eligible unassigned Ready card triggers requestCard immediately.
   const card = (await send('POST', '/cards', { ...lead, body: { title: 'First task' } })).data
   const initial = await mg()
   assert.equal(initial.watchRequired, true)
@@ -5084,16 +5111,21 @@ test('memberGuard enforces continuous work, immediate card requests, unread read
   assert.deepEqual((await mg()).issues, [])
   assert.equal((await mg()).watchRequired, true)
 
-  // Draining a member with underway card keeps workCard + watchRequired; once drained with no underway cards, clears cleanly.
+  // Draining a member uses wrapUp instruction (not memberRoutine), keeps workCard + watchRequired; drained clears cleanly.
   const workspaceId = (await send('GET', '/state', { cookie })).data.workspaceId
   assert.equal((await send('PATCH', '/cards/' + card.id, { ...worker, body: { revision: inReview.revision, status: 'working' } })).status, 200)
   assert.equal((await send('POST', '/rotation', { cookie, headers: { 'x-cohort-id': workspaceId }, body: { memberId: worker.id, draining: true } })).status, 200)
-  assert.deepEqual((await mg()).issues, [{ action: 'read' }, { action: 'workCard', cardId: card.id }])
+  const draining = await mg()
+  assert.deepEqual(draining.issues, [{ action: 'read' }, { action: 'workCard', cardId: card.id }])
+  assert.match(draining.instruction, /Take no new tasks/)
+  assert.doesNotMatch(draining.instruction, /request an open card/)
   await send('GET', '/messages', worker)
   assert.deepEqual((await mg()).issues, [{ action: 'workCard', cardId: card.id }])
   assert.equal((await mg()).watchRequired, true)
   const latestRev = (await send('GET', '/cards/' + card.id, worker)).data.revision
   assert.equal((await send('PATCH', '/cards/' + card.id, { ...worker, body: { revision: latestRev, status: 'done' } })).status, 200)
-  assert.deepEqual((await mg()).issues, [])
-  assert.equal((await mg()).watchRequired, false)
+  const drained = await mg()
+  assert.deepEqual(drained.issues, [])
+  assert.equal(drained.watchRequired, false)
+  assert.match(drained.instruction, /Take no new tasks/)
 })

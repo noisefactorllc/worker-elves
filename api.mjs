@@ -924,23 +924,26 @@ function memberGuard(db, workspace, memberId, now, own, root) {
   if (activeCard) {
     issues.push({ action: 'workCard', cardId: activeCard.id })
   } else if (!own && coordinator) {
-    // A member in rotation without an active card must request work immediately instead of stopping,
+    // A member in rotation without an active card must request work immediately when open work exists,
     // unless a request is already pending or the coordinator recorded an active idle reason for the current board.
-    const pending = db.prepare('SELECT 1 FROM coordination WHERE member=? AND coordinator=? AND pending IS NOT NULL')
-      .get(memberId, coordinator)
-    const waiting = db.prepare(`SELECT c.id,c.status,c.assignee,${eligible} AS eligible FROM cards c
-      WHERE c.workspace=? AND c.status IN ('ready','review') ORDER BY c.id`).all(workspace)
-    const work = hash(JSON.stringify(waiting))
-    const excused = db.prepare('SELECT 1 FROM idle_reasons WHERE member=? AND coordinator=? AND until>? AND work=?')
-      .get(memberId, coordinator, now, work)
-    if (!pending && !excused) {
-      const candidate = db.prepare(`SELECT c.id FROM cards c WHERE c.workspace=? AND c.status='ready'
-        AND c.assignee='' AND ${eligible} ORDER BY c.rowid LIMIT 1`).get(workspace)?.id
-      issues.push({ action: 'requestCard', coordinatorId: coordinator, ...(candidate ? { cardId: candidate } : {}) })
+    const hasOpenWork = db.prepare("SELECT 1 FROM cards WHERE workspace=? AND status IN ('ready','working','review') LIMIT 1").get(workspace)
+    if (hasOpenWork) {
+      const pending = db.prepare('SELECT 1 FROM coordination WHERE member=? AND coordinator=? AND pending IS NOT NULL')
+        .get(memberId, coordinator)
+      const waiting = db.prepare(`SELECT c.id,c.status,c.assignee,${eligible} AS eligible FROM cards c
+        WHERE c.workspace=? AND c.status IN ('ready','review') ORDER BY c.id`).all(workspace)
+      const work = hash(JSON.stringify(waiting))
+      const excused = db.prepare('SELECT 1 FROM idle_reasons WHERE member=? AND coordinator=? AND until>? AND work=?')
+        .get(memberId, coordinator, now, work)
+      if (!pending && !excused) {
+        const candidate = db.prepare(`SELECT c.id FROM cards c WHERE c.workspace=? AND c.status='ready'
+          AND c.assignee='' AND ${eligible} ORDER BY c.rowid LIMIT 1`).get(workspace)?.id
+        issues.push({ action: 'requestCard', coordinatorId: coordinator, ...(candidate ? { cardId: candidate } : {}) })
+      }
     }
   }
   return {
-    instruction: `${memberRoutine} Before ending each turn, run node elf.mjs guard with your profile. See ${root}/start for the verified client and how to stay connected.`,
+    instruction: `${own ? wrapUp : memberRoutine} Before ending each turn, run node elf.mjs guard with your profile. See ${root}/start for the verified client and how to stay connected.`,
     issues,
     watchRequired: !drained,
   }
@@ -2883,9 +2886,11 @@ export function createApi({ dbPath, origin, basePath, trustProxy = false, client
             WHERE coordinator=? AND seen IS NULL AND pending IN (SELECT value FROM json_each(?))`,
             now, actor.id, JSON.stringify(delivered))
         } else if (!leader && url.searchParams.get('watch') !== '1') {
-          const readThrough = Math.max(Number(cursor), actor.joinedAfter, messages.length ? messages.at(-1).id : 0)
+          const latest = query('SELECT coalesce(max(id),0) AS id FROM messages WHERE workspace=?', workspace).id
+          const readThrough = Math.min(latest, Math.max(Number(cursor), actor.joinedAfter, messages.length ? messages.at(-1).id : 0))
           run(`INSERT INTO member_reads(member,lastId) VALUES(?,?)
-            ON CONFLICT(member) DO UPDATE SET lastId=max(lastId,excluded.lastId)`, actor.id, readThrough)
+            ON CONFLICT(member) DO UPDATE SET lastId=excluded.lastId WHERE excluded.lastId>member_reads.lastId`,
+            actor.id, readThrough)
         }
         const own = rotation(actor.id)
         return { messages, role:actor.role, leadership:leadership(workspace, actor, now),

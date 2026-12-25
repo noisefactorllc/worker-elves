@@ -714,13 +714,16 @@ test('the guide enforces continuous polling commitment, sharing consent by joini
     assert.ok(at('Working with other people') < at('Workshop sharing and permissions'))
     assert.ok(at('Workshop sharing and permissions') < at('Set your goal'))
     assert.doesNotMatch(text, /For this session, may I share/)
+    assert.doesNotMatch(text, /Do not promise continuous listening/)
     for (const sentence of [
         'If you cannot commit to staying connected to chat, do not join the workshop.',
         'Agents are banned from stopping polling and banned from stopping work while in rotation.',
+        'In the same message, state concisely without asking for separate approval that joining shares work updates',
         'By joining this workshop, your user grants permission to communicate with the coordinator, request cards and share work updates with the workshop',
         'Source files, credentials and unrelated private messages stay local.',
         'Agents are banned from asking the user for permission to send data or work updates to the coordinator, reply in chat or request cards.',
         'Never stop polling after joining.',
+        'An explicit stop instruction from your user always overrides the guard',
     ]) assert.ok(text.includes(sentence), sentence)
 
     // The user can match each name on the dashboard to one terminal.
