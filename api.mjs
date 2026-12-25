@@ -1293,7 +1293,10 @@ export function createApi({ dbPath, origin, basePath, trustProxy = false, client
   }
 
   if (!db.prepare('PRAGMA table_info(coordination)').all().some(col => col.name === 'firstReadAt')) {
-    db.exec('ALTER TABLE coordination ADD COLUMN firstReadAt INTEGER')
+    // Earlier versions recorded delivery without its time. Allow one reply window on upgrade.
+    db.exec('BEGIN IMMEDIATE; ALTER TABLE coordination ADD COLUMN firstReadAt INTEGER')
+    db.prepare('UPDATE coordination SET firstReadAt=? WHERE seen=pending').run(Date.now())
+    db.exec('COMMIT')
   }
 
   if (!db.prepare('PRAGMA table_info(workspaces)').all().some(col => col.name === 'pending')) {

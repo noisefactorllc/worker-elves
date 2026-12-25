@@ -1344,6 +1344,37 @@ test('an unanswered request wakes the coordinator even after a read advances the
   assert.equal((await watch(lead)).replyRequired,undefined)
 })
 
+test('upgrading a read request grants one reply window and answering retires a ballot in flight', async t => {
+  let now = Date.now()
+  t.mock.method(Date,'now',()=>now)
+  const { send, workspace, enroll, reopen, dbPath } = await setup(t)
+  const cookie = await workspace()
+  const lead = await enroll(cookie,'Lead','coordinator')
+  const sender = await enroll(cookie,'Sender')
+  const next = await enroll(cookie,'Next')
+  const {data:{id}} = await send('POST','/messages',{...sender,body:{to:lead.id,body:'Proceed?'}})
+  now += 15 * 60_000
+  await send('GET','/messages',lead)
+  now += 5 * 60_000
+  reopen(() => {
+    const db = new DatabaseSync(dbPath)
+    try { db.exec('ALTER TABLE coordination DROP COLUMN firstReadAt') } finally { db.close() }
+  })
+  const watch = async () => (await send('GET','/messages?watch=1',lead)).data.leadership
+  assert.equal((await watch()).election,undefined)
+  now += 899999
+  reopen()
+  assert.equal((await watch()).election,undefined)
+  now++
+  const { term, election } = await watch()
+  assert.equal(election.reason,'unattended')
+  const vote = who => send('POST','/votes',{...who,body:{term,candidate:next.id}})
+  assert.equal((await vote(next)).status,200)
+  assert.equal((await send('POST','/messages',{...lead,body:{to:sender.id,replyTo:id,body:'Proceed'}})).status,201)
+  assert.equal((await vote(sender)).status,409)
+  assert.deepEqual(await watch(),{term:term+1,coordinatorId:lead.id})
+})
+
 test('an unattended inbox can trigger an election even with a live watch and unrelated broadcasts', async t => {
   let now = Date.now()
   t.mock.method(Date,'now',()=>now)

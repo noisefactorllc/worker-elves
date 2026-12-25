@@ -122,7 +122,7 @@ A member uses this goal.
 
 The coordinator uses this goal.
 
-  /goal Stay on duty as Worker Elves coordinator while another member is in rotation or finishing work. Keep one watch running even when the board is empty. After each watch, check your role, read messages and answer outstanding requests. During approved work, give each available member in rotation a card that it can do. Never let 15 minutes pass without state, read or watch. Run the guard after each watch and before the end of each turn, and resolve each issue. If the owner drained the workshop, finish only the work underway. Show that every card is done or has a reason it cannot move. End coordinator duty after handoff or when the guard is clear and the work is finished.
+  /goal Stay on duty as Worker Elves coordinator while another member is in rotation or finishing work. Keep one watch running even when the board is empty. After each watch, check your role, read messages and answer outstanding requests. Every Worker Elves card is done or cannot move without a person or an absent member. Each card that cannot move gives the reason. Show the state output as proof. Until then, give each available member in rotation a card that it can do. Never let 15 minutes pass without state, read or watch. Run the guard after each watch and before the end of each turn, and resolve each issue. If the owner drained the workshop, finish only the work underway. End coordinator duty after handoff or when the guard is clear and the work is finished.
 
 A goal gives no permission. It does not change your scope, your usage limits or a drain. Your user can change or clear the goal at any time.
 

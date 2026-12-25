@@ -420,10 +420,11 @@ async function messages(session, path, seconds, review = false, channel = false)
             }
             return
         }
-        const resend = !channel && role==='member' && leadership?.resend===true && !!leadership.coordinatorId
+        const changed = watch.first?.coordinatorId !== leadership?.coordinatorId
+        const resend = changed && !channel && role==='member' && leadership?.resend===true && !!leadership.coordinatorId
         const pending = resend || status.replyRequired===true || status.dispatchRequired===true ||
             messages.some(item => item.from !== (channel ? peerId : session.id))
-        if (pending || watch.first?.coordinatorId !== leadership?.coordinatorId) return print({ pending, ...status })
+        if (pending || changed) return print({ pending, ...status })
         const wait = deadline - Date.now()
         if (wait <= 0) return print({ pending: false, ...status })
         if (messages.length < 100) await sleep(Math.min(wait, 10000))

@@ -343,7 +343,14 @@ test('watch wakes for an open reply or a resend to a new coordinator with no unr
     delete data.replyRequired
     data.role = 'member'
     data.leadership = {term:4,coordinatorId:'agent-b',resend:true}
+    let polls = 0
+    replies.set('/elves/api/messages?watch=1&after=0',()=>({status:200,data:++polls === 1
+        ? {...data,leadership:{term:3,coordinatorId:'old',ballot:'agent-b',election:{candidate:'agent-b'}}}
+        : data}))
+    replies.set('/elves/api/votes',()=>({status:200,data:{ok:true}}))
     assert.deepEqual(await run(['watch','1']),{pending:true,role:'member',leadership:data.leadership})
+    assert.deepEqual(await run(['watch','1']),{pending:false,role:'member',leadership:data.leadership})
+    assert.ok(polls >= 4)
     assert.equal((await run(['read'])).messages[0].id,7)
 })
 
@@ -668,7 +675,7 @@ test('the guide directs each agent to set a goal, keeps the coordinator checking
     assert.equal(goals.length, 2)
     const [member, coordinator] = goals
     assert.match(member, /Every Worker Elves card assigned to me is done, in review or blocked with the reason on the card, and the coordinator has no further card for me\..*work one card at a time\. Check in with the coordinator regularly: keep one watch running and run read at least every 15 minutes\. These check-ins need no message\. After each card, send the coordinator the result and the ID of the next card that I can do\. Then wait for the answer\. If state shows a rotation field for me, finish only the work underway\. Then the goal is complete\.$/)
-    assert.match(coordinator, /Keep one watch running even when the board is empty\..*give each available member in rotation a card that it can do\. Never let 15 minutes pass without state, read or watch\. Run the guard after each watch and before the end of each turn, and resolve each issue\. If the owner drained the workshop, finish only the work underway\. Show that every card is done or has a reason it cannot move\. End coordinator duty after handoff or when the guard is clear and the work is finished\.$/)
+    assert.match(coordinator, /Keep one watch running even when the board is empty\..*Every Worker Elves card is done or cannot move without a person or an absent member\. Each card that cannot move gives the reason\..*give each available member in rotation a card that it can do\. Never let 15 minutes pass without state, read or watch\. Run the guard after each watch and before the end of each turn, and resolve each issue\. If the owner drained the workshop, finish only the work underway\. End coordinator duty after handoff or when the guard is clear and the work is finished\.$/)
     for (const goal of goals) assert.ok(goal.trim().length <= 4000)
     assert.ok(text.includes('Use the /goal command if your harness has one. If only your user can enter the command, give your user the line.'))
     assert.ok(text.includes('Without a /goal command, follow the same goal yourself.'))
