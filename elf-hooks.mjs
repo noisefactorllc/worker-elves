@@ -1,0 +1,557 @@
+#!/usr/bin/env node
+// Standalone fail-open harness hooks for Worker Elves (Claude Code and Codex).
+// Node 24+, zero external dependencies. Never executes state --brief, read, or mutating commands.
+import { spawnSync } from 'node:child_process'
+import { randomBytes } from 'node:crypto'
+import { closeSync, fsyncSync, lstatSync, mkdirSync, openSync, readFileSync, renameSync, unlinkSync, writeFileSync } from 'node:fs'
+import { homedir } from 'node:os'
+import { dirname, isAbsolute, join, resolve } from 'node:path'
+import { fileURLToPath } from 'node:url'
+
+const PROFILE_RE = /^[A-Za-z0-9][A-Za-z0-9_-]{0,47}$/
+const SESSION_RE = /^[A-Za-z0-9_.:-]{1,128}$/
+const ID_RE = /^[A-Za-z0-9_-]{1,128}$/
+const HEX64_RE = /^[0-9a-f]{64}$/
+const MAX_STDIN_BYTES = 65_536
+const MAX_MAP_BYTES = 65_536
+const MAX_GUARD_BYTES = 8192
+const DEFAULT_TIMEOUT_MS = 2000
+const MIN_TIMEOUT_MS = 100
+const MAX_TIMEOUT_MS = 5000
+const EVENTS = new Set(['SessionStart', 'PreCompact', 'Stop'])
+const HARNESSES = new Set(['claude', 'codex'])
+
+const help = `Worker Elves Hooks — node elf-hooks.mjs COMMAND [OPTIONS]
+  hook SessionStart|PreCompact|Stop [--harness claude|codex] [--client PATH] [--timeout MS]
+                                        Run one fail-open harness hook reading JSON on stdin (always exits 0)
+  bind SESSION_ID PROFILE               Bind one harness session_id to a Worker Elves profile (0600 private map)
+  unbind SESSION_ID                     Remove a harness session_id binding
+  print-config --harness claude|codex [--client PATH] [--hooks PATH]
+                                        Print paste-ready hook configuration JSON (never modifies settings files)
+  check [--strict] [--json] [--client PATH]
+                                        Offline preflight check of Node, client path, and private profile directory
+
+Environment:
+  WORKER_ELVES_HOME                     Private directory for profiles and hook-sessions.json (default ~/.worker-elves)
+  WORKER_ELVES_PROFILE                  Optional explicit per-launch profile override (never falls through if invalid)
+  WORKER_ELVES_CLIENT                   Optional absolute path to verified elf.mjs
+`
+
+const isPlainObject = value => Boolean(value) && typeof value === 'object' && !Array.isArray(value)
+const validProfile = value => typeof value === 'string' && PROFILE_RE.test(value)
+const validSession = value => typeof value === 'string' && SESSION_RE.test(value)
+const validId = value => typeof value === 'string' && ID_RE.test(value)
+const positiveInt = value => Number.isSafeInteger(value) && value > 0
+const nonNegInt = value => Number.isSafeInteger(value) && value >= 0
+
+function defaultHome(env = process.env) {
+  return env.WORKER_ELVES_HOME || join(homedir(), '.worker-elves')
+}
+
+function defaultClientPath() {
+  return join(dirname(fileURLToPath(import.meta.url)), 'elf.mjs')
+}
+
+function isPrivatePath(path, directory = false) {
+  try {
+    if (!isAbsolute(path)) return false
+    const stat = lstatSync(path)
+    if (directory ? !stat.isDirectory() : (!stat.isFile() || stat.nlink !== 1)) return false
+    if (process.getuid && (stat.uid !== process.getuid() || (stat.mode & 0o077) !== 0)) return false
+    return true
+  } catch {
+    return false
+  }
+}
+
+function isRegularAbsoluteFile(path) {
+  try {
+    return typeof path === 'string' && isAbsolute(path) && lstatSync(path).isFile()
+  } catch {
+    return false
+  }
+}
+
+function readSessionMap(home) {
+  if (!isPrivatePath(home, true)) return null
+  const mapPath = join(home, 'hook-sessions.json')
+  if (!isPrivatePath(mapPath, false)) return null
+  try {
+    const stat = lstatSync(mapPath)
+    if (stat.size > MAX_MAP_BYTES) return null
+    const parsed = JSON.parse(readFileSync(mapPath, 'utf8'))
+    return isPlainObject(parsed) ? parsed : null
+  } catch {
+    return null
+  }
+}
+
+export function resolveProfile({ payload, env = process.env, home = defaultHome(env) } = {}) {
+  if (Object.prototype.hasOwnProperty.call(env, 'WORKER_ELVES_PROFILE')) {
+    const explicit = env.WORKER_ELVES_PROFILE
+    return validProfile(explicit) ? explicit : null
+  }
+  const sessionId = isPlainObject(payload) ? payload.session_id : null
+  if (!validSession(sessionId)) return null
+  const map = readSessionMap(home)
+  if (!map || !Object.prototype.hasOwnProperty.call(map, sessionId)) return null
+  const mapped = map[sessionId]
+  return validProfile(mapped) ? mapped : null
+}
+
+function tokenizeCommand(command) {
+  const tokens = []
+  let current = ''
+  let quote = ''
+  for (let i = 0; i < command.length; i++) {
+    const ch = command[i]
+    if (quote) {
+      if (ch === quote) quote = ''
+      else current += ch
+    } else if (ch === '"' || ch === "'") {
+      quote = ch
+    } else if (/\s/.test(ch)) {
+      if (current) { tokens.push(current); current = '' }
+    } else {
+      current += ch
+    }
+  }
+  if (current) tokens.push(current)
+  return tokens
+}
+
+export function hasRunningWatch(payload, profile) {
+  if (!validProfile(profile) || !isPlainObject(payload) || !Array.isArray(payload.background_tasks)) return false
+  for (const task of payload.background_tasks) {
+    if (!isPlainObject(task) || task.status !== 'running') continue
+    if (typeof task.command !== 'string' || !task.command || task.command.length > 4096) continue
+    const tokens = tokenizeCommand(task.command)
+    const watchIdx = tokens.indexOf('watch')
+    if (watchIdx < 1) continue
+    for (let i = 0; i < tokens.length - 1; i++) {
+      if (tokens[i] === '--profile' && tokens[i + 1] === profile) return true
+    }
+  }
+  return false
+}
+
+export function validateGuardOutput(parsed) {
+  if (!isPlainObject(parsed) || parsed.clear !== false) return null
+  if (!Array.isArray(parsed.issues) || parsed.issues.length === 0 || parsed.issues.length > 64) return null
+  const validated = []
+  for (const item of parsed.issues) {
+    if (!isPlainObject(item) || typeof item.action !== 'string') return null
+    switch (item.action) {
+      case 'reply':
+        if (!validId(item.memberId) || !positiveInt(item.messageId)) return null
+        if (item.waitingSeconds !== undefined && !nonNegInt(item.waitingSeconds)) return null
+        validated.push({ action: 'reply', memberId: item.memberId, messageId: item.messageId })
+        break
+      case 'askToResend':
+        if (!validId(item.memberId)) return null
+        if (item.messageId !== undefined && !positiveInt(item.messageId)) return null
+        if (item.waitingSeconds !== undefined && !nonNegInt(item.waitingSeconds)) return null
+        validated.push({ action: 'askToResend', memberId: item.memberId })
+        break
+      case 'checkIn':
+      case 'restartWatch':
+        if (!validId(item.memberId)) return null
+        validated.push({ action: item.action, memberId: item.memberId })
+        break
+      case 'assign':
+        if (!validId(item.memberId)) return null
+        if (item.revision !== undefined && (typeof item.revision !== 'string' || !HEX64_RE.test(item.revision))) return null
+        if (item.next !== undefined && typeof item.next !== 'boolean') return null
+        validated.push({ action: 'assign', memberId: item.memberId, ...(item.next === true ? { next: true } : {}) })
+        break
+      case 'read':
+      case 'watch':
+        validated.push({ action: item.action })
+        break
+      case 'resend':
+        if (!validId(item.coordinatorId)) return null
+        validated.push({ action: 'resend', coordinatorId: item.coordinatorId })
+        break
+      case 'workCard':
+        if (!validId(item.cardId)) return null
+        validated.push({ action: 'workCard', cardId: item.cardId })
+        break
+      case 'requestCard':
+        if (!validId(item.coordinatorId)) return null
+        if (item.cardId !== undefined && !validId(item.cardId)) return null
+        validated.push({ action: 'requestCard', coordinatorId: item.coordinatorId, ...(item.cardId ? { cardId: item.cardId } : {}) })
+        break
+      default:
+        return null
+    }
+  }
+  return validated
+}
+
+export function formatReminder(profile, issues, compact = false) {
+  const parts = []
+  for (const item of issues) {
+    switch (item.action) {
+      case 'reply': parts.push(`reply to ${item.memberId} (message ${item.messageId})`); break
+      case 'askToResend': parts.push(`ask ${item.memberId} to resend`); break
+      case 'checkIn': parts.push(`check in with ${item.memberId}`); break
+      case 'restartWatch': parts.push(`ask ${item.memberId} to restart watch`); break
+      case 'assign': parts.push(item.next ? `queue next card for ${item.memberId}` : `assign a card to ${item.memberId}`); break
+      case 'read': parts.push('run read for unread messages'); break
+      case 'resend': parts.push(`resend unanswered request to coordinator ${item.coordinatorId}`); break
+      case 'workCard': parts.push(`continue assigned card ${item.cardId}`); break
+      case 'requestCard': parts.push(item.cardId ? `request card ${item.cardId} from coordinator ${item.coordinatorId}` : `request an open card from coordinator ${item.coordinatorId}`); break
+      case 'watch': parts.push('keep watch 300 running'); break
+    }
+  }
+  const prefix = compact
+    ? `Worker Elves (${profile}) resumed after compaction.`
+    : `Worker Elves guard (${profile}) requires action:`
+  return parts.length
+    ? `${prefix} ${parts.join('; ')}. Run elf.mjs guard --profile ${profile} after resolving.`
+    : `${prefix} Keep watch running and verify your current card before continuing.`
+}
+
+export function runGuard({ clientPath, profile, timeoutMs = DEFAULT_TIMEOUT_MS, env = process.env, nodePath = process.execPath } = {}) {
+  if (!validProfile(profile) || !isRegularAbsoluteFile(clientPath)) {
+    return { ok: false, kind: 'invalid' }
+  }
+  const boundedTimeout = Math.min(MAX_TIMEOUT_MS, Math.max(MIN_TIMEOUT_MS, Number.isSafeInteger(timeoutMs) ? timeoutMs : DEFAULT_TIMEOUT_MS))
+  let res
+  try {
+    res = spawnSync(nodePath, [clientPath, 'guard', '--profile', profile], {
+      input: '',
+      stdio: ['pipe', 'pipe', 'pipe'],
+      timeout: boundedTimeout,
+      killSignal: 'SIGKILL',
+      maxBuffer: MAX_GUARD_BYTES,
+      shell: false,
+      encoding: 'utf8',
+      env,
+    })
+  } catch {
+    return { ok: false, kind: 'spawn' }
+  }
+  if (res.error) {
+    return { ok: false, kind: res.error.code === 'ETIMEDOUT' ? 'timeout' : 'error' }
+  }
+  if (res.signal) {
+    return { ok: false, kind: 'signal' }
+  }
+  if (res.status === 0) {
+    const stdout = typeof res.stdout === 'string' ? res.stdout.trim() : ''
+    if (!stdout || Buffer.byteLength(stdout) > MAX_GUARD_BYTES) return { ok: false, kind: 'malformed' }
+    try {
+      const parsed = JSON.parse(stdout)
+      if (!isPlainObject(parsed) || parsed.clear !== true) return { ok: false, kind: 'malformed' }
+      return { ok: true, clear: true, issues: [] }
+    } catch {
+      return { ok: false, kind: 'malformed' }
+    }
+  }
+  if (res.status === 2) {
+    const stderr = typeof res.stderr === 'string' ? res.stderr.trim() : ''
+    if (!stderr || Buffer.byteLength(stderr) > MAX_GUARD_BYTES) return { ok: false, kind: 'malformed' }
+    try {
+      const parsed = JSON.parse(stderr)
+      const issues = validateGuardOutput(parsed)
+      if (!issues) return { ok: false, kind: 'malformed' }
+      return { ok: true, clear: false, issues }
+    } catch {
+      return { ok: false, kind: 'malformed' }
+    }
+  }
+  return { ok: false, kind: 'unavailable' }
+}
+
+export function handleHook({
+  event,
+  harness = 'claude',
+  payload = {},
+  env = process.env,
+  home = defaultHome(env),
+  clientPath = env.WORKER_ELVES_CLIENT || defaultClientPath(),
+  timeoutMs = DEFAULT_TIMEOUT_MS,
+  guardRunner = runGuard,
+} = {}) {
+  const silent = event === 'Stop' && harness === 'codex' ? '{}\n' : ''
+  try {
+    if (!EVENTS.has(event) || !HARNESSES.has(harness)) return ''
+    if (!isPlainObject(payload)) return silent
+    const profile = resolveProfile({ payload, env, home })
+    if (!profile) return silent
+
+    if (event === 'PreCompact') {
+      if (harness === 'codex') return ''
+      return `Preserve active Worker Elves profile ${profile}, current card ID, and continuous watch requirement in the compaction summary.\n`
+    }
+
+    if (event === 'Stop') {
+      if (payload.stop_hook_active === true) return silent
+      const guard = guardRunner({ clientPath, profile, timeoutMs, env })
+      if (!guard || !guard.ok || guard.clear) return silent
+      const watchActive = harness === 'claude' && hasRunningWatch(payload, profile)
+      const actionable = guard.issues.filter(item => item.action !== 'watch')
+      if (!actionable.length) return silent
+      const toReport = watchActive
+        ? actionable
+        : guard.issues
+      return JSON.stringify({ decision: 'block', reason: formatReminder(profile, toReport, false) }) + '\n'
+    }
+
+    if (event === 'SessionStart') {
+      const compact = payload.source === 'compact'
+      const guard = guardRunner({ clientPath, profile, timeoutMs, env })
+      if (!guard || !guard.ok) return ''
+      if (guard.clear) {
+        if (!compact) return ''
+        return JSON.stringify({
+          hookSpecificOutput: {
+            hookEventName: 'SessionStart',
+            additionalContext: formatReminder(profile, [], true),
+          },
+        }) + '\n'
+      }
+      const watchActive = harness === 'claude' && hasRunningWatch(payload, profile)
+      const issues = watchActive ? guard.issues.filter(item => item.action !== 'watch') : guard.issues
+      if (!issues.length && !compact) return ''
+      return JSON.stringify({
+        hookSpecificOutput: {
+          hookEventName: 'SessionStart',
+          additionalContext: formatReminder(profile, issues, compact),
+        },
+      }) + '\n'
+    }
+    return silent
+  } catch {
+    return silent
+  }
+}
+
+function writeSessionMap(home, map) {
+  mkdirSync(home, { recursive: true, mode: 0o700 })
+  if (!isPrivatePath(home, true)) throw new Error('Profile directory must be private (0700) and owned by you.')
+  const mapPath = join(home, 'hook-sessions.json')
+  const temp = mapPath + '.' + randomBytes(12).toString('hex')
+  const encoded = JSON.stringify(map, null, 2) + '\n'
+  if (Buffer.byteLength(encoded) > MAX_MAP_BYTES) throw new Error('Session map exceeds 64 KiB limit.')
+  let fd
+  try {
+    fd = openSync(temp, 'wx', 0o600)
+    writeFileSync(fd, encoded)
+    fsyncSync(fd)
+    closeSync(fd)
+    fd = undefined
+    renameSync(temp, mapPath)
+  } catch (error) {
+    try { if (fd !== undefined) closeSync(fd) } catch {}
+    try { unlinkSync(temp) } catch {}
+    throw error
+  }
+}
+
+function bindSession(sessionId, profile, home) {
+  if (!validSession(sessionId)) throw new Error('Invalid session_id.')
+  if (!validProfile(profile)) throw new Error('Invalid profile name.')
+  let current = {}
+  const mapPath = join(home, 'hook-sessions.json')
+  let exists = false
+  try { lstatSync(mapPath); exists = true } catch {}
+  if (exists) {
+    const loaded = readSessionMap(home)
+    if (!loaded) throw new Error('Existing hook-sessions.json is unreadable or not private (0600).')
+    current = loaded
+  }
+  current[sessionId] = profile
+  writeSessionMap(home, current)
+  return { bound: true, sessionId, profile }
+}
+
+function unbindSession(sessionId, home) {
+  if (!validSession(sessionId)) throw new Error('Invalid session_id.')
+  const mapPath = join(home, 'hook-sessions.json')
+  let exists = false
+  try { lstatSync(mapPath); exists = true } catch {}
+  if (!exists) return { unbound: false, sessionId }
+  const loaded = readSessionMap(home)
+  if (!loaded) throw new Error('Existing hook-sessions.json is unreadable or not private (0600).')
+  const existed = Object.prototype.hasOwnProperty.call(loaded, sessionId)
+  delete loaded[sessionId]
+  writeSessionMap(home, loaded)
+  return { unbound: existed, sessionId }
+}
+
+function quoteShell(arg) {
+  return "'" + String(arg).replaceAll("'", "'\\''") + "'"
+}
+
+export function buildConfig({ harness, clientPath = defaultClientPath(), hooksPath = fileURLToPath(import.meta.url), nodePath = process.execPath } = {}) {
+  if (!HARNESSES.has(harness)) throw new Error('Choose --harness claude or --harness codex.')
+  if (!isAbsolute(clientPath) || !isAbsolute(hooksPath)) throw new Error('Paths must be absolute.')
+  const cmd = event => `${quoteShell(nodePath)} ${quoteShell(hooksPath)} hook ${event} --harness ${harness} --client ${quoteShell(clientPath)}`
+  const entry = event => [{
+    matcher: '',
+    hooks: [{ type: 'command', command: cmd(event), timeout: 5 }],
+  }]
+  return {
+    hooks: {
+      SessionStart: entry('SessionStart'),
+      PreCompact: entry('PreCompact'),
+      Stop: entry('Stop'),
+    },
+  }
+}
+
+export function runCheck({ clientPath = defaultClientPath(), env = process.env, home = defaultHome(env) } = {}) {
+  const checks = []
+  const major = Number(process.versions.node.split('.')[0])
+  checks.push({
+    name: 'node-version',
+    status: major >= 24 ? 'ok' : 'fail',
+    detail: `Node ${process.versions.node}`,
+  })
+  checks.push({
+    name: 'client-file',
+    status: isRegularAbsoluteFile(clientPath) ? 'ok' : 'fail',
+    detail: isRegularAbsoluteFile(clientPath) ? 'regular file found' : 'missing or non-regular client path',
+  })
+  let homeExists = false
+  try { lstatSync(home); homeExists = true } catch {}
+  if (!homeExists) {
+    checks.push({ name: 'home-dir', status: 'warn', detail: 'profile directory does not exist yet' })
+  } else {
+    checks.push({
+      name: 'home-dir',
+      status: isPrivatePath(home, true) ? 'ok' : 'fail',
+      detail: isPrivatePath(home, true) ? 'private directory (0700)' : 'directory must be 0700 owned by you',
+    })
+  }
+  const mapPath = join(home, 'hook-sessions.json')
+  let mapExists = false
+  try { lstatSync(mapPath); mapExists = true } catch {}
+  if (!mapExists) {
+    checks.push({ name: 'session-map', status: 'skip', detail: 'hook-sessions.json not created yet' })
+  } else {
+    const map = readSessionMap(home)
+    if (!map) {
+      checks.push({ name: 'session-map', status: 'fail', detail: 'unreadable, malformed, or non-private (0600) hook-sessions.json' })
+    } else {
+      const bad = Object.entries(map).filter(([k, v]) => !validSession(k) || !validProfile(v))
+      checks.push({
+        name: 'session-map',
+        status: bad.length ? 'fail' : 'ok',
+        detail: bad.length ? 'invalid session or profile entry' : 'valid private session map',
+      })
+    }
+  }
+  const failed = checks.some(c => c.status === 'fail')
+  return { ok: !failed, checks }
+}
+
+function readStdinSyncBounded(limit = MAX_STDIN_BYTES) {
+  try {
+    const buf = readFileSync(0)
+    if (buf.length > limit) return null
+    const text = buf.toString('utf8').trim()
+    if (!text) return {}
+    const parsed = JSON.parse(text)
+    return isPlainObject(parsed) ? parsed : null
+  } catch {
+    return null
+  }
+}
+
+function takeFlag(args, name) {
+  const i = args.indexOf(name)
+  if (i === -1) return undefined
+  if (i + 1 >= args.length) return null
+  return args.splice(i, 2)[1]
+}
+
+function main(argv) {
+  const args = [...argv]
+  const command = args.shift()
+  if (!command || ['help', '--help', '-h'].includes(command)) {
+    process.stdout.write(help)
+    return 0
+  }
+  const home = defaultHome(process.env)
+  if (command === 'hook') {
+    const event = args.shift()
+    const harness = takeFlag(args, '--harness') ?? 'claude'
+    const clientFlag = takeFlag(args, '--client')
+    const timeoutFlag = takeFlag(args, '--timeout')
+    const silent = event === 'Stop' && harness === 'codex' ? '{}\n' : ''
+    if (!EVENTS.has(event) || !HARNESSES.has(harness) || clientFlag === null || timeoutFlag === null || args.length) {
+      if (silent) process.stdout.write(silent)
+      return 0
+    }
+    const timeoutMs = timeoutFlag === undefined ? DEFAULT_TIMEOUT_MS
+      : (/^\d+$/.test(timeoutFlag) ? Number(timeoutFlag) : DEFAULT_TIMEOUT_MS)
+    const payload = readStdinSyncBounded(MAX_STDIN_BYTES)
+    if (payload === null) {
+      if (silent) process.stdout.write(silent)
+      return 0
+    }
+    const output = handleHook({
+      event,
+      harness,
+      payload,
+      env: process.env,
+      home,
+      clientPath: clientFlag || process.env.WORKER_ELVES_CLIENT || defaultClientPath(),
+      timeoutMs,
+    })
+    if (output) process.stdout.write(output)
+    return 0
+  }
+  if (command === 'bind') {
+    if (args.length !== 2) throw new Error('Usage: bind SESSION_ID PROFILE')
+    process.stdout.write(JSON.stringify(bindSession(args[0], args[1], home)) + '\n')
+    return 0
+  }
+  if (command === 'unbind') {
+    if (args.length !== 1) throw new Error('Usage: unbind SESSION_ID')
+    process.stdout.write(JSON.stringify(unbindSession(args[0], home)) + '\n')
+    return 0
+  }
+  if (command === 'print-config') {
+    const harness = takeFlag(args, '--harness')
+    const clientPath = takeFlag(args, '--client') || process.env.WORKER_ELVES_CLIENT || defaultClientPath()
+    const hooksPath = takeFlag(args, '--hooks') || fileURLToPath(import.meta.url)
+    if (!harness || args.length) throw new Error('Usage: print-config --harness claude|codex [--client PATH] [--hooks PATH]')
+    const config = buildConfig({ harness, clientPath, hooksPath })
+    process.stdout.write(JSON.stringify(config, null, 2) + '\n')
+    return 0
+  }
+  if (command === 'check') {
+    const strict = args.includes('--strict')
+    const json = args.includes('--json')
+    const filtered = args.filter(a => a !== '--strict' && a !== '--json')
+    const clientPath = takeFlag(filtered, '--client') || process.env.WORKER_ELVES_CLIENT || defaultClientPath()
+    if (filtered.length) throw new Error('Usage: check [--strict] [--json] [--client PATH]')
+    const result = runCheck({ clientPath, env: process.env, home })
+    if (json) {
+      process.stdout.write(JSON.stringify(result) + '\n')
+    } else {
+      for (const item of result.checks) {
+        process.stdout.write(`${item.status} ${item.name} ${item.detail}\n`)
+      }
+    }
+    return strict && !result.ok ? 1 : 0
+  }
+  throw new Error('Unknown command. Run node elf-hooks.mjs help.')
+}
+
+if (process.argv[1] && fileURLToPath(import.meta.url) === resolve(process.argv[1])) {
+  try {
+    process.exitCode = main(process.argv.slice(2))
+  } catch (error) {
+    if (process.argv[2] === 'hook') {
+      process.exitCode = 0
+    } else {
+      process.stderr.write(JSON.stringify({ error: error instanceof Error ? error.message : 'Hook command failed.' }) + '\n')
+      process.exitCode = 1
+    }
+  }
+}

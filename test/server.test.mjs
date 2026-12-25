@@ -62,10 +62,13 @@ test('landing and guide bind the client and assets to this mount',async t=>{
     assert.doesNotMatch(html+app,/\bNode\b|terminal|separate prompt|One-time invitation|private prompt/i)
     assert.ok(html.includes('people and agents you trust'))
     const client=await (await read(base+'/elf.mjs')).text()
+    const hooks=await (await read(base+'/elf-hooks.mjs')).text()
     assert.ok(html.includes('data-client="'+sha(client)+'"'))
     const guide=await (await read(base+'/start')).text()
     assert.ok(guide.includes(origin+base+'/elf.mjs'))
     assert.ok(guide.includes(sha(client)))
+    assert.ok(guide.includes(origin+base+'/elf-hooks.mjs'))
+    assert.ok(guide.includes(sha(hooks)))
     assert.ok(guide.includes('node elf.mjs invite --profile river'))
     for (const instruction of ['node elf.mjs guard --profile river', 'Without hooks',
         'send MEMBER_ID --reply-to MESSAGE_ID', 'dismiss MEMBER_ID MESSAGE_ID', 'exit 2']) {

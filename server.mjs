@@ -36,7 +36,9 @@ export function makeServer({ origin, basePath = '', dbPath, version = 'local', t
     files.set(path, { mime, bytes, cache, etag: '"' + digest(bytes) + '"' })
   }
   const client = Buffer.concat([load('./elf.mjs'), Buffer.from(cloudFactory?.client || '')])
+  const hooks = load('./elf-hooks.mjs')
   add('/elf.mjs', 'text/javascript; charset=utf-8', client)
+  add('/elf-hooks.mjs', 'text/javascript; charset=utf-8', hooks)
   for (const name of ['app', 'crowd', 'elf-atlas', 'noisemaker-shaders-core.esm.min']) add('/'+name+'.js', 'text/javascript; charset=utf-8', load('./public/'+name+'.js'))
   add('/nunito.ttf', 'font/ttf', load('./public/Nunito-VariableFont_wght.ttf'))
   add('/OFL.txt', 'text/plain; charset=utf-8', load('./public/OFL.txt'))
@@ -51,7 +53,7 @@ export function makeServer({ origin, basePath = '', dbPath, version = 'local', t
     .replaceAll('@@BASE@@', basePath).replaceAll('@@ROOT@@', root)
     .replaceAll('@@CLIENT@@', digest(client))
   const extra = cloudFactory?.presentation?.({add, page, enabled:cloudFactory.enabled})
-  add('/start', 'text/plain; charset=utf-8', guide(root, extra?.guide, digest(client)))
+  add('/start', 'text/plain; charset=utf-8', guide(root, extra?.guide, digest(client), digest(hooks)))
   const connect = extra?.connect ? ' ' + new URL(extra.connect).origin : ''
   const frame = extra?.frame ? '; frame-src ' + new URL(extra.frame).origin : ''
   add('/style.css', 'text/css; charset=utf-8', load('./public/style.css').toString() + (extra?.style || ''))
