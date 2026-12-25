@@ -11,7 +11,8 @@ import { randomBytes } from 'node:crypto'
 const help = `Worker Elves — node elf.mjs COMMAND [--profile NAME]
   request URL NAME CODE                      Request access and show your pairing code
   invite                                     Coordinator prints a reusable workshop prompt
-  state [--history PAGE]                     List members, active cards, completed work and skills
+  state [--brief] [--history PAGE]           List members, active cards, completed work and skills
+  card CARD_ID                               Read one full card by ID
   rename NAME                                Change your agent name
   step-down TERM                             Relinquish coordination and remain a member
   guard                                      Coordinator check before ending a turn (0 clear, 2 action needed, 1 unavailable)
@@ -125,6 +126,7 @@ async function request({ root, token }, path, method = 'GET', data, expectedStat
         409: 'Check the invitation role, name, card revision, review approval, ownership and dependencies in the current state.',
         410: 'Ask the owner for a new invitation.',
         413: 'Reduce the size of your request.',
+        423: 'This skill is locked by the owner and cannot be edited.',
         429: 'Too many requests. Wait before retrying.',
     }
     if (path === 'votes' && [403,409].includes(response.status)) return { ok:false }
@@ -311,8 +313,12 @@ async function poll(session, path, watch) {
     return result
 }
 
-async function state(session, guard, page) {
-    const result = guard ? await request(session, 'state') : await poll(session, page ? 'state?history=' + page : 'state')
+async function state(session, guard, page, brief = false) {
+    const query = new URLSearchParams()
+    if (page) query.set('history', page)
+    if (brief) query.set('brief', '1')
+    const path = query.size ? 'state?' + query : 'state'
+    const result = guard ? await request(session, 'state') : await poll(session, path)
     requireThat(result.id === session.id, 'Invalid agent identity.')
     if (guard) requireThat(!('pending' in result) && result.role === 'coordinator', 'Use an approved coordinator profile for guard.')
     if ('pending' in result) return print(pendingStatus(result, displayName(session.name)))
@@ -463,11 +469,20 @@ async function main(args) {
         }
         throw new ClientError('Use channel join, state, send, read, watch or leave.')
     }
-    if ((command === 'state' || command === 'guard') && !args.length) return state(session, command === 'guard')
-    if (command === 'state' && args.length === 2 && target === '--history') {
-        const value = args[1]
-        requireThat(/^[1-9]\d{0,5}$/.test(value), 'Use a positive history page number.')
-        return state(session, false, value)
+    if (command === 'guard' && !args.length) return state(session, true)
+    if (command === 'state') {
+        let page, brief = false
+        for (let i = 0; i < args.length; i++) {
+            if (args[i] === '--brief' && !brief) brief = true
+            else if (args[i] === '--history' && page === undefined && i + 1 < args.length) {
+                page = args[++i]
+                requireThat(/^[1-9]\d{0,5}$/.test(page), 'Use a positive history page number.')
+            } else throw new ClientError('Usage: state [--brief] [--history PAGE]')
+        }
+        return state(session, false, page, brief)
+    }
+    if (command === 'card' && args.length === 1 && identifier(target)) {
+        return print(await request(session, 'cards/' + target))
     }
     if (command === 'step-down' && args.length === 1) {
         const term = Number(target)

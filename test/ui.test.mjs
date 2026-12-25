@@ -1663,4 +1663,38 @@ test('dashboard views, focus restoration and small-screen dialog error visibilit
     await page.eval(`document.querySelector('.record [data-action=finished][data-id="${cardId}"]').click()`)
     await page.waitFor('!document.querySelector("#shade").hidden && document.querySelector("#reviews .changes li")?.textContent.includes("Approved · Current")')
   })
+
+  await t.test('owner can lock and unlock a shared skill in the dashboard using two-step unlock', async st => {
+    const { root } = await startApp(st)
+    const page = await browser.newPage(st)
+    await page.cdp('Emulation.setDeviceMetricsOverride', { width: 1280, height: 800, deviceScaleFactor: 1, mobile: false })
+    await createLiveWorkspace(page, root)
+    await page.eval('document.querySelector(".tabs [data-action=skills]").click()')
+    await page.waitFor('document.querySelector("[data-action=new-skill]")')
+    await page.eval('document.querySelector("[data-action=new-skill]").click()')
+    await page.waitFor('!document.querySelector("#shade").hidden && document.querySelector("#contents input[name=name]")')
+    await page.eval(`(() => {
+      const form = document.querySelector('#contents form')
+      form.elements.name.value = 'pinned-rules'
+      form.elements.description.value = 'Workshop rules'
+      form.elements.body.value = 'Check tests before pushing.'
+      form.requestSubmit()
+    })()`)
+    await page.waitFor('document.querySelector("#shade").hidden && document.querySelector(".skills [data-action=skill]")')
+
+    // Open skill, lock it, verify Edit/Remove hidden and Locked badge shown in list.
+    await page.eval('document.querySelector(".skills [data-action=skill]").click()')
+    await page.waitFor('!document.querySelector("#shade").hidden && document.querySelector("#toggle-skill-lock")')
+    assert.equal(await page.eval('document.querySelector("#toggle-skill-lock").textContent'), 'Lock skill')
+    await page.eval('document.querySelector("#toggle-skill-lock").click()')
+    await page.waitFor('document.querySelector("#toggle-skill-lock")?.textContent === "Unlock skill"')
+    assert.equal(await page.eval('document.querySelector("#edit-skill")'), null)
+    assert.equal(await page.eval('document.querySelector("#remove-skill")'), null)
+    await page.waitFor('/Locked/.test(document.querySelector(".skills [data-action=skill] .meta")?.textContent || "")')
+
+    // Unlock in a separate step and confirm Edit and Remove return.
+    await page.eval('document.querySelector("#toggle-skill-lock").click()')
+    await page.waitFor('document.querySelector("#toggle-skill-lock")?.textContent === "Lock skill" && !!document.querySelector("#edit-skill")')
+    await page.waitFor('!/Locked/.test(document.querySelector(".skills [data-action=skill] .meta")?.textContent || "")')
+  })
 })

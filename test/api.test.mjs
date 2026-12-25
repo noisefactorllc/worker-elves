@@ -4575,3 +4575,88 @@ test('commitless gated cards bind verdicts to evidence and non-reassigning revie
   assert.equal(db.prepare('SELECT count(*) AS n FROM card_reviews WHERE card=?').get(doomed.id).n, 0)
   db.close()
 })
+
+test('GET /cards/:id reads one full card and owner-locked skills require two-step owner unlock before edits or removal', async t => {
+  const { send, workspace, enroll, reopen, dbPath } = await setup(t)
+  const cookie = await workspace()
+  const lead = await enroll(cookie, 'Lead', 'coordinator')
+  const member = await enroll(cookie, 'Member')
+  const stranger = await workspace()
+  const owner = { cookie, headers: { 'x-cohort-id': (await send('GET', '/state', { cookie })).data.workspaceId } }
+
+  // Compact state omits description/evidence; GET /cards/:id returns full card with review metadata and cohort isolation.
+  let card = (await send('POST', '/cards', { ...lead, body: {
+    title: 'Inspect detail', description: 'Long acceptance criteria', assignee: member.id, reviewRequired: true
+  } })).data
+  card = (await send('PATCH', '/cards/' + card.id, { ...member, body: { revision: card.revision, status: 'working' } })).data
+  card = (await send('PATCH', '/cards/' + card.id, { ...member, body: {
+    revision: card.revision, status: 'review', commit: '1234567', evidence: 'Detailed test output'
+  } })).data
+  const briefState = (await send('GET', '/state?brief=1', member)).data
+  const briefCard = briefState.cards.find(c => c.id === card.id)
+  assert.equal('description' in briefCard, false)
+  assert.equal('evidence' in briefCard, false)
+  assert.equal(briefCard.reviewRequired, true)
+  const full = await send('GET', '/cards/' + card.id, member)
+  assert.equal(full.status, 200)
+  assert.equal(full.data.description, 'Long acceptance criteria')
+  assert.equal(full.data.evidence, 'Detailed test output')
+  assert.equal(full.data.reviewRequired, true)
+  assert.deepEqual(full.data.review, { state: 'pending', count: 0 })
+  assert.equal((await send('GET', '/cards/' + card.id, { cookie: stranger })).status, 404)
+
+  // Owner-locked skills: agents cannot lock/unlock (403) and get 423 on edits; owner cannot edit/delete while locked or mix lock+edit.
+  assert.equal((await send('POST', '/skills', { ...lead, body: {
+    name: 'agent-lock', description: 'Nope', body: 'Body', locked: true
+  } })).status, 403)
+  let skill = (await send('POST', '/skills', { ...owner, body: {
+    name: 'release-policy', description: 'Pinned workshop rules', body: 'Always verify CI.'
+  } })).data
+  assert.equal('locked' in skill, false)
+  // Agent cannot lock an existing skill.
+  assert.equal((await send('PATCH', '/skills/' + skill.id, { ...lead, body: { revision: skill.revision, locked: true } })).status, 403)
+  // Owner cannot combine locking with a content edit in one save, nor unlock an already-unlocked skill.
+  assert.equal((await send('PATCH', '/skills/' + skill.id, { ...owner, body: { revision: skill.revision, locked: true, body: 'Edited' } })).status, 400)
+  assert.equal((await send('PATCH', '/skills/' + skill.id, { ...owner, body: { revision: skill.revision, locked: false } })).status, 409)
+  // Owner locks skill.
+  const locked = await send('PATCH', '/skills/' + skill.id, { ...owner, body: { revision: skill.revision, locked: true } })
+  assert.equal(locked.status, 200)
+  skill = locked.data
+  assert.equal(skill.locked, true)
+  assert.equal(skill.revision, 2)
+  assert.equal((await send('GET', '/skills', member)).data.skills[0].locked, true)
+  assert.equal((await send('GET', '/skills/' + skill.id, member)).data.locked, true)
+
+  // Locked skill rejects content edits from agents AND owner with 423, rejects combined unlock+edit with 423, rejects agent unlock with 403, and rejects DELETE with 423.
+  assert.equal((await send('PATCH', '/skills/' + skill.id, { ...member, body: { revision: skill.revision, body: 'Agent edit' } })).status, 423)
+  assert.equal((await send('PATCH', '/skills/' + skill.id, { ...lead, body: { revision: skill.revision, body: 'Lead edit' } })).status, 423)
+  assert.equal((await send('PATCH', '/skills/' + skill.id, { ...lead, body: { revision: skill.revision, locked: false } })).status, 403)
+  assert.equal((await send('PATCH', '/skills/' + skill.id, { ...owner, body: { revision: skill.revision, body: 'Owner edit while locked' } })).status, 423)
+  assert.equal((await send('PATCH', '/skills/' + skill.id, { ...owner, body: { revision: skill.revision, locked: false, body: 'Unlock and edit together' } })).status, 423)
+  assert.equal((await send('PATCH', '/skills/' + skill.id, { ...owner, body: { revision: skill.revision, locked: true } })).status, 409)
+  assert.equal((await send('DELETE', `/skills/${skill.id}?revision=${skill.revision}`, owner)).status, 423)
+
+  // Lock persists across DB restart and unlocks cleanly in a separate owner save, then edits and deletes succeed.
+  reopen()
+  assert.equal((await send('GET', '/skills/' + skill.id, member)).data.locked, true)
+  const unlocked = await send('PATCH', '/skills/' + skill.id, { ...owner, body: { revision: skill.revision, locked: false } })
+  assert.equal(unlocked.status, 200)
+  skill = unlocked.data
+  assert.equal('locked' in skill, false)
+  assert.equal(skill.revision, 3)
+  const edited = await send('PATCH', '/skills/' + skill.id, { ...owner, body: { revision: skill.revision, body: 'Always verify CI and deploy.' } })
+  assert.equal(edited.status, 200)
+  assert.equal(edited.data.body, 'Always verify CI and deploy.')
+  assert.equal((await send('DELETE', `/skills/${skill.id}?revision=${edited.data.revision}`, owner)).status, 200)
+  const db = new DatabaseSync(dbPath, { readOnly: true })
+  assert.equal(db.prepare('SELECT count(*) AS n FROM skill_locks').get().n, 0)
+  db.close()
+
+  // Owner can also create a skill locked from the start.
+  const bornLocked = await send('POST', '/skills', { ...owner, body: {
+    name: 'born-locked', description: 'Immutable', body: 'Read only', locked: true
+  } })
+  assert.equal(bornLocked.status, 201)
+  assert.equal(bornLocked.data.locked, true)
+  assert.equal((await send('PATCH', '/skills/' + bornLocked.data.id, { ...member, body: { revision: 1, body: 'Change' } })).status, 423)
+})

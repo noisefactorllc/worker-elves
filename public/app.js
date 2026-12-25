@@ -698,7 +698,7 @@ function board() {
 }
 function attribution(skill) {
   const author = skill.authorId==='owner' ? 'Owner' : 'Agent <bdi>'+escape(skill.author)+'</bdi>'
-  return `Revision ${skill.revision} · ${author}`
+  return `Revision ${skill.revision} · ${author}${skill.locked?' · Locked':''}`
 }
 function skillLibrary() {
   const skills = workspace.skills || []
@@ -854,18 +854,34 @@ async function readSkill(button) {
     return
   }
   if (!contents.contains(loading) || selected!==cohort) return
-  show(skill.name,`<p>${escape(skill.description)}</p>
-    <p class="meta">${attribution(skill)} · ${escape(new Date(skill.updatedAt).toLocaleDateString())}</p>
-    <pre class="skill-body"></pre>
-    <div class="form-end"><button class="primary" id="edit-skill">Edit skill</button>
-      <button class="link danger" id="remove-skill">Remove skill</button></div>`)
-  // Keep Markdown inert, including raw HTML, images and links.
-  $('.skill-body').textContent = skill.body
-  $('#edit-skill').onclick = ()=>editSkill(skill)
-  $('#remove-skill').onclick = ()=>confirmRemoval('Remove skill?',skill.name+' will be removed for everyone in this workshop.',async()=>{
-    await api(path+'?revision='+skill.revision,'DELETE',undefined,cohort)
-    await refresh()
-  })
+  const showSkill = current => {
+    show(current.name,`<p>${escape(current.description)}</p>
+      <p class="meta">${attribution(current)} · ${escape(new Date(current.updatedAt).toLocaleDateString())}</p>
+      ${current.locked?'<p class="meta">Locked against edits. Unlock first to edit or remove.</p>':''}
+      <pre class="skill-body"></pre>
+      <div class="form-end">${current.locked
+        ? '<button class="primary" id="toggle-skill-lock">Unlock skill</button>'
+        : '<button class="primary" id="edit-skill">Edit skill</button><button class="link" id="toggle-skill-lock">Lock skill</button><button class="link danger" id="remove-skill">Remove skill</button>'}</div>`)
+    // Keep Markdown inert, including raw HTML, images and links.
+    $('.skill-body').textContent = current.body
+    $('#edit-skill')?.addEventListener('click',()=>editSkill(current))
+    $('#toggle-skill-lock').onclick = async () => {
+      const btn = $('#toggle-skill-lock')
+      if (btn.disabled) return
+      btn.disabled = true
+      try {
+        const updated = await api(path,'PATCH',{revision:current.revision,locked:!current.locked},cohort)
+        if (cohort!==selected) return
+        if (contents.contains(btn)) showSkill(updated)
+        await refresh()
+      } catch (error) { report(error); btn.disabled = false }
+    }
+    $('#remove-skill')?.addEventListener('click',()=>confirmRemoval('Remove skill?',current.name+' will be removed for everyone in this workshop.',async()=>{
+      await api(path+'?revision='+current.revision,'DELETE',undefined,cohort)
+      await refresh()
+    }))
+  }
+  showSkill(skill)
 }
 async function downloadSkills() {
   const version = generation, cohort = workspace.workspaceId

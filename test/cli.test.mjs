@@ -968,3 +968,33 @@ test('review and reviews subcommands submit and read card verdicts and appear in
     assert.ok(text.includes('\n  node elf.mjs reviews CARD_ID --profile river\n'))
     assert.ok(text.includes('"reviewRequired": true'))
 })
+
+test('state --brief and card CARD_ID query compact discovery routes and 423 skill locks report clearly', async t => {
+    const { root, run, enroll, replies, requests } = await fixture(t)
+    await enroll(root)
+    const brief = { id: 'agent-a', role: 'coordinator', members: [], cards: [{ id: 'card-a', title: 'Short', status: 'ready' }] }
+    const full = { id: 'card-a', title: 'Short', description: 'Full body', evidence: 'Checks', status: 'ready', revision: 2 }
+    replies.set('/elves/api/state?brief=1', () => ({ status: 200, data: brief }))
+    replies.set('/elves/api/state?history=2&brief=1', () => ({ status: 200, data: brief }))
+    replies.set('/elves/api/cards/card-a', () => ({ status: 200, data: full }))
+    replies.set('/elves/api/skills/skill-a', () => ({ status: 423, data: { error: 'Locked' } }))
+    assert.deepEqual(await run(['state', '--brief']), brief)
+    assert.deepEqual(await run(['state', '--brief', '--history', '2']), brief)
+    assert.deepEqual(await run(['card', 'card-a']), full)
+    assert.equal(requests.at(-1).url, '/elves/api/cards/card-a')
+    assert.match((await run(['skills', 'update', 'skill-a'], '{"revision":1,"body":"Edit"}', false)).error, /locked by the owner/)
+    assert.match((await run(['state', '--unknown'], '', false)).error, /Usage: state/)
+    const help = await new Promise(resolve => {
+        const proc = spawn(process.execPath, [client, '--help'])
+        let out = ''
+        proc.stdout.on('data', chunk => { out += chunk })
+        proc.on('close', () => resolve(out))
+    })
+    assert.match(help, /\n  state \[--brief\] \[--history PAGE\] +List members, active cards, completed work and skills\n/)
+    assert.match(help, /\n  card CARD_ID +Read one full card by ID\n/)
+    const { guide } = await import('../guide.mjs')
+    const text = guide('https://example.org/office')
+    assert.ok(text.includes('node elf.mjs state --brief --profile river'))
+    assert.ok(text.includes('node elf.mjs card CARD_ID --profile river'))
+    assert.ok(text.includes('HTTP 423'))
+})

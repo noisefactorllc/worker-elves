@@ -353,6 +353,10 @@ const schema = `
     revision INTEGER NOT NULL, authorId TEXT NOT NULL, author TEXT NOT NULL, updatedAt INTEGER NOT NULL,
     UNIQUE(workspace, name)
   );
+  -- Owner-pinned skills reject edits and deletion until unlocked in a separate owner save.
+  CREATE TABLE IF NOT EXISTS skill_locks (
+    skill TEXT PRIMARY KEY REFERENCES skills(id) ON DELETE CASCADE
+  );
   CREATE TABLE IF NOT EXISTS messages (
     id INTEGER PRIMARY KEY AUTOINCREMENT, workspace TEXT NOT NULL REFERENCES workspaces(id),
     sender TEXT NOT NULL, recipient TEXT NOT NULL, body TEXT NOT NULL, createdAt INTEGER NOT NULL, expiresAt INTEGER
@@ -643,17 +647,47 @@ function listStages(db, workspace) {
   return db.prepare('SELECT id,name,status FROM stages WHERE workspace=? ORDER BY rowid').all(workspace)
 }
 
+function readSkillRow({ locked, ...skill }) {
+  return { ...skill, ...(locked ? { locked: true } : {}) }
+}
+
 function listSkills(db, workspace) {
-  return db.prepare('SELECT id,name,description,revision,authorId,author,updatedAt FROM skills WHERE workspace=? ORDER BY name')
-    .all(workspace)
+  return db.prepare(`SELECT s.id,s.name,s.description,s.revision,s.authorId,s.author,s.updatedAt,(l.skill IS NOT NULL) AS locked
+    FROM skills s LEFT JOIN skill_locks l ON l.skill=s.id WHERE s.workspace=? ORDER BY s.name`)
+    .all(workspace).map(readSkillRow)
 }
 
 function saveSkill(db, workspace, actor, current, input, now, credentials) {
   const keys = ['name','description','body']
-  fields(input, current ? [...keys,'revision'] : keys)
+  fields(input, current ? [...keys,'revision','locked'] : [...keys,'locked'])
+  const hasLock = Object.hasOwn(input, 'locked')
+  if (hasLock) {
+    check(typeof input.locked === 'boolean', 400, 'Invalid lock setting')
+    check(actor.role === 'owner', 403, 'Only the owner can lock or unlock a skill')
+  }
   if (current) {
     check(input.revision === current.revision, 409, 'This skill changed. Reopen it before editing.')
-    check(keys.some(key => Object.hasOwn(input,key)), 400, 'Supply a change')
+    const hasContent = keys.some(key => Object.hasOwn(input,key))
+    check(hasContent || hasLock, 400, 'Supply a change')
+    if (current.locked) {
+      check(!hasContent, 423, 'This skill is locked. Unlock it before editing.')
+      check(input.locked === false, 409, 'This skill is already locked.')
+      const skill = { ...current, revision: current.revision + 1, authorId: actor.id, author: actor.name || 'Owner', updatedAt: now }
+      delete skill.locked
+      db.prepare('DELETE FROM skill_locks WHERE skill=?').run(current.id)
+      db.prepare('UPDATE skills SET revision=?,authorId=?,author=?,updatedAt=? WHERE workspace=? AND id=?')
+        .run(skill.revision, skill.authorId, skill.author, now, workspace, current.id)
+      return skill
+    }
+    if (hasLock) {
+      check(!hasContent, 400, 'Change the skill lock in a separate save.')
+      check(input.locked === true, 409, 'This skill is already unlocked.')
+      const skill = { ...current, locked: true, revision: current.revision + 1, authorId: actor.id, author: actor.name || 'Owner', updatedAt: now }
+      db.prepare('INSERT OR IGNORE INTO skill_locks(skill) VALUES(?)').run(current.id)
+      db.prepare('UPDATE skills SET revision=?,authorId=?,author=?,updatedAt=? WHERE workspace=? AND id=?')
+        .run(skill.revision, skill.authorId, skill.author, now, workspace, current.id)
+      return skill
+    }
   }
   const { name, description, body } = { ...current, ...input }
   const reserved = /^(?:con|prn|aux|nul|com[0-9]|lpt[0-9]|agents|claude|gemini|hermes|soul|rules|instructions|cursorrules|clinerules|windsurfrules)$/
@@ -677,7 +711,8 @@ function saveSkill(db, workspace, actor, current, input, now, credentials) {
     .get(workspace,id)
   check(used.n < 64 && used.bytes + bytes <= skillBudget, 413, 'The workshop can store up to 64 skills and 128 KiB of steps.')
   const skill = { id, name, description:description.trim(), body:body.replace(/\r\n?/g,'\n'),
-    revision:(current?.revision || 0) + 1, authorId:actor.id, author:actor.name || 'Owner', updatedAt:now }
+    revision:(current?.revision || 0) + 1, authorId:actor.id, author:actor.name || 'Owner', updatedAt:now,
+    ...(input.locked ? { locked: true } : {}) }
   const values = [name,skill.description,skill.body,skill.revision,skill.authorId,skill.author,now,workspace,id]
   if (current) {
     db.prepare('UPDATE skills SET name=?,description=?,body=?,revision=?,authorId=?,author=?,updatedAt=? WHERE workspace=? AND id=?')
@@ -685,6 +720,7 @@ function saveSkill(db, workspace, actor, current, input, now, credentials) {
   } else {
     db.prepare('INSERT INTO skills(name,description,body,revision,authorId,author,updatedAt,workspace,id) VALUES(?,?,?,?,?,?,?,?,?)')
       .run(...values)
+    if (input.locked) db.prepare('INSERT OR IGNORE INTO skill_locks(skill) VALUES(?)').run(id)
   }
   return skill
 }
@@ -1938,6 +1974,7 @@ export function createApi({ dbPath, origin, basePath, trustProxy = false, client
     const isOwner = actor.role === 'owner'
     const leader = actor.role === 'coordinator'
     const skillId = path.match(/^\/skills\/([a-f0-9-]+)$/)?.[1]
+    const cardGet = method === 'GET' ? path.match(/^\/cards\/([a-f0-9-]+)$/)?.[1] : null
     if (isOwner) {
       if (method !== 'GET') ownerWrites(workspace)
       run('UPDATE browsers SET lastSeen=? WHERE id=? AND lastSeen<=?', now, ownerRecord.browser, now - minute)
@@ -1953,7 +1990,7 @@ export function createApi({ dbPath, origin, basePath, trustProxy = false, client
         run('UPDATE leadership SET activeAt=? WHERE workspace=?', now, workspace)
         if (query('SELECT 1 FROM leadership WHERE workspace=? AND candidate IS NOT NULL', workspace)) nextTerm(workspace)
       }
-    } else if (path === '/state' || path === '/messages' || path === '/skills' || skillId ||
+    } else if (path === '/state' || path === '/messages' || path === '/skills' || skillId || cardGet ||
       (leader && (path === '/channel' || path === '/channel/messages'))) {
       // Persist a returning member's first poll immediately. Only recent
       // activity may be coalesced, even if this process exits abruptly.
@@ -1986,6 +2023,14 @@ export function createApi({ dbPath, origin, basePath, trustProxy = false, client
     if (method === 'GET' && path === '/record/flow') {
       flowCalls(workspace)
       return weeklyFlow(db, workspace, now)
+    }
+    if (cardGet) {
+      const row = query(`${cardSelect} WHERE c.workspace=? AND c.id=?`, workspace, cardGet)
+      check(row, 404, 'Card not found')
+      const card = readCard(row)
+      const { summary } = loadCardReviews(db, card)
+      if (summary) card.review = summary
+      return card
     }
     const changesOf = method === 'GET' && path.match(/^\/cards\/([a-f0-9-]+)\/changes$/)?.[1]
     if (changesOf) {
@@ -2052,14 +2097,17 @@ export function createApi({ dbPath, origin, basePath, trustProxy = false, client
         }
       }
       if (skillId) {
-        const skill = query('SELECT id,name,description,body,revision,authorId,author,updatedAt FROM skills WHERE workspace=? AND id=?',
+        const row = query(`SELECT s.id,s.name,s.description,s.body,s.revision,s.authorId,s.author,s.updatedAt,(l.skill IS NOT NULL) AS locked
+          FROM skills s LEFT JOIN skill_locks l ON l.skill=s.id WHERE s.workspace=? AND s.id=?`,
           workspace, skillId)
-        check(skill, 404, 'Skill not found')
+        check(row, 404, 'Skill not found')
+        const skill = readSkillRow(row)
         if (method === 'GET') return skill
         if (method === 'PATCH') return saveSkill(db, workspace, actor, skill, input, now, credentials)
         if (method === 'DELETE') {
           check(isOwner, 403, 'Only the owner can remove skills')
           check(url.searchParams.get('revision') === String(skill.revision), 409, 'This skill changed. Reopen it before removing.')
+          check(!skill.locked, 423, 'Unlock this skill before removing it.')
           run('DELETE FROM skills WHERE workspace=? AND id=?', workspace, skillId)
           return { ok:true }
         }
