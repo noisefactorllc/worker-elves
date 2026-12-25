@@ -4218,3 +4218,125 @@ test('a card that is older than its history keeps its place in the past weeks', 
   reopen()
   assert.deepEqual(await flow(), weeks)
 })
+
+test('leadership answers with no row, no eligible voters and a retired coordinator', async t => {
+  const { send, workspace, enroll, dbPath, reopen } = await setup(t)
+  const cookie = await workspace()
+  const empty = await workspace()
+  const { workspaceId } = (await send('GET','/state',{cookie:empty})).data
+  reopen(() => {
+    const db = new DatabaseSync(dbPath)
+    try { db.exec(`DELETE FROM leadership WHERE workspace='${workspaceId}'`) } finally { db.close() }
+  })
+  assert.deepEqual((await send('GET','/state',{cookie:empty})).data.leadership,{term:0,coordinatorId:null})
+  const lead = await enroll(cookie,'Lead','coordinator')
+  const a = await enroll(cookie,'A')
+  const b = await enroll(cookie,'B')
+  const state = async who => (await send('GET','/state',who)).data.leadership
+  const owner = { cookie, headers:{ 'x-cohort-id':(await send('GET','/state',{cookie})).data.workspaceId } }
+  for (const who of [a,b]) {
+    assert.equal((await send('POST','/rotation',{...owner,body:{memberId:who.id,draining:true}})).status,200)
+  }
+  const { term } = await state({cookie})
+  assert.equal((await send('POST','/step-down',{...lead,body:{term}})).status,200)
+  const quiet = await state({cookie})
+  assert.equal(quiet.coordinatorId,null)
+  assert.equal(quiet.election,undefined)
+  for (const who of [a,b,lead]) {
+    const view = await state(who)
+    assert.equal(view.election,undefined)
+    assert.equal(view.ballot,undefined)
+  }
+  assert.equal((await send('POST','/rotation',{...owner,body:{memberId:b.id,draining:false}})).status,200)
+  const open = await state(b)
+  assert.equal(open.election.reason,'vacant')
+  assert.equal(open.election.required,1)
+  assert.equal(open.ballot,b.id)
+  assert.equal((await state(a)).ballot,undefined)
+  assert.equal((await state(lead)).ballot,undefined)
+  assert.equal((await send('POST','/votes',{...b,body:{term:open.term,candidate:b.id}})).status,200)
+  assert.equal((await state(b)).coordinatorId,b.id)
+})
+
+test('an exact coordinator timeout opens a ballot that a deadline retires once', async t => {
+  let now = Date.now()
+  t.mock.method(Date,'now',()=>now)
+  const { send, workspace, enroll } = await setup(t)
+  const cookie = await workspace()
+  const lead = await enroll(cookie,'Lead','coordinator')
+  const a = await enroll(cookie,'A')
+  const b = await enroll(cookie,'B')
+  const peek = async who=>(await send('GET','/state',who)).data.leadership
+  const { term } = await peek({cookie})
+  now += 899999
+  assert.equal((await peek({cookie})).election,undefined)
+  now++
+  const offline = await peek({cookie})
+  assert.equal(offline.election.reason,'offline')
+  assert.equal(offline.election.required,2)
+  assert.equal((await peek(a)).ballot,a.id)
+  assert.equal((await send('POST','/votes',{...a,body:{term,candidate:a.id}})).status,200)
+  const open = await peek({cookie})
+  assert.equal(open.election.candidate,a.id)
+  assert.equal(open.election.votes,1)
+  assert.equal(open.term,term)
+  now += 29999
+  assert.equal((await peek(b)).ballot,a.id)
+  assert.equal((await peek({cookie})).term,term)
+  now++
+  const stale = await peek({cookie})
+  assert.equal(stale.term,term+1)
+  assert.equal(stale.election.votes,0)
+  assert.equal(stale.election.candidate,null)
+  assert.equal(stale.election.reason,'offline')
+  assert.equal((await send('POST','/votes',{...b,body:{term,candidate:a.id}})).status,409)
+  assert.equal((await peek(a)).ballot,a.id)
+})
+
+test('resend reaches members only and a retired coordinator re-enters the roster', async t => {
+  const { send, workspace, enroll } = await setup(t)
+  const cookie = await workspace()
+  const lead = await enroll(cookie,'Lead','coordinator')
+  const a = await enroll(cookie,'A')
+  const b = await enroll(cookie,'B')
+  const state = async who => (await send('GET','/state',who)).data.leadership
+  const term = async () => (await state({cookie})).term
+  const vote = (who,candidate) => send('POST','/votes',{...who,body:{term:0,candidate}})
+  const cast = async (who,candidate) => {
+    const current = await state(who)
+    assert.equal(current.ballot,candidate)
+    return send('POST','/votes',{...who,body:{term:current.term,candidate}})
+  }
+  await send('POST','/messages',{...a,body:{to:lead.id,body:'Private request'}})
+  assert.equal((await send('POST','/coordinator',{cookie,body:{memberId:b.id,term:await term()}})).status,200)
+  assert.equal((await state(a)).resend,true)
+  assert.equal((await state({cookie})).resend,undefined)
+  assert.equal((await state(b)).resend,undefined)
+  const stepped = await send('POST','/step-down',{...b,body:{term:await term()}})
+  assert.equal(stepped.status,200)
+  // The step-down names B retired: two members stay eligible, so a majority is two.
+  const vacant = await state(a)
+  assert.equal(vacant.coordinatorId,null)
+  assert.equal(vacant.election.reason,'vacant')
+  assert.equal(vacant.election.required,2)
+  assert.equal(vacant.resend,true)
+  assert.equal(vacant.ballot,a.id)
+  const retired = await state(b)
+  assert.equal(retired.election.required,2)
+  assert.equal(retired.ballot,undefined)
+  assert.equal((await vote(b,a.id)).status,409)
+  assert.equal((await cast(lead,lead.id)).status,200)
+  assert.equal((await cast(a,lead.id)).status,200)
+  assert.equal((await state({cookie})).coordinatorId,lead.id)
+  // A new term retires the ballot and puts B back in the roster.
+  const resigned = await send('POST','/step-down',{...lead,body:{term:await term()}})
+  assert.equal(resigned.status,200)
+  const again = await state(b)
+  assert.equal(again.election.required,2)
+  assert.equal(again.ballot,b.id)
+  assert.equal((await state(a)).ballot,a.id)
+  assert.equal((await cast(b,b.id)).status,200)
+  assert.equal((await cast(a,b.id)).status,200)
+  assert.equal((await state({cookie})).coordinatorId,b.id)
+  assert.equal((await state(a)).resend,true)
+})
