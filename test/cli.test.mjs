@@ -955,6 +955,12 @@ test('the guide gives the workshop working procedure for decisions, review, repo
         'A tag or release made by hand.', 'A change of scope, cost, priority or product direction.', 'A critical or irreversible action.']) assert.ok(decides.includes('• ' + item), item)
     // The text keeps the product's own terms.
     assert.doesNotMatch(text, /\boperator\b/i)
+    // Product-level ban on spawning headless model CLIs (such as claude -p) and clear standalone review fallback order.
+    assert.match(text, /different model family.*another joined model.*fresh built-in harness subagent.*fresh subsession of the same model/)
+    assert.ok(text.includes('Never launch a headless model CLI such as claude -p for review or delegation.'))
+    assert.ok(text.includes('Never spawn a headless model CLI such as claude -p (or any equivalent non-interactive subscription CLI invocation) for review or delegation.'))
+    assert.ok(text.includes("Use only your harness's built-in subagent mechanism; never spawn a headless model CLI such as claude -p."))
+    assert.doesNotMatch(text, /\bcloud\b|\bhosted\b/i)
 })
 
 test('pairing tolerates a cached response date and withdraws requests with invalid expiry', async t => {
