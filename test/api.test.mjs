@@ -3526,7 +3526,10 @@ test('only a cloud worker can start its assignment and editing it queues a fresh
   let host
   const { send, workspace, enroll } = await setup(t, { cloudFactory(ctx) {
     host = ctx
-    return { state: () => ({ available:true, packs:[], projects:[] }), close() {} }
+    return {
+      state: () => ({ available:true, packs:[], projects:[] }), close() {},
+      assignmentWarning: (workspace, card) => card.assignee === worker.id ? 'Check the files.' : undefined
+    }
   } })
   const cookie = await workspace()
   const lead = await enroll(cookie, 'Lead', 'coordinator')
@@ -3548,12 +3551,16 @@ test('only a cloud worker can start its assignment and editing it queues a fresh
   const { data: edited } = await edit(started.revision, { title: 'Check revised draft', evidence: 'Old checks' }, lead)
   assert.equal(edited.status, 'ready')
   assert.equal(edited.evidence, '')
+  assert.equal(edited.warning, 'Check the files.')
+  const saved = (await send('GET', '/state', lead)).data.cards.find(c => c.id === card.id)
+  assert.equal(Object.hasOwn(saved, 'warning'), false)
   assert.throws(() => workerUpdate(started.revision, 'review'), /Reload this card/)
   const restarted = workerUpdate(edited.revision, 'working')
   const { data: reassigned } = await edit(restarted.revision, { assignee: lead.id }, { cookie })
   assert.equal(reassigned.status, 'working')
   const { data: returned } = await edit(reassigned.revision, { assignee: worker.id }, { cookie })
   assert.equal(returned.status, 'ready')
+  assert.equal(Object.hasOwn(returned, 'warning'), false)
   assert.equal(workerUpdate(returned.revision, 'working').status, 'working')
 })
 

@@ -2213,6 +2213,10 @@ export function createApi({ dbPath, origin, basePath, trustProxy = false, client
       const { project, ...rest } = input
       const card = changeCard(db, workspace, actor, method, cardId, attach ? rest : input, url)
       if (attach) cloud.selectProject(workspace, card, project)
+      else if (leader && method === 'PATCH' && card.status === 'ready') {
+        const warning = cloud?.assignmentWarning?.(workspace, card)
+        if (warning) card.warning = warning
+      }
       if (post && ownerRecord?.pending) {
         // No agent has joined yet. Count one day from creation, not from this card.
         claim(workspace, ownerRecord.expires - hour + day)
