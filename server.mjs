@@ -9,6 +9,19 @@ import { guide } from './guide.mjs'
 const load = name => readFileSync(new URL(name, import.meta.url))
 const digest = bytes => createHash('sha256').update(bytes).digest('hex')
 
+// RFC 9110 §§8.8.3, 13.1.2: entity-tags may contain commas inside quotes, and
+// "*" means "any representation" only as the entire field value.
+const tagList = /^(?:W\/)?"[!#-\x7e\x80-\xff]*"(?:\s*,\s*(?:W\/)?"[!#-\x7e\x80-\xff]*")*$/
+export function matchesIfNoneMatch(header, etag) {
+  if (typeof header !== 'string') return false
+  const value = header.trim()
+  if (value === '*') return true
+  if (!tagList.test(value)) return false
+  const wanted = String(etag).replace(/^W\//, '').replace(/^"([\s\S]*)"$/, '$1')
+  for (const [, tag] of value.matchAll(/(?:W\/)?"([!#-\x7e\x80-\xff]*)"/g)) if (tag === wanted) return true
+  return false
+}
+
 export function makeServer({ origin, basePath = '', dbPath, version = 'local', trustProxy = false, cloudFactory }) {
   const url = new URL(origin)
   if (url.origin !== origin || (url.protocol !== 'https:' &&
@@ -72,7 +85,7 @@ export function makeServer({ origin, basePath = '', dbPath, version = 'local', t
       res.setHeader('Cache-Control', file.cache)
       res.setHeader('ETag', file.etag)
       res.setHeader('Content-Type', file.mime)
-      if (req.headers['if-none-match'] === file.etag && file.cache !== 'no-store') return res.writeHead(304).end()
+      if (file.cache !== 'no-store' && matchesIfNoneMatch(req.headers['if-none-match'], file.etag)) return res.writeHead(304).end()
       res.setHeader('Content-Length',file.bytes.length)
       res.end(req.method === 'HEAD' ? undefined : file.bytes)
     } catch {

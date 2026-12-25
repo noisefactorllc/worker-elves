@@ -327,3 +327,22 @@ test('startup rejects a PORT outside 1-65535 before touching the database',async
   assert.equal(existsSync(join(dir,'data')),false)
   await rm(dir,{recursive:true,force:true})
 })
+
+test('conditional requests honour RFC 9110 lists, weak tags and wildcards',async t=>{
+  const read=await service(t,'')
+  const asset=await read('/style.css')
+  assert.equal(asset.status,200)
+  const etag=asset.headers.get('etag')
+  for(const header of [etag,'W/'+etag,'"nope", '+etag,etag+', W/"other"','*',' * ']) {
+    assert.equal((await read('/style.css',{headers:{'if-none-match':header}})).status,304,header)
+  }
+  // Commas inside quotes are part of the tag, and "*" alone is the only wildcard.
+  for(const header of ['"a,*,b"','W/"a,*,b"','"other", *','"nope"','W/"nope"','*, "a"','*,' ]) {
+    assert.equal((await read('/style.css',{headers:{'if-none-match':header}})).status,200,header)
+  }
+  const up=await read('/up')
+  assert.equal(up.headers.get('cache-control'),'no-store')
+  for(const header of [up.headers.get('etag'),'*']) {
+    assert.equal((await read('/up',{headers:{'if-none-match':header}})).status,200,header)
+  }
+})
