@@ -387,6 +387,29 @@ test('workshop watch checks for recovery during the last backoff within the orig
     assert.equal(attempts,4)
 })
 
+test('workshop watch reserves response time when the next delay would barely fit', async t => {
+    const { run, enroll } = await fixture(t)
+    await enroll()
+    const result = await run(['watch','2'], '', true, `
+        import timers from 'node:timers/promises'
+        let now = Date.now(), limit, calls = 0
+        Date.now = () => now
+        timers.setTimeout = async ms => { now += ms }
+        const timeout = AbortSignal.timeout
+        AbortSignal.timeout = ms => {
+            limit = ms
+            return timeout(ms)
+        }
+        globalThis.fetch = async () => {
+            now += 200
+            if (limit < 200) throw new DOMException('Timed out', 'TimeoutError')
+            if (++calls < 3) return new Response('',{status:502})
+            return Response.json({messages:[{id:7,from:'agent-b'}]})
+        }
+    `)
+    assert.equal(result.pending,true)
+})
+
 test('workshop watch stops at the original deadline and fails immediately on permanent errors', async t => {
     const { run, enroll, replies } = await fixture(t)
     await enroll()

@@ -338,8 +338,8 @@ async function poll(session, path, watch) {
             } catch (error) {
                 remaining = watch.deadline - Date.now()
                 if (final || !(error instanceof TemporaryError) || remaining <= 0) throw error
-                // Reserve time for a final bounded read if the next delay would use it all.
-                final = delay >= remaining
+                // Leave a response window when the next delay would crowd out the final read.
+                final = remaining - delay < initialDelay
                 await sleep(final ? remaining - Math.min(initialDelay, Math.floor(remaining / 2)) : delay)
                 remaining = watch.deadline - Date.now()
                 if (remaining <= 0) throw error
