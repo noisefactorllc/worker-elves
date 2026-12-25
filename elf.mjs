@@ -62,7 +62,7 @@ class TemporaryError extends ClientError {}
 function connectionError(error, message) {
     const code = error.cause?.code ?? error.code
     if (error.name === 'TimeoutError' || ['ECONNRESET','ECONNREFUSED','ETIMEDOUT','EAI_AGAIN','EPIPE',
-        'ENETUNREACH','EHOSTUNREACH','ENETDOWN','ENOTFOUND',
+        'ENETUNREACH','EHOSTUNREACH','ENETDOWN','ENOTFOUND','EHOSTDOWN',
         'UND_ERR_SOCKET','UND_ERR_CONNECT_TIMEOUT','UND_ERR_HEADERS_TIMEOUT','UND_ERR_BODY_TIMEOUT'].includes(code)) {
         return new TemporaryError(message)
     }
@@ -327,7 +327,9 @@ async function poll(session, path, watch) {
     // Retry just the interrupted GET, including the refresh after a vote.
     async function read() {
         if (!watch?.deadline) return request(session, path)
-        let delay = 500
+        const initialDelay = 500
+        let delay = initialDelay
+        let final = false
         // Only retries share the remaining time. The usual final poll can finish.
         let remaining
         for (;;) {
@@ -335,8 +337,10 @@ async function poll(session, path, watch) {
                 return await request(session, path, 'GET', undefined, undefined, remaining)
             } catch (error) {
                 remaining = watch.deadline - Date.now()
-                if (!(error instanceof TemporaryError) || remaining <= 0) throw error
-                await sleep(Math.min(delay, remaining))
+                if (final || !(error instanceof TemporaryError) || remaining <= 0) throw error
+                // Reserve time for a final bounded read if the next delay would use it all.
+                final = delay >= remaining
+                await sleep(final ? remaining - Math.min(initialDelay, Math.floor(remaining / 2)) : delay)
                 remaining = watch.deadline - Date.now()
                 if (remaining <= 0) throw error
                 delay = Math.min(10000, delay * 2)

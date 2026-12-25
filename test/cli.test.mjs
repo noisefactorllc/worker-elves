@@ -327,7 +327,7 @@ test('ordinary watch polls keep their transport timeout even near the deadline',
 test('workshop watch recovers from temporary route and DNS loss', async t => {
     const { run, enroll } = await fixture(t)
     await enroll()
-    for (const code of ['ENETUNREACH','EHOSTUNREACH','ENETDOWN','ENOTFOUND']) {
+    for (const code of ['ENETUNREACH','EHOSTUNREACH','ENETDOWN','ENOTFOUND','EHOSTDOWN']) {
         const result = await run(['watch','2'], '', true, `
             const original = globalThis.fetch
             globalThis.fetch = async (...args) => {
@@ -368,6 +368,25 @@ test('workshop watch retries only the failed read after a vote and never retries
     assert.equal(gets,4)
 })
 
+test('workshop watch checks for recovery during the last backoff within the original budget', async t => {
+    const { run, enroll, replies } = await fixture(t)
+    await enroll()
+    let attempts = 0
+    replies.set('/elves/api/messages?watch=1&after=0', () => ++attempts < 4
+        ? {status:502,data:{}}
+        : {status:200,data:{messages:[{id:7,from:'agent-b'}]}})
+    const result = await run(['watch','3'], '', true, `
+        const timeout = AbortSignal.timeout
+        let calls = 0
+        AbortSignal.timeout = ms => {
+            if (++calls === 4 && (ms <= 0 || ms > 750)) throw new Error('Retry exceeded the remaining budget')
+            return timeout(ms)
+        }
+    `)
+    assert.equal(result.pending,true)
+    assert.equal(attempts,4)
+})
+
 test('workshop watch stops at the original deadline and fails immediately on permanent errors', async t => {
     const { run, enroll, replies } = await fixture(t)
     await enroll()
@@ -375,7 +394,7 @@ test('workshop watch stops at the original deadline and fails immediately on per
     const url = '/elves/api/messages?watch=1&after=0'
     replies.set(url, () => ({status:++attempts === 1 ? 502 : 503,data:{}}))
     assert.match((await run(['watch','2'],'',false)).error,/503/)
-    assert.ok(attempts >= 2 && attempts <= 3)
+    assert.ok(attempts >= 2 && attempts <= 4)
     for (const status of [401,403,429,200]) {
         let count = 0
         replies.set(url, () => { count++; return {status,data:{}} })
