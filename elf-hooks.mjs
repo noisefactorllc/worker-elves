@@ -15,6 +15,12 @@ const HEX64_RE = /^[0-9a-f]{64}$/
 const MAX_STDIN_BYTES = 1024 * 1024
 const MAX_SESSION_FILE_BYTES = 4096
 const MAX_GUARD_BYTES = 1024 * 1024
+const MAX_ISSUES = 1024
+const MAX_DISPLAYED_ISSUES = 12
+const ISSUE_PRIORITY = {
+  reply: 0, askToResend: 1, read: 2, resend: 3, workCard: 4,
+  requestCard: 5, checkIn: 6, restartWatch: 7, assign: 8, watch: 9,
+}
 const DEFAULT_TIMEOUT_MS = 2000
 const MIN_TIMEOUT_MS = 100
 const MAX_TIMEOUT_MS = 5000
@@ -61,10 +67,10 @@ function sessionFilePath(home, sessionId) {
   return join(sessionsDir(home), key + '.json')
 }
 
-function isPrivatePath(path, directory = false) {
+export function isPrivatePath(path, directory = false, lstat = lstatSync) {
   try {
     if (!isAbsolute(path)) return false
-    const stat = lstatSync(path)
+    const stat = lstat(path)
     if (directory ? !stat.isDirectory() : (!stat.isFile() || stat.nlink !== 1)) return false
     if (process.getuid && (stat.uid !== process.getuid() || (stat.mode & 0o077) !== 0)) return false
     return true
@@ -146,7 +152,7 @@ export function hasRunningWatch(payload, profile) {
 
 export function validateGuardOutput(parsed) {
   if (!isPlainObject(parsed) || parsed.clear !== false) return null
-  if (!Array.isArray(parsed.issues) || parsed.issues.length === 0 || parsed.issues.length > 64) return null
+  if (!Array.isArray(parsed.issues) || parsed.issues.length === 0 || parsed.issues.length > MAX_ISSUES) return null
   const validated = []
   for (const item of parsed.issues) {
     if (!isPlainObject(item) || typeof item.action !== 'string') return null
@@ -198,8 +204,11 @@ export function validateGuardOutput(parsed) {
 }
 
 export function formatReminder(profile, issues, compact = false) {
+  const ordered = [...issues].sort((a, b) => (ISSUE_PRIORITY[a.action] ?? 99) - (ISSUE_PRIORITY[b.action] ?? 99))
+  const shown = ordered.slice(0, MAX_DISPLAYED_ISSUES)
+  const omitted = ordered.length - shown.length
   const parts = []
-  for (const item of issues) {
+  for (const item of shown) {
     switch (item.action) {
       case 'reply': parts.push(`reply to ${item.memberId} (message ${item.messageId})`); break
       case 'askToResend': parts.push(`ask ${item.memberId} to resend`); break
@@ -216,8 +225,9 @@ export function formatReminder(profile, issues, compact = false) {
   const prefix = compact
     ? `Worker Elves (${profile}) resumed after compaction.`
     : `Worker Elves guard (${profile}) requires action:`
+  const tail = omitted > 0 ? ` (+${omitted} more)` : ''
   return parts.length
-    ? `${prefix} ${parts.join('; ')}. Run elf.mjs guard --profile ${profile} after resolving.`
+    ? `${prefix} ${parts.join('; ')}${tail}. Run elf.mjs guard --profile ${profile} after resolving.`
     : `${prefix} Keep watch running and verify your current card before continuing.`
 }
 
@@ -583,12 +593,12 @@ function main(argv) {
   throw new Error('Unknown command. Run node elf-hooks.mjs help.')
 }
 
-function isMainEntry() {
-  if (!process.argv[1]) return false
+export function isMainEntry(metaUrl = import.meta.url, argv1 = process.argv[1], resolveReal = realpathSync) {
+  if (!argv1) return false
   try {
-    return realpathSync(fileURLToPath(import.meta.url)) === realpathSync(resolve(process.argv[1]))
+    return resolveReal(fileURLToPath(metaUrl)) === resolveReal(resolve(argv1))
   } catch {
-    return fileURLToPath(import.meta.url) === resolve(process.argv[1])
+    return fileURLToPath(metaUrl) === resolve(argv1)
   }
 }
 

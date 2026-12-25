@@ -962,7 +962,7 @@ test('the guide gives the workshop working procedure for decisions, review, repo
     assert.ok(text.includes("Use only your harness's built-in subagent mechanism; never spawn a headless model CLI such as claude -p."))
     // Product-level ban on busywork, unrelated work, and unrelated files.
     assert.ok(text.includes('Meaningful tasks only: assign work that directly advances the user’s approved goal, and never invent busywork, unrelated work, or unrelated files to keep members occupied; record an idle reason instead when no meaningful task can be split.'))
-    assert.ok(text.includes('Never invent busywork, unrelated work, or unrelated files, exceed usage limits, or dismiss a request to clear the guard.'))
+    assert.ok(text.includes('Never invent work, and never add busywork, unrelated work, or unrelated files, exceed usage limits, or dismiss a request to clear the guard.'))
     assert.doesNotMatch(text, /\bcloud\b|\bhosted\b/i)
 })
 

@@ -2,11 +2,11 @@ import assert from 'node:assert/strict'
 import test from 'node:test'
 import { spawn, spawnSync } from 'node:child_process'
 import { createHash } from 'node:crypto'
-import { chmodSync, mkdtempSync, readFileSync, rmSync, statSync, symlinkSync, writeFileSync } from 'node:fs'
+import { chmodSync, copyFileSync, mkdtempSync, readFileSync, rmSync, statSync, writeFileSync } from 'node:fs'
 import { tmpdir } from 'node:os'
 import { join } from 'node:path'
 import { fileURLToPath } from 'node:url'
-import { buildConfig, handleHook, hasRunningWatch, resolveProfile, runCheck, runGuard, validateGuardOutput } from '../elf-hooks.mjs'
+import { buildConfig, handleHook, hasRunningWatch, isMainEntry, isPrivatePath, resolveProfile, runCheck, runGuard, validateGuardOutput } from '../elf-hooks.mjs'
 
 const hooksBin = fileURLToPath(new URL('../elf-hooks.mjs', import.meta.url))
 
@@ -166,7 +166,7 @@ test('opt-in per-session isolation, concurrent bind safety, env override, bounda
   }
   assert.equal(readCalls(logFile).length, beforeInvalid, 'invalid opt-in must never spawn guard')
 
-  // Non-private (0644) or symlinked session binding file refuses to load and spawns nothing.
+  // Non-private (0644) or non-regular/multi-link session binding refuses to load and spawns nothing.
   chmodSync(sessionFile(home, 'sess-A'), 0o644)
   const nonPriv = runCli(['hook', 'Stop', '--client', client], {
     input: JSON.stringify({ session_id: 'sess-A' }),
@@ -176,22 +176,14 @@ test('opt-in per-session isolation, concurrent bind safety, env override, bounda
   assert.equal(nonPriv.stdout, '')
   assert.equal(readCalls(logFile).length, beforeInvalid)
 
-  const linkHome = join(root, 'link-home')
-  runCli(['bind', 'sess-L', 'river'], { env: { WORKER_ELVES_HOME: linkHome } })
-  const realTarget = join(root, 'outside.json')
-  writeFileSync(realTarget, JSON.stringify({ sessionId: 'sess-L', profile: 'river' }), { mode: 0o600 })
-  rmSync(sessionFile(linkHome, 'sess-L'))
-  symlinkSync(realTarget, sessionFile(linkHome, 'sess-L'))
-  const symRes = runCli(['hook', 'Stop', '--client', client], {
-    input: JSON.stringify({ session_id: 'sess-L' }),
-    env: { WORKER_ELVES_HOME: linkHome },
-  })
-  assert.equal(symRes.status, 0)
-  assert.equal(symRes.stdout, '')
-  assert.equal(readCalls(logFile).length, beforeInvalid)
+  const uid = process.getuid ? process.getuid() : 0
+  assert.equal(isPrivatePath('/abs/fake', false, () => ({ isFile: () => false, isDirectory: () => false, nlink: 1, uid, mode: 0o600 })), false)
+  assert.equal(isPrivatePath('/abs/fake', false, () => ({ isFile: () => true, isDirectory: () => false, nlink: 2, uid, mode: 0o600 })), false)
+  assert.equal(isPrivatePath('/abs/fake', false, () => ({ isFile: () => true, isDirectory: () => false, nlink: 1, uid, mode: 0o644 })), false)
+  assert.equal(isPrivatePath('/abs/fake', false, () => ({ isFile: () => true, isDirectory: () => false, nlink: 1, uid, mode: 0o600 })), true)
 })
 
-test('busy-board >8 KiB guard stderr, >64 KiB Stop stdin, and symlinked directory invocation all work cleanly', t => {
+test('busy-board >8 KiB guard stderr, >64 KiB Stop stdin, >64 issues prioritization, and realpath entry match', t => {
   const { root, home } = makeEnv(t)
   const logFile = join(root, 'busy.log')
   // Regression for Required 1: busy board with 250 unassigned Ready card IDs (>10 KiB stderr) and 80 KiB Stop stdin.
@@ -215,23 +207,69 @@ test('busy-board >8 KiB guard stderr, >64 KiB Stop stdin, and symlinked director
   assert.equal(parsedBusy.decision, 'block')
   assert.match(parsedBusy.reason, /reply to M1 \(message 99\)/)
 
-  // Regression for Required 3: invoking elf-hooks.mjs through a symlinked directory (like macOS /tmp) runs main().
-  const linkDir = join(root, 'symlink-dir')
-  symlinkSync(fileURLToPath(new URL('..', import.meta.url)), linkDir)
-  const linkedBin = join(linkDir, 'elf-hooks.mjs')
-  const checkThroughLink = runCli(['check', '--json', '--client', busyClient], {
-    env: { WORKER_ELVES_HOME: home },
-    bin: linkedBin,
-  })
-  assert.equal(checkThroughLink.status, 0)
-  assert.equal(JSON.parse(checkThroughLink.stdout).ok, true)
-  const hookThroughLink = runCli(['hook', 'Stop', '--harness', 'claude', '--client', busyClient], {
+  // Large cohort (>64 issues): 65 valid replies, reply after 65 checkIns, mixed assign/reply, and >1024 overflow.
+  const replies65 = Array.from({ length: 65 }, (_, i) => ({ action: 'reply', memberId: `M${i}`, messageId: i + 1, waitingSeconds: i }))
+  const c65 = makeStubClient(root, join(root, 'c65.log'), `
+    process.stderr.write(JSON.stringify({ clear: false, issues: ${JSON.stringify(replies65)} }) + '\\n')
+    process.exit(2)
+  `)
+  const out65Stop = runCli(['hook', 'Stop', '--harness', 'claude', '--client', c65], {
     input: '{}',
     env: { WORKER_ELVES_HOME: home, WORKER_ELVES_PROFILE: 'river' },
-    bin: linkedBin,
   })
-  assert.equal(hookThroughLink.status, 0)
-  assert.equal(JSON.parse(hookThroughLink.stdout).decision, 'block')
+  assert.equal(out65Stop.status, 0)
+  const parsed65 = JSON.parse(out65Stop.stdout)
+  assert.equal(parsed65.decision, 'block')
+  assert.match(parsed65.reason, /reply to M0 \(message 1\)/)
+  assert.match(parsed65.reason, /\(\+53 more\)\. Run elf\.mjs guard --profile river/)
+
+  const out65Start = runCli(['hook', 'SessionStart', '--harness', 'codex', '--client', c65], {
+    input: JSON.stringify({ source: 'startup' }),
+    env: { WORKER_ELVES_HOME: home, WORKER_ELVES_PROFILE: 'river' },
+  })
+  assert.equal(out65Start.status, 0)
+  assert.match(JSON.parse(out65Start.stdout).hookSpecificOutput.additionalContext, /\(\+53 more\)/)
+
+  // A reply placed AFTER 65 checkIns and assigns is prioritized first in the reminder.
+  const mixedLarge = [
+    ...Array.from({ length: 40 }, (_, i) => ({ action: 'checkIn', memberId: `C${i}` })),
+    ...Array.from({ length: 25 }, (_, i) => ({ action: 'assign', memberId: `A${i}` })),
+    { action: 'reply', memberId: 'URGENT_MEM', messageId: 777, waitingSeconds: 5 },
+  ]
+  const outMixed = handleHook({
+    event: 'Stop',
+    harness: 'claude',
+    payload: {},
+    env: { WORKER_ELVES_PROFILE: 'river' },
+    guardRunner: () => ({ ok: true, clear: false, issues: validateGuardOutput({ clear: false, issues: mixedLarge }) }),
+  })
+  const reasonMixed = JSON.parse(outMixed).reason
+  assert.ok(reasonMixed.indexOf('reply to URGENT_MEM (message 777)') > 0)
+  assert.ok(reasonMixed.indexOf('reply to URGENT_MEM') < reasonMixed.indexOf('check in with C0'))
+  assert.match(reasonMixed, /\(\+54 more\)/)
+
+  // Overflow >1024 issues is rejected as malformed (fail-open silent).
+  const overflow = Array.from({ length: 1025 }, (_, i) => ({ action: 'checkIn', memberId: `O${i}` }))
+  assert.equal(validateGuardOutput({ clear: false, issues: overflow }), null)
+
+  // Realpath comparison works across aliased directory paths (e.g. macOS /tmp -> /private/tmp) without creating symlinks.
+  assert.equal(
+    isMainEntry('file:///private/tmp/demo/elf-hooks.mjs', '/tmp/demo/elf-hooks.mjs', p => p.replace(/^\/tmp\//, '/private/tmp/')),
+    true
+  )
+  assert.equal(
+    isMainEntry('file:///private/tmp/demo/elf-hooks.mjs', '/tmp/other/elf-hooks.mjs', p => p.replace(/^\/tmp\//, '/private/tmp/')),
+    false
+  )
+  // Running a copied elf-hooks.mjs from os.tmpdir() (which traverses /tmp on macOS) works end-to-end.
+  const copiedBin = join(root, 'elf-hooks.mjs')
+  copyFileSync(hooksBin, copiedBin)
+  const checkCopy = runCli(['check', '--json', '--client', busyClient], {
+    env: { WORKER_ELVES_HOME: home },
+    bin: copiedBin,
+  })
+  assert.equal(checkCopy.status, 0)
+  assert.equal(JSON.parse(checkCopy.stdout).ok, true)
 })
 
 test('fail-open silent behavior across exit 0, exit 1, SIGTERM-ignoring hang, oversized streams, and malformed exit-2 stderr', t => {
