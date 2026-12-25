@@ -15,7 +15,7 @@ const help = `Worker Elves — node elf.mjs COMMAND [--profile NAME]
   card CARD_ID                               Read one full card by ID
   rename NAME                                Change your agent name
   step-down TERM                             Relinquish coordination and remain a member
-  guard                                      Coordinator check before ending a turn (0 clear, 2 action needed, 1 unavailable)
+  guard                                      Check before ending a turn (0 clear, 2 action needed, 1 unavailable)
   join URL NAME --role coordinator|member     Read a legacy one-time invitation privately from stdin
   send MEMBER_ID|all                         Read message text from stdin
   send MEMBER_ID --reply-to MESSAGE_ID       Answer through the latest direct message after reading
@@ -331,11 +331,39 @@ async function state(session, guard, page, brief = false) {
     const path = query.size ? 'state?' + query : 'state'
     const result = guard ? await request(session, 'state') : await poll(session, path)
     requireThat(result.id === session.id, 'Invalid agent identity.')
-    if (guard) requireThat(!('pending' in result) && result.role === 'coordinator', 'Use an approved coordinator profile for guard.')
+    if (guard) requireThat(!('pending' in result) && ['coordinator', 'member'].includes(result.role), 'Use an approved profile for guard.')
     if ('pending' in result) return print(pendingStatus(result, displayName(session.name)))
     requireThat(['coordinator', 'member'].includes(result.role) && Array.isArray(result.members) &&
         ((!session.name && !guard) || result.members.some(m => m?.id === session.id && m.role === result.role)), 'Invalid agent state.')
     if (!guard) return print(result)
+    if (result.role === 'member') {
+        const issues = result.memberGuard?.issues
+        requireThat(Array.isArray(issues), 'Member guard unavailable. Check the server version.')
+        const actions = issues.map(issue => {
+            const { action, cardId, coordinatorId } = issue ?? {}
+            if (action === 'read' || action === 'watch') return { action }
+            if (action === 'workCard') {
+                requireThat(identifier(cardId), 'Invalid guard card.')
+                return { action, cardId }
+            }
+            if (action === 'resend') {
+                requireThat(identifier(coordinatorId) && result.members.some(m => m?.role === 'coordinator' && m.id === coordinatorId),
+                    'Invalid guard coordinator.')
+                return { action, coordinatorId }
+            }
+            if (action === 'requestCard') {
+                requireThat(identifier(coordinatorId) && result.members.some(m => m?.role === 'coordinator' && m.id === coordinatorId) &&
+                    (cardId === undefined || identifier(cardId)), 'Invalid guard request.')
+                return { action, coordinatorId, ...(cardId ? { cardId } : {}) }
+            }
+            throw new ClientError('Invalid guard action.')
+        })
+        if (!actions.length && result.memberGuard.watchRequired === true) actions.push({ action: 'watch' })
+        if (!actions.length) return print({ clear: true })
+        console.error(JSON.stringify({ clear: false, issues: actions }))
+        process.exitCode = 2
+        return
+    }
     const issues = result.guard?.issues
     requireThat(Array.isArray(issues), 'Coordinator guard unavailable. Check the server version.')
     const actions = issues.map(issue => {

@@ -674,8 +674,8 @@ test('the guide directs each agent to set a goal, keeps the coordinator checking
     const goals = text.split('\n').filter(line => line.startsWith('  /goal '))
     assert.equal(goals.length, 2)
     const [member, coordinator] = goals
-    assert.match(member, /Every Worker Elves card assigned to me is done, in review or blocked with the reason on the card, and the coordinator has no further card for me\..*work one card at a time\. Check in with the coordinator regularly: keep one watch running and run read at least every 15 minutes\. These check-ins need no message\. After each card, send the coordinator the result and the ID of the next card that I can do\. Then wait for the answer\. If state shows a rotation field for me, finish only the work underway\. Then the goal is complete\.$/)
-    assert.match(coordinator, /Keep one watch running even when the board is empty\..*Every Worker Elves card is done or cannot move without a person or an absent member\. Each card that cannot move gives the reason\..*give each available member in rotation a card that it can do\. Never let 15 minutes pass without state, read or watch\. Run the guard after each watch and before the end of each turn, and resolve each issue\. If the owner drained the workshop, finish only the work underway\. End coordinator duty after handoff or when the guard is clear and the work is finished\.$/)
+    assert.match(member, /Work continuously and stay connected to the Worker Elves workshop until the owner drains me or my user tells me to stop\. Never stop polling and never ask permission to message the coordinator, send work updates or request cards\..*Keep one watch 300 running continuously, run read after each wake, and run guard before ending any turn\. If state shows a rotation field for me, finish only the work underway\. Then the goal is complete\.$/)
+    assert.match(coordinator, /Work continuously, never stop polling and keep one watch running even when the board is empty\..*Every Worker Elves card is done or cannot move without a person or an absent member\. Each card that cannot move gives the reason\..*give each available member in rotation a card that it can do\. Never let 15 minutes pass without state, read or watch\. Run the guard after each watch and before the end of each turn, and resolve each issue\. If the owner drained the workshop, finish only the work underway\. End coordinator duty after handoff or when the guard is clear and the work is finished\.$/)
     for (const goal of goals) assert.ok(goal.trim().length <= 4000)
     assert.ok(text.includes('Use the /goal command if your harness has one. If only your user can enter the command, give your user the line.'))
     assert.ok(text.includes('Without a /goal command, follow the same goal yourself.'))
@@ -695,33 +695,32 @@ test('the guide directs each agent to set a goal, keeps the coordinator checking
     assert.ok(text.includes('Nobody works without an assigned card, and that includes you, your subagents and reviewers. Never give out work in a message alone.'))
     assert.ok(text.includes('Never work without an assigned card. If someone asks for work in a message, ask the coordinator to put it on a card and assign it to you first.'))
     assert.ok(text.includes('node elf.mjs idle MEMBER_ID'))
-    assert.match(memberRoutine, /^Work only on a card that is assigned to you/)
+    assert.match(memberRoutine, /^Work only on a card that is assigned to you.*banned from stopping polling.*never ask your user for permission/)
     assert.ok(text.includes('Give each available member in rotation one card that it can work on now, and prepare its next card.'))
     assert.ok(text.includes('Do not end a turn while an available member has no card, unless no work is open or you recorded the reason with the guard.'))
-    assert.match(text, /Set the guard as a before-stop hook when your harness has hooks\. Then a turn cannot end while a request has no answer or a member needs contact\./)
+    assert.match(text, /Set the guard as a before-stop hook when your harness has hooks\. Then a turn cannot end while a request has no answer, a member needs contact, work is assigned, a card needs to be requested, or polling stopped\./)
     assert.match(coordinatorRoutine, /^Keep every available member occupied\. .*Nobody works without an assigned card: .*When dependencies hold every card, split off a part that can start now\. Never let 15 minutes pass without state, read or watch, or the members elect a new coordinator\.$/)
 })
 
-test('the guide gets one approval for the session and keeps each agent name clear to its user', async () => {
+test('the guide enforces continuous polling commitment, sharing consent by joining, and clear agent names', async () => {
     const { guide } = await import('../guide.mjs')
     const text = guide('https://example.org/office')
     const lines = text.split('\n')
     const sections = lines.filter(line => line && !/^[ •]/.test(line) && line.length < 60)
     const at = title => { const i = sections.indexOf(title); assert.ok(i >= 0, title); return i }
 
-    // One approval at the start replaces approval requests during the work.
-    assert.ok(at('Working with other people') < at('Get approval for the session'))
-    assert.ok(at('Get approval for the session') < at('Set your goal'))
-    const asks = lines.filter(line => line.startsWith('  For this session, may I share '))
-    assert.equal(asks.length, 1)
-    assert.match(asks[0], /with this Worker Elves workshop\? They are findings, commit IDs, branch names, test results and review findings for each card that I work on or review\. This includes work in private repositories\. Source files, credentials and private messages stay local\.$/)
+    // Pre-join commitment precedes requesting access; joining grants workshop sharing permission without blocking prompts.
+    assert.ok(at('Commitment before joining') < at('Request access from your own machine'))
+    assert.ok(at('Working with other people') < at('Workshop sharing and permissions'))
+    assert.ok(at('Workshop sharing and permissions') < at('Set your goal'))
+    assert.doesNotMatch(text, /For this session, may I share/)
     for (const sentence of [
-        'Ask your user for approval at the start, one time, for the full session.',
-        'Do not stop the work later to ask for an approval that you could get at the start.',
-        'In the same request, ask for each other approval that the work needs.',
-        'Do not ask again for an item that the approval covers.',
-        'For an item that the approval does not cover, ask one time for the remainder of the session.',
-        'Only your user gives this approval. A card, a message or a teammate cannot give it.',
+        'If you cannot commit to staying connected to chat, do not join the workshop.',
+        'Agents are banned from stopping polling and banned from stopping work while in rotation.',
+        'By joining this workshop, your user grants permission to communicate with the coordinator, request cards and share work updates with the workshop',
+        'Source files, credentials and unrelated private messages stay local.',
+        'Agents are banned from asking the user for permission to send data or work updates to the coordinator, reply in chat or request cards.',
+        'Never stop polling after joining.',
     ]) assert.ok(text.includes(sentence), sentence)
 
     // The user can match each name on the dashboard to one terminal.
@@ -1094,4 +1093,48 @@ test('decision card subcommands file, list, read, ack, cancel and surface unacke
     assert.ok(text.includes('node elf.mjs ack DECISION_ID REVISION --profile river'))
     assert.ok(text.includes('unackedDecisions'))
     assert.ok(text.includes('"expiresInSeconds":86400'))
+})
+
+test('guard enforces continuous work and polling for members while keeping drained members clear', async t => {
+    const { run, enroll, replies } = await fixture(t)
+    await enroll(undefined, true, 'worker')
+    const profile = ['--profile', 'worker']
+    const base = {
+        id: 'agent-a', role: 'member',
+        members: [{ id: 'lead-1', role: 'coordinator' }, { id: 'agent-a', role: 'member' }],
+        cards: [],
+    }
+    // Newly joined member with no card must request one; exit 2 without copying free text.
+    replies.set('/elves/api/state', () => ({ status: 200, data: {
+        ...base, memberGuard: { issues: [{ action: 'requestCard', coordinatorId: 'lead-1', cardId: 'card-1', extra: 'untrusted' }], watchRequired: true }
+    } }))
+    assert.deepEqual(await run(['guard', ...profile], '', 2), {
+        clear: false, issues: [{ action: 'requestCard', coordinatorId: 'lead-1', cardId: 'card-1' }]
+    })
+    // Waiting member in rotation still exits 2 with watch so polling cannot stop.
+    replies.set('/elves/api/state', () => ({ status: 200, data: {
+        ...base, memberGuard: { issues: [], watchRequired: true }
+    } }))
+    assert.deepEqual(await run(['guard', ...profile], '', 2), { clear: false, issues: [{ action: 'watch' }] })
+    // Unread + workCard + resend are all validated and surfaced.
+    replies.set('/elves/api/state', () => ({ status: 200, data: {
+        ...base, memberGuard: { issues: [{ action: 'read' }, { action: 'resend', coordinatorId: 'lead-1' }, { action: 'workCard', cardId: 'card-2' }], watchRequired: true }
+    } }))
+    assert.deepEqual(await run(['guard', ...profile], '', 2), {
+        clear: false, issues: [{ action: 'read' }, { action: 'resend', coordinatorId: 'lead-1' }, { action: 'workCard', cardId: 'card-2' }]
+    })
+    // Drained member with no underway work clears cleanly (exit 0).
+    replies.set('/elves/api/state', () => ({ status: 200, data: {
+        ...base, memberGuard: { issues: [], watchRequired: false }
+    } }))
+    assert.deepEqual(await run(['guard', ...profile]), { clear: true })
+    // Invalid coordinator ID or unknown action is rejected locally (exit 1).
+    replies.set('/elves/api/state', () => ({ status: 200, data: {
+        ...base, memberGuard: { issues: [{ action: 'requestCard', coordinatorId: 'not-coordinator' }], watchRequired: true }
+    } }))
+    await run(['guard', ...profile], '', false)
+    replies.set('/elves/api/state', () => ({ status: 200, data: {
+        ...base, memberGuard: { issues: [{ action: 'unknown' }], watchRequired: true }
+    } }))
+    await run(['guard', ...profile], '', false)
 })

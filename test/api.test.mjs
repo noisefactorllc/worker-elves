@@ -5034,3 +5034,66 @@ test('structured decision cards enforce CAS, idempotent requestId, Recorded vs S
   assert.equal((await send('POST', '/decisions/' + d3.id + '/answer', { cookie, body: { revision: 1, choice: 0, requestId: 'req-exp-1' } })).status, 409)
   assert.equal((await send('POST', '/decisions/' + d3.id + '/cancel', { cookie, body: { revision: 1 } })).status, 409)
 })
+
+test('memberGuard enforces continuous work, immediate card requests, unread reads and polling without leaking coordinator guard', async t => {
+  let now = Date.now()
+  t.mock.method(Date, 'now', () => now)
+  const { send, workspace, enroll, reopen } = await setup(t)
+  const cookie = await workspace()
+  const lead = await enroll(cookie, 'Lead', 'coordinator')
+  const worker = await enroll(cookie, 'Worker')
+  const mg = async () => (await send('GET', '/state', worker)).data.memberGuard
+
+  // Owner and coordinator do not receive memberGuard; member never receives coordinator guard.
+  assert.equal((await send('GET', '/state', { cookie })).data.memberGuard, undefined)
+  assert.equal((await send('GET', '/state', lead)).data.memberGuard, undefined)
+  assert.equal((await send('GET', '/state', worker)).data.guard, undefined)
+
+  // Newly joined worker with an eligible unassigned Ready card must request it immediately and stay on watch.
+  const card = (await send('POST', '/cards', { ...lead, body: { title: 'First task' } })).data
+  const initial = await mg()
+  assert.equal(initial.watchRequired, true)
+  assert.deepEqual(initial.issues, [{ action: 'requestCard', coordinatorId: lead.id, cardId: card.id }])
+
+  // Sending a card request clears requestCard while keeping watchRequired true.
+  const reqMsg = (await send('POST', '/messages', { ...worker, body: { to: lead.id, body: 'Requesting ' + card.id } })).data
+  assert.deepEqual((await mg()).issues, [])
+  assert.equal((await mg()).watchRequired, true)
+
+  // Coordinator reply + card assignment surfaces unread read and workCard (even within the same ms).
+  await send('GET', '/messages', lead)
+  await send('POST', '/messages', { ...lead, body: { to: worker.id, replyTo: reqMsg.id, body: 'Assigned ' + card.id } })
+  const assigned = (await send('PATCH', '/cards/' + card.id, { ...lead, body: { revision: card.revision, assignee: worker.id } })).data
+  assert.deepEqual((await mg()).issues, [{ action: 'read' }, { action: 'workCard', cardId: card.id }])
+
+  // Watch alone does not clear read; normal read clears read while workCard remains until moved to review/done.
+  await send('GET', '/messages?watch=1', worker)
+  assert.deepEqual((await mg()).issues, [{ action: 'read' }, { action: 'workCard', cardId: card.id }])
+  await send('GET', '/messages', worker)
+  reopen()
+  assert.deepEqual((await mg()).issues, [{ action: 'workCard', cardId: card.id }])
+
+  // Moving card to working still keeps workCard active; moving to review clears workCard and prompts next requestCard.
+  const working = (await send('PATCH', '/cards/' + card.id, { ...worker, body: { revision: assigned.revision, status: 'working' } })).data
+  assert.deepEqual((await mg()).issues, [{ action: 'workCard', cardId: card.id }])
+  const inReview = (await send('PATCH', '/cards/' + card.id, { ...worker, body: { revision: working.revision, status: 'review', evidence: 'Checked' } })).data
+  assert.deepEqual((await mg()).issues, [{ action: 'requestCard', coordinatorId: lead.id }])
+
+  // Coordinator idle reason suppresses duplicate requestCard spam while keeping watchRequired true.
+  assert.equal((await send('POST', '/guard/idle', { ...lead, body: { memberId: worker.id, reason: 'Waiting for next milestone' } })).status, 200)
+  assert.deepEqual((await mg()).issues, [])
+  assert.equal((await mg()).watchRequired, true)
+
+  // Draining a member with underway card keeps workCard + watchRequired; once drained with no underway cards, clears cleanly.
+  const workspaceId = (await send('GET', '/state', { cookie })).data.workspaceId
+  assert.equal((await send('PATCH', '/cards/' + card.id, { ...worker, body: { revision: inReview.revision, status: 'working' } })).status, 200)
+  assert.equal((await send('POST', '/rotation', { cookie, headers: { 'x-cohort-id': workspaceId }, body: { memberId: worker.id, draining: true } })).status, 200)
+  assert.deepEqual((await mg()).issues, [{ action: 'read' }, { action: 'workCard', cardId: card.id }])
+  await send('GET', '/messages', worker)
+  assert.deepEqual((await mg()).issues, [{ action: 'workCard', cardId: card.id }])
+  assert.equal((await mg()).watchRequired, true)
+  const latestRev = (await send('GET', '/cards/' + card.id, worker)).data.revision
+  assert.equal((await send('PATCH', '/cards/' + card.id, { ...worker, body: { revision: latestRev, status: 'done' } })).status, 200)
+  assert.deepEqual((await mg()).issues, [])
+  assert.equal((await mg()).watchRequired, false)
+})

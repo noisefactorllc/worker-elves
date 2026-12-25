@@ -243,6 +243,11 @@ const schema = `
     coordinator TEXT NOT NULL REFERENCES members(id) ON DELETE CASCADE,
     reason TEXT NOT NULL, work TEXT NOT NULL, until INTEGER NOT NULL
   );
+  -- Track the highest message ID each member has fetched via read (never watch) for member guard unread checks.
+  CREATE TABLE IF NOT EXISTS member_reads (
+    member TEXT PRIMARY KEY REFERENCES members(id) ON DELETE CASCADE,
+    lastId INTEGER NOT NULL
+  );
   CREATE TABLE IF NOT EXISTS cards (
     id TEXT PRIMARY KEY, workspace TEXT NOT NULL REFERENCES workspaces(id),
     title TEXT NOT NULL, description TEXT NOT NULL, status TEXT NOT NULL, assignee TEXT NOT NULL,
@@ -885,6 +890,59 @@ function coordinatorGuard(db, workspace, coordinator, now, root) {
   return {
     instruction: `${coordinatorRoutine} Before ending each turn, run node elf.mjs guard with your coordinator profile. See ${root}/start for the verified client and how to resolve issues.`,
     issues,
+  }
+}
+
+function memberGuard(db, workspace, memberId, now, own, root) {
+  const drained = own?.status === 'drained'
+  const issues = []
+  const member = db.prepare('SELECT lastRead, joinedAfter FROM current_members WHERE workspace=? AND id=?').get(workspace, memberId)
+  const coordinator = db.prepare("SELECT id FROM members WHERE workspace=? AND role='coordinator'").get(workspace)?.id ?? null
+  if (!drained && member) {
+    const readRow = db.prepare('SELECT lastId FROM member_reads WHERE member=?').get(memberId)
+    const unread = readRow
+      ? db.prepare(`SELECT 1 FROM messages WHERE workspace=? AND id>? AND sender<>?
+          AND (recipient=? OR recipient='all') AND (expiresAt IS NULL OR expiresAt>?) LIMIT 1`)
+          .get(workspace, Math.max(readRow.lastId, member.joinedAfter), memberId, memberId, now)
+      : db.prepare(`SELECT 1 FROM messages WHERE workspace=? AND id>? AND sender<>?
+          AND (recipient=? OR recipient='all') AND (expiresAt IS NULL OR expiresAt>?) AND createdAt>? LIMIT 1`)
+          .get(workspace, member.joinedAfter, memberId, memberId, now, member.lastRead ?? 0)
+    if (unread) issues.push({ action: 'read' })
+  }
+  if (!drained && coordinator && db.prepare('SELECT 1 FROM resend WHERE member=?').get(memberId)) {
+    issues.push({ action: 'resend', coordinatorId: coordinator })
+  }
+  const eligible = `NOT EXISTS (SELECT 1 FROM json_each(c.dependsOn) d
+    JOIN cards p ON p.workspace=c.workspace AND p.id=d.value WHERE p.status<>'done')`
+  const assigned = db.prepare(`SELECT c.id, c.status, ${eligible} AS ready FROM cards c
+    WHERE c.workspace=? AND c.assignee=? AND c.status IN ('working','ready')
+    ORDER BY CASE c.status WHEN 'working' THEN 0 ELSE 1 END, c.rowid`).all(workspace, memberId)
+  const drainCards = own?.status === 'draining' ? new Set(own.cards) : null
+  const activeCard = assigned.find(c =>
+    (c.status === 'working' && (!drainCards || drainCards.has(c.id))) ||
+    (c.status === 'ready' && c.ready && (!own || (drainCards && drainCards.has(c.id)))))
+  if (activeCard) {
+    issues.push({ action: 'workCard', cardId: activeCard.id })
+  } else if (!own && coordinator) {
+    // A member in rotation without an active card must request work immediately instead of stopping,
+    // unless a request is already pending or the coordinator recorded an active idle reason for the current board.
+    const pending = db.prepare('SELECT 1 FROM coordination WHERE member=? AND coordinator=? AND pending IS NOT NULL')
+      .get(memberId, coordinator)
+    const waiting = db.prepare(`SELECT c.id,c.status,c.assignee,${eligible} AS eligible FROM cards c
+      WHERE c.workspace=? AND c.status IN ('ready','review') ORDER BY c.id`).all(workspace)
+    const work = hash(JSON.stringify(waiting))
+    const excused = db.prepare('SELECT 1 FROM idle_reasons WHERE member=? AND coordinator=? AND until>? AND work=?')
+      .get(memberId, coordinator, now, work)
+    if (!pending && !excused) {
+      const candidate = db.prepare(`SELECT c.id FROM cards c WHERE c.workspace=? AND c.status='ready'
+        AND c.assignee='' AND ${eligible} ORDER BY c.rowid LIMIT 1`).get(workspace)?.id
+      issues.push({ action: 'requestCard', coordinatorId: coordinator, ...(candidate ? { cardId: candidate } : {}) })
+    }
+  }
+  return {
+    instruction: `${memberRoutine} Before ending each turn, run node elf.mjs guard with your profile. See ${root}/start for the verified client and how to stay connected.`,
+    issues,
+    watchRequired: !drained,
   }
 }
 
@@ -1620,6 +1678,7 @@ export function createApi({ dbPath, origin, basePath, trustProxy = false, client
           .all(workspace, now)
       } : { id: actor.id }),
       ...(actor.role === 'coordinator' ? { guard:guard(workspace, actor.id, now, members) } : {}),
+      ...(actor.role === 'member' ? { memberGuard:memberGuard(db, workspace, actor.id, now, own, origin + basePath) } : {}),
       ...(actor.role === 'member' && !own ? { instruction:memberRoutine } : {}),
       members, drainAll:!!db.prepare('SELECT 1 FROM drain_all WHERE workspace=?').get(workspace),
       ...(own ? { rotation:{ ...own, instruction:wrapUp } } : {}),
@@ -2823,6 +2882,10 @@ export function createApi({ dbPath, origin, basePath, trustProxy = false, client
           if (delivered.length) run(`UPDATE coordination SET seen=pending,firstReadAt=coalesce(firstReadAt,?)
             WHERE coordinator=? AND seen IS NULL AND pending IN (SELECT value FROM json_each(?))`,
             now, actor.id, JSON.stringify(delivered))
+        } else if (!leader && url.searchParams.get('watch') !== '1') {
+          const readThrough = Math.max(Number(cursor), actor.joinedAfter, messages.length ? messages.at(-1).id : 0)
+          run(`INSERT INTO member_reads(member,lastId) VALUES(?,?)
+            ON CONFLICT(member) DO UPDATE SET lastId=max(lastId,excluded.lastId)`, actor.id, readThrough)
         }
         const own = rotation(actor.id)
         return { messages, role:actor.role, leadership:leadership(workspace, actor, now),
