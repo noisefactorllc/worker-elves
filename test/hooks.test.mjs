@@ -1,6 +1,7 @@
 import assert from 'node:assert/strict'
 import test from 'node:test'
-import { spawnSync } from 'node:child_process'
+import { spawn, spawnSync } from 'node:child_process'
+import { createHash } from 'node:crypto'
 import { chmodSync, mkdtempSync, readFileSync, rmSync, statSync, symlinkSync, writeFileSync } from 'node:fs'
 import { tmpdir } from 'node:os'
 import { join } from 'node:path'
@@ -16,10 +17,18 @@ function makeEnv(t) {
   return { root, home }
 }
 
+function sessionFile(home, sessionId) {
+  return join(home, 'hook-sessions', createHash('sha256').update(sessionId).digest('hex') + '.json')
+}
+
 function makeStubClient(dir, logFile, scriptBody) {
   const clientPath = join(dir, 'stub-elf.mjs')
   writeFileSync(clientPath, `#!/usr/bin/env node
 import { appendFileSync, readFileSync } from 'node:fs'
+if (process.argv[2] === 'help') {
+  process.stdout.write('  guard  Check before ending a turn\\n')
+  process.exit(0)
+}
 const stdinText = readFileSync(0, 'utf8')
 appendFileSync(${JSON.stringify(logFile)}, JSON.stringify({ argv: process.argv.slice(2), stdin: stdinText, pid: process.pid }) + '\\n')
 ${scriptBody}
@@ -27,17 +36,36 @@ ${scriptBody}
   return clientPath
 }
 
-function runCli(args, { input = '', env = {}, timeout = 5000 } = {}) {
+function runCli(args, { input = '', env = {}, timeout = 5000, bin = hooksBin } = {}) {
   const cleanEnv = { ...process.env }
   delete cleanEnv.WORKER_ELVES_PROFILE
   delete cleanEnv.WORKER_ELVES_CLIENT
   delete cleanEnv.WORKER_ELVES_HOME
-  return spawnSync(process.execPath, [hooksBin, ...args], {
+  return spawnSync(process.execPath, [bin, ...args], {
     input,
     encoding: 'utf8',
     timeout,
     killSignal: 'SIGKILL',
     env: { ...cleanEnv, ...env },
+  })
+}
+
+function runCliAsync(args, { env = {} } = {}) {
+  const cleanEnv = { ...process.env }
+  delete cleanEnv.WORKER_ELVES_PROFILE
+  delete cleanEnv.WORKER_ELVES_CLIENT
+  delete cleanEnv.WORKER_ELVES_HOME
+  return new Promise((resolvePromise, reject) => {
+    const child = spawn(process.execPath, [hooksBin, ...args], {
+      stdio: ['ignore', 'pipe', 'pipe'],
+      env: { ...cleanEnv, ...env },
+    })
+    let stdout = ''
+    let stderr = ''
+    child.stdout.on('data', chunk => { stdout += chunk })
+    child.stderr.on('data', chunk => { stderr += chunk })
+    child.on('error', reject)
+    child.on('close', status => resolvePromise({ status, stdout, stderr }))
   })
 }
 
@@ -49,7 +77,7 @@ function readCalls(logFile) {
   }
 }
 
-test('opt-in session map isolation, env override, boundary profiles, and zero fallthrough on invalid inputs', t => {
+test('opt-in per-session isolation, concurrent bind safety, env override, boundary profiles, and zero fallthrough', async t => {
   const { root, home } = makeEnv(t)
   const logFile = join(root, 'calls.jsonl')
   const client = makeStubClient(root, logFile, `
@@ -58,14 +86,25 @@ test('opt-in session map isolation, env override, boundary profiles, and zero fa
   `)
   const baseEnv = { WORKER_ELVES_HOME: home }
 
-  // Bind session A -> river and session B -> bay privately (0700 dir, 0600 map).
+  // 6 concurrent bind invocations must preserve all 6 bindings (regression for shared-map lost writes).
+  const results = await Promise.all(Array.from({ length: 6 }, (_, i) =>
+    runCliAsync(['bind', `sess-${i}`, `prof_${i}`], { env: baseEnv })))
+  for (const r of results) {
+    assert.equal(r.status, 0, r.stderr)
+    assert.equal(JSON.parse(r.stdout).bound, true)
+  }
+  assert.equal(statSync(home).mode & 0o077, 0)
+  assert.equal(statSync(join(home, 'hook-sessions')).mode & 0o077, 0)
+  for (let i = 0; i < 6; i++) {
+    assert.equal(statSync(sessionFile(home, `sess-${i}`)).mode & 0o077, 0)
+    assert.equal(resolveProfile({ payload: { session_id: `sess-${i}` }, env: {}, home }), `prof_${i}`)
+  }
+
+  // Bind session A -> river and session B -> bay privately.
   const bindA = runCli(['bind', 'sess-A', 'river'], { env: baseEnv })
   assert.equal(bindA.status, 0)
   assert.deepEqual(JSON.parse(bindA.stdout), { bound: true, sessionId: 'sess-A', profile: 'river' })
-  const bindB = runCli(['bind', 'sess-B', 'bay'], { env: baseEnv })
-  assert.equal(bindB.status, 0)
-  assert.equal(statSync(home).mode & 0o077, 0)
-  assert.equal(statSync(join(home, 'hook-sessions.json')).mode & 0o077, 0)
+  assert.equal(runCli(['bind', 'sess-B', 'bay'], { env: baseEnv }).status, 0)
 
   // Session A and B resolve independently; per-launch override on A leaves B untouched.
   const outA = runCli(['hook', 'Stop', '--harness', 'claude', '--client', client], {
@@ -127,9 +166,8 @@ test('opt-in session map isolation, env override, boundary profiles, and zero fa
   }
   assert.equal(readCalls(logFile).length, beforeInvalid, 'invalid opt-in must never spawn guard')
 
-  // Non-private (0644) or symlinked hook-sessions.json refuses to load and spawns nothing.
-  const mapPath = join(home, 'hook-sessions.json')
-  chmodSync(mapPath, 0o644)
+  // Non-private (0644) or symlinked session binding file refuses to load and spawns nothing.
+  chmodSync(sessionFile(home, 'sess-A'), 0o644)
   const nonPriv = runCli(['hook', 'Stop', '--client', client], {
     input: JSON.stringify({ session_id: 'sess-A' }),
     env: baseEnv,
@@ -141,9 +179,9 @@ test('opt-in session map isolation, env override, boundary profiles, and zero fa
   const linkHome = join(root, 'link-home')
   runCli(['bind', 'sess-L', 'river'], { env: { WORKER_ELVES_HOME: linkHome } })
   const realTarget = join(root, 'outside.json')
-  writeFileSync(realTarget, JSON.stringify({ 'sess-L': 'river' }), { mode: 0o600 })
-  rmSync(join(linkHome, 'hook-sessions.json'))
-  symlinkSync(realTarget, join(linkHome, 'hook-sessions.json'))
+  writeFileSync(realTarget, JSON.stringify({ sessionId: 'sess-L', profile: 'river' }), { mode: 0o600 })
+  rmSync(sessionFile(linkHome, 'sess-L'))
+  symlinkSync(realTarget, sessionFile(linkHome, 'sess-L'))
   const symRes = runCli(['hook', 'Stop', '--client', client], {
     input: JSON.stringify({ session_id: 'sess-L' }),
     env: { WORKER_ELVES_HOME: linkHome },
@@ -151,6 +189,49 @@ test('opt-in session map isolation, env override, boundary profiles, and zero fa
   assert.equal(symRes.status, 0)
   assert.equal(symRes.stdout, '')
   assert.equal(readCalls(logFile).length, beforeInvalid)
+})
+
+test('busy-board >8 KiB guard stderr, >64 KiB Stop stdin, and symlinked directory invocation all work cleanly', t => {
+  const { root, home } = makeEnv(t)
+  const logFile = join(root, 'busy.log')
+  // Regression for Required 1: busy board with 250 unassigned Ready card IDs (>10 KiB stderr) and 80 KiB Stop stdin.
+  const manyIds = Array.from({ length: 250 }, (_, i) => `00000000-0000-4000-8000-${String(i).padStart(12, '0')}`)
+  const busyClient = makeStubClient(root, logFile, `
+    process.stderr.write(JSON.stringify({
+      clear: false,
+      issues: [{ action: 'reply', memberId: 'M1', messageId: 99, waitingSeconds: 12 }],
+      unassignedReady: ${JSON.stringify(manyIds)}
+    }) + '\\n')
+    process.exit(2)
+  `)
+  const bigStopPayload = JSON.stringify({ session_id: 'sess-busy', last_assistant_message: 'x'.repeat(80_000) })
+  assert.ok(Buffer.byteLength(bigStopPayload) > 70_000)
+  const outBusy = runCli(['hook', 'Stop', '--harness', 'claude', '--client', busyClient], {
+    input: bigStopPayload,
+    env: { WORKER_ELVES_HOME: home, WORKER_ELVES_PROFILE: 'river' },
+  })
+  assert.equal(outBusy.status, 0)
+  const parsedBusy = JSON.parse(outBusy.stdout)
+  assert.equal(parsedBusy.decision, 'block')
+  assert.match(parsedBusy.reason, /reply to M1 \(message 99\)/)
+
+  // Regression for Required 3: invoking elf-hooks.mjs through a symlinked directory (like macOS /tmp) runs main().
+  const linkDir = join(root, 'symlink-dir')
+  symlinkSync(fileURLToPath(new URL('..', import.meta.url)), linkDir)
+  const linkedBin = join(linkDir, 'elf-hooks.mjs')
+  const checkThroughLink = runCli(['check', '--json', '--client', busyClient], {
+    env: { WORKER_ELVES_HOME: home },
+    bin: linkedBin,
+  })
+  assert.equal(checkThroughLink.status, 0)
+  assert.equal(JSON.parse(checkThroughLink.stdout).ok, true)
+  const hookThroughLink = runCli(['hook', 'Stop', '--harness', 'claude', '--client', busyClient], {
+    input: '{}',
+    env: { WORKER_ELVES_HOME: home, WORKER_ELVES_PROFILE: 'river' },
+    bin: linkedBin,
+  })
+  assert.equal(hookThroughLink.status, 0)
+  assert.equal(JSON.parse(hookThroughLink.stdout).decision, 'block')
 })
 
 test('fail-open silent behavior across exit 0, exit 1, SIGTERM-ignoring hang, oversized streams, and malformed exit-2 stderr', t => {
@@ -206,16 +287,18 @@ test('fail-open silent behavior across exit 0, exit 1, SIGTERM-ignoring hang, ov
   assert.equal(rHangCli.status, 0)
   assert.equal(rHangCli.stdout, '')
 
-  // Oversized stdout or stderr (> 8 KiB) fails open silently.
+  // Oversized stdout or stderr (> 1 MiB) fails open silently.
   const cBigErr = makeStubClient(root, join(root, 'cBigErr.log'), `
-    process.stderr.write('x'.repeat(16384))
+    import { writeSync } from 'node:fs'
+    writeSync(2, 'x'.repeat(1_200_000))
     process.exit(2)
   `)
   assert.equal(runCli(['hook', 'Stop', '--client', cBigErr], { input: '{}', env: baseEnv }).stdout, '')
 
   const cBigOut = makeStubClient(root, join(root, 'cBigOut.log'), `
-    process.stdout.write('y'.repeat(16384))
-    process.stderr.write(JSON.stringify({ clear: false, issues: [{ action: 'read' }] }))
+    import { writeSync } from 'node:fs'
+    writeSync(1, 'y'.repeat(1_200_000))
+    writeSync(2, JSON.stringify({ clear: false, issues: [{ action: 'read' }] }))
     process.exit(2)
   `)
   assert.equal(runCli(['hook', 'Stop', '--client', cBigOut], { input: '{}', env: baseEnv }).stdout, '')
@@ -430,7 +513,7 @@ test('SessionStart startup/resume/compact and PreCompact contracts across Claude
   assert.equal(called, false)
 })
 
-test('bind/unbind, print-config, and offline check subcommands', t => {
+test('bind/unbind, print-config with --node, offline check, and guide local settings path', async t => {
   const { root, home } = makeEnv(t)
   const client = makeStubClient(root, join(root, 'noop.log'), 'process.exit(0)')
   const env = { WORKER_ELVES_HOME: home }
@@ -440,31 +523,44 @@ test('bind/unbind, print-config, and offline check subcommands', t => {
   assert.deepEqual(JSON.parse(runCli(['unbind', 'sess-1'], { env }).stdout), { unbound: true, sessionId: 'sess-1' })
   assert.deepEqual(JSON.parse(runCli(['unbind', 'sess-1'], { env }).stdout), { unbound: false, sessionId: 'sess-1' })
 
-  // print-config for both harnesses
+  // print-config for both harnesses + --node override
   for (const harness of ['claude', 'codex']) {
-    const cfg = buildConfig({ harness, clientPath: client, hooksPath: hooksBin })
+    const cfg = buildConfig({ harness, clientPath: client, hooksPath: hooksBin, nodePath: '/usr/local/bin/node' })
     assert.deepEqual(Object.keys(cfg.hooks), ['SessionStart', 'PreCompact', 'Stop'])
     for (const ev of ['SessionStart', 'PreCompact', 'Stop']) {
       assert.equal(cfg.hooks[ev][0].hooks[0].type, 'command')
       assert.equal(cfg.hooks[ev][0].hooks[0].timeout, 5)
+      assert.ok(cfg.hooks[ev][0].hooks[0].command.startsWith("'/usr/local/bin/node' "))
       assert.ok(cfg.hooks[ev][0].hooks[0].command.includes(`hook ${ev} --harness ${harness}`))
     }
-    const cliCfg = runCli(['print-config', '--harness', harness, '--client', client])
+    const cliCfg = runCli(['print-config', '--harness', harness, '--client', client, '--node', '/usr/local/bin/node'])
     assert.equal(cliCfg.status, 0)
-    assert.equal(JSON.parse(cliCfg.stdout).hooks.Stop[0].hooks[0].timeout, 5)
+    assert.ok(JSON.parse(cliCfg.stdout).hooks.Stop[0].hooks[0].command.startsWith("'/usr/local/bin/node' "))
   }
 
-  // check passes offline on healthy setup; fails open without --strict and exits 1 with --strict on 0644 map.
+  // check passes offline on healthy setup; fails open without --strict and exits 1 with --strict on 0644 binding or old client.
+  assert.equal(runCli(['bind', 'sess-chk', 'river'], { env }).status, 0)
   const okCheck = runCheck({ clientPath: client, env, home })
   assert.equal(okCheck.ok, true)
   const cliOk = runCli(['check', '--strict', '--json', '--client', client], { env })
   assert.equal(cliOk.status, 0)
   assert.equal(JSON.parse(cliOk.stdout).ok, true)
 
-  chmodSync(join(home, 'hook-sessions.json'), 0o644)
+  const oldClient = join(root, 'old-elf.mjs')
+  writeFileSync(oldClient, '#!/usr/bin/env node\nprocess.stdout.write("old help without subcommand\\n")\n', { mode: 0o700 })
+  assert.equal(runCli(['check', '--strict', '--client', oldClient], { env }).status, 1)
+
+  chmodSync(sessionFile(home, 'sess-chk'), 0o644)
   const failOpen = runCli(['check', '--client', client], { env })
   assert.equal(failOpen.status, 0)
-  assert.match(failOpen.stdout, /fail session-map/)
+  assert.match(failOpen.stdout, /fail session-bindings/)
   const failStrict = runCli(['check', '--strict', '--client', client], { env })
   assert.equal(failStrict.status, 1)
+
+  // Regression for Required 4: guide names local/user Claude settings, never committable .claude/settings.json.
+  const { guide } = await import('../guide.mjs')
+  const text = guide('https://example.org/elves')
+  assert.ok(text.includes('.claude/settings.local.json'))
+  assert.ok(text.includes('~/.claude/settings.json'))
+  assert.doesNotMatch(text, /(?:^|[^~\/])\.claude\/settings\.json\b/)
 })

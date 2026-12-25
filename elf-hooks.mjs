@@ -2,8 +2,8 @@
 // Standalone fail-open harness hooks for Worker Elves (Claude Code and Codex).
 // Node 24+, zero external dependencies. Never executes state --brief, read, or mutating commands.
 import { spawnSync } from 'node:child_process'
-import { randomBytes } from 'node:crypto'
-import { closeSync, fsyncSync, lstatSync, mkdirSync, openSync, readFileSync, renameSync, unlinkSync, writeFileSync } from 'node:fs'
+import { createHash, randomBytes } from 'node:crypto'
+import { closeSync, fsyncSync, lstatSync, mkdirSync, openSync, readdirSync, readFileSync, realpathSync, renameSync, unlinkSync, writeFileSync } from 'node:fs'
 import { homedir } from 'node:os'
 import { dirname, isAbsolute, join, resolve } from 'node:path'
 import { fileURLToPath } from 'node:url'
@@ -12,9 +12,9 @@ const PROFILE_RE = /^[A-Za-z0-9][A-Za-z0-9_-]{0,47}$/
 const SESSION_RE = /^[A-Za-z0-9_.:-]{1,128}$/
 const ID_RE = /^[A-Za-z0-9_-]{1,128}$/
 const HEX64_RE = /^[0-9a-f]{64}$/
-const MAX_STDIN_BYTES = 65_536
-const MAX_MAP_BYTES = 65_536
-const MAX_GUARD_BYTES = 8192
+const MAX_STDIN_BYTES = 1024 * 1024
+const MAX_SESSION_FILE_BYTES = 4096
+const MAX_GUARD_BYTES = 1024 * 1024
 const DEFAULT_TIMEOUT_MS = 2000
 const MIN_TIMEOUT_MS = 100
 const MAX_TIMEOUT_MS = 5000
@@ -24,15 +24,15 @@ const HARNESSES = new Set(['claude', 'codex'])
 const help = `Worker Elves Hooks — node elf-hooks.mjs COMMAND [OPTIONS]
   hook SessionStart|PreCompact|Stop [--harness claude|codex] [--client PATH] [--timeout MS]
                                         Run one fail-open harness hook reading JSON on stdin (always exits 0)
-  bind SESSION_ID PROFILE               Bind one harness session_id to a Worker Elves profile (0600 private map)
+  bind SESSION_ID PROFILE               Bind one harness session_id to a Worker Elves profile (private 0600 file)
   unbind SESSION_ID                     Remove a harness session_id binding
-  print-config --harness claude|codex [--client PATH] [--hooks PATH]
+  print-config --harness claude|codex [--client PATH] [--hooks PATH] [--node PATH]
                                         Print paste-ready hook configuration JSON (never modifies settings files)
   check [--strict] [--json] [--client PATH]
-                                        Offline preflight check of Node, client path, and private profile directory
+                                        Offline preflight check of Node, client path, guard support, and private storage
 
 Environment:
-  WORKER_ELVES_HOME                     Private directory for profiles and hook-sessions.json (default ~/.worker-elves)
+  WORKER_ELVES_HOME                     Private directory for profiles and hook-sessions/ (default ~/.worker-elves)
   WORKER_ELVES_PROFILE                  Optional explicit per-launch profile override (never falls through if invalid)
   WORKER_ELVES_CLIENT                   Optional absolute path to verified elf.mjs
 `
@@ -50,6 +50,15 @@ function defaultHome(env = process.env) {
 
 function defaultClientPath() {
   return join(dirname(fileURLToPath(import.meta.url)), 'elf.mjs')
+}
+
+function sessionsDir(home) {
+  return join(home, 'hook-sessions')
+}
+
+function sessionFilePath(home, sessionId) {
+  const key = createHash('sha256').update(sessionId).digest('hex')
+  return join(sessionsDir(home), key + '.json')
 }
 
 function isPrivatePath(path, directory = false) {
@@ -72,15 +81,18 @@ function isRegularAbsoluteFile(path) {
   }
 }
 
-function readSessionMap(home) {
+function readSessionBinding(home, sessionId) {
   if (!isPrivatePath(home, true)) return null
-  const mapPath = join(home, 'hook-sessions.json')
-  if (!isPrivatePath(mapPath, false)) return null
+  const dir = sessionsDir(home)
+  if (!isPrivatePath(dir, true)) return null
+  const file = sessionFilePath(home, sessionId)
+  if (!isPrivatePath(file, false)) return null
   try {
-    const stat = lstatSync(mapPath)
-    if (stat.size > MAX_MAP_BYTES) return null
-    const parsed = JSON.parse(readFileSync(mapPath, 'utf8'))
-    return isPlainObject(parsed) ? parsed : null
+    const stat = lstatSync(file)
+    if (stat.size > MAX_SESSION_FILE_BYTES) return null
+    const parsed = JSON.parse(readFileSync(file, 'utf8'))
+    if (!isPlainObject(parsed) || parsed.sessionId !== sessionId || !validProfile(parsed.profile)) return null
+    return parsed.profile
   } catch {
     return null
   }
@@ -93,10 +105,7 @@ export function resolveProfile({ payload, env = process.env, home = defaultHome(
   }
   const sessionId = isPlainObject(payload) ? payload.session_id : null
   if (!validSession(sessionId)) return null
-  const map = readSessionMap(home)
-  if (!map || !Object.prototype.hasOwnProperty.call(map, sessionId)) return null
-  const mapped = map[sessionId]
-  return validProfile(mapped) ? mapped : null
+  return readSessionBinding(home, sessionId)
 }
 
 function tokenizeCommand(command) {
@@ -293,9 +302,7 @@ export function handleHook({
       const watchActive = harness === 'claude' && hasRunningWatch(payload, profile)
       const actionable = guard.issues.filter(item => item.action !== 'watch')
       if (!actionable.length) return silent
-      const toReport = watchActive
-        ? actionable
-        : guard.issues
+      const toReport = watchActive ? actionable : guard.issues
       return JSON.stringify({ decision: 'block', reason: formatReminder(profile, toReport, false) }) + '\n'
     }
 
@@ -328,13 +335,17 @@ export function handleHook({
   }
 }
 
-function writeSessionMap(home, map) {
+function bindSession(sessionId, profile, home) {
+  if (!validSession(sessionId)) throw new Error('Invalid session_id.')
+  if (!validProfile(profile)) throw new Error('Invalid profile name.')
   mkdirSync(home, { recursive: true, mode: 0o700 })
   if (!isPrivatePath(home, true)) throw new Error('Profile directory must be private (0700) and owned by you.')
-  const mapPath = join(home, 'hook-sessions.json')
-  const temp = mapPath + '.' + randomBytes(12).toString('hex')
-  const encoded = JSON.stringify(map, null, 2) + '\n'
-  if (Buffer.byteLength(encoded) > MAX_MAP_BYTES) throw new Error('Session map exceeds 64 KiB limit.')
+  const dir = sessionsDir(home)
+  mkdirSync(dir, { recursive: true, mode: 0o700 })
+  if (!isPrivatePath(dir, true)) throw new Error('Hook sessions directory must be private (0700) and owned by you.')
+  const file = sessionFilePath(home, sessionId)
+  const temp = file + '.' + randomBytes(12).toString('hex')
+  const encoded = JSON.stringify({ sessionId, profile }) + '\n'
   let fd
   try {
     fd = openSync(temp, 'wx', 0o600)
@@ -342,43 +353,38 @@ function writeSessionMap(home, map) {
     fsyncSync(fd)
     closeSync(fd)
     fd = undefined
-    renameSync(temp, mapPath)
+    renameSync(temp, file)
   } catch (error) {
     try { if (fd !== undefined) closeSync(fd) } catch {}
     try { unlinkSync(temp) } catch {}
     throw error
   }
-}
-
-function bindSession(sessionId, profile, home) {
-  if (!validSession(sessionId)) throw new Error('Invalid session_id.')
-  if (!validProfile(profile)) throw new Error('Invalid profile name.')
-  let current = {}
-  const mapPath = join(home, 'hook-sessions.json')
-  let exists = false
-  try { lstatSync(mapPath); exists = true } catch {}
-  if (exists) {
-    const loaded = readSessionMap(home)
-    if (!loaded) throw new Error('Existing hook-sessions.json is unreadable or not private (0600).')
-    current = loaded
-  }
-  current[sessionId] = profile
-  writeSessionMap(home, current)
   return { bound: true, sessionId, profile }
 }
 
 function unbindSession(sessionId, home) {
   if (!validSession(sessionId)) throw new Error('Invalid session_id.')
-  const mapPath = join(home, 'hook-sessions.json')
-  let exists = false
-  try { lstatSync(mapPath); exists = true } catch {}
-  if (!exists) return { unbound: false, sessionId }
-  const loaded = readSessionMap(home)
-  if (!loaded) throw new Error('Existing hook-sessions.json is unreadable or not private (0600).')
-  const existed = Object.prototype.hasOwnProperty.call(loaded, sessionId)
-  delete loaded[sessionId]
-  writeSessionMap(home, loaded)
-  return { unbound: existed, sessionId }
+  const dir = sessionsDir(home)
+  let dirExists = false
+  try { lstatSync(dir); dirExists = true } catch {}
+  if (!dirExists) return { unbound: false, sessionId }
+  if (!isPrivatePath(home, true) || !isPrivatePath(dir, true)) {
+    throw new Error('Hook sessions directory must be private (0700) and owned by you.')
+  }
+  const file = sessionFilePath(home, sessionId)
+  try {
+    if (!isPrivatePath(file, false)) {
+      let exists = false
+      try { lstatSync(file); exists = true } catch {}
+      if (!exists) return { unbound: false, sessionId }
+      throw new Error('Session binding file is not a private regular file (0600).')
+    }
+    unlinkSync(file)
+    return { unbound: true, sessionId }
+  } catch (error) {
+    if (error?.code === 'ENOENT') return { unbound: false, sessionId }
+    throw error
+  }
 }
 
 function quoteShell(arg) {
@@ -387,7 +393,7 @@ function quoteShell(arg) {
 
 export function buildConfig({ harness, clientPath = defaultClientPath(), hooksPath = fileURLToPath(import.meta.url), nodePath = process.execPath } = {}) {
   if (!HARNESSES.has(harness)) throw new Error('Choose --harness claude or --harness codex.')
-  if (!isAbsolute(clientPath) || !isAbsolute(hooksPath)) throw new Error('Paths must be absolute.')
+  if (!isAbsolute(clientPath) || !isAbsolute(hooksPath) || !isAbsolute(nodePath)) throw new Error('Paths must be absolute.')
   const cmd = event => `${quoteShell(nodePath)} ${quoteShell(hooksPath)} hook ${event} --harness ${harness} --client ${quoteShell(clientPath)}`
   const entry = event => [{
     matcher: '',
@@ -402,7 +408,7 @@ export function buildConfig({ harness, clientPath = defaultClientPath(), hooksPa
   }
 }
 
-export function runCheck({ clientPath = defaultClientPath(), env = process.env, home = defaultHome(env) } = {}) {
+export function runCheck({ clientPath = defaultClientPath(), env = process.env, home = defaultHome(env), nodePath = process.execPath } = {}) {
   const checks = []
   const major = Number(process.versions.node.split('.')[0])
   checks.push({
@@ -410,11 +416,31 @@ export function runCheck({ clientPath = defaultClientPath(), env = process.env, 
     status: major >= 24 ? 'ok' : 'fail',
     detail: `Node ${process.versions.node}`,
   })
+  const clientOk = isRegularAbsoluteFile(clientPath)
   checks.push({
     name: 'client-file',
-    status: isRegularAbsoluteFile(clientPath) ? 'ok' : 'fail',
-    detail: isRegularAbsoluteFile(clientPath) ? 'regular file found' : 'missing or non-regular client path',
+    status: clientOk ? 'ok' : 'fail',
+    detail: clientOk ? 'regular file found' : 'missing or non-regular client path',
   })
+  if (clientOk) {
+    const helpRes = spawnSync(nodePath, [clientPath, 'help'], {
+      input: '',
+      stdio: ['pipe', 'pipe', 'pipe'],
+      timeout: DEFAULT_TIMEOUT_MS,
+      killSignal: 'SIGKILL',
+      maxBuffer: 65_536,
+      shell: false,
+      encoding: 'utf8',
+      env,
+    })
+    const supportsGuard = !helpRes.error && !helpRes.signal && helpRes.status === 0 &&
+      typeof helpRes.stdout === 'string' && /\bguard\b/.test(helpRes.stdout)
+    checks.push({
+      name: 'client-guard',
+      status: supportsGuard ? 'ok' : 'fail',
+      detail: supportsGuard ? 'client supports guard subcommand' : 'client help missing guard subcommand or failed offline',
+    })
+  }
   let homeExists = false
   try { lstatSync(home); homeExists = true } catch {}
   if (!homeExists) {
@@ -426,22 +452,35 @@ export function runCheck({ clientPath = defaultClientPath(), env = process.env, 
       detail: isPrivatePath(home, true) ? 'private directory (0700)' : 'directory must be 0700 owned by you',
     })
   }
-  const mapPath = join(home, 'hook-sessions.json')
-  let mapExists = false
-  try { lstatSync(mapPath); mapExists = true } catch {}
-  if (!mapExists) {
-    checks.push({ name: 'session-map', status: 'skip', detail: 'hook-sessions.json not created yet' })
+  const dir = sessionsDir(home)
+  let dirExists = false
+  try { lstatSync(dir); dirExists = true } catch {}
+  if (!dirExists) {
+    checks.push({ name: 'session-bindings', status: 'skip', detail: 'hook-sessions directory not created yet' })
+  } else if (!isPrivatePath(dir, true)) {
+    checks.push({ name: 'session-bindings', status: 'fail', detail: 'hook-sessions directory must be 0700 owned by you' })
   } else {
-    const map = readSessionMap(home)
-    if (!map) {
-      checks.push({ name: 'session-map', status: 'fail', detail: 'unreadable, malformed, or non-private (0600) hook-sessions.json' })
-    } else {
-      const bad = Object.entries(map).filter(([k, v]) => !validSession(k) || !validProfile(v))
+    try {
+      const files = readdirSync(dir).filter(name => name.endsWith('.json'))
+      let bad = false
+      for (const name of files) {
+        const full = join(dir, name)
+        if (!isPrivatePath(full, false)) { bad = true; break }
+        const stat = lstatSync(full)
+        if (stat.size > MAX_SESSION_FILE_BYTES) { bad = true; break }
+        const parsed = JSON.parse(readFileSync(full, 'utf8'))
+        if (!isPlainObject(parsed) || !validSession(parsed.sessionId) || !validProfile(parsed.profile)) {
+          bad = true
+          break
+        }
+      }
       checks.push({
-        name: 'session-map',
-        status: bad.length ? 'fail' : 'ok',
-        detail: bad.length ? 'invalid session or profile entry' : 'valid private session map',
+        name: 'session-bindings',
+        status: bad ? 'fail' : 'ok',
+        detail: bad ? 'unreadable, malformed, or non-private (0600) session binding' : 'valid private session bindings',
       })
+    } catch {
+      checks.push({ name: 'session-bindings', status: 'fail', detail: 'failed to inspect hook-sessions directory' })
     }
   }
   const failed = checks.some(c => c.status === 'fail')
@@ -519,8 +558,9 @@ function main(argv) {
     const harness = takeFlag(args, '--harness')
     const clientPath = takeFlag(args, '--client') || process.env.WORKER_ELVES_CLIENT || defaultClientPath()
     const hooksPath = takeFlag(args, '--hooks') || fileURLToPath(import.meta.url)
-    if (!harness || args.length) throw new Error('Usage: print-config --harness claude|codex [--client PATH] [--hooks PATH]')
-    const config = buildConfig({ harness, clientPath, hooksPath })
+    const nodePath = takeFlag(args, '--node') || process.execPath
+    if (!harness || args.length) throw new Error('Usage: print-config --harness claude|codex [--client PATH] [--hooks PATH] [--node PATH]')
+    const config = buildConfig({ harness, clientPath, hooksPath, nodePath })
     process.stdout.write(JSON.stringify(config, null, 2) + '\n')
     return 0
   }
@@ -543,7 +583,16 @@ function main(argv) {
   throw new Error('Unknown command. Run node elf-hooks.mjs help.')
 }
 
-if (process.argv[1] && fileURLToPath(import.meta.url) === resolve(process.argv[1])) {
+function isMainEntry() {
+  if (!process.argv[1]) return false
+  try {
+    return realpathSync(fileURLToPath(import.meta.url)) === realpathSync(resolve(process.argv[1]))
+  } catch {
+    return fileURLToPath(import.meta.url) === resolve(process.argv[1])
+  }
+}
+
+if (isMainEntry()) {
   try {
     process.exitCode = main(process.argv.slice(2))
   } catch (error) {
