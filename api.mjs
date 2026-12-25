@@ -695,7 +695,10 @@ function changeCard(db, workspace, actor, method, id, input, url) {
   card.description = text(card.description, 'description', 4000)
   card.evidence = text(card.evidence, 'evidence', 4000)
   check(typeof card.commit === 'string' && /^(?:[a-f0-9]{7,64})?$/i.test(card.commit), 400, 'Invalid commit')
-  if (existing && existing.commit !== card.commit && !Object.hasOwn(input, 'evidence')) card.evidence = ''
+  if (existing && existing.commit !== card.commit) {
+    if (!Object.hasOwn(input, 'evidence')) card.evidence = ''
+    else check(!card.evidence || card.evidence !== existing.evidence, 409, 'Clear or update the evidence for this commit.')
+  }
   check(statuses.has(card.status), 400, 'Invalid status')
   check(typeof card.assignee === 'string', 400, 'Invalid assignee')
   if (taken) card.assignee = actor.id

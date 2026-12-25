@@ -1599,7 +1599,12 @@ test('assignments, dependency order, cycles, conflicts and stale evidence', asyn
   assert.equal((await update(done, { status: 'ready' })).status, 409)
   const reviewed = (await update(fresh, { status: 'review', commit: 'ab12cde', evidence: 'Checks passed' }, owner.token)).data
   assert.equal(reviewed.evidence, 'Checks passed')
-  assert.equal((await update(reviewed, { commit: 'ff0bf83' })).data.evidence, '')
+  const stale = await update(reviewed, { status: 'done', commit: 'ff0bf83', evidence: reviewed.evidence }, owner.token)
+  assert.equal(stale.status, 409)
+  const revised = await update(reviewed, { commit: 'ff0bf83', evidence: 'Checked the revised build' }, owner.token)
+  assert.equal(revised.status, 200)
+  assert.equal(revised.data.evidence, 'Checked the revised build')
+  assert.equal((await update(revised.data, { commit: 'c0ffee1' })).data.evidence, '')
   assert.equal((await send('DELETE', '/cards/' + third.id + '?revision=2', { cookie })).status, 409)
   assert.equal((await send('DELETE', '/cards/' + third.id + '?revision=1', { cookie })).status, 200)
 })
