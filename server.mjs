@@ -93,6 +93,13 @@ export function makeServer({ origin, basePath = '', dbPath, version = 'local', t
       res.writeHead(500, {'Content-Type':'application/json'}).end('{"error":"Request failed"}')
     }
   })
+  const stop = server.close.bind(server)
+  server.close = (...args) => {
+    api.drain()
+    const result = stop(...args)
+    server.closeIdleConnections?.()
+    return result
+  }
   server.on('close', () => api.close())
   server.setTimeout(30000, socket => socket.destroy())
   return server

@@ -345,6 +345,8 @@ const schema = `
     UNIQUE(workspace, recipient, card)
   );
   CREATE INDEX IF NOT EXISTS watch_events_by_recipient ON watch_events(workspace, recipient, id);
+  CREATE INDEX IF NOT EXISTS watch_events_by_card ON watch_events(card);
+  CREATE INDEX IF NOT EXISTS watch_events_by_member ON watch_events(recipient);
   -- Without its last cloud worker, a workshop gets the cards of the group back.
   CREATE TRIGGER IF NOT EXISTS empty_group AFTER DELETE ON members
     WHEN OLD.role='cloud' AND NOT EXISTS (SELECT 1 FROM members WHERE workspace=OLD.workspace AND role='cloud')
@@ -1358,7 +1360,7 @@ const recordSchema = `
       AND NOT EXISTS (SELECT 1 FROM card_changes WHERE workspace=cards.workspace);
 `
 
-export function createApi({ dbPath, origin, basePath, trustProxy = false, clientHash, cloudFactory }) {
+export function createApi({ dbPath, origin, basePath, trustProxy = false, clientHash, cloudFactory, maxWatchWaiters = 256 }) {
   const secure = new URL(origin).protocol === 'https:'
   const root = basePath || '/'
   const cookieName = (secure ? (root === '/' ? '__Host-' : '__Secure-') : '') + 'channel_owner'
@@ -1505,6 +1507,7 @@ export function createApi({ dbPath, origin, basePath, trustProxy = false, client
           AND EXISTS (SELECT 1 FROM cards WHERE workspace=workspaces.id);
         DELETE FROM activity;`)
       db.prepare("DELETE FROM messages WHERE sender='system' AND expiresAt<=?").run(now)
+      const expiredIds = expired ? db.prepare('SELECT id FROM workspaces WHERE expires<=?').all(now).map(r => r.id) : []
       if (expired) db.prepare('DELETE FROM workspaces WHERE expires<=?').run(now)
       // Keep a closed cohort's browsers only while its archive can be recovered. Only the archive
       // service knows that. A start without it keeps each record, unless this database never had one.
@@ -1516,6 +1519,7 @@ export function createApi({ dbPath, origin, basePath, trustProxy = false, client
         }
       }
       db.exec('COMMIT')
+      for (const id of expiredIds) { wakeWorkspace(id); watchEpochs.delete(id) }
       nextFlush = now + minute
     } catch (error) {
       if (db.isTransaction) db.exec('ROLLBACK')
@@ -1534,7 +1538,6 @@ export function createApi({ dbPath, origin, basePath, trustProxy = false, client
     return id
   }
   const maxWatchWait = 10_000
-  const maxWatchWaiters = 256
   const watchEpochs = new Map()
   const watchWaiters = new Map()
   let activeWatchWaiters = 0
@@ -1546,10 +1549,28 @@ export function createApi({ dbPath, origin, basePath, trustProxy = false, client
     const set = watchWaiters.get(workspace)
     if (!set) return
     watchWaiters.delete(workspace)
-    for (const wake of set) {
-      activeWatchWaiters--
-      wake()
-    }
+    for (const wake of set) wake()
+  }
+  function waitForWorkspace(workspace, ms, res) {
+    return new Promise(resolve => {
+      let finished = false
+      let set = watchWaiters.get(workspace)
+      if (!set) { set = new Set(); watchWaiters.set(workspace, set) }
+      const finish = () => {
+        if (finished) return
+        finished = true
+        clearTimeout(timer)
+        res.off('close', finish)
+        activeWatchWaiters--
+        set.delete(finish)
+        if (!set.size && watchWaiters.get(workspace) === set) watchWaiters.delete(workspace)
+        resolve()
+      }
+      const timer = setTimeout(finish, ms)
+      set.add(finish)
+      activeWatchWaiters++
+      res.once('close', finish)
+    })
   }
   function markWake(workspace) {
     if (!workspace) return
@@ -1557,8 +1578,8 @@ export function createApi({ dbPath, origin, basePath, trustProxy = false, client
     else queueMicrotask(() => wakeWorkspace(workspace))
   }
   function recordWatchEvent(workspace, recipient, card, revision, kind, now) {
-    db.prepare(`INSERT INTO watch_events(workspace,recipient,card,revision,kind,createdAt) VALUES(?,?,?,?,?,?)
-      ON CONFLICT(workspace,recipient,card) DO UPDATE SET revision=excluded.revision,kind=excluded.kind,createdAt=excluded.createdAt`)
+    db.prepare('DELETE FROM watch_events WHERE workspace=? AND recipient=? AND card=?').run(workspace, recipient, card)
+    db.prepare('INSERT INTO watch_events(workspace,recipient,card,revision,kind,createdAt) VALUES(?,?,?,?,?,?)')
       .run(workspace, recipient, card, revision, kind, now)
   }
   function notify(workspace, memberId, body) {
@@ -1630,6 +1651,13 @@ export function createApi({ dbPath, origin, basePath, trustProxy = false, client
       // Ask senders to resend outstanding requests. Never redirect private history.
       db.prepare('INSERT OR IGNORE INTO resend SELECT member FROM coordination WHERE coordinator=? AND pending IS NOT NULL').run(previous.id)
       db.prepare('DELETE FROM coordination WHERE coordinator=?').run(previous.id)
+      const pendingEvents = db.prepare(`SELECT card,revision,kind,createdAt FROM watch_events
+        WHERE workspace=? AND recipient=? AND kind IN ('review','blocked','feed_added','feed_merged') ORDER BY id`).all(workspace, previous.id)
+      db.prepare(`DELETE FROM watch_events WHERE workspace=? AND recipient=? AND kind IN ('review','blocked','feed_added','feed_merged')`)
+        .run(workspace, previous.id)
+      if (successor) {
+        for (const row of pendingEvents) recordWatchEvent(workspace, successor, row.card, row.revision, row.kind, row.createdAt)
+      }
       db.prepare("UPDATE members SET role='member' WHERE id=?").run(previous.id)
     }
     if (successor) {
@@ -2507,6 +2535,7 @@ export function createApi({ dbPath, origin, basePath, trustProxy = false, client
       check(input.name === ownerRecord.name, 409, 'Enter the current workshop name')
       const removed = cloud?.remove?.(workspace)
       run('DELETE FROM workspaces WHERE id=?', workspace)
+      reply.deletedWorkspace = workspace
       reply.cookie = ownerCookie(ownerRecord.token, 0)
       return removed || { ok:true }
     }
@@ -2851,8 +2880,14 @@ export function createApi({ dbPath, origin, basePath, trustProxy = false, client
         if (card.status === 'done') {
           run('DELETE FROM watch_events WHERE workspace=? AND card=?', workspace, card.id)
         } else {
+          if (!['review', 'blocked'].includes(card.status)) {
+            run("DELETE FROM watch_events WHERE workspace=? AND card=? AND kind IN ('review','blocked')", workspace, card.id)
+          }
           if (prior?.assignee && prior.assignee !== card.assignee) {
             run("DELETE FROM watch_events WHERE workspace=? AND recipient=? AND card=? AND kind='assigned'", workspace, prior.assignee, card.id)
+          }
+          if (card.assignee && (!['ready', 'working'].includes(card.status) || actor.id === card.assignee)) {
+            run("DELETE FROM watch_events WHERE workspace=? AND recipient=? AND card=? AND kind='assigned'", workspace, card.assignee, card.id)
           }
           if (['review', 'blocked'].includes(card.status) && card.status !== prior?.status) {
             const lead = query("SELECT id FROM members WHERE workspace=? AND role='coordinator'", workspace)
@@ -2956,7 +2991,15 @@ export function createApi({ dbPath, origin, basePath, trustProxy = false, client
           check(/^\d+$/.test(rawWait) && Number.isSafeInteger(Number(rawWait)), 400, 'Invalid wait')
           waitMs = Math.min(Number(rawWait), maxWatchWait)
         }
-        const readWatch = (currentActor, stamp, consume = true) => {
+        const rawAfterEvent = url.searchParams.get('afterEvent') ??
+          (typeof req.headers['x-watch-after-event'] === 'string' ? req.headers['x-watch-after-event'].trim() : null)
+        let afterEvent = 0
+        if (rawAfterEvent !== null && rawAfterEvent !== '') {
+          check(watchFlag && !review, 400, 'Event cursor requires watch=1')
+          check(/^\d+$/.test(rawAfterEvent) && Number.isSafeInteger(Number(rawAfterEvent)), 400, 'Invalid event cursor')
+          afterEvent = Number(rawAfterEvent)
+        }
+        const readWatch = (currentActor, stamp) => {
           const isLead = currentActor.role === 'coordinator'
           const watching = isLead && !review && watchFlag
           const dispatch = watching && cloud?.onWatch?.(currentActor.workspace, currentActor.id)
@@ -2982,13 +3025,24 @@ export function createApi({ dbPath, origin, basePath, trustProxy = false, client
           }
           let events
           if (watchFlag && !review) {
-            const rows = db.prepare(`SELECT id,card,revision,kind FROM watch_events
-              WHERE workspace=? AND recipient=? ORDER BY id LIMIT 50`).all(currentActor.workspace, currentActor.id)
-            if (rows.length) {
-              events = rows.map(({ card, revision, kind }) => ({ cardId: card, kind, revision }))
-              if (consume) run('DELETE FROM watch_events WHERE workspace=? AND recipient=? AND id<=?',
-                currentActor.workspace, currentActor.id, rows.at(-1).id)
+            if (afterEvent > 0) {
+              run('DELETE FROM watch_events WHERE workspace=? AND recipient=? AND id<=?',
+                currentActor.workspace, currentActor.id, afterEvent)
             }
+            const rows = db.prepare(`SELECT e.id,e.card,e.revision,e.kind,c.status,c.assignee
+              FROM watch_events e JOIN cards c ON c.id=e.card AND c.workspace=e.workspace
+              WHERE e.workspace=? AND e.recipient=? AND e.id>? ORDER BY e.id LIMIT 50`)
+              .all(currentActor.workspace, currentActor.id, afterEvent)
+            const live = []
+            for (const row of rows) {
+              const valid = (row.kind === 'assigned' && row.assignee === currentActor.id && ['ready', 'working'].includes(row.status)) ||
+                (row.kind === 'review' && isLead && row.status === 'review') ||
+                (row.kind === 'blocked' && isLead && row.status === 'blocked') ||
+                ((row.kind === 'feed_added' || row.kind === 'feed_merged') && isLead && row.status !== 'done')
+              if (valid) live.push({ id: row.id, cardId: row.card, kind: row.kind, revision: row.revision })
+              else run('DELETE FROM watch_events WHERE id=?', row.id)
+            }
+            if (live.length) events = live
           }
           const own = rotation(currentActor.id)
           return { messages, role:currentActor.role, leadership:leadership(currentActor.workspace, currentActor, stamp),
@@ -2997,14 +3051,14 @@ export function createApi({ dbPath, origin, basePath, trustProxy = false, client
             ...(events ? {events} : {}),
             ...(own ? {rotation:{ ...own, instruction:wrapUp }} : {}) }
         }
-        const snapshot = readWatch(actor, now, true)
-        const actionable = snap => snap.messages.length === 100 ||
-          snap.messages.some(m => m.from !== actor.id) ||
+        const snapshot = readWatch(actor, now)
+        const actionable = (snap, actorId) => snap.messages.length === 100 ||
+          snap.messages.some(m => m.from !== actorId) ||
           Boolean(snap.events?.length) ||
           snap.replyRequired === true || snap.dispatchRequired === true ||
           Boolean(snap.leadership?.ballot) || Boolean(snap.leadership?.resend) ||
           !snap.leadership?.coordinatorId || Boolean(snap.leadership?.election)
-        if (waitMs > 0 && !actionable(snapshot) && !closingApi && activeWatchWaiters < maxWatchWaiters) {
+        if (waitMs > 0 && !actionable(snapshot, actor.id) && !closingApi && activeWatchWaiters < maxWatchWaiters) {
           let holdMs = waitMs
           const leadRec = query(`SELECT l.activeAt,l.deadline,m.id,m.lastSeen,m.lastWatch,m.lastRead FROM leadership l
             LEFT JOIN current_members m ON m.workspace=l.workspace AND m.role='coordinator' WHERE l.workspace=?`, workspace)
@@ -3017,51 +3071,48 @@ export function createApi({ dbPath, origin, basePath, trustProxy = false, client
             if (earliest) holdMs = Math.min(holdMs, Math.max(0, earliest + unattendedTimeout - now))
           }
           if (holdMs > 0) {
-            const epochBefore = workspaceEpoch(workspace)
+            const holdUntil = now + holdMs
+            let epochBefore = workspaceEpoch(workspace)
             const bearerDigest = hash(bearer)
+            const initialRotation = JSON.stringify(snapshot.rotation ?? null)
             return async res => {
-              if (closingApi || res.destroyed || res.socket?.destroyed) return snapshot
-              if (workspaceEpoch(workspace) === epochBefore) {
-                await new Promise(resolve => {
-                  let finished = false
-                  let set = watchWaiters.get(workspace)
-                  if (!set) { set = new Set(); watchWaiters.set(workspace, set) }
-                  const finish = () => {
-                    if (finished) return
-                    finished = true
-                    clearTimeout(timer)
-                    res.off('close', finish)
-                    if (set.delete(finish)) {
-                      activeWatchWaiters--
-                      if (!set.size && watchWaiters.get(workspace) === set) watchWaiters.delete(workspace)
-                    }
-                    resolve()
+              for (;;) {
+                if (closingApi || res.destroyed || res.socket?.destroyed) return snapshot
+                const remaining = holdUntil - Date.now()
+                if (remaining > 0 && workspaceEpoch(workspace) === epochBefore) {
+                  if (activeWatchWaiters >= maxWatchWaiters) return snapshot
+                  await waitForWorkspace(workspace, remaining, res)
+                }
+                if (closingApi || res.destroyed || res.socket?.destroyed) return snapshot
+                const freshNow = Date.now()
+                epochBefore = workspaceEpoch(workspace)
+                maintain(freshNow)
+                db.exec('BEGIN')
+                let fresh, wakeNow, leaderChanged
+                try {
+                  const freshActor = db.prepare(`SELECT m.id,m.name,m.workspace,m.role,m.lastSeen,m.joinedAfter,w.expires
+                    FROM current_members m JOIN workspaces w ON m.workspace=w.id
+                    WHERE m.digest=? AND m.role IN ('member','coordinator') AND w.expires>?`).get(bearerDigest, freshNow)
+                  check(freshActor, 401, 'Sign in to this workspace')
+                  fresh = readWatch(freshActor, freshNow)
+                  leaderChanged = fresh.leadership?.coordinatorId !== snapshot.leadership?.coordinatorId
+                  const changed = leaderChanged || fresh.role !== snapshot.role ||
+                    JSON.stringify(fresh.rotation ?? null) !== initialRotation
+                  wakeNow = actionable(fresh, freshActor.id) || changed || closingApi || freshNow >= holdUntil
+                  if (wakeNow) {
+                    const freshSeen = freshNow - freshActor.lastSeen >= 15_000 ? freshNow : freshActor.lastSeen
+                    db.prepare(`INSERT INTO pending_seen(id,lastSeen,lastRead,lastWatch) VALUES(?,?,NULL,?)
+                      ON CONFLICT(id) DO UPDATE SET lastSeen=max(lastSeen,excluded.lastSeen),
+                        lastWatch=coalesce(excluded.lastWatch,lastWatch)`).run(freshActor.id, freshSeen, freshNow)
                   }
-                  const timer = setTimeout(finish, holdMs)
-                  set.add(finish)
-                  activeWatchWaiters++
-                  res.once('close', finish)
-                })
-              }
-              if (closingApi || res.destroyed || res.socket?.destroyed) return snapshot
-              const freshNow = Date.now()
-              maintain(freshNow)
-              db.exec('BEGIN')
-              try {
-                const freshActor = db.prepare(`SELECT m.id,m.name,m.workspace,m.role,m.lastSeen,m.joinedAfter,w.expires
-                  FROM current_members m JOIN workspaces w ON m.workspace=w.id
-                  WHERE m.digest=? AND m.role IN ('member','coordinator') AND w.expires>?`).get(bearerDigest, freshNow)
-                check(freshActor, 401, 'Sign in to this workspace')
-                const freshSeen = freshNow - freshActor.lastSeen >= 15_000 ? freshNow : freshActor.lastSeen
-                db.prepare(`INSERT INTO pending_seen(id,lastSeen,lastRead,lastWatch) VALUES(?,?,NULL,?)
-                  ON CONFLICT(id) DO UPDATE SET lastSeen=max(lastSeen,excluded.lastSeen),
-                    lastWatch=coalesce(excluded.lastWatch,lastWatch)`).run(freshActor.id, freshSeen, freshNow)
-                const fresh = readWatch(freshActor, freshNow)
-                db.exec('COMMIT')
-                return { ...fresh, held: true }
-              } catch (error) {
-                if (db.isTransaction) db.exec('ROLLBACK')
-                throw error
+                  db.exec('COMMIT')
+                } catch (error) {
+                  if (db.isTransaction) db.exec('ROLLBACK')
+                  throw error
+                }
+                if (wakeNow) {
+                  return { ...fresh, ...(leaderChanged ? { previousLeadership: snapshot.leadership } : {}), held: true }
+                }
               }
             }
           }
@@ -3137,6 +3188,7 @@ export function createApi({ dbPath, origin, basePath, trustProxy = false, client
         pendingWakes = null
       }
       for (const ws of wakes) wakeWorkspace(ws)
+      if (reply.deletedWorkspace) watchEpochs.delete(reply.deletedWorkspace)
       // A host may defer work that depends on a committed request, such as opening checkout.
       if (typeof result === 'function') result = await result(res)
       if (reply.cookie) res.setHeader('Set-Cookie', reply.cookie)
@@ -3154,6 +3206,7 @@ export function createApi({ dbPath, origin, basePath, trustProxy = false, client
       }
     }
     if (res.destroyed || res.writableEnded) return
+    if (closingApi) res.setHeader('Connection', 'close')
     // Use a fresh timestamp even when synchronous storage work crossed a second.
     res.setHeader('Date', new Date().toUTCString())
     if (path === '/skills.zip' && Buffer.isBuffer(result)) {
@@ -3170,9 +3223,12 @@ export function createApi({ dbPath, origin, basePath, trustProxy = false, client
     res.end(JSON.stringify(result))
   }
 
-  function close() {
+  function drain() {
     closingApi = true
     for (const workspace of [...watchWaiters.keys()]) wakeWorkspace(workspace)
+  }
+  function close() {
+    drain()
     try { cloud?.close(); maintain(Date.now(), true) } finally {
       if (probe !== db) probe.close()
       db.close()
@@ -3194,5 +3250,5 @@ export function createApi({ dbPath, origin, basePath, trustProxy = false, client
       return true
     } catch { return false }
   }
-  return { handle, close, ready, cloud }
+  return { handle, drain, close, ready, cloud }
 }

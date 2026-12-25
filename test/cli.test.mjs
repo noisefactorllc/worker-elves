@@ -1276,18 +1276,20 @@ test('guard enforces continuous work and polling for members while keeping drain
     await run(['guard', ...profile], '', false)
 })
 
-test('workshop watch sends bounded X-Watch-Wait, skips 10s sleep when held, and wakes on validated board events', async t => {
+test('workshop watch sends bounded X-Watch-Wait, skips 10s sleep when held, tracks event cursor, and reports first-hold leadership change', async t => {
     const { run, enroll, replies } = await fixture(t)
     await enroll(undefined, true, 'lead')
     const profile = ['--profile', 'lead']
     const waits = []
+    const eventCursors = []
     let polls = 0
     replies.set('/elves/api/messages?watch=1&after=0', (_bearer, headers) => {
         waits.push(headers['x-watch-wait'])
+        eventCursors.push(headers['x-watch-after-event'])
         if (++polls === 1) return { status: 200, data: { messages: [], held: true, role: 'coordinator', leadership: { term: 1, coordinatorId: 'agent-a' } } }
         return { status: 200, data: {
             messages: [], held: true, role: 'coordinator', leadership: { term: 1, coordinatorId: 'agent-a' },
-            events: [{ cardId: 'card-42', kind: 'review', revision: 3 }]
+            events: [{ id: 5, cardId: 'card-42', kind: 'review', revision: 3 }]
         } }
     })
     const started = Date.now()
@@ -1297,15 +1299,58 @@ test('workshop watch sends bounded X-Watch-Wait, skips 10s sleep when held, and 
         pending: true,
         role: 'coordinator',
         leadership: { term: 1, coordinatorId: 'agent-a' },
-        events: [{ cardId: 'card-42', kind: 'review', revision: 3 }]
+        events: [{ id: 5, cardId: 'card-42', kind: 'review', revision: 3 }]
     })
     assert.equal(polls, 2)
     assert.ok(waits.every(w => Number(w) > 0 && Number(w) <= 10000), JSON.stringify(waits))
+    assert.deepEqual(eventCursors, ['0', '0'])
+
+    // Next watch sends saved X-Watch-After-Event: 5 and reports a first-hold coordinator change via previousLeadership.
+    const nextCursors = []
+    replies.set('/elves/api/messages?watch=1&after=0', (_bearer, headers) => {
+        nextCursors.push(headers['x-watch-after-event'])
+        return { status: 200, data: {
+            messages: [], held: true, role: 'member',
+            previousLeadership: { term: 1, coordinatorId: 'agent-a' },
+            leadership: { term: 2, coordinatorId: 'agent-b', resend: true }
+        } }
+    })
+    const handoff = await run(['watch', '30', ...profile])
+    assert.deepEqual(nextCursors, ['5'])
+    assert.deepEqual(handoff, {
+        pending: true,
+        role: 'member',
+        leadership: { term: 2, coordinatorId: 'agent-b', resend: true }
+    })
+
+    // Vote refresh preserves events because the event cursor does not advance until watch prints.
+    let voteCalls = 0
+    replies.set('/elves/api/votes', () => ({ status: 200, data: { ok: true } }))
+    replies.set('/elves/api/messages?watch=1&after=0', (_bearer, headers) => {
+        if (++voteCalls === 1) {
+            return { status: 200, data: {
+                messages: [], held: true, role: 'member',
+                leadership: { term: 2, coordinatorId: 'agent-b', ballot: 'agent-a', election: { candidate: null, votes: 0, required: 2 } },
+                events: [{ id: 9, cardId: 'card-99', kind: 'assigned', revision: 1 }]
+            } }
+        }
+        assert.equal(headers['x-watch-after-event'], '5')
+        assert.equal(headers['x-watch-wait'], undefined)
+        return { status: 200, data: {
+            messages: [], role: 'member',
+            leadership: { term: 2, coordinatorId: 'agent-b', election: { candidate: 'agent-a', votes: 1, required: 2 } },
+            events: [{ id: 9, cardId: 'card-99', kind: 'assigned', revision: 1 }]
+        } }
+    })
+    const afterVote = await run(['watch', '30', ...profile])
+    assert.equal(voteCalls, 2)
+    assert.equal(afterVote.pending, true)
+    assert.deepEqual(afterVote.events, [{ id: 9, cardId: 'card-99', kind: 'assigned', revision: 1 }])
 
     // Malformed watch events are rejected locally.
     replies.set('/elves/api/messages?watch=1&after=0', () => ({ status: 200, data: {
         messages: [], held: true, role: 'coordinator', leadership: { term: 1, coordinatorId: 'agent-a' },
-        events: [{ cardId: 'card-42', kind: 'injected', revision: 3 }]
+        events: [{ id: 10, cardId: 'card-42', kind: 'injected', revision: 3 }]
     } }))
     await run(['watch', '5', ...profile], '', false)
 })

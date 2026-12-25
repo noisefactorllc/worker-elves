@@ -23,7 +23,7 @@ const help = `Worker Elves — node elf.mjs COMMAND [--profile NAME]
   idle MEMBER_ID                             Say why an available member has no card, with a reason on stdin
   read                                       Print new messages and save the cursor
   read --guard                               Reopen outstanding coordinator messages without moving the cursor
-  watch [SECONDS]                            Wait 1–300 seconds for messages or a new coordinator
+  watch [SECONDS]                            Wait 1–300 seconds for messages, board events or a new coordinator
   channel join CODE                          Request Backchannel access and show your pairing code
   connect URL NAME CODE TYPE WORKSHOP        Request channel-only access with a new external profile
   channel state                              Check approval, your channel ID and participating coordinators
@@ -335,7 +335,9 @@ async function poll(session, path, watch) {
         for (;;) {
             const budget = watch.deadline - Date.now()
             const hold = allowHold && !final && watch.longPoll ? Math.min(10000, Math.max(0, budget - 1000)) : 0
-            const extraHeaders = hold > 0 ? { 'X-Watch-Wait': String(hold) } : undefined
+            const extraHeaders = watch.longPoll
+                ? { ...(hold > 0 ? { 'X-Watch-Wait': String(hold) } : {}), 'X-Watch-After-Event': String(watch.afterEvent ?? 0) }
+                : undefined
             try {
                 return await request(session, path, 'GET', undefined, undefined, remaining, extraHeaders)
             } catch (error) {
@@ -351,7 +353,10 @@ async function poll(session, path, watch) {
         }
     }
     let result = await read(true)
-    if (watch) watch.first ??= result.leadership
+    if (result.previousLeadership !== undefined) {
+        requireThat(typeof result.previousLeadership === 'object' && result.previousLeadership !== null, 'Invalid leadership.')
+    }
+    if (watch) watch.first ??= result.previousLeadership ?? result.leadership
     // Concurrent proposals can race. Refresh the term and candidate before
     // trying again, and always report the server's resulting role.
     for (let attempt = 0; attempt < 2 && result.leadership?.ballot; attempt++) {
@@ -474,9 +479,11 @@ function cursor(path) {
 async function messages(session, path, seconds, review = false, channel = false) {
     const deadline = Date.now() + seconds * 1000
     let after = review ? 0 : cursor(path)
+    const eventPath = seconds && !channel ? path.replace(/\.cursor$/, '.events') : null
+    const afterEvent = eventPath ? cursor(eventPath) : 0
     const mode = seconds ? 'watch=1&' : review ? 'guard=1&' : ''
     const unread = []
-    const watch = seconds ? { deadline, longPoll: !channel } : {}
+    const watch = seconds ? { deadline, longPoll: !channel, afterEvent } : {}
     for (;;) {
         const start = Date.now()
         const query = 'messages?' + mode + 'after=' + after
@@ -494,10 +501,10 @@ async function messages(session, path, seconds, review = false, channel = false)
         if (!channel && events !== undefined) {
             requireThat(Array.isArray(events) && events.length <= 50, 'Invalid watch events.')
             validEvents = events.map(ev => {
-                const { cardId, kind, revision } = ev ?? {}
-                requireThat(identifier(cardId) && ['review', 'blocked', 'assigned', 'feed_added', 'feed_merged'].includes(kind) && positive(revision),
+                const { id, cardId, kind, revision } = ev ?? {}
+                requireThat(positive(id) && identifier(cardId) && ['review', 'blocked', 'assigned', 'feed_added', 'feed_merged'].includes(kind) && positive(revision),
                     'Invalid watch event.')
-                return { cardId, kind, revision }
+                return { id, cardId, kind, revision }
             })
             if (validEvents.length) status.events = validEvents
         }
@@ -523,7 +530,18 @@ async function messages(session, path, seconds, review = false, channel = false)
         const pending = resend || status.replyRequired===true || status.dispatchRequired===true ||
             Boolean(validEvents?.length) ||
             messages.some(item => item.from !== (channel ? peerId : session.id))
-        if (pending || changed) return print({ pending, ...status })
+        if (pending || changed) {
+            await print({ pending, ...status })
+            if (eventPath && validEvents?.length) {
+                const maxEvent = Math.max(...validEvents.map(ev => ev.id))
+                if (maxEvent > cursor(eventPath)) {
+                    const temp = eventPath + '.' + randomBytes(12).toString('hex')
+                    writeFileSync(temp, String(maxEvent), { flag: 'wx', mode: 0o600 })
+                    renameSync(temp, eventPath)
+                }
+            }
+            return
+        }
         const wait = deadline - Date.now()
         if (wait <= 0) return print({ pending: false, ...status })
         if (messages.length < 100) {

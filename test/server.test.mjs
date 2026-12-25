@@ -363,3 +363,24 @@ test('48 scoped __Secure- owner cookies fit inside maxHeaderSize and authenticat
   const over=await read('/elves/api/state',{headers:{Cookie:[...extra,active,'__Secure-channel_owner_'+sha(overToken).slice(0,16)+'='+overToken].join('; ')}})
   assert.equal(over.status,400)
 })
+
+test('server.close wakes held watch long-polls immediately instead of delaying shutdown',async()=>{
+  const server=makeServer({origin,basePath:'/elves',dbPath:':memory:',version:'test'})
+  server.listen(0,'127.0.0.1')
+  await once(server,'listening')
+  const base='http://127.0.0.1:'+server.address().port+'/elves/api'
+  const created=await fetch(base+'/workspace',{method:'POST',headers:{Origin:origin,'Content-Type':'application/json'},body:'{}'})
+  const cookie=created.headers.get('set-cookie').split(';')[0]
+  const pair=await (await fetch(base+'/pairing',{method:'POST',headers:{Origin:origin,Cookie:cookie,'Content-Type':'application/json'},body:'{}'})).json()
+  const token=randomBytes(32).toString('base64url')
+  const req=await (await fetch(base+'/requests',{method:'POST',headers:{Authorization:'Bearer '+token,'Content-Type':'application/json'},body:JSON.stringify({name:'Lead',code:pair.code})})).json()
+  assert.equal((await fetch(base+'/requests/'+req.id,{method:'POST',headers:{Origin:origin,Cookie:cookie,'Content-Type':'application/json'},body:JSON.stringify({role:'coordinator',verification:req.verification})})).status,200)
+
+  const started=Date.now()
+  const held=fetch(base+'/messages?watch=1&after=0&wait=10000',{headers:{Authorization:'Bearer '+token}})
+  await new Promise(r=>setTimeout(r,50))
+  const closing=new Promise(resolve=>server.close(resolve))
+  const [resp]=await Promise.all([held,closing])
+  assert.equal(resp.status,200)
+  assert.ok(Date.now()-started<2000,'server.close should wake held long-polls immediately')
+})
