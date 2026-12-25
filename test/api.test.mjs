@@ -1409,6 +1409,36 @@ test('upgrading after a follow-up preserves the earlier read without marking the
   assert.equal((await watch()).election,undefined)
 })
 
+test('reopening after an older server wrote requests repairs missing and stale delivery times once', async t => {
+  let now = Date.now()
+  t.mock.method(Date,'now',()=>now)
+  const { send, workspace, enroll, reopen, dbPath } = await setup(t)
+  const cookie = await workspace()
+  const lead = await enroll(cookie,'Lead','coordinator')
+  const sender = await enroll(cookie,'Sender')
+  const watch = async () => (await send('GET','/messages?watch=1',lead)).data.leadership
+  const legacy = sql => reopen(() => {
+    const db = new DatabaseSync(dbPath)
+    try { db.exec(sql) } finally { db.close() }
+  })
+  await send('POST','/messages',{...sender,body:{to:lead.id,body:'Proceed?'}})
+  now += 15 * 60_000
+  await send('GET','/messages',lead)
+  now += 60_000
+  legacy('UPDATE coordination SET firstReadAt=NULL')
+  assert.equal((await watch()).election,undefined)
+  now += 899999
+  reopen()
+  assert.equal((await watch()).election,undefined)
+  now++
+  assert.equal((await watch()).election.reason,'unattended')
+  // A new unread request inherited the previous delivery time.
+  legacy(`UPDATE coordination SET seen=NULL,opened=${now}`)
+  assert.equal((await watch()).election,undefined)
+  now += 900000
+  assert.equal((await watch()).election.reason,'unattended')
+})
+
 test('an unattended inbox can trigger an election even with a live watch and unrelated broadcasts', async t => {
   let now = Date.now()
   t.mock.method(Date,'now',()=>now)

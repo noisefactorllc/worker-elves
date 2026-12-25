@@ -1292,16 +1292,16 @@ export function createApi({ dbPath, origin, basePath, trustProxy = false, client
       COMMIT;`)
   }
 
-  if (!db.prepare('PRAGMA table_info(coordination)').all().some(col => col.name === 'firstReadAt')) {
-    // Earlier versions recorded delivery without its time. Allow one reply window on upgrade.
-    db.exec('BEGIN IMMEDIATE; ALTER TABLE coordination ADD COLUMN firstReadAt INTEGER')
-    db.prepare('UPDATE coordination SET firstReadAt=? WHERE seen=pending').run(Date.now())
-    // A follow-up cleared seen. The last read bounds the lost delivery time.
-    db.exec(`UPDATE coordination SET firstReadAt=(
-      SELECT lastRead FROM members WHERE id=coordination.coordinator AND lastRead>=coordination.opened
-    ) WHERE firstId<>pending AND seen IS NULL`)
-    db.exec('COMMIT')
-  }
+  // Older servers can write after the schema upgrade. Preserve valid delivery times.
+  db.exec('BEGIN IMMEDIATE')
+  if (lacks('coordination','firstReadAt')) db.exec('ALTER TABLE coordination ADD COLUMN firstReadAt INTEGER')
+  db.exec('UPDATE coordination SET firstReadAt=NULL WHERE firstReadAt<opened')
+  db.prepare('UPDATE coordination SET firstReadAt=? WHERE seen=pending AND firstReadAt IS NULL').run(Date.now())
+  // A follow-up cleared seen. The last read bounds the lost delivery time.
+  db.exec(`UPDATE coordination SET firstReadAt=(
+    SELECT lastRead FROM members WHERE id=coordination.coordinator AND lastRead>=coordination.opened
+  ) WHERE firstId<>pending AND seen IS NULL AND firstReadAt IS NULL;
+  COMMIT;`)
 
   if (!db.prepare('PRAGMA table_info(workspaces)').all().some(col => col.name === 'pending')) {
     db.exec(`BEGIN IMMEDIATE;
