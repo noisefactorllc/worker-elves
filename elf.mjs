@@ -62,6 +62,7 @@ class TemporaryError extends ClientError {}
 function connectionError(error, message) {
     const code = error.cause?.code ?? error.code
     if (error.name === 'TimeoutError' || ['ECONNRESET','ECONNREFUSED','ETIMEDOUT','EAI_AGAIN','EPIPE',
+        'ENETUNREACH','EHOSTUNREACH','ENETDOWN','ENOTFOUND',
         'UND_ERR_SOCKET','UND_ERR_CONNECT_TIMEOUT','UND_ERR_HEADERS_TIMEOUT','UND_ERR_BODY_TIMEOUT'].includes(code)) {
         return new TemporaryError(message)
     }
@@ -327,15 +328,15 @@ async function poll(session, path, watch) {
     async function read() {
         if (!watch?.deadline) return request(session, path)
         let delay = 500
-        let remaining = watch.deadline - Date.now()
-        // Keep the usual final poll when the polling interval ends at the deadline.
-        if (remaining <= 0) return request(session, path)
+        // Only retries share the remaining time. The usual final poll can finish.
+        let remaining
         for (;;) {
             try {
                 return await request(session, path, 'GET', undefined, undefined, remaining)
             } catch (error) {
-                if (!(error instanceof TemporaryError) || Date.now() + delay >= watch.deadline) throw error
-                await sleep(delay)
+                remaining = watch.deadline - Date.now()
+                if (!(error instanceof TemporaryError) || remaining <= 0) throw error
+                await sleep(Math.min(delay, remaining))
                 remaining = watch.deadline - Date.now()
                 if (remaining <= 0) throw error
                 delay = Math.min(10000, delay * 2)

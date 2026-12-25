@@ -311,6 +311,34 @@ test('workshop watch recovers from a connection reset and a rollout error withou
     assert.equal((await run(['read'])).messages[0].id,7)
 })
 
+test('ordinary watch polls keep their transport timeout even near the deadline', async t => {
+    const { run, enroll } = await fixture(t, true)
+    await enroll()
+    const result = await run(['watch','1'], '', true, `
+        const timeout = AbortSignal.timeout
+        AbortSignal.timeout = ms => {
+            if (ms !== 15000) throw new Error('Ordinary poll timeout changed')
+            return timeout(ms)
+        }
+    `)
+    assert.equal(result.pending,true)
+})
+
+test('workshop watch recovers from temporary route and DNS loss', async t => {
+    const { run, enroll } = await fixture(t)
+    await enroll()
+    for (const code of ['ENETUNREACH','EHOSTUNREACH','ENETDOWN','ENOTFOUND']) {
+        const result = await run(['watch','2'], '', true, `
+            const original = globalThis.fetch
+            globalThis.fetch = async (...args) => {
+                globalThis.fetch = original
+                throw new TypeError('fetch failed', {cause:{code:'${code}'}})
+            }
+        `)
+        assert.equal(result.pending,true)
+    }
+})
+
 test('a one-second workshop watch can recover within its deadline', async t => {
     const { run, enroll, replies } = await fixture(t)
     await enroll()
