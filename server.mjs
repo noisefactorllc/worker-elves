@@ -124,6 +124,10 @@ The startup defaults use TCP port 3000. Set PORT to override it.`)
   process.umask(0o077)
   const { PORT = '3000', HOST = '127.0.0.1', BASE_PATH = '', ORIGIN = 'http://127.0.0.1:' + PORT,
     VERSION, DB_PATH = 'data/channel.sqlite', TRUST_PROXY, CLOUD_MODULE } = process.env
+  if (!/^[1-9]\d*$/.test(PORT) || Number(PORT) > 65535) {
+    console.error('Invalid PORT: expected an integer from 1 to 65535, got ' + JSON.stringify(PORT))
+    process.exit(1)
+  }
   const cloudFactory = CLOUD_MODULE ? (await import(CLOUD_MODULE)).createCloud : undefined
   if (CLOUD_MODULE && typeof cloudFactory !== 'function') throw Error('Invalid cloud module')
   const server = makeServer({origin:ORIGIN,basePath:BASE_PATH,dbPath:DB_PATH,version:VERSION,trustProxy:TRUST_PROXY === '1',cloudFactory})

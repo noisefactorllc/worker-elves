@@ -3,9 +3,11 @@ import test from 'node:test'
 import { once } from 'node:events'
 import { spawnSync } from 'node:child_process'
 import { mkdtemp, readFile, rename, rm, writeFile } from 'node:fs/promises'
+import { existsSync } from 'node:fs'
 import { tmpdir } from 'node:os'
 import { join } from 'node:path'
 import { createHash } from 'node:crypto'
+import { fileURLToPath } from 'node:url'
 import { makeServer } from '../server.mjs'
 
 const origin = 'https://team.example'
@@ -305,4 +307,23 @@ test('the health check fails while the database file cannot be read, and recover
   fill('')
   try { await up(503,'error') } finally { fill(bytes) }
   await up(200,'ok')
+})
+test('startup rejects a PORT outside 1-65535 before touching the database',async()=>{
+  const dir=await mkdtemp(join(tmpdir(),'elves-port-'))
+  const dbPath=join(dir,'data','channel.sqlite')
+  const start=(PORT,ORIGIN='http://127.0.0.1:'+PORT)=>spawnSync(process.execPath,
+    [fileURLToPath(new URL('../server.mjs',import.meta.url))],
+    {env:{...process.env,PORT,ORIGIN,BASE_PATH:'',DB_PATH:dbPath,CLOUD_MODULE:''},encoding:'utf8',timeout:20000})
+  for(const bad of ['0','65536','abc','',' 3000','1e3','-1','080']) {
+    const run=start(bad)
+    assert.equal(run.status,1,'PORT='+JSON.stringify(bad))
+    assert.match(run.stderr,/^Invalid PORT: expected an integer from 1 to 65535/)
+    assert.equal(existsSync(join(dir,'data')),false,'no database for PORT='+JSON.stringify(bad))
+  }
+  // An explicitly empty ORIGIN must still fail startup instead of falling back to loopback.
+  const empty=start('3000','')
+  assert.equal(empty.status,1)
+  assert.match(empty.stderr,/ERR_INVALID_URL/)
+  assert.equal(existsSync(join(dir,'data')),false)
+  await rm(dir,{recursive:true,force:true})
 })
