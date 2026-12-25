@@ -5499,3 +5499,74 @@ test('per-member watch waiter cap prevents one member from starving another work
   const again = await send('GET', '/messages?watch=1&after=9000000000000000&wait=120', leadA)
   assert.equal(again.data.held, true)
 })
+
+test('unrelated member reviews, evidence edits, and blocked cards do not break idle excuses or prompt spurious requestCard', async t => {
+  let now = Date.now()
+  t.mock.method(Date, 'now', () => now)
+  const { send, workspace, enroll, reopen } = await setup(t)
+  const cookie = await workspace()
+  const lead = await enroll(cookie, 'Lead', 'coordinator')
+  const a = await enroll(cookie, 'Alpha')
+  const b = await enroll(cookie, 'Beta')
+  const c = await enroll(cookie, 'Gamma')
+  const state = async who => (await send('GET', '/state', who)).data
+  const idle = async () => (await state(lead)).guard.dispatch?.members
+  const mg = async who => (await state(who)).memberGuard
+  const edit = async (who, id, body) => {
+    const { revision } = (await state(lead)).cards.find(x => x.id === id)
+    const r = await send('PATCH', '/cards/' + id, { ...who, body: { revision, ...body } })
+    assert.equal(r.status, 200)
+    return r.data
+  }
+  await send('GET', '/messages', a)
+  await send('GET', '/messages', b)
+  await send('GET', '/messages', c)
+
+  const cardA = (await send('POST', '/cards', { ...lead, body: { title: 'Work A', assignee: a.id, status: 'working' } })).data
+  const cardB = (await send('POST', '/cards', { ...lead, body: { title: 'Work B', assignee: b.id, status: 'working' } })).data
+  await edit(b, cardB.id, { status: 'review', evidence: 'B done' })
+
+  // B owns a review so B is assignable and gets requestCard; C has no own review and no free card, so C gets neither.
+  assert.deepEqual(await idle(), [b.id])
+  assert.deepEqual((await mg(b)).issues, [{ action: 'requestCard', coordinatorId: lead.id }])
+  assert.deepEqual((await mg(c)).issues, [])
+
+  // Coordinator excuses B; A moving working -> review leaves B excused and surfaces only A.
+  assert.equal((await send('POST', '/guard/idle', { ...lead, body: { memberId: b.id, reason: 'Waiting on review' } })).status, 200)
+  assert.equal(await idle(), undefined)
+  assert.deepEqual((await mg(b)).issues, [])
+
+  await edit(a, cardA.id, { status: 'review', evidence: 'A done' })
+  assert.deepEqual(await idle(), [a.id])
+  assert.deepEqual((await mg(a)).issues, [{ action: 'requestCard', coordinatorId: lead.id }])
+  assert.deepEqual((await mg(b)).issues, [])
+  assert.deepEqual((await mg(c)).issues, [])
+
+  // Evidence-only edits, assigned Ready cards, and dependency-blocked unassigned Ready cards do not reopen B or C.
+  await edit(a, cardA.id, { evidence: 'A updated evidence' })
+  await send('POST', '/cards', { ...lead, body: { title: 'Assigned to A', assignee: a.id, status: 'ready' } })
+  const blockedReady = (await send('POST', '/cards', { ...lead, body: { title: 'Blocked free', dependsOn: [cardA.id] } })).data
+  assert.equal(await idle(), undefined)
+  assert.deepEqual((await mg(b)).issues, [])
+  assert.deepEqual((await mg(c)).issues, [])
+
+  // Exact 15-minute expiry still holds at until - 1 and reopens B at until across reopen.
+  reopen()
+  now += 15 * 60_000 - 1
+  await send('GET', '/messages', b)
+  assert.equal(await idle(), undefined)
+  assert.deepEqual((await mg(b)).issues, [])
+  now += 1
+  assert.deepEqual(await idle(), [b.id])
+  assert.deepEqual((await mg(b)).issues, [{ action: 'requestCard', coordinatorId: lead.id }])
+
+  // Re-excuse B, then finish cardA so blockedReady becomes the oldest eligible free card -> reopens B and C with cardId.
+  assert.equal((await send('POST', '/guard/idle', { ...lead, body: { memberId: b.id, reason: 'Still waiting' } })).status, 200)
+  const secondFree = (await send('POST', '/cards', { ...lead, body: { title: 'Second free', dependsOn: [cardA.id] } })).data
+  assert.equal(await idle(), undefined)
+  await edit(lead, cardA.id, { status: 'done' })
+  assert.ok(secondFree.id)
+  assert.deepEqual(await idle(), [b.id, c.id].sort())
+  assert.deepEqual((await mg(b)).issues, [{ action: 'requestCard', coordinatorId: lead.id, cardId: blockedReady.id }])
+  assert.deepEqual((await mg(c)).issues, [{ action: 'requestCard', coordinatorId: lead.id, cardId: blockedReady.id }])
+})

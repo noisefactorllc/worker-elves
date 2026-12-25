@@ -868,22 +868,32 @@ function skillsZip(skills) {
   return Buffer.concat([...files, directory, end])
 }
 
-// Available members without a card that they can work on now, while the board has open work.
-// A recorded reason holds for the work that waited when the coordinator gave it.
+const readyEligible = `NOT EXISTS (SELECT 1 FROM json_each(c.dependsOn) d
+  JOIN cards p ON p.workspace=c.workspace AND p.id=d.value WHERE p.status<>'done')`
+
+function localOpenWork(db, workspace) {
+  const readyIds = db.prepare(`SELECT c.id FROM cards c
+    WHERE c.workspace=? AND c.status='ready' AND c.assignee='' AND ${readyEligible}
+    ORDER BY c.rowid`).all(workspace).map(row => row.id)
+  return {
+    candidate: readyIds[0] ?? null,
+    hasCandidate: readyIds.length > 0 ? 1 : 0,
+    work: hash(JSON.stringify([...readyIds].sort())),
+  }
+}
+
+// Available members without a card that they can work on now, while eligible free work
+// (or the member's own review) waits. A recorded reason holds for the free work set that waited when given.
 function idleMembers(db, workspace, coordinator, now) {
-  const eligible = `NOT EXISTS (SELECT 1 FROM json_each(c.dependsOn) d
-    JOIN cards p ON p.workspace=c.workspace AND p.id=d.value WHERE p.status<>'done')`
-  const waiting = db.prepare(`SELECT c.id,c.status,c.assignee,${eligible} AS eligible FROM cards c
-    WHERE c.workspace=? AND c.status IN ('ready','review') ORDER BY c.id`).all(workspace)
-  const work = hash(JSON.stringify(waiting))
+  const { hasCandidate, work } = localOpenWork(db, workspace)
   const memberIds = db.prepare(`SELECT m.id FROM current_members m
     WHERE m.workspace=?1 AND m.role='member' AND max(coalesce(m.lastWatch,0),coalesce(m.lastRead,0))>=?3
       AND NOT EXISTS (SELECT 1 FROM drains d WHERE d.member=m.id)
       AND NOT EXISTS (SELECT 1 FROM idle_reasons i WHERE i.member=m.id AND i.coordinator=?2 AND i.until>?4 AND i.work=?5)
-      AND EXISTS (SELECT 1 FROM cards c WHERE c.workspace=?1 AND c.status IN ('ready','working','review'))
+      AND (?6 = 1 OR EXISTS (SELECT 1 FROM cards c WHERE c.workspace=?1 AND c.assignee=m.id AND c.status='review'))
       AND NOT EXISTS (SELECT 1 FROM cards c WHERE c.workspace=?1 AND c.assignee=m.id AND (c.status='working' OR
-        (c.status='ready' AND ${eligible})))
-    ORDER BY m.id`).all(workspace, coordinator, now - 15 * minute, now, work).map(row => row.id)
+        (c.status='ready' AND ${readyEligible})))
+    ORDER BY m.id`).all(workspace, coordinator, now - 15 * minute, now, work, hasCandidate).map(row => row.id)
   return { memberIds, work }
 }
 
@@ -931,9 +941,7 @@ function memberGuard(db, workspace, memberId, now, own, root) {
   if (!drained && coordinator && db.prepare('SELECT 1 FROM resend WHERE member=?').get(memberId)) {
     issues.push({ action: 'resend', coordinatorId: coordinator })
   }
-  const eligible = `NOT EXISTS (SELECT 1 FROM json_each(c.dependsOn) d
-    JOIN cards p ON p.workspace=c.workspace AND p.id=d.value WHERE p.status<>'done')`
-  const assigned = db.prepare(`SELECT c.id, c.status, ${eligible} AS ready FROM cards c
+  const assigned = db.prepare(`SELECT c.id, c.status, ${readyEligible} AS ready FROM cards c
     WHERE c.workspace=? AND c.assignee=? AND c.status IN ('working','ready')
     ORDER BY CASE c.status WHEN 'working' THEN 0 ELSE 1 END, c.rowid`).all(workspace, memberId)
   const drainCards = own?.status === 'draining' ? new Set(own.cards) : null
@@ -943,20 +951,18 @@ function memberGuard(db, workspace, memberId, now, own, root) {
   if (activeCard) {
     issues.push({ action: 'workCard', cardId: activeCard.id })
   } else if (!own && coordinator) {
-    // A member in rotation without an active card must request work immediately when open work exists,
-    // unless a request is already pending or the coordinator recorded an active idle reason for the current board.
-    const hasOpenWork = db.prepare("SELECT 1 FROM cards WHERE workspace=? AND status IN ('ready','working','review') LIMIT 1").get(workspace)
-    if (hasOpenWork) {
+    // A member in rotation without an active card must request work immediately when eligible free work
+    // or the member's own review waits, unless a request is already pending or excused for this free work set.
+    const { candidate, hasCandidate, work } = localOpenWork(db, workspace)
+    const ownsReview = hasCandidate ? 0 : db.prepare(
+      "SELECT 1 FROM cards WHERE workspace=? AND assignee=? AND status='review' LIMIT 1"
+    ).get(workspace, memberId)
+    if (hasCandidate || ownsReview) {
       const pending = db.prepare('SELECT 1 FROM coordination WHERE member=? AND coordinator=? AND pending IS NOT NULL')
         .get(memberId, coordinator)
-      const waiting = db.prepare(`SELECT c.id,c.status,c.assignee,${eligible} AS eligible FROM cards c
-        WHERE c.workspace=? AND c.status IN ('ready','review') ORDER BY c.id`).all(workspace)
-      const work = hash(JSON.stringify(waiting))
       const excused = db.prepare('SELECT 1 FROM idle_reasons WHERE member=? AND coordinator=? AND until>? AND work=?')
         .get(memberId, coordinator, now, work)
       if (!pending && !excused) {
-        const candidate = db.prepare(`SELECT c.id FROM cards c WHERE c.workspace=? AND c.status='ready'
-          AND c.assignee='' AND ${eligible} ORDER BY c.rowid LIMIT 1`).get(workspace)?.id
         issues.push({ action: 'requestCard', coordinatorId: coordinator, ...(candidate ? { cardId: candidate } : {}) })
       }
     }
