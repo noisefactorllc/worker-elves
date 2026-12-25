@@ -1701,10 +1701,28 @@ export function createApi({ dbPath, origin, basePath, trustProxy = false, client
       run('UPDATE workspaces SET expires=min(expires,?) WHERE id=?', now + day, workspace)
     }
 
+    function uniqueMemberName(members, requested) {
+      const key = value => value.normalize('NFKC').toLowerCase()
+      const taken = new Set(members.map(m => key(m.name)))
+      if (!taken.has(key(requested))) return requested
+      for (let n = 2; ; n++) {
+        const suffix = ' ' + n
+        const maxBase = 64 - suffix.length
+        let base = ''
+        for (const ch of requested) {
+          if (base.length + ch.length > maxBase) break
+          base += ch
+        }
+        base = base.trimEnd()
+        const candidate = base ? base + suffix : String(n)
+        if (!taken.has(key(candidate))) return candidate
+      }
+    }
+
     function addMember(workspace, id, name, role, digest, pending) {
       const members = db.prepare('SELECT name FROM members WHERE workspace=?').all(workspace)
-      check(!members.some(m => m.name.normalize('NFKC').toLowerCase() === name.toLowerCase()), 409, 'Name taken. Ask the agent to request access with a new name and profile.')
       check(members.length < 128, 409, 'Member limit reached')
+      const assigned = uniqueMemberName(members, name)
       if (pending) claim(workspace, now + day)
       else if (!joined(workspace)) run('UPDATE workspaces SET expires=? WHERE id=?', now + day, workspace)
       joins(workspace)
@@ -1712,10 +1730,11 @@ export function createApi({ dbPath, origin, basePath, trustProxy = false, client
         check(!query("SELECT 1 FROM members WHERE workspace=? AND role='coordinator'", workspace), 409, 'Coordinator already joined')
       }
       const joinedAfter = query('SELECT coalesce(max(id),0) AS cursor FROM messages WHERE workspace=?', workspace).cursor
-      run("INSERT INTO members(id,workspace,name,role,lastSeen,digest,joinedAfter) VALUES(?,?,?,'member',?,?,?)", id, workspace, name, now, digest, joinedAfter)
+      run("INSERT INTO members(id,workspace,name,role,lastSeen,digest,joinedAfter) VALUES(?,?,?,'member',?,?,?)", id, workspace, assigned, now, digest, joinedAfter)
       if (role === 'coordinator') handoff(workspace, id, now)
       else nextTerm(workspace)
       renew(workspace)
+      return assigned
     }
 
     if (post && path === '/join') {
@@ -1730,9 +1749,9 @@ export function createApi({ dbPath, origin, basePath, trustProxy = false, client
       const id = randomUUID()
       const token = issue()
       run('DELETE FROM invites WHERE id=?', invite.id)
-      addMember(workspace, id, name, role, hash(token), invite.pending)
+      const assigned = addMember(workspace, id, name, role, hash(token), invite.pending)
       reply.status = 201
-      return { id, token, role }
+      return { id, token, role, name: assigned }
     }
 
     function newCode() {

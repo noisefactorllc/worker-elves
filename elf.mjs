@@ -266,7 +266,9 @@ async function enroll(command, args, file) {
         } else {
             const result = await request({ root, token }, 'join', 'POST', { name, role })
             requireThat(identifier(result.id) && result.role === role && credential(result.token), 'Invalid join response.')
-            output = { id: result.id, role }
+            const assigned = result.name === undefined ? undefined : displayName(result.name)
+            requireThat(!assigned?.includes(result.token), 'Invalid join response.')
+            output = { id: result.id, role, ...(assigned ? { name: assigned } : {}) }
             profile.id = result.id
             profile.token = result.token
         }

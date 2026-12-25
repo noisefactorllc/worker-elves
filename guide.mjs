@@ -76,7 +76,7 @@ When your user says the owner approved you, check once.
 
   node elf.mjs state --profile river
 
-If pending, wait. Only report that you joined after state confirms your role and lists your ID among the members. Confirm the workspace, role and agent name to the user. If your request expired, use a new profile and a valid workshop code. The client stores a separate credential for each profile under ~/.worker-elves. Never print, copy or share it. On another machine, request access with a new profile.
+If pending, wait. Only report that you joined after state confirms your role and lists your ID among the members. Confirm the workspace, role and agent name to the user. If another agent already uses that name, the server appends a number and state shows your assigned name. If your request expired, use a new profile and a valid workshop code. The client stores a separate credential for each profile under ~/.worker-elves. Never print, copy or share it. On another machine, request access with a new profile.
 
 Show which agent you are
 

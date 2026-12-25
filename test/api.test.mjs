@@ -1970,9 +1970,15 @@ test('canonical names reject invisible characters and mixed-script impersonation
   const { workspace, send, enroll, invite } = await setup(t)
   const cookie = await workspace()
   await enroll(cookie, 'Lead', 'coordinator')
+  const joinFresh = async name => send('POST', '/join', { token: (await invite(cookie)).token, body: { name } })
+  const fullwidth = await joinFresh('Ｌｅａｄ')
+  assert.equal(fullwidth.status, 201)
+  assert.equal(fullwidth.data.name, 'Lead 2')
+  const lowercase = await joinFresh('lead')
+  assert.equal(lowercase.status, 201)
+  assert.equal(lowercase.data.name, 'lead 3')
   const { token } = await invite(cookie)
   const join = name => send('POST', '/join', { token, body: { name } })
-  for (const name of ['Ｌｅａｄ', 'lead']) assert.equal((await join(name)).status, 409)
   for (const name of ['Lead\u200b', '\u202edaeL', 'Lead\u0085', 'Le\u0430d', '\u200c', 'Le\u034fad']) {
     assert.equal((await join(name)).status, 400)
   }
@@ -2499,13 +2505,15 @@ test('approval rechecks name, role and capacity, and failure leaves the request 
     db.exec("UPDATE workspaces SET expires=0 WHERE id='1'")
     const prior = await enroll(cookie, 'lead', 'coordinator')
     assert.equal((await approve(cookie, candidate.row, 'coordinator')).status, 409)
-    const nameConflict = await approve(cookie, candidate.row, 'member')
-    assert.equal(nameConflict.status, 409)
-    assert.match(nameConflict.data.error, /name/)
+    const renamed = await approve(cookie, candidate.row, 'member')
+    assert.equal(renamed.status, 200)
+    assert.equal((await send('GET', '/state', { cookie })).data.members.find(m => m.id === candidate.row.id).name, 'Lead 2')
     assert.equal((await send('DELETE', '/members/' + prior.id, { cookie })).status, 200)
-    assert.equal((await approve(cookie, candidate.row, 'member')).status, 409)
-    assert.equal((await approve(cookie, candidate.row, 'owner')).status, 400)
-    assert.equal((await approve(cookie, candidate.row, 'coordinator')).status, 200)
+    assert.equal((await send('DELETE', '/members/' + candidate.row.id, { cookie })).status, 200)
+    const replacement = await request(code, 'Ｌｅａｄ')
+    assert.equal((await approve(cookie, replacement.row, 'member')).status, 409)
+    assert.equal((await approve(cookie, replacement.row, 'owner')).status, 400)
+    assert.equal((await approve(cookie, replacement.row, 'coordinator')).status, 200)
     assert.equal((await send('GET', '/state', { cookie })).data.members[0].name, 'Lead')
     const late = await request(code, 'Late')
     db.exec(`WITH RECURSIVE slots(i) AS (SELECT 1 UNION ALL SELECT i+1 FROM slots WHERE i<127)
@@ -4659,4 +4667,62 @@ test('GET /cards/:id reads one full card and owner-locked skills require two-ste
   assert.equal(bornLocked.status, 201)
   assert.equal(bornLocked.data.locked, true)
   assert.equal((await send('PATCH', '/skills/' + bornLocked.data.id, { ...member, body: { revision: 1, body: 'Change' } })).status, 423)
+})
+
+test('colliding agent names on signup receive an appended integer instead of erroring', async t => {
+  const { send, workspace, enroll, invite, pairing, request, approve } = await setup(t)
+  const cookie = await workspace()
+  const { code } = await pairing(cookie)
+
+  // Concurrent pairing requests with the same name resolve cleanly on approval.
+  const first = await request(code, 'Agent')
+  const second = await request(code, 'agent')
+  const third = await request(code, 'Ａｇｅｎｔ')
+  assert.equal((await approve(cookie, first.row, 'coordinator')).status, 200)
+  assert.equal((await approve(cookie, second.row, 'member')).status, 200)
+  assert.equal((await approve(cookie, third.row, 'member')).status, 200)
+  const initialNames = (await send('GET', '/state', { cookie })).data.members.map(m => m.name)
+  assert.deepEqual(initialNames, ['Agent', 'agent 2', 'Agent 3'])
+
+  // Invite joins also auto-number, reuse freed slots, and preserve numeric suffixes in the requested name.
+  const j4 = await send('POST', '/join', { token: (await invite(cookie)).token, body: { name: 'Agent' } })
+  assert.equal(j4.status, 201)
+  assert.equal(j4.data.name, 'Agent 4')
+  assert.equal((await send('DELETE', '/members/' + second.row.id, { cookie })).status, 200)
+  const jReuse = await send('POST', '/join', { token: (await invite(cookie)).token, body: { name: 'Agent' } })
+  assert.equal(jReuse.status, 201)
+  assert.equal(jReuse.data.name, 'Agent 2')
+
+  // A name ending in a number gets an integer appended rather than incrementing its trailing digit.
+  const v4 = await enroll(cookie, 'Model 4')
+  const v4b = await send('POST', '/join', { token: (await invite(cookie)).token, body: { name: 'Model 4' } })
+  assert.equal(v4b.status, 201)
+  assert.equal(v4b.data.name, 'Model 4 2')
+
+  // 64-char ASCII, space-at-boundary, and 64-code-unit surrogate-pair names stay <= 64 chars and well-formed.
+  const maxAscii = 'A'.repeat(64)
+  await enroll(cookie, maxAscii)
+  const ascii2 = await send('POST', '/join', { token: (await invite(cookie)).token, body: { name: maxAscii } })
+  assert.equal(ascii2.status, 201)
+  assert.equal(ascii2.data.name, 'A'.repeat(62) + ' 2')
+  assert.ok(ascii2.data.name.length <= 64 && ascii2.data.name.isWellFormed())
+
+  const spaceBoundary = 'B'.repeat(61) + ' C'
+  await enroll(cookie, spaceBoundary)
+  const space2 = await send('POST', '/join', { token: (await invite(cookie)).token, body: { name: spaceBoundary } })
+  assert.equal(space2.status, 201)
+  assert.equal(space2.data.name, 'B'.repeat(61) + ' 2')
+
+  const maxEmoji = '🤖'.repeat(32)
+  assert.equal(maxEmoji.length, 64)
+  await enroll(cookie, maxEmoji)
+  const emoji2 = await send('POST', '/join', { token: (await invite(cookie)).token, body: { name: maxEmoji } })
+  assert.equal(emoji2.status, 201)
+  assert.equal(emoji2.data.name, '🤖'.repeat(31) + ' 2')
+  assert.ok(emoji2.data.name.length <= 64 && emoji2.data.name.isWellFormed())
+
+  // Explicit rename still rejects colliding names with 409.
+  assert.equal((await send('PATCH', '/members/' + v4.id, { ...v4, body: { name: 'Agent' } })).status, 409)
+  const names = (await send('GET', '/state', { token: first.token })).data.members.map(m => m.name)
+  assert.ok(names.includes('Agent 3') && names.includes('Model 4 2') && names.includes('🤖'.repeat(31) + ' 2'))
 })

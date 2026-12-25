@@ -998,3 +998,22 @@ test('state --brief and card CARD_ID query compact discovery routes and 423 skil
     assert.ok(text.includes('node elf.mjs card CARD_ID --profile river'))
     assert.ok(text.includes('HTTP 423'))
 })
+
+test('join surfaces server-assigned numbered name and pairing state accepts renamed member', async t => {
+    const { root, run, enroll, replies } = await fixture(t)
+    const token = 'A'.repeat(43)
+    replies.set('/elves/api/join', () => ({ status: 201, data: { id: 'agent-2', role: 'coordinator', token, name: 'Morgan 2' } }))
+    const joined = await enroll(root, true, 'm2')
+    assert.deepEqual(joined, { id: 'agent-2', role: 'coordinator', name: 'Morgan 2' })
+
+    const reqId = randomUUID()
+    replies.set('/elves/api/requests', () => ({ status: 201, data: {
+        pending: true, id: reqId, verification: 'ACDE-4678', expiresAt: Date.now() + 600_000,
+    } }))
+    await run(['request', root, 'Morgan', 'BCRS-7876', '--profile', 'm3'])
+    replies.set('/elves/api/state', () => ({ status: 200, data: {
+        id: reqId, role: 'member', members: [{ id: reqId, role: 'member', name: 'Morgan 3' }], cards: [],
+    } }))
+    const after = await run(['state', '--profile', 'm3'])
+    assert.equal(after.members[0].name, 'Morgan 3')
+})
