@@ -1296,6 +1296,10 @@ export function createApi({ dbPath, origin, basePath, trustProxy = false, client
     // Earlier versions recorded delivery without its time. Allow one reply window on upgrade.
     db.exec('BEGIN IMMEDIATE; ALTER TABLE coordination ADD COLUMN firstReadAt INTEGER')
     db.prepare('UPDATE coordination SET firstReadAt=? WHERE seen=pending').run(Date.now())
+    // A follow-up cleared seen. The last read bounds the lost delivery time.
+    db.exec(`UPDATE coordination SET firstReadAt=(
+      SELECT lastRead FROM members WHERE id=coordination.coordinator AND lastRead>=coordination.opened
+    ) WHERE firstId<>pending AND seen IS NULL`)
     db.exec('COMMIT')
   }
 
@@ -2560,7 +2564,8 @@ export function createApi({ dbPath, origin, basePath, trustProxy = false, client
           run('DELETE FROM resend WHERE member=?', actor.id)
           run(`INSERT INTO coordination(member,coordinator,pending,firstId,opened) VALUES(?,?,?,?,?)
             ON CONFLICT(member) DO UPDATE SET pending=excluded.pending,firstId=coalesce(firstId,excluded.firstId),
-              opened=coalesce(opened,excluded.opened),seen=NULL`, actor.id, to, id, id, now)
+              opened=coalesce(opened,excluded.opened),seen=NULL,
+              firstReadAt=CASE WHEN pending IS NOT NULL THEN firstReadAt END`, actor.id, to, id, id, now)
         } else if (leader && recipient?.role === 'member') {
           run(`INSERT INTO coordination(member,coordinator,contacted) VALUES(?,?,?)
             ON CONFLICT(member) DO UPDATE SET contacted=excluded.contacted`, to, actor.id, now)

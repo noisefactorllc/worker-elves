@@ -1375,6 +1375,40 @@ test('upgrading a read request grants one reply window and answering retires a b
   assert.deepEqual(await watch(),{term:term+1,coordinatorId:lead.id})
 })
 
+test('upgrading after a follow-up preserves the earlier read without marking the follow-up seen', async t => {
+  let now = Date.now()
+  t.mock.method(Date,'now',()=>now)
+  const { send, workspace, enroll, reopen, dbPath } = await setup(t)
+  const cookie = await workspace()
+  const lead = await enroll(cookie,'Lead','coordinator')
+  const sender = await enroll(cookie,'Sender')
+  const post = async () => (await send('POST','/messages',{...sender,body:{to:lead.id,body:'Proceed?'}})).data.id
+  const watch = async () => (await send('GET','/messages?watch=1',lead)).data.leadership
+  await post()
+  now += 14 * 60_000
+  await send('GET','/messages',lead)
+  now += 2 * 60_000
+  const id = await post()
+  const change = sql => reopen(() => {
+    const db = new DatabaseSync(dbPath)
+    try { db.exec(sql) } finally { db.close() }
+  })
+  now += 60_000
+  change('ALTER TABLE coordination DROP COLUMN firstReadAt')
+  assert.equal((await watch()).election,undefined)
+  const reply = () => send('POST','/messages',{...lead,body:{to:sender.id,replyTo:id,body:'Proceed'}})
+  assert.equal((await reply()).status,409)
+  now += 12 * 60_000 - 1
+  await send('GET','/messages',lead)
+  assert.equal((await watch()).election,undefined)
+  now++
+  assert.equal((await watch()).election.reason,'unattended')
+  // An earlier server can close a request without clearing the new column.
+  change('UPDATE coordination SET pending=NULL,firstId=NULL,opened=NULL,seen=NULL')
+  await post()
+  assert.equal((await watch()).election,undefined)
+})
+
 test('an unattended inbox can trigger an election even with a live watch and unrelated broadcasts', async t => {
   let now = Date.now()
   t.mock.method(Date,'now',()=>now)
