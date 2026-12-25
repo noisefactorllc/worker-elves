@@ -2205,11 +2205,11 @@ test('cookie lookups are bounded and legacy owners receive scoped replacement co
   const legacy = 'channel_owner=' + scoped.split('=')[1]
   const check = cookie => send('GET', '/state', { cookie })
   assert.equal((await check(Array(9).fill(scoped).join('; '))).status, 400)
-  const expired = Array.from({length:16},()=>{
+  const expired = Array.from({length:48},()=>{
     const token=fresh()
     return 'channel_owner_'+createHash('sha256').update(token).digest('hex').slice(0,16)+'='+token
   })
-  assert.equal((await check([...expired.slice(0,8),scoped].join('; '))).status,200)
+  assert.equal((await check([...expired.slice(0,24),scoped].join('; '))).status,200)
   assert.equal((await check([...expired,scoped].join('; '))).status,400)
   const migrated = await check(legacy)
   assert.equal(migrated.status, 200)
@@ -2857,7 +2857,7 @@ test('a waiting sign-in request counts toward the cohorts that one browser holds
     }
     return r
   }
-  for (let i = 0; i < 7; i++) assert.equal((await create(i ? 'Cohort ' + i : undefined)).status, 201)
+  for (let i = 0; i < 23; i++) assert.equal((await create(i ? 'Cohort ' + i : undefined)).status, 201)
   // The request for the last place waits for approval.
   const asked = await send('POST', '/browsers/requests', { cookie: jar.join('; '), headers: from(), body: { code, name: 'Tablet' } })
   assert.equal(asked.status, 201)
@@ -2874,9 +2874,9 @@ test('a waiting sign-in request counts toward the cohorts that one browser holds
 
   assert.equal((await admit(host, asked.data)).status, 200)
   const held = (await send('GET', '/state', { cookie: jar.join('; '), headers: { 'x-cohort-id': first } })).data.cohorts
-  assert.equal(held.length, 8)
+  assert.equal(held.length, 24)
   // Without the request, the last place is free.
-  const withdrawn = jar.slice(0, 7)
+  const withdrawn = jar.slice(0, 23)
   const gone = await send('DELETE', '/browsers/' + asked.data.id, { cookie: host })
   assert.equal(gone.status, 200)
   const again = await send('POST', '/workspace', { cookie: withdrawn.join('; '), headers: from(first), body: { name: 'Last place' } })
@@ -2908,13 +2908,13 @@ test('archives, cohorts and a waiting request together stay inside the cookie li
   await enroll(host, 'Lead', 'coordinator')
   const { code } = await browserCode(host)
   const archived = []
-  for (let i = 0; i < 9; i++) archived.push((await send('POST', '/workspace', { headers: from(), body: {} })).cookie)
+  for (let i = 0; i < 25; i++) archived.push((await send('POST', '/workspace', { headers: from(), body: {} })).cookie)
   for (const cookie of archived) kept.add(digest(cookie))
   const db = new DatabaseSync(dbPath)
   try { db.exec('UPDATE workspaces SET expires=0 WHERE pending=1') } finally { db.close() }
   const jar = [...archived]
   let first
-  for (let i = 0; i < 6; i++) {
+  for (let i = 0; i < 22; i++) {
     const r = await send('POST', '/workspace', { cookie: jar.join('; '), headers: from(first), body: i ? { name: 'Cohort ' + i } : {} })
     assert.equal(r.status, 201)
     jar.push(r.cookie)
@@ -2923,7 +2923,7 @@ test('archives, cohorts and a waiting request together stay inside the cookie li
   const asked = await send('POST', '/browsers/requests', { cookie: jar.join('; '), headers: from(), body: { code, name: 'Tablet' } })
   assert.equal(asked.status, 201)
   jar.push(asked.cookie)
-  assert.equal(new Set(jar.map(cookie => cookie.split('=')[0])).size, 16)
+  assert.equal(new Set(jar.map(cookie => cookie.split('=')[0])).size, 48)
   // One more cookie would make each later call fail, the withdrawal included.
   const over = await send('POST', '/workspace', { cookie: jar.join('; '), headers: from(first), body: { name: 'Over' } })
   assert.equal(over.status, 409)
@@ -2972,7 +2972,7 @@ test('a sign-in request clears dead credentials, so a full cookie jar cannot loc
   t.mock.timers.enable({ apis: ['Date'], now: Date.now() })
   const { send, workspace, enroll, browserCode } = await setup(t)
   const dead = []
-  for (let batch = 0; batch < 4; batch++) {
+  for (let batch = 0; batch < 12; batch++) {
     for (let i = 0; i < 4; i++) dead.push(await workspace())
     t.mock.timers.tick(61 * 60_000)
   }

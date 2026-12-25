@@ -6,7 +6,7 @@ import { mkdtemp, readFile, rename, rm, writeFile } from 'node:fs/promises'
 import { existsSync } from 'node:fs'
 import { tmpdir } from 'node:os'
 import { join } from 'node:path'
-import { createHash } from 'node:crypto'
+import { createHash, randomBytes } from 'node:crypto'
 import { fileURLToPath } from 'node:url'
 import { makeServer } from '../server.mjs'
 
@@ -345,4 +345,21 @@ test('conditional requests honour RFC 9110 lists, weak tags and wildcards',async
   for(const header of [up.headers.get('etag'),'*']) {
     assert.equal((await read('/up',{headers:{'if-none-match':header}})).status,200,header)
   }
+})
+
+test('48 scoped __Secure- owner cookies fit inside maxHeaderSize and authenticate state',async t=>{
+  const read=await service(t,'/elves')
+  const created=await read('/elves/api/workspace',{method:'POST',headers:{Origin:origin,'Content-Type':'application/json'},body:'{}'})
+  assert.equal(created.status,201)
+  const active=created.headers.get('set-cookie').split(';')[0]
+  assert.match(active,/^__Secure-channel_owner_[0-9a-f]{16}=[A-Za-z0-9_-]{43}$/)
+  const extra=Array.from({length:47},()=>{
+    const token=randomBytes(32).toString('base64url')
+    return '__Secure-channel_owner_'+sha(token).slice(0,16)+'='+token
+  })
+  const full=await read('/elves/api/state',{headers:{Cookie:[...extra,active].join('; ')}})
+  assert.equal(full.status,200)
+  const overToken=randomBytes(32).toString('base64url')
+  const over=await read('/elves/api/state',{headers:{Cookie:[...extra,active,'__Secure-channel_owner_'+sha(overToken).slice(0,16)+'='+overToken].join('; ')}})
+  assert.equal(over.status,400)
 })

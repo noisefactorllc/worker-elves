@@ -126,8 +126,14 @@ function findOpener(target) {
 }
 // A browser that waits for approval shows its pairing code in a dialog.
 // It withdraws the request when that dialog closes.
-let signIn
+let signIn, browserWatch, lastBrowserName = ''
+function stopWatchingBrowsers() {
+  if (!browserWatch) return
+  clearInterval(browserWatch.timer)
+  browserWatch = null
+}
 function leave() {
+  stopWatchingBrowsers()
   if (!signIn) return
   const {id,timer} = signIn
   signIn = null
@@ -458,7 +464,8 @@ function browserList() {
   return `<section class="sheet browsers"><h2>Browsers</h2>
     <p class="meta">Each browser here has owner access to this workshop.</p>
     <ul>${rows}</ul>
-    <div class="channel-tools flex"><button class="pill" data-action="add-browser">Add a browser</button></div></section>`
+    <div class="channel-tools flex"><button class="pill" data-action="add-browser">Add a browser</button>
+      <button class="link" data-action="sign-in">Sign in with a code</button></div></section>`
 }
 function channelPanel() {
   if (demo || !workspace.channel) return ''
@@ -1028,26 +1035,107 @@ function editor(id,given) {
   })
 }
 
+function renderDialogRequests(list) {
+  const box = $('#dialog-requests')
+  if (!box) return
+  if (!list?.length) {
+    box.hidden = true
+    box.replaceChildren()
+    return
+  }
+  box.hidden = false
+  box.innerHTML = `<h3>Browser requests</h3>
+    <ul>${list.map(r=>`<li class="person">
+      <div><div class="browser-req-name"><bdi>${escape(r.name)}</bdi></div>
+      <span class="meta">Expires at ${escape(expiry(r.expiresAt))}</span></div>
+      <strong>${escape(r.verification)}</strong>
+      <div class="flex"><button type="button" class="primary" data-action="approve-browser" data-id="${escape(r.id)}" data-verification="${escape(r.verification)}">Approve browser</button>
+      <button type="button" class="link danger" data-action="deny-browser" data-id="${escape(r.id)}">Deny</button></div>
+    </li>`).join('')}</ul>`
+}
+const copyTimers = new WeakMap()
+let lastCopyMessage = ''
+function legacyCopy(text) {
+  const previousFocus = document.activeElement
+  const field = Object.assign(document.createElement('textarea'), {value:text})
+  field.setAttribute('readonly', '')
+  field.style.cssText = 'position:fixed;inset-block-start:0;opacity:0'
+  document.body.append(field)
+  field.select()
+  try {
+    return document.execCommand('copy')
+  } finally {
+    field.remove()
+    previousFocus?.focus({preventScroll:true})
+  }
+}
+function reportCopy(button, ok) {
+  const tip = button.nextElementSibling
+  clearTimeout(copyTimers.get(button))
+  button.removeAttribute('data-copied')
+  button.removeAttribute('data-failed')
+  let message = ok ? 'Copied' : 'Copy failed'
+  if (message === lastCopyMessage) message += '\u00A0'
+  lastCopyMessage = message
+  if (tip) tip.textContent = ''
+  void button.offsetWidth
+  button.setAttribute(ok ? 'data-copied' : 'data-failed', '')
+  if (tip) requestAnimationFrame(() => { tip.textContent = message })
+  copyTimers.set(button, setTimeout(() => {
+    button.removeAttribute('data-copied')
+    button.removeAttribute('data-failed')
+    if (tip) tip.textContent = ''
+  }, 2000))
+}
+async function copyFrom(button, target) {
+  const text = target.matches('input,textarea') ? target.value : target.innerText.trim()
+  if (!text) return
+  let ok = false
+  try {
+    if (navigator.clipboard?.writeText) {
+      await navigator.clipboard.writeText(text)
+      ok = true
+    }
+  } catch {}
+  if (!ok) ok = legacyCopy(text)
+  if (!ok && target.matches('input,textarea')) target.select()
+  reportCopy(button, ok)
+}
+
 async function decide(button) {
-  if (demo || busy || !desk.contains(button)) return
+  const inDialog = contents.contains(button)
+  if (demo || busy || (!desk.contains(button) && !inDialog)) return
+  const container = inDialog ? contents : desk
   const {action,id,role,verification} = button.dataset
+  const targetName = inDialog ? workspace?.browserRequests?.find(r=>r.id===id)?.name : null
   // Join requests and browser requests are separate lists. Focus stays in the list of the decision.
-  const list = () => [...desk.querySelectorAll('.requests li')].filter(li=>li.querySelector(`[data-action="${action}"]`))
+  const list = () => [...container.querySelectorAll('.requests li')].filter(li=>li.querySelector(`[data-action="${action}"]`))
   const rowIndex = list().indexOf(button.closest('li'))
   const browser = action.endsWith('-browser')
   const path = (browser?'browsers/requests/':'requests/')+encodeURIComponent(id)
   const version = generation
+  let ok = false
   busy = true
   requestId++
   try {
     if (action.startsWith('approve')) await api(path,'POST',browser?{verification}:{role,verification})
     else await api(path,'DELETE')
+    ok = true
   } finally {
     busy = false
     // Another owner tab may have acted first. Never retry with a different role.
     if (version===generation) {
       await refresh()
-      if (version===generation && shade.hidden && !desk.hidden && workspace) {
+      if (version===generation && inDialog && !shade.hidden && workspace && $('#dialog-requests')) {
+        if (browserWatch) browserWatch.shown = JSON.stringify(workspace.browserRequests || [])
+        renderDialogRequests(workspace.browserRequests)
+        if (ok && targetName && action==='approve-browser') notice(targetName+' approved.')
+        const remaining = list()
+        const same = [...container.querySelectorAll('.requests button')].find(item => item.dataset.id===id && item.dataset.action===action)
+        const row = remaining.length ? remaining[Math.min(Math.max(rowIndex, 0), remaining.length - 1)] : null
+        const next = same || row?.querySelector(`[data-action="${action}"]`) || contents.querySelector('[data-action="cancel"]')
+        next?.focus()
+      } else if (version===generation && shade.hidden && !desk.hidden && workspace) {
         const remaining = list()
         const same = [...desk.querySelectorAll('.requests button')].find(item => item.dataset.id===id && item.dataset.action===action)
         const row = remaining.length ? remaining[Math.min(Math.max(rowIndex, 0), remaining.length - 1)] : null
@@ -1059,7 +1147,7 @@ async function decide(button) {
 }
 function awaitApproval({id,verification,expiresAt},name) {
   show('Waiting for approval',`<p>Pairing code</p>
-    <p><strong>${escape(verification)}</strong></p>
+    <p class="pairing-code"><strong>${escape(verification)}</strong></p>
     <p>In a signed-in browser, match this code under Browser requests and approve <bdi>${escape(name)}</bdi> by ${escape(expiry(expiresAt))}.</p>
     <button class="link danger" data-action="cancel">Cancel request</button>`)
   const check = async () => {
@@ -1249,24 +1337,68 @@ async function action(button) {
       break
     }
     case 'add-browser': {
-      const {code,expiresAt} = await api('browsers/code','POST',{})
-      show('Add a browser',`<p>Open Dashboard in the new browser and choose “Sign in with a code”. Enter this code by ${escape(expiry(expiresAt))}.</p>
-        <input aria-label="Sign-in code" readonly>
-        <p>The new browser shows a pairing code. Match it under Browser requests here before approving.</p>
+      const cohortId = workspace.workspaceId
+      const version = generation
+      const {code,expiresAt} = await api('browsers/code','POST',{},cohortId)
+      if (version !== generation || selected !== cohortId) break
+      show('Add a browser',`<p>Share <bdi><b>${escape(workspace.name)}</b></bdi> with another browser. Enter this code by ${escape(expiry(expiresAt))}.</p>
+        <div class="code-box">
+          <input id="sign-in-code" class="code-field" aria-label="Sign-in code" readonly>
+          <span class="copy-wrap">
+            <button type="button" class="pill copy-code" command="--copy" commandfor="sign-in-code"><svg class="icon-copy" width="16" height="16" viewBox="0 0 24 24" aria-hidden="true"><rect x="8" y="7" width="13" height="15" rx="3"/><path d="M15 7V5a3 3 0 0 0-3-3H6a3 3 0 0 0-3 3v9a3 3 0 0 0 3 3h2"/></svg><svg class="icon-done" width="16" height="16" viewBox="0 0 24 24" aria-hidden="true"><path d="m5 13 4 4L19 7"/></svg>Copy code</button>
+            <span class="copy-tip" role="status"></span>
+          </span>
+        </div>
+        <p>On the other browser, choose “Sign in with a code” from Dashboard, <strong>Workshop → Browsers</strong>, or <strong>Switch workshop</strong>.</p>
+        <p>The other browser shows a pairing code. Match it under <strong>Browser requests</strong> before approving.</p>
+        <div id="dialog-requests" class="requests dialog-requests" hidden></div>
         <button data-action="cancel" class="primary">Done</button>`)
-      const input = contents.querySelector('input')
+      const input = $('#sign-in-code')
       input.value = code
-      input.select()
+      renderDialogRequests(workspace.browserRequests)
+      const watch = {cohortId, shown:JSON.stringify(workspace.browserRequests || []), timer:null}
+      const poll = async () => {
+        if (version !== generation || selected !== cohortId || shade.hidden || browserWatch !== watch || Date.now() >= expiresAt) {
+          if (browserWatch === watch) stopWatchingBrowsers()
+          return
+        }
+        if (busy || document.visibilityState !== 'visible') return
+        const next = await api('state','GET',undefined,cohortId)
+        if (version !== generation || selected !== cohortId || shade.hidden || browserWatch !== watch) return
+        workspace = next
+        if (previous !== view()) render()
+        const serialized = JSON.stringify(next.browserRequests || [])
+        if (serialized !== watch.shown) {
+          watch.shown = serialized
+          const active = document.activeElement
+          const inside = $('#dialog-requests')?.contains(active)
+          const activeId = active?.dataset?.id
+          const activeAction = active?.dataset?.action
+          renderDialogRequests(next.browserRequests)
+          if (inside) {
+            const same = activeId && activeAction && $('#dialog-requests')?.querySelector(`[data-action="${activeAction}"][data-id="${CSS.escape(activeId)}"]`)
+            ;(same || $('#dialog-requests button') || contents.querySelector('[data-action="cancel"]'))?.focus({preventScroll:true})
+          }
+        }
+      }
+      watch.timer = setInterval(() => poll().catch(() => {}), 3000)
+      browserWatch = watch
       break
     }
-    case 'sign-in': form('Sign in with a code',`<p>In a signed-in browser, open Workshop and select “Add a browser” to get a code.</p>
-      <label>Sign-in code<input required name="code" autocomplete="off" autocapitalize="characters" spellcheck="false" maxlength="32"></label>
-      <label>Name for this browser<input required name="name" autocomplete="off" maxlength="64"></label>`,
-      'Request access',async data=>{
-        const name = data.get('name').trim()
-        const code = data.get('code').trim().toUpperCase().replace(/^([A-Z0-9]{4})([A-Z0-9]{4})$/,'$1-$2')
-        awaitApproval(await api('browsers/requests','POST',{code,name},null),name)
-      });break
+    case 'sign-in': {
+      const suggestedName = workspace?.browsers?.find(b=>b.current)?.name || lastBrowserName
+      form('Sign in with a code',`<p>In a signed-in browser, open <strong>Workshop → Browsers</strong> and select “Add a browser” to get a code.${workspace?' Your other workshops stay in this browser.':''}</p>
+        <label>Sign-in code<input required name="code" class="code-entry" placeholder="XXXX-XXXX" autocomplete="off" autocapitalize="characters" spellcheck="false" maxlength="32"></label>
+        <label>Name for this browser<input required name="name" autocomplete="off" maxlength="64" value="${escape(suggestedName)}" placeholder="e.g. Work laptop"></label>`,
+        'Request access',async data=>{
+          const name = data.get('name').trim()
+          const code = data.get('code').trim().toUpperCase().replace(/^([A-Z0-9]{4})[\s-]*([A-Z0-9]{4})$/,'$1-$2')
+          const request = await api('browsers/requests','POST',{code,name},null)
+          lastBrowserName = name
+          awaitApproval(request,name)
+        })
+      break
+    }
     case 'remove-browser': {
       const target = workspace.browsers.find(b=>b.id===id)
       if (target) confirmRemoval('Remove browser?',(target.current?'This browser':browserName(target))+' will lose access.',async()=>{
@@ -1286,7 +1418,19 @@ async function action(button) {
 }
 // A poll can replace an entire row between pressing and releasing the pointer.
 let pressedRequest
-desk.addEventListener('pointerdown',e=>{pressedRequest=e.target.closest('.requests button')})
+document.addEventListener('pointerdown',e=>{pressedRequest=e.target.closest('.requests button')})
+document.addEventListener('command',event=>{
+  if (event.command==='--copy') copyFrom(event.source,event.target)
+},true)
+if (!('CommandEvent' in window)) {
+  document.addEventListener('click',event=>{
+    if (event.defaultPrevented) return
+    const button=event.target.closest('button[command="--copy"]')
+    if (!button) return
+    const target=document.getElementById(button.getAttribute('commandfor'))
+    if (target) copyFrom(button,target)
+  })
+}
 document.addEventListener('click',e=>{
   if (e.target.closest('#contents a[href="#demo"]') && demo) return close()
   if (e.target.closest('#contents a[href="#dashboard"]') && !desk.hidden && !demo) return close()

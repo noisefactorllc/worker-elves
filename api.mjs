@@ -18,7 +18,7 @@ const votingWindow = 30_000
 // Members can keep a board active while its owner is away. Keep the
 // existing browser credential lifetime independent of server-side expiry.
 const ownerLifetime = 365 * day
-const maxCohorts = 8
+const maxCohorts = 24
 const maxBrowsers = 16
 // Bound text by encoded size independently of character limits. Leave space for
 // identities, indexes, page splits and transient writes under the database cap.

@@ -1134,6 +1134,107 @@ test('dashboard views, focus restoration and small-screen dialog error visibilit
     assert.deepEqual(await rows(owner), [['First browser', 'This browser', false]])
   })
 
+  await t.test('an established peer browser adds another workshop from Workshop -> Browsers and approves live', async st => {
+    const { root } = await startApp(st)
+    const owner = await browser.newPage(st)
+    const peer = await browser.newPage(st)
+    const press = async (page, selector) => { await page.focus(selector); await page.press('Enter') }
+    const fits = page => page.eval('[...document.querySelectorAll(".browsers li,.browsers .channel-tools,.requests li,#dialog")].every(e=>e.scrollWidth<=e.clientWidth)')
+    const narrow = page => page.cdp('Emulation.setDeviceMetricsOverride', { width: 320, height: 568, deviceScaleFactor: 1, mobile: true })
+
+    // Owner establishes a workshop with a coordinator.
+    const ownerCode = await createLiveWorkspace(owner, root)
+    const lead = await submitJoinRequest(root, ownerCode, 'Lead')
+    await owner.goto(root + '#home')
+    await owner.goto(root + '#dashboard')
+    await owner.waitFor(`document.querySelector('[data-action="approve"][data-id="${lead.id}"]')`)
+    await press(owner, `[data-action="approve"][data-id="${lead.id}"]`)
+    await owner.waitFor('!document.querySelector(".requests")')
+
+    // Peer already has its own workshop established.
+    await createLiveWorkspace(peer, root)
+    await peer.goto(root + '#home')
+    await peer.goto(root + '#dashboard')
+    await peer.waitFor('document.querySelector("#desk [data-action=settings]")')
+    await press(peer, '#desk [data-action="settings"]')
+    await peer.waitFor('document.querySelector("#contents input[name=name]")')
+    await peer.eval(`(() => {
+      const form = document.querySelector('#contents form')
+      form.querySelector('[name=name]').value = 'Peer Workshop'
+      form.requestSubmit()
+    })()`)
+    await peer.waitFor('document.querySelector("#shade").hidden && document.querySelector("#desk h1")?.textContent === "Peer Workshop"')
+
+    // Owner opens Add a browser on narrow viewport, sees workshop name, readable code and Copy code button.
+    await narrow(owner)
+    await press(owner, '.tabs [data-action="team"]')
+    await owner.waitFor('document.querySelector(".browsers [data-action=add-browser]")')
+    await press(owner, '.browsers [data-action="add-browser"]')
+    await owner.waitFor('document.querySelector("#sign-in-code")')
+    const signInCode = await owner.eval('document.querySelector("#sign-in-code").value')
+    assert.match(signInCode, /^[A-Z2-9]{4}-[A-Z2-9]{4}$/)
+    const dialogText = await owner.eval('document.querySelector("#contents").textContent')
+    assert.match(dialogText, /Share My workshop with another browser/)
+    assert.match(dialogText, /Workshop → Browsers/)
+    assert.match(dialogText, /Switch workshop/)
+    assert.ok(await fits(owner))
+    await owner.eval(`(() => {
+      window.__copied = ''
+      Object.defineProperty(navigator, 'clipboard', {
+        configurable: true,
+        value: { writeText: async text => { window.__copied = text } }
+      })
+    })()`)
+    await press(owner, '#contents .copy-code')
+    await owner.waitFor('document.querySelector("#contents .copy-tip")?.textContent.trim() === "Copied"')
+    assert.equal(await owner.eval('window.__copied'), signInCode)
+    assert.equal(await owner.eval('document.querySelector("#contents .copy-code").disabled'), false)
+    assert.ok(await fits(owner))
+
+    // Peer opens Workshop -> Browsers and signs in directly from there without losing Peer Workshop.
+    await narrow(peer)
+    await press(peer, '.tabs [data-action="team"]')
+    await peer.waitFor('document.querySelector(".browsers [data-action=sign-in]")')
+    assert.ok(await fits(peer))
+    await press(peer, '.browsers [data-action="sign-in"]')
+    await peer.waitFor('document.querySelector("#contents input[name=code]")')
+    assert.match(await peer.eval('document.querySelector("#contents").textContent'), /Your other workshops stay in this browser\./)
+    await peer.eval(`(() => {
+      const form = document.querySelector('#contents form')
+      form.querySelector('[name=code]').value = ${JSON.stringify(signInCode.toLowerCase().replace('-', ' '))}
+      form.querySelector('[name=name]').value = 'Studio Mac'
+      form.requestSubmit()
+    })()`)
+    await peer.waitFor('document.querySelector("#dialog-title").textContent === "Waiting for approval"')
+    const pairing = await peer.eval('document.querySelector("#contents .pairing-code strong").textContent')
+    assert.match(pairing, /^[A-Z2-9]{4}-[A-Z2-9]{4}$/)
+    assert.ok(await fits(peer))
+
+    // Owner's still-open Add a browser dialog receives the request live and approves it in place.
+    await owner.waitFor('document.querySelector("#dialog-requests [data-action=approve-browser]")', 10000)
+    assert.equal(await owner.eval('document.querySelector("#dialog-requests strong").textContent'), pairing)
+    assert.match(await owner.eval('document.querySelector("#dialog-requests").textContent'), /Studio Mac/)
+    assert.ok(await fits(owner))
+    await press(owner, '#dialog-requests [data-action="approve-browser"]')
+    await owner.waitFor('document.querySelector("#dialog-requests")?.hidden && document.querySelector("#notice").textContent === "Studio Mac approved."')
+    await press(owner, '#contents [data-action="cancel"]')
+    await owner.waitFor('document.querySelector("#shade").hidden')
+    assert.deepEqual(await owner.eval('[...document.querySelectorAll(".browsers li h3")].map(el => el.textContent)'), ['First browser', 'Studio Mac'])
+
+    // Peer switches to My workshop, keeps Peer Workshop in Switch workshop, and pre-fills its browser name next time.
+    await peer.waitFor('document.querySelector("#shade").hidden && document.querySelector("#desk h1")?.textContent === "My workshop"', 15000)
+    await press(peer, '#desk [data-action="cohorts"]')
+    await peer.waitFor('document.querySelectorAll("#contents .cohorts li").length === 2')
+    assert.deepEqual(
+      await peer.eval('[...document.querySelectorAll("#contents .cohorts bdi")].map(el => el.textContent).sort()'),
+      ['My workshop', 'Peer Workshop']
+    )
+    await press(peer, '#contents [data-action="sign-in"]')
+    await peer.waitFor('document.querySelector("#contents input[name=name]")')
+    assert.equal(await peer.eval('document.querySelector("#contents input[name=name]").value'), 'Studio Mac')
+    await peer.press('Escape')
+  })
+
   await t.test('Stages add named columns after their status, and the card editor moves a card into a stage', async st => {
     const { root } = await startApp(st)
     const page = await browser.newPage(st)
