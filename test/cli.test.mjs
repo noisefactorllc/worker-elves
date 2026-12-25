@@ -1075,6 +1075,11 @@ test('decision card subcommands file, list, read, ack, cancel and surface unacke
         cards: [], decisions: [answered], guard: { issues: [] },
     } }))
     assert.deepEqual(await run(['guard']), { clear: true, unackedDecisions: ['dec-1'] })
+    replies.set('/elves/api/state', () => ({ status: 200, data: {
+        id: 'agent-a', role: 'coordinator', members: [{ id: 'agent-a', role: 'coordinator', name: 'Morgan' }],
+        cards: [], decisions: [answered], guard: { issues: [], watchRequired: true },
+    } }))
+    assert.deepEqual(await run(['guard'], '', 2), { clear: false, issues: [{ action: 'watch' }], unackedDecisions: ['dec-1'] })
     const help = await new Promise(resolve => {
         const proc = spawn(process.execPath, [client, '--help'])
         let out = ''

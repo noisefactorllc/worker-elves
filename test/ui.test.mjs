@@ -1748,6 +1748,20 @@ test('dashboard views, focus restoration and small-screen dialog error visibilit
     const btnHeight = await page.eval(`document.querySelector('[data-decision-id="${d1.id}"] [data-action="answer-decision"]').getBoundingClientRect().height`)
     assert.ok(btnHeight >= 44, 'Decision option tap target should be at least 44px, got ' + btnHeight)
 
+    // A failed answer on choice 1 keeps focus on choice 1 (never moves focus to choice 0).
+    await page.eval(`(() => {
+      const orig = window.fetch
+      window.fetch = (url, opts) => String(url).includes('/decisions/${d1.id}/answer')
+        ? Promise.resolve(new Response(JSON.stringify({ error: 'Temporary failure' }), { status: 503, headers: { 'Content-Type': 'application/json' } }))
+        : orig(url, opts)
+      window.__restoreFetch = () => { window.fetch = orig }
+    })()`)
+    await page.eval(`document.querySelector('[data-decision-id="${d1.id}"] [data-action="answer-decision"][data-choice="1"]').click()`)
+    await page.waitFor('document.querySelector("#notice")?.textContent === "Temporary failure"')
+    assert.equal(await page.eval('document.activeElement?.dataset?.id'), d1.id)
+    assert.equal(await page.eval('document.activeElement?.dataset?.choice'), '1')
+    await page.eval('window.__restoreFetch()')
+
     // Tap first option -> Recorded · waiting for coordinator, live notice shown, and focus moves to next open decision (d2).
     await page.eval(`document.querySelector('[data-decision-id="${d1.id}"] [data-action="answer-decision"][data-choice="0"]').click()`)
     await page.waitFor(`/Recorded · waiting for coordinator/.test(document.querySelector('[data-decision-id="${d1.id}"]')?.textContent || '')`)

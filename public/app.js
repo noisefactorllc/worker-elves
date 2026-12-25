@@ -1224,7 +1224,8 @@ async function handleDecision(button) {
       if (version === generation && shade.hidden && !desk.hidden && workspace) {
         if (ok) notice(action === 'answer-decision' ? 'Decision recorded.' : 'Decision cancelled.')
         const remaining = list()
-        const same = [...desk.querySelectorAll('.decisions button')].find(item => item.dataset.id === id && item.dataset.action === action)
+        const same = [...desk.querySelectorAll('.decisions button')].find(item =>
+          item.dataset.id === id && item.dataset.action === action && item.dataset.choice === choice)
         const row = remaining.length ? remaining[Math.min(Math.max(rowIndex, 0), remaining.length - 1)] : null
         const next = same || row?.querySelector('[data-action="answer-decision"]') || desk.querySelector('.tabs [aria-pressed="true"]')
         next?.focus()
