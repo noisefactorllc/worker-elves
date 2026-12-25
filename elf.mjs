@@ -42,7 +42,7 @@ const help = `Worker Elves — node elf.mjs COMMAND [--profile NAME]
   reviews CARD_ID                            List review policy, authors and verdicts for a card
   decisions                                  List the workshop’s owner decision cards
   decision DECISION_ID                       Read one decision card by ID
-  decide                                     File an owner decision card JSON object from stdin
+  decide                                     File an owner decision card JSON (title, 2–6 options) from stdin
   ack DECISION_ID REVISION                   Coordinator acknowledges a recorded owner decision
   cancel-decision DECISION_ID REVISION       Cancel an open owner decision card
   stages list                                List the workshop’s stages

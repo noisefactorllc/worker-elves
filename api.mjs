@@ -370,7 +370,7 @@ const schema = `
   CREATE TABLE IF NOT EXISTS decisions (
     id TEXT PRIMARY KEY,
     workspace TEXT NOT NULL REFERENCES workspaces(id) ON DELETE CASCADE,
-    card TEXT REFERENCES cards(id) ON DELETE SET NULL,
+    card TEXT REFERENCES cards(id) ON UPDATE CASCADE ON DELETE SET NULL,
     title TEXT NOT NULL,
     rationale TEXT NOT NULL,
     options TEXT NOT NULL,
@@ -391,6 +391,7 @@ const schema = `
     seenAt INTEGER
   );
   CREATE INDEX IF NOT EXISTS decisions_by_workspace ON decisions(workspace, createdAt DESC);
+  CREATE INDEX IF NOT EXISTS decisions_by_card ON decisions(card) WHERE card IS NOT NULL;
   CREATE TABLE IF NOT EXISTS messages (
     id INTEGER PRIMARY KEY AUTOINCREMENT, workspace TEXT NOT NULL REFERENCES workspaces(id),
     sender TEXT NOT NULL, recipient TEXT NOT NULL, body TEXT NOT NULL, createdAt INTEGER NOT NULL, expiresAt INTEGER
@@ -616,6 +617,9 @@ function cardUsage(db, workspace, completed) {
 // A brief list leaves out the long texts. A client that edits a card must read the full state.
 function brief({ description, evidence, ...card }) {
   return card
+}
+function briefDecision({ rationale, ...decision }) {
+  return decision
 }
 
 function boardPage(db, workspace, requested, owner) {
@@ -2130,7 +2134,10 @@ export function createApi({ dbPath, origin, basePath, trustProxy = false, client
       const page = url.searchParams.get('history') ?? '1'
       check(/^[1-9]\d{0,5}$/.test(page), 400, 'Invalid history page')
       const state = isOwner ? dashboard(workspace, Number(page)) : inspect(workspace, actor, now, Number(page))
-      if (url.searchParams.get('brief') === '1') state.cards = state.cards.map(brief)
+      if (url.searchParams.get('brief') === '1') {
+        state.cards = state.cards.map(brief)
+        state.decisions = state.decisions.map(briefDecision)
+      }
       return state
     }
     if (method === 'GET' && path === '/record') {
@@ -2239,13 +2246,18 @@ export function createApi({ dbPath, origin, basePath, trustProxy = false, client
       if (path === '/decisions' && post) {
         check(['member', 'coordinator'].includes(actor.role), 403, 'Only agents can file decision cards')
         fields(input, ['title', 'rationale', 'options', 'card', 'desktopFallback', 'expiresInSeconds'])
-        const title = text(input.title, 'title', 120, true)
+        const singleLine = (value, field, limit) => {
+          check(typeof value === 'string' && !/[\p{C}\p{Zl}\p{Zp}\p{Default_Ignorable_Code_Point}]/u.test(value),
+            400, 'Invalid ' + field)
+          return text(value.normalize('NFKC'), field, limit, true)
+        }
+        const title = singleLine(input.title, 'title', 120)
         const rationale = text(input.rationale ?? '', 'rationale', 2000)
         const desktopFallback = text(input.desktopFallback ?? '', 'desktopFallback', 300)
         check(Array.isArray(input.options) && input.options.length >= 2 && input.options.length <= 6,
           400, 'Provide 2 to 6 decision options')
-        const options = input.options.map(opt => text(opt, 'option', 80, true))
-        const seenOptions = new Set(options.map(opt => opt.normalize('NFKC').toLowerCase()))
+        const options = input.options.map(opt => singleLine(opt, 'option', 80))
+        const seenOptions = new Set(options.map(opt => opt.toLowerCase()))
         check(seenOptions.size === options.length, 400, 'Decision options must be distinct')
         let card = null
         if (input.card !== undefined && input.card !== null && input.card !== '') {
@@ -2315,13 +2327,21 @@ export function createApi({ dbPath, origin, basePath, trustProxy = false, client
           check(changed.changes === 1, 409, 'This decision changed. Reload before answering.')
           const lead = query("SELECT id FROM members WHERE workspace=? AND role='coordinator'", workspace)
           const authorMember = query("SELECT id FROM members WHERE workspace=? AND id=? AND role IN ('member','coordinator')", workspace, row.authorId)
-          const targets = new Set([lead?.id, authorMember?.id].filter(Boolean))
-          const wakeBody = `Decision answered (${decisionId}): "${row.title}" -> "${choiceLabel}"${note ? ` (${note})` : ''}. Check state or decision ${decisionId} and acknowledge once seen.`
-          for (const to of targets) {
+          // Send only fixed system text with the decision ID under the owner identity, never agent-written text.
+          let woke = false
+          if (lead) {
             run(`INSERT INTO messages(id,workspace,sender,recipient,body,createdAt) VALUES(?,?,'owner',?,?,?)`,
-              messageId('messages', workspace), workspace, to, wakeBody, now)
+              messageId('messages', workspace), workspace, lead.id,
+              `Decision ${decisionId} was answered by the owner. Read decision ${decisionId} and acknowledge it once seen.`, now)
+            woke = true
           }
-          if (targets.size) prune('messages', workspace, messageOverhead)
+          if (authorMember && authorMember.id !== lead?.id) {
+            run(`INSERT INTO messages(id,workspace,sender,recipient,body,createdAt) VALUES(?,?,'owner',?,?,?)`,
+              messageId('messages', workspace), workspace, authorMember.id,
+              `Decision ${decisionId} was answered by the owner. Read decision ${decisionId} for the recorded choice.`, now)
+            woke = true
+          }
+          if (woke) prune('messages', workspace, messageOverhead)
           return readDecision(query('SELECT * FROM decisions WHERE workspace=? AND id=?', workspace, decisionId), now)
         }
         if (sub === 'ack' && post) {

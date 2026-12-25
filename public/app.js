@@ -467,7 +467,7 @@ function decisionCards() {
     return `<li class="decision-card" data-decision-id="${escape(d.id)}">
       <div class="decision-head">
         <h3><bdi>${escape(d.title)}</bdi></h3>
-        <span class="meta">${linked ? `Card: <bdi>${escape(linked)}</bdi> · ` : ''}Asked by <bdi>${escape(d.author)}</bdi> · Expires at ${escape(expiry(d.expiresAt))}</span>
+        <span class="meta">${linked ? `Card: <bdi>${escape(linked)}</bdi> · ` : ''}Asked by <bdi>${escape(d.author)}</bdi> · Expires ${escape(dateAndTime(d.expiresAt))}</span>
       </div>
       ${d.rationale ? `<p class="decision-rationale"><bdi>${escape(d.rationale)}</bdi></p>` : ''}
       ${d.desktopFallback ? `<p class="decision-desktop"><strong>Finish on desktop:</strong> <bdi>${escape(d.desktopFallback)}</bdi></p>` : ''}
@@ -1191,6 +1191,8 @@ function newRequestId() {
 async function handleDecision(button) {
   if (demo || busy || !desk.contains(button)) return
   const { action, id, revision, choice } = button.dataset
+  const list = () => [...desk.querySelectorAll('.decisions .decision-card:not(.decision-recorded)')]
+  const rowIndex = list().indexOf(button.closest('li'))
   const cohort = workspace.workspaceId
   const version = generation
   const rev = Number(revision)
@@ -1201,6 +1203,7 @@ async function handleDecision(button) {
     reqId = newRequestId()
     decisionRequests.set(key, reqId)
   }
+  let ok = false
   busy = true
   requestId++
   try {
@@ -1210,12 +1213,23 @@ async function handleDecision(button) {
       await api('decisions/' + encodeURIComponent(id) + '/cancel', 'POST', { revision: rev }, cohort)
     }
     decisionRequests.delete(key)
+    ok = true
   } catch (error) {
     if (error.status === 409) decisionRequests.delete(key)
     if (cohort === selected) throw error
   } finally {
     busy = false
-    if (version === generation) await refresh()
+    if (version === generation) {
+      await refresh()
+      if (version === generation && shade.hidden && !desk.hidden && workspace) {
+        if (ok) notice(action === 'answer-decision' ? 'Decision recorded.' : 'Decision cancelled.')
+        const remaining = list()
+        const same = [...desk.querySelectorAll('.decisions button')].find(item => item.dataset.id === id && item.dataset.action === action)
+        const row = remaining.length ? remaining[Math.min(Math.max(rowIndex, 0), remaining.length - 1)] : null
+        const next = same || row?.querySelector('[data-action="answer-decision"]') || desk.querySelector('.tabs [aria-pressed="true"]')
+        next?.focus()
+      }
+    }
   }
 }
 async function decide(button) {

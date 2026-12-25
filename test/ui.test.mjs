@@ -1701,7 +1701,7 @@ test('dashboard views, focus restoration and small-screen dialog error visibilit
   await t.test('phone-first decision cards record answers atomically and show Recorded then Seen by coordinator', async st => {
     const { root } = await startApp(st)
     const page = await browser.newPage(st)
-    await page.cdp('Emulation.setDeviceMetricsOverride', { width: 375, height: 812, deviceScaleFactor: 2, mobile: true })
+    await page.cdp('Emulation.setDeviceMetricsOverride', { width: 320, height: 640, deviceScaleFactor: 2, mobile: true })
     await createLiveWorkspace(page, root)
 
     // Enroll a coordinator via API using the browser session's pairing code.
@@ -1714,14 +1714,16 @@ test('dashboard views, focus restoration and small-screen dialog error visibilit
     }).then(r => r.json())
     await page.eval(`fetch('${root}/api/requests/${req.id}', { method: 'POST', headers: { 'Content-Type': 'application/json' }, body: JSON.stringify({ role: 'coordinator', verification: '${req.verification}' }) })`)
 
-    // Coordinator files two decision cards (one with HTML-escaping check and desktop fallback).
+    // Coordinator files two decision cards, including an 80-char option and HTML-escaping check at 320px.
+    const longOption = 'Roll out canary release across primary region first and hold secondary 24 hours!'
+    assert.equal(longOption.length, 80)
     const d1 = await fetch(root + '/api/decisions', {
       method: 'POST',
       headers: { 'Content-Type': 'application/json', Authorization: 'Bearer ' + token },
       body: JSON.stringify({
         title: 'Choose deploy target <img src=x onerror=alert(1)>',
         rationale: 'Staging is green; ready to pick rollout.',
-        options: ['Canary', 'Production'],
+        options: [longOption, 'Promote directly to full production right now'],
         desktopFallback: 'Complete hardware key tap on desktop if prompted.',
       }),
     }).then(r => r.json())
@@ -1734,19 +1736,29 @@ test('dashboard views, focus restoration and small-screen dialog error visibilit
 
     await page.eval('window.dispatchEvent(new Event("visibilitychange"))')
     await page.waitFor(`document.querySelector('.decisions [data-decision-id="${d1.id}"]')`)
-    // Verify HTML is safely escaped and tap target meets 44px mobile touch size.
+    // Verify HTML is safely escaped, 80-char options wrap without clipping at 320px, expiry includes date, and tap target >= 44px.
     assert.equal(await page.eval('document.querySelectorAll(".decisions img").length'), 0)
+    assert.equal(await page.eval('document.querySelector(".decisions").scrollWidth <= document.querySelector(".decisions").clientWidth'), true)
+    assert.equal(await page.eval(`(() => {
+      const sheet = document.querySelector('.decisions').getBoundingClientRect()
+      return [...document.querySelectorAll('.decisions .decision-options button')].every(b => b.getBoundingClientRect().right <= sheet.right + 1)
+    })()`), true)
+    assert.match(await page.eval(`document.querySelector('[data-decision-id="${d1.id}"] .meta').textContent`), /Expires .*,/)
     assert.match(await page.eval(`document.querySelector('[data-decision-id="${d1.id}"] .decision-desktop').textContent`), /Finish on desktop: Complete hardware key tap/)
     const btnHeight = await page.eval(`document.querySelector('[data-decision-id="${d1.id}"] [data-action="answer-decision"]').getBoundingClientRect().height`)
     assert.ok(btnHeight >= 44, 'Decision option tap target should be at least 44px, got ' + btnHeight)
 
-    // Tap first option -> Recorded · waiting for coordinator.
+    // Tap first option -> Recorded · waiting for coordinator, live notice shown, and focus moves to next open decision (d2).
     await page.eval(`document.querySelector('[data-decision-id="${d1.id}"] [data-action="answer-decision"][data-choice="0"]').click()`)
     await page.waitFor(`/Recorded · waiting for coordinator/.test(document.querySelector('[data-decision-id="${d1.id}"]')?.textContent || '')`)
+    assert.equal(await page.eval('document.querySelector("#notice").textContent'), 'Decision recorded.')
+    assert.equal(await page.eval('document.activeElement?.dataset?.id'), d2.id)
 
-    // Cancel second decision cleanly.
+    // Cancel second (last open) decision -> removed, notice shown, focus moves to active tab (not body).
     await page.eval(`document.querySelector('[data-decision-id="${d2.id}"] [data-action="cancel-decision"]').click()`)
     await page.waitFor(`!document.querySelector('[data-decision-id="${d2.id}"]')`)
+    assert.equal(await page.eval('document.querySelector("#notice").textContent'), 'Decision cancelled.')
+    assert.equal(await page.eval('document.activeElement?.getAttribute("aria-pressed")'), 'true')
 
     // Coordinator acks d1 -> dashboard updates to Seen by River.
     const ack = await fetch(root + '/api/decisions/' + d1.id + '/ack', {

@@ -240,17 +240,17 @@ ul{padding:0;margin:0;list-style:none}
 .requests strong{font-family:var(--hf-font-family-mono);font-size:var(--hf-size-xl);letter-spacing:.06em;font-variant-numeric:tabular-nums;color:var(--hf-accent)}
 .requests .flex{gap:var(--hf-space-4-half)}
 .requests .primary{font-size:var(--hf-size-ui);padding:var(--hf-space-2) var(--hf-space-4)}
-.decisions ul{display:grid;gap:var(--hf-space-4)}
-.decision-card{display:grid;gap:var(--hf-space-2-half);padding-top:var(--hf-space-4);border-top:var(--hf-border-width) solid var(--hf-border-subtle)}
+.decisions ul{display:grid;grid-template-columns:minmax(0,1fr);gap:var(--hf-space-4)}
+.decision-card{display:grid;grid-template-columns:minmax(0,1fr);gap:var(--hf-space-2-half);padding-top:var(--hf-space-4);border-top:var(--hf-border-width) solid var(--hf-border-subtle)}
 .decision-card:first-child{padding-top:0;border-top:0}
-.decision-head{display:grid;gap:var(--hf-space-1)}
+.decision-head{display:grid;grid-template-columns:minmax(0,1fr);gap:var(--hf-space-1)}
 .decision-head h3,.decision-rationale,.decision-desktop{margin:0;overflow-wrap:anywhere}
 .decision-rationale{white-space:pre-wrap;font-size:var(--hf-size-ui)}
 .decision-desktop{background:var(--hf-warning-bg);color:var(--hf-warning);padding:var(--hf-space-2-half) var(--hf-space-3-half);border-radius:var(--hf-radius-lg);font-size:var(--hf-size-base);font-weight:var(--hf-weight-semibold)}
 .decision-options{display:flex;flex-wrap:wrap;align-items:center;gap:var(--hf-space-2-half);margin-top:var(--hf-space-1)}
-.decision-options button{min-height:44px}
-.decisions strong{font-family:inherit;font-size:inherit;letter-spacing:normal;color:inherit}
-.decision-recorded .meta strong{color:var(--hf-text-normal)}
+.sheet.decisions .decision-options button{min-height:44px;white-space:normal;width:auto;max-width:100%;text-align:left;overflow-wrap:anywhere}
+.sheet.decisions strong{font-family:inherit;font-size:inherit;letter-spacing:normal;color:inherit}
+.sheet.decisions .decision-recorded .meta strong{color:var(--hf-text-normal)}
 .row{display:grid;align-items:center;grid-template-columns:152px 1fr 24% 18px;gap:var(--hf-space-3)}
 .board li{content-visibility:auto;contain-intrinsic-block-size:auto 71px}
 .row:hover{background:var(--hf-bg-muted)}

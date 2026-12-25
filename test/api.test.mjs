@@ -4915,6 +4915,8 @@ test('structured decision cards enforce CAS, idempotent requestId, Recorded vs S
   assert.equal((await send('POST', '/decisions', { ...member, body: { title: 'X', options: ['Only one'] } })).status, 400)
   assert.equal((await send('POST', '/decisions', { ...member, body: { title: 'X', options: ['1','2','3','4','5','6','7'] } })).status, 400)
   assert.equal((await send('POST', '/decisions', { ...member, body: { title: 'X', options: ['Ship', 'ship'] } })).status, 400)
+  assert.equal((await send('POST', '/decisions', { ...member, body: { title: 'Bad\nline', options: ['A', 'B'] } })).status, 400)
+  assert.equal((await send('POST', '/decisions', { ...member, body: { title: 'X', options: ['Ship', 'Ship\u200b'] } })).status, 400)
   assert.equal((await send('POST', '/decisions', { ...member, body: { title: 'Leak ' + member.token, options: ['A', 'B'] } })).status, 400)
   assert.equal((await send('POST', '/decisions', { ...member, body: { title: 'X', card: '00000000-0000-4000-8000-000000000000', options: ['A', 'B'] } })).status, 400)
 
@@ -4935,8 +4937,15 @@ test('structured decision cards enforce CAS, idempotent requestId, Recorded vs S
   assert.equal(d.desktopFallback, 'Approve hardware signing prompt on desktop if needed.')
   assert.equal('delivery' in d, false)
 
-  // Cohort isolation on read, answer, ack, cancel.
+  // Cohort isolation on read, answer, ack, cancel, and brief state omits rationale.
+  const strangerLead = await enroll(stranger, 'Stranger', 'coordinator')
   assert.equal((await send('GET', '/decisions/' + d.id, { cookie: stranger })).status, 404)
+  assert.equal((await send('POST', '/decisions/' + d.id + '/answer', { cookie: stranger, body: { revision: 1, choice: 0, requestId: 'req-stranger-1' } })).status, 404)
+  assert.equal((await send('POST', '/decisions/' + d.id + '/ack', { ...strangerLead, body: { revision: 1 } })).status, 404)
+  assert.equal((await send('POST', '/decisions/' + d.id + '/cancel', { cookie: stranger, body: { revision: 1 } })).status, 404)
+  const briefDecision = (await send('GET', '/state?brief=1', lead)).data.decisions.find(x => x.id === d.id)
+  assert.equal(briefDecision.title, 'Publish release channel')
+  assert.equal('rationale' in briefDecision, false)
   assert.equal((await send('POST', '/decisions/' + d.id + '/answer', { ...lead, body: { revision: 1, choice: 0, requestId: 'req-lead-1' } })).status, 403)
   assert.equal((await send('POST', '/decisions/' + d.id + '/ack', { ...lead, body: { revision: 1 } })).status, 409)
 
@@ -4973,12 +4982,16 @@ test('structured decision cards enforce CAS, idempotent requestId, Recorded vs S
     cookie, body: { revision: 1, choice: 1, requestId: 'req-desktop-002' }
   })).status, 409)
 
-  // Verify single owner wake message reached both coordinator and authoring member.
+  // Verify single owner wake message reached coordinator (with ack) and member author (without ack) using fixed text only.
   const leadMsgs = (await send('GET', '/messages?after=0', lead)).data.messages.filter(m => m.from === 'owner')
   const memberMsgs = (await send('GET', '/messages?after=0', member)).data.messages.filter(m => m.from === 'owner')
   assert.equal(leadMsgs.length, 1)
   assert.equal(memberMsgs.length, 1)
-  assert.match(leadMsgs[0].body, /Canary first/)
+  assert.ok(leadMsgs[0].body.includes(d.id) && /acknowledge/i.test(leadMsgs[0].body))
+  assert.equal(leadMsgs[0].body.includes('Canary first'), false)
+  assert.equal(leadMsgs[0].body.includes('Publish release channel'), false)
+  assert.ok(memberMsgs[0].body.includes(d.id) && !/acknowledge/i.test(memberMsgs[0].body))
+  assert.equal(memberMsgs[0].body.includes('Canary first'), false)
 
   // Member cannot ack (403); coordinator ack transitions Recorded -> Seen with CAS.
   assert.equal((await send('POST', '/decisions/' + d.id + '/ack', { ...member, body: { revision: 2 } })).status, 403)
