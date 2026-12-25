@@ -1304,7 +1304,47 @@ test('leader recovery, stale ballots, membership changes and owner choice fence 
   assert.equal((await peek()).election,undefined)
 })
 
-test('an unattended inbox can trigger an election even with a live watch, but reading and writing count', async t => {
+test('a quiet workshop still needs its coordinator until the other members finish draining', async t => {
+  const { send, workspace, enroll } = await setup(t)
+  const cookie = await workspace()
+  const lead = await enroll(cookie,'Lead','coordinator')
+  const guard = async () => (await send('GET','/state',lead)).data.guard
+  assert.equal((await guard()).watchRequired,false)
+  const member = await enroll(cookie,'Member')
+  assert.equal((await guard()).watchRequired,true)
+  const { data:card } = await send('POST','/cards',{...lead,body:{title:'Work',assignee:member.id,status:'working'}})
+  const { workspaceId } = (await send('GET','/state',{cookie})).data
+  const rotate = draining => send('POST','/rotation',{cookie,headers:{'x-cohort-id':workspaceId},body:{memberId:member.id,draining}})
+  assert.equal((await rotate(true)).status,200)
+  assert.equal((await guard()).watchRequired,true)
+  assert.equal((await send('PATCH','/cards/'+card.id,{...member,body:{revision:card.revision,status:'done'}})).status,200)
+  assert.equal((await guard()).watchRequired,false)
+  assert.equal((await rotate(false)).status,200)
+  assert.equal((await guard()).watchRequired,true)
+})
+
+test('an unanswered request wakes the coordinator even after a read advances the cursor', async t => {
+  const { send, workspace, enroll, reopen, dbPath } = await setup(t)
+  const cookie = await workspace()
+  const lead = await enroll(cookie,'Lead','coordinator')
+  const member = await enroll(cookie,'Member')
+  const {data:{id}} = await send('POST','/messages',{...member,body:{to:lead.id,body:'Need a decision'}})
+  reopen(() => {
+    const db = new DatabaseSync(dbPath)
+    try { db.exec('ALTER TABLE coordination DROP COLUMN firstReadAt') } finally { db.close() }
+  })
+  const watch = async actor => (await send('GET','/messages?watch=1&after='+id,actor)).data
+  await send('GET','/messages',lead)
+  reopen()
+  const waiting = await watch(lead)
+  assert.deepEqual(waiting.messages,[])
+  assert.equal(waiting.replyRequired,true)
+  assert.equal((await watch(member)).replyRequired,undefined)
+  assert.equal((await send('POST','/messages',{...lead,body:{to:member.id,replyTo:id,body:'Proceed'}})).status,201)
+  assert.equal((await watch(lead)).replyRequired,undefined)
+})
+
+test('an unattended inbox can trigger an election even with a live watch and unrelated broadcasts', async t => {
   let now = Date.now()
   t.mock.method(Date,'now',()=>now)
   const { send, workspace, enroll } = await setup(t)
@@ -1323,12 +1363,44 @@ test('an unattended inbox can trigger an election even with a live watch, but re
   assert.equal((await send('GET','/messages',lead)).data.leadership.election,undefined)
   now += 900000
   await say(lead,'all')
-  assert.equal((await send('GET','/state',member)).data.leadership.election,undefined)
+  assert.equal((await send('GET','/state',member)).data.leadership.election.reason,'unattended')
   now += 900000
   await watch()
   const { ballot,term } = (await send('GET','/state',member)).data.leadership
   assert.equal((await send('POST','/votes',{...member,body:{term,candidate:ballot}})).status,200)
   assert.equal((await watch()).coordinatorId,member.id)
+})
+
+test('empty reads, repeated reads and unrelated writes cannot keep an unanswered request from a handoff', async t => {
+  let now = Date.now()
+  t.mock.method(Date,'now',()=>now)
+  const { send, workspace, enroll, reopen } = await setup(t)
+  const cookie = await workspace()
+  const lead = await enroll(cookie,'Lead','coordinator')
+  const sender = await enroll(cookie,'Sender')
+  const next = await enroll(cookie,'Next')
+  const state = async who => (await send('GET','/state',who)).data.leadership
+  const post = (from,to) => send('POST','/messages',{...from,body:{to,body:'Question'}})
+  const {data:{id}} = await post(sender,lead.id)
+  now += 900000
+  await send('GET','/messages?after='+id,lead)
+  assert.equal((await state(next)).election.reason,'unattended')
+  await send('GET','/messages',lead)
+  assert.equal((await state(next)).election,undefined)
+  now += 899999
+  await send('GET','/messages?guard=1',lead)
+  reopen()
+  assert.equal((await state(next)).election,undefined)
+  now++
+  const { term, ballot } = await state(next)
+  assert.equal(ballot,next.id)
+  const vote = who => send('POST','/votes',{...who,body:{term,candidate:ballot}})
+  assert.equal((await vote(next)).status,200)
+  await post(lead,'all')
+  assert.equal((await vote(sender)).status,200)
+  assert.equal((await state(sender)).resend,true)
+  assert.equal((await state(sender)).coordinatorId,next.id)
+  assert.ok(!(await send('GET','/messages',next)).data.messages.some(m=>m.id===id))
 })
 
 test('two agents keep their roles while each works for minutes without a check-in, and a long absence still passes the role', async t => {

@@ -225,7 +225,7 @@ const schema = `
   CREATE TABLE IF NOT EXISTS coordination (
     member TEXT PRIMARY KEY REFERENCES members(id) ON DELETE CASCADE,
     coordinator TEXT NOT NULL REFERENCES members(id) ON DELETE CASCADE,
-    contacted INTEGER, pending INTEGER, firstId INTEGER, opened INTEGER, seen INTEGER,
+    contacted INTEGER, pending INTEGER, firstId INTEGER, opened INTEGER, seen INTEGER, firstReadAt INTEGER,
     dismissed INTEGER, reason TEXT
   );
   CREATE INDEX IF NOT EXISTS coordination_by_leader ON coordination(coordinator);
@@ -1292,6 +1292,10 @@ export function createApi({ dbPath, origin, basePath, trustProxy = false, client
       COMMIT;`)
   }
 
+  if (!db.prepare('PRAGMA table_info(coordination)').all().some(col => col.name === 'firstReadAt')) {
+    db.exec('ALTER TABLE coordination ADD COLUMN firstReadAt INTEGER')
+  }
+
   if (!db.prepare('PRAGMA table_info(workspaces)').all().some(col => col.name === 'pending')) {
     db.exec(`BEGIN IMMEDIATE;
       ALTER TABLE workspaces ADD COLUMN pending INTEGER NOT NULL DEFAULT 0;`)
@@ -1446,6 +1450,12 @@ export function createApi({ dbPath, origin, basePath, trustProxy = false, client
     db.prepare('UPDATE leadership SET activeAt=?,retired=? WHERE workspace=?').run(now, retired, workspace)
   }
 
+  // The first delivery starts the time to answer. Further reads and unrelated
+  // activity cannot extend it.
+  function unattended(coordinator, now) {
+    return db.prepare(`SELECT 1 FROM coordination WHERE coordinator=? AND pending IS NOT NULL
+      AND coalesce(firstReadAt,opened)<=? LIMIT 1`).get(coordinator, now - unattendedTimeout)
+  }
   function leadership(workspace, actor, now) {
     const record = db.prepare(`SELECT l.*,m.id,m.lastSeen,m.lastWatch,m.lastRead FROM leadership l
       LEFT JOIN current_members m ON m.workspace=l.workspace AND m.role='coordinator'
@@ -1458,8 +1468,7 @@ export function createApi({ dbPath, origin, basePath, trustProxy = false, client
     let reason
     if (!id) reason = 'vacant'
     else if (now - Math.max(activeAt, lastSeen, lastWatch, lastRead) >= coordinatorTimeout) reason = 'offline'
-    else if (now - Math.max(activeAt, lastRead) >= unattendedTimeout &&
-      db.prepare('SELECT 1 FROM coordination WHERE coordinator=? AND opened<=?').get(id, now - unattendedTimeout)) reason = 'unattended'
+    else if (unattended(id, now)) reason = 'unattended'
     let { candidate, deadline } = record
     if (candidate && (!reason || now >= deadline)) {
       nextTerm(workspace)
@@ -1496,8 +1505,9 @@ export function createApi({ dbPath, origin, basePath, trustProxy = false, client
       db.prepare(`DELETE FROM ${table} WHERE ${scope} AND id<=?`).run(workspace, cutoff)
     }
   }
-  function guard(workspace, coordinator, now) {
+  function guard(workspace, coordinator, now, roster) {
     const result = coordinatorGuard(db, workspace, coordinator, now, origin + basePath)
+    result.watchRequired = roster.some(m => m.role === 'member' && m.rotation?.status !== 'drained')
     const dispatch = cloud?.dispatch?.(workspace, coordinator)
     const { memberIds:members, work } = idleMembers(db, workspace, coordinator, now)
     // Earlier clients hold the turn for every ID in memberIds. The members list tells a current client which are agents.
@@ -1520,7 +1530,7 @@ export function createApi({ dbPath, origin, basePath, trustProxy = false, client
         requests: db.prepare('SELECT id,name,verification,expiresAt FROM requests WHERE workspace=? AND expiresAt>? ORDER BY rowid')
           .all(workspace, now)
       } : { id: actor.id }),
-      ...(actor.role === 'coordinator' ? { guard:guard(workspace, actor.id, now) } : {}),
+      ...(actor.role === 'coordinator' ? { guard:guard(workspace, actor.id, now, members) } : {}),
       ...(actor.role === 'member' && !own ? { instruction:memberRoutine } : {}),
       members, drainAll:!!db.prepare('SELECT 1 FROM drain_all WHERE workspace=?').get(workspace),
       ...(own ? { rotation:{ ...own, instruction:wrapUp } } : {}),
@@ -2007,7 +2017,8 @@ export function createApi({ dbPath, origin, basePath, trustProxy = false, client
       renew(workspace)
       if (leader && path !== '/step-down') {
         run('UPDATE leadership SET activeAt=? WHERE workspace=?', now, workspace)
-        if (query('SELECT 1 FROM leadership WHERE workspace=? AND candidate IS NOT NULL', workspace)) nextTerm(workspace)
+        if (query('SELECT 1 FROM leadership WHERE workspace=? AND candidate IS NOT NULL', workspace) &&
+            !unattended(actor.id, now)) nextTerm(workspace)
       }
     } else if (path === '/state' || path === '/messages' || path === '/skills' || skillId || cardGet ||
       (leader && (path === '/channel' || path === '/channel/messages'))) {
@@ -2519,7 +2530,7 @@ export function createApi({ dbPath, origin, basePath, trustProxy = false, client
       const { memberId, messageId } = input
       const reason = text(input.reason, 'reason', 300, true)
       check(typeof memberId === 'string' && Number.isSafeInteger(messageId) && messageId > 0, 400, 'Invalid notice')
-      const result = run(`UPDATE coordination SET dismissed=pending,reason=?,pending=NULL,firstId=NULL,opened=NULL,seen=NULL
+      const result = run(`UPDATE coordination SET dismissed=pending,reason=?,pending=NULL,firstId=NULL,opened=NULL,seen=NULL,firstReadAt=NULL
         WHERE coordinator=? AND member=? AND pending=? AND seen=pending`, reason, actor.id, memberId, messageId)
       check(result.changes, 409, 'Read the latest messages before dismissing')
       return { ok: true }
@@ -2536,7 +2547,7 @@ export function createApi({ dbPath, origin, basePath, trustProxy = false, client
           check(leader, 403, 'Coordinator only')
           check(recipient?.role === 'member' && Number.isSafeInteger(replyTo) && replyTo > 0, 400, 'Invalid reply')
           // A message that arrived after the read must not be cleared by this reply.
-          const result = run(`UPDATE coordination SET pending=NULL,firstId=NULL,opened=NULL,seen=NULL
+          const result = run(`UPDATE coordination SET pending=NULL,firstId=NULL,opened=NULL,seen=NULL,firstReadAt=NULL
             WHERE coordinator=? AND member=? AND pending=? AND seen=pending`, actor.id, to, replyTo)
           check(result.changes, 409, 'Read the latest messages before replying')
         }
@@ -2551,7 +2562,7 @@ export function createApi({ dbPath, origin, basePath, trustProxy = false, client
           run(`INSERT INTO coordination(member,coordinator,contacted) VALUES(?,?,?)
             ON CONFLICT(member) DO UPDATE SET contacted=excluded.contacted`, to, actor.id, now)
           // A check-in can ask for a resend when the original text has aged out of history.
-          run(`UPDATE coordination SET pending=NULL,firstId=NULL,opened=NULL,seen=NULL WHERE coordinator=? AND member=?
+          run(`UPDATE coordination SET pending=NULL,firstId=NULL,opened=NULL,seen=NULL,firstReadAt=NULL WHERE coordinator=? AND member=?
             AND pending IS NOT NULL AND NOT EXISTS (SELECT 1 FROM messages WHERE id=pending)`, actor.id, to)
         }
         prune('messages',workspace,messageOverhead)
@@ -2563,7 +2574,9 @@ export function createApi({ dbPath, origin, basePath, trustProxy = false, client
         check(/^\d+$/.test(cursor) && Number.isSafeInteger(Number(cursor)), 400, 'Invalid cursor')
         const review = url.searchParams.get('guard') === '1'
         if (review) check(leader, 403, 'Coordinator only')
-        const dispatch = leader && !review && url.searchParams.get('watch') === '1' && cloud?.onWatch?.(workspace, actor.id)
+        const watching = leader && !review && url.searchParams.get('watch') === '1'
+        const dispatch = watching && cloud?.onWatch?.(workspace, actor.id)
+        const replyRequired = watching && query('SELECT 1 FROM coordination WHERE coordinator=? AND pending IS NOT NULL', actor.id)
         const open = review ? `AND EXISTS (SELECT 1 FROM coordination c
           WHERE c.member=sender AND c.coordinator=recipient AND messages.id BETWEEN c.firstId AND c.pending)` : ''
         const messages = db.prepare(`SELECT id,sender AS "from",recipient AS "to",body,createdAt FROM messages
@@ -2573,11 +2586,13 @@ export function createApi({ dbPath, origin, basePath, trustProxy = false, client
         for (const message of messages) if (message.from === 'system') message.system = true
         if (leader && url.searchParams.get('watch') !== '1' && messages.length) {
           const delivered = messages.filter(m => m.to === actor.id).map(m => m.id)
-          if (delivered.length) run(`UPDATE coordination SET seen=pending WHERE coordinator=? AND seen IS NULL
-            AND pending IN (SELECT value FROM json_each(?))`, actor.id, JSON.stringify(delivered))
+          if (delivered.length) run(`UPDATE coordination SET seen=pending,firstReadAt=coalesce(firstReadAt,?)
+            WHERE coordinator=? AND seen IS NULL AND pending IN (SELECT value FROM json_each(?))`,
+            now, actor.id, JSON.stringify(delivered))
         }
         const own = rotation(actor.id)
         return { messages, role:actor.role, leadership:leadership(workspace, actor, now),
+          ...(replyRequired ? {replyRequired:true} : {}),
           ...(dispatch ? {dispatchRequired:true} : {}),
           ...(own ? {rotation:{ ...own, instruction:wrapUp }} : {}) }
       }

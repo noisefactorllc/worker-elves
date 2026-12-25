@@ -367,6 +367,7 @@ async function state(session, guard, page, brief = false) {
         Array.isArray(c.dependsOn) && c.dependsOn.every(id => done.has(id))).map(c => c.id)
     const inReview = cards.filter(c => c.status === 'review').map(c => c.id)
     const reminders = { ...(unassignedReady.length ? {unassignedReady} : {}), ...(inReview.length ? {inReview} : {}) }
+    if (!actions.length && result.guard.watchRequired === true) actions.push({action:'watch'})
     if (!actions.length) return print({ clear:true, ...reminders })
     console.error(JSON.stringify({ clear:false, issues:actions, ...reminders }))
     process.exitCode = 2
@@ -392,7 +393,7 @@ async function messages(session, path, seconds, review = false, channel = false)
     const watch = {}
     for (;;) {
         const query = 'messages?' + mode + 'after=' + after
-        const { messages, role, leadership, peerId, rotation, dispatchRequired } = channel
+        const { messages, role, leadership, peerId, rotation, dispatchRequired, replyRequired } = channel
             ? await request(session, 'channel/' + query) : await poll(session, query, watch)
         if (channel) {
             watch.peer ??= peerId
@@ -401,6 +402,7 @@ async function messages(session, path, seconds, review = false, channel = false)
         const status = channel ? { peerId } : leadership ? { role, leadership } : {}
         if (!channel && rotation) status.rotation = rotation
         if (!channel && role==='coordinator' && dispatchRequired===true) status.dispatchRequired=true
+        if (!channel && role==='coordinator' && replyRequired===true) status.replyRequired=true
         requireThat(Array.isArray(messages) && messages.length <= 100, 'Invalid messages response.')
         for (const item of messages) {
             requireThat(positive(item?.id) && item.id > after, 'Invalid message order.')
@@ -418,7 +420,9 @@ async function messages(session, path, seconds, review = false, channel = false)
             }
             return
         }
-        const pending = status.dispatchRequired===true || messages.some(item => item.from !== (channel ? peerId : session.id))
+        const resend = !channel && role==='member' && leadership?.resend===true && !!leadership.coordinatorId
+        const pending = resend || status.replyRequired===true || status.dispatchRequired===true ||
+            messages.some(item => item.from !== (channel ? peerId : session.id))
         if (pending || watch.first?.coordinatorId !== leadership?.coordinatorId) return print({ pending, ...status })
         const wait = deadline - Date.now()
         if (wait <= 0) return print({ pending: false, ...status })

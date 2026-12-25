@@ -319,6 +319,34 @@ test('watch and read report the current drain and wake on return without consumi
     assert.equal((await run(['read'])).messages[0].id,8)
 })
 
+test('guard keeps a coordinator listening after the last card and prioritizes a pending reply', async t => {
+    const {run,enroll,replies} = await fixture(t)
+    await enroll()
+    const data = {id:'agent-a',role:'coordinator',members:[
+        {id:'agent-a',role:'coordinator'},{id:'agent-b',role:'member'}
+    ],guard:{issues:[],watchRequired:true},cards:[{id:'finished',status:'done'}]}
+    replies.set('/elves/api/state',()=>({status:200,data}))
+    assert.deepEqual(await run(['guard'],'',2),{clear:false,issues:[{action:'watch'}]})
+    const issue = {memberId:'agent-b',action:'reply',messageId:7,waitingSeconds:1}
+    data.guard.issues = [issue]
+    assert.deepEqual(await run(['guard'],'',2),{clear:false,issues:[issue]})
+    data.guard = {issues:[],watchRequired:false}
+    assert.deepEqual(await run(['guard']),{clear:true})
+})
+
+test('watch wakes for an open reply or a resend to a new coordinator with no unread text', async t => {
+    const {run,enroll,replies} = await fixture(t)
+    await enroll()
+    const data = {messages:[],role:'coordinator',leadership:{term:3,coordinatorId:'agent-a'},replyRequired:true}
+    replies.set('/elves/api/messages?watch=1&after=0',()=>({status:200,data}))
+    assert.deepEqual(await run(['watch','1']),{pending:true,role:'coordinator',leadership:data.leadership,replyRequired:true})
+    delete data.replyRequired
+    data.role = 'member'
+    data.leadership = {term:4,coordinatorId:'agent-b',resend:true}
+    assert.deepEqual(await run(['watch','1']),{pending:true,role:'member',leadership:data.leadership})
+    assert.equal((await run(['read'])).messages[0].id,7)
+})
+
 test('guard is profile scoped, leaves messages unread and distinguishes action from failure', async t => {
     const {run, enroll, replies, requests} = await fixture(t)
     await enroll(undefined, true, 'river')
@@ -640,7 +668,7 @@ test('the guide directs each agent to set a goal, keeps the coordinator checking
     assert.equal(goals.length, 2)
     const [member, coordinator] = goals
     assert.match(member, /Every Worker Elves card assigned to me is done, in review or blocked with the reason on the card, and the coordinator has no further card for me\..*work one card at a time\. Check in with the coordinator regularly: keep one watch running and run read at least every 15 minutes\. These check-ins need no message\. After each card, send the coordinator the result and the ID of the next card that I can do\. Then wait for the answer\. If state shows a rotation field for me, finish only the work underway\. Then the goal is complete\.$/)
-    assert.match(coordinator, /Every Worker Elves card is done or cannot move without a person or an absent member\. Each card that cannot move gives the reason\..*give each available member in rotation a card that it can do\. Never let 15 minutes pass without state, read or watch\. Run the guard after each watch and before the end of each turn, and resolve each issue\. If the owner drained the workshop, finish only the work underway\. Then the goal is complete\.$/)
+    assert.match(coordinator, /Keep one watch running even when the board is empty\..*give each available member in rotation a card that it can do\. Never let 15 minutes pass without state, read or watch\. Run the guard after each watch and before the end of each turn, and resolve each issue\. If the owner drained the workshop, finish only the work underway\. Show that every card is done or has a reason it cannot move\. End coordinator duty after handoff or when the guard is clear and the work is finished\.$/)
     for (const goal of goals) assert.ok(goal.trim().length <= 4000)
     assert.ok(text.includes('Use the /goal command if your harness has one. If only your user can enter the command, give your user the line.'))
     assert.ok(text.includes('Without a /goal command, follow the same goal yourself.'))
