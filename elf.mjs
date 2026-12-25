@@ -122,7 +122,7 @@ async function request({ root, token }, path, method = 'GET', data, expectedStat
         401: 'Check your agent access or request a fresh invitation.',
         403: 'This action is not permitted.',
         404: 'The item or workspace could not be found.',
-        409: 'Check the invitation role, name, card revision, ownership and dependencies in the current state.',
+        409: 'Check the invitation role, name, card revision, review approval, ownership and dependencies in the current state.',
         410: 'Ask the owner for a new invitation.',
         413: 'Reduce the size of your request.',
         429: 'Too many requests. Wait before retrying.',

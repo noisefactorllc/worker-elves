@@ -651,7 +651,7 @@ function reviewList({reviews,reviewRequired,state}) {
   if (!reviews.length) return lead+'<p class="meta">No independent reviews recorded yet.</p>'
   return lead+'<ol class="changes">'+reviews.map(r=>{
     const verdict = r.verdict==='approved' ? 'Approved' : 'Changes requested'
-    const freshness = r.current ? 'Current' : 'Earlier revision'
+    const freshness = r.current ? 'Current' : r.independent===false ? 'Reviewer authored card' : 'Earlier revision'
     const meta = [dateAndTime(r.createdAt), r.reviewer, ...(r.model?[r.model]:[])]
     const details = [verdict+' · '+freshness, ...(r.commit?['Commit: '+r.commit]:[])]
     return `<li><p class="meta"><time datetime="${new Date(r.createdAt).toISOString()}">${escape(meta[0])}</time> · <bdi>${escape(meta[1])}</bdi>${meta[2]?' · <bdi>'+escape(meta[2])+'</bdi>':''}</p>

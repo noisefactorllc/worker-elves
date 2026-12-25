@@ -42,6 +42,9 @@ const storedChangeBytes = `${changeOverhead} + octet_length(coalesce(evidence,''
   octet_length(coalesce(assignee,'')) + octet_length(coalesce(stage,'')) + octet_length(actor)`
 const messageBudget = 512 * 1024
 const skillBudget = 128 * 1024
+const reviewBudget = 8 * 1024 * 1024
+const reviewOverhead = 256
+const storedReviewBytes = `${reviewOverhead} + octet_length(reviewer) + octet_length(model) + octet_length(checks) + octet_length("commit")`
 const maxMessages = 2000
 const maxNotices = 3
 const messageOverhead = 224
@@ -479,18 +482,26 @@ function reviewTarget(card) {
 
 function evaluateReviews(card, authors, rows) {
   const target = reviewTarget(card)
-  const items = rows.map(row => ({
-    ...row,
-    current: row.commit === target.commit && row.criteriaHash === target.criteriaHash &&
-      row.evidenceHash === target.evidenceHash && !authors.has(row.reviewerId),
-  }))
-  const latestByReviewer = new Map()
+  const items = rows.map(row => {
+    const matchesTarget = row.commit === target.commit && row.criteriaHash === target.criteriaHash &&
+      row.evidenceHash === target.evidenceHash
+    const independent = !authors.has(row.reviewerId)
+    const current = matchesTarget && (row.verdict === 'changes_requested' || (independent && authors.size > 0))
+    return { ...row, independent, current }
+  })
+  const latestMatchingByReviewer = new Map()
   for (const item of items) {
-    if (item.current && !latestByReviewer.has(item.reviewerId)) latestByReviewer.set(item.reviewerId, item)
+    const matchesTarget = item.commit === target.commit && item.criteriaHash === target.criteriaHash &&
+      item.evidenceHash === target.evidenceHash
+    if (matchesTarget && !latestMatchingByReviewer.has(item.reviewerId)) {
+      latestMatchingByReviewer.set(item.reviewerId, item)
+    }
   }
-  const active = [...latestByReviewer.values()]
-  const state = active.some(r => r.verdict === 'changes_requested') ? 'changes_requested'
-    : active.some(r => r.verdict === 'approved') ? 'approved'
+  const active = [...latestMatchingByReviewer.values()]
+  const blocking = active.some(r => r.verdict === 'changes_requested')
+  const approving = authors.size > 0 && active.some(r => r.verdict === 'approved' && r.independent)
+  const state = blocking ? 'changes_requested'
+    : approving ? 'approved'
     : items.length ? 'stale' : 'pending'
   const latest = items[0] && {
     id: items[0].id, reviewerId: items[0].reviewerId, reviewer: items[0].reviewer,
@@ -516,16 +527,17 @@ function attachReviews(db, workspace, cards) {
   const hasGated = cards.some(c => c.reviewRequired)
   const hasReviews = !!db.prepare('SELECT 1 FROM card_reviews WHERE workspace=? LIMIT 1').get(workspace)
   if (!hasGated && !hasReviews) return cards
+  const ids = JSON.stringify(cards.map(c => c.id))
   const authorsByCard = new Map()
-  for (const row of db.prepare('SELECT a.card, a.actor FROM card_authors a JOIN cards c ON c.id=a.card WHERE c.workspace=?').all(workspace)) {
+  for (const row of db.prepare('SELECT card, actor FROM card_authors WHERE card IN (SELECT value FROM json_each(?))').all(ids)) {
     let set = authorsByCard.get(row.card)
     if (!set) authorsByCard.set(row.card, set = new Set())
     set.add(row.actor)
   }
   const reviewsByCard = new Map()
   if (hasReviews) {
-    for (const row of db.prepare(`SELECT id, card, reviewerId, reviewer, verdict, model, checks, "commit", criteriaHash, evidenceHash, cardRevision, createdAt
-      FROM card_reviews WHERE workspace=? ORDER BY rowid DESC`).all(workspace)) {
+    for (const row of db.prepare(`SELECT id, card, reviewerId, reviewer, verdict, model, "commit", criteriaHash, evidenceHash, cardRevision, createdAt
+      FROM card_reviews WHERE workspace=? AND card IN (SELECT value FROM json_each(?)) ORDER BY rowid DESC`).all(workspace, ids)) {
       let list = reviewsByCard.get(row.card)
       if (!list) reviewsByCard.set(row.card, list = [])
       list.push(row)
@@ -546,9 +558,9 @@ function collectAuthors(existing, card, actor) {
   const commitlessEvidenceChanged = card.commit === '' && card.evidence !== '' && card.evidence !== (existing?.evidence ?? '')
   const enteredWorking = card.status === 'working'
   const enteredReview = card.status === 'review' && existing?.status !== 'review'
+  if (existing?.status === 'working' && concrete(existing.assignee)) ids.add(existing.assignee)
   if (commitChanged || commitlessEvidenceChanged) {
     if (actorId) ids.add(actorId)
-    if (existing?.status === 'working' && concrete(existing.assignee)) ids.add(existing.assignee)
     if (['working', 'review'].includes(card.status) && concrete(card.assignee)) ids.add(card.assignee)
   }
   if (enteredWorking || enteredReview) {
@@ -792,6 +804,9 @@ function changeCard(db, workspace, actor, method, id, input, url) {
   fields(input, allowed)
   const reviewRequired = Object.hasOwn(input, 'reviewRequired') ? input.reviewRequired : Boolean(existing?.reviewRequired)
   check(typeof reviewRequired === 'boolean', 400, 'Invalid review policy')
+  if (existing?.reviewRequired && !reviewRequired) {
+    check(actor.role === 'owner', 403, 'Only the owner can remove a card review requirement')
+  }
   const card = {
     title: '', description: '', assignee: '', dependsOn: [], status: 'ready', commit: '', evidence: '',
     ...existing, ...input, id: id || randomUUID(), revision: (existing?.revision || 0) + 1
@@ -1998,9 +2013,14 @@ export function createApi({ dbPath, origin, basePath, trustProxy = false, client
       const model = text(input.model ?? '', 'model', 80)
       check(!bearer || (!checks.includes(bearer) && !model.includes(bearer)), 400, 'Remove credentials before recording a review')
       const { authors, items } = loadCardReviews(db, card)
+      check(authors.size > 0, 409, 'Record the card author before reviewing by moving the card through working or updating its result')
       check(!authors.has(actor.id), 403, 'Authors cannot review their own card')
       check(items.length < maxReviewsPerCard, 409, 'Review limit reached for this card')
       const target = reviewTarget(card)
+      const usedReviews = query(`SELECT coalesce(sum(${storedReviewBytes}),0) AS used FROM card_reviews WHERE workspace=?`, workspace).used
+      const reviewSize = reviewOverhead + Buffer.byteLength(actor.name) + Buffer.byteLength(model) +
+        Buffer.byteLength(checks) + Buffer.byteLength(target.commit)
+      check(usedReviews + reviewSize <= reviewBudget, 413, 'Workshop review storage is full.')
       const reviewId = randomUUID()
       run(`INSERT INTO card_reviews(id,workspace,card,reviewerId,reviewer,verdict,model,checks,"commit",criteriaHash,evidenceHash,cardRevision,createdAt)
         VALUES(?,?,?,?,?,?,?,?,?,?,?,?,?)`,
@@ -2009,7 +2029,7 @@ export function createApi({ dbPath, origin, basePath, trustProxy = false, client
       const created = {
         id: reviewId, reviewerId: actor.id, reviewer: actor.name, verdict: input.verdict, model, checks,
         commit: target.commit, criteriaHash: target.criteriaHash, evidenceHash: target.evidenceHash,
-        cardRevision: card.revision, createdAt: now, current: true,
+        cardRevision: card.revision, createdAt: now, independent: true, current: true,
       }
       const { summary } = loadCardReviews(db, card)
       reply.status = 201

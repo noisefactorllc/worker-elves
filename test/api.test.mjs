@@ -4455,12 +4455,75 @@ test('optional per-card independent review gate enforces non-author verdicts bou
   assert.equal(doneCard.review.state, 'approved')
   assert.equal(doneCard.review.count, 5)
 
-  // Owner can waive the gate on an unreviewed card without impersonating an agent verdict.
+  // Only the owner (not a coordinator) can waive an existing review requirement.
   let waived = (await add(owner, { title: 'Waive test', reviewRequired: true, status: 'review', commit: '3333333', evidence: 'Done' })).data
+  assert.equal((await edit(lead, waived, { reviewRequired: false })).status, 403)
   assert.equal((await edit(owner, waived, { status: 'done' })).status, 409)
   waived = (await edit(owner, waived, { reviewRequired: false, status: 'done' })).data
   assert.equal(waived.status, 'done')
   assert.equal('reviewRequired' in waived, false)
+})
+
+test('upgraded cards with no recorded author refuse review and unresolved changes_requested stays blocking if reviewer becomes author', async t => {
+  const { send, workspace, enroll, reopen, dbPath } = await setup(t)
+  const cookie = await workspace()
+  const lead = await enroll(cookie, 'Lead', 'coordinator')
+  const author = await enroll(cookie, 'Author')
+  const r = await enroll(cookie, 'ReviewerR')
+  const s = await enroll(cookie, 'ReviewerS')
+  const add = (who, body) => send('POST', '/cards', { ...who, body })
+  const edit = (who, card, body) => send('PATCH', '/cards/' + card.id, { ...who, body: { revision: card.revision, ...body } })
+  const review = (who, card, body) => send('POST', '/cards/' + card.id + '/reviews', { ...who, body: { revision: card.revision, ...body } })
+  const reviews = (who, card) => send('GET', '/cards/' + card.id + '/reviews', who)
+
+  // 1. Pre-upgrade card already in review has no recorded author after upgrade; self-approval and done must fail closed.
+  let legacy = (await add(lead, { title: 'Legacy review', description: 'Check upgrade', assignee: author.id })).data
+  legacy = (await edit(author, legacy, { status: 'working' })).data
+  legacy = (await edit(author, legacy, { status: 'review', commit: '1234567', evidence: 'Pre-upgrade pass' })).data
+  let legacyWorking = (await add(lead, { title: 'Legacy working', description: 'Check reassign', assignee: author.id })).data
+  legacyWorking = (await edit(author, legacyWorking, { status: 'working', commit: '7654321', evidence: 'Built' })).data
+  reopen(() => {
+    const db = new DatabaseSync(dbPath)
+    db.exec('DROP TABLE card_reviews; DROP TABLE card_authors; DROP TABLE card_review_policy;')
+    db.close()
+  })
+  legacy = (await edit(lead, legacy, { reviewRequired: true })).data
+  assert.deepEqual((await reviews(lead, legacy)).data.authors, [])
+  assert.equal((await review(author, legacy, { verdict: 'approved' })).status, 409)
+  assert.equal((await review(r, legacy, { verdict: 'approved' })).status, 409)
+  assert.equal((await edit(author, legacy, { status: 'done' })).status, 409)
+  // Moving through working under the real author records them, then blocks self-review and admits independent review.
+  legacy = (await edit(author, legacy, { status: 'working' })).data
+  legacy = (await edit(author, legacy, { status: 'review' })).data
+  assert.equal((await review(author, legacy, { verdict: 'approved' })).status, 403)
+  assert.equal((await review(r, legacy, { verdict: 'approved', checks: 'Verified after upgrade' })).status, 201)
+  assert.equal((await edit(author, legacy, { status: 'done' })).status, 200)
+
+  // Pre-upgrade working card moved to review + reassigned in one PATCH without commit change still records the working assignee as author.
+  legacyWorking = (await edit(lead, legacyWorking, { status: 'review', assignee: r.id, reviewRequired: true })).data
+  assert.ok((await reviews(lead, legacyWorking)).data.authors.includes(author.id))
+  assert.equal((await review(author, legacyWorking, { verdict: 'approved' })).status, 403)
+
+  // 2. Unresolved changes_requested from S stays blocking if S is reassigned the card and moves to working/review on unchanged C1.
+  let card = (await add(lead, { title: 'Fix bug', description: 'Must pass', assignee: author.id, reviewRequired: true })).data
+  card = (await edit(author, card, { status: 'working' })).data
+  card = (await edit(author, card, { status: 'review', commit: 'aaaa111', evidence: 'Attempt 1' })).data
+  assert.equal((await review(r, card, { verdict: 'approved', checks: 'LGTM' })).status, 201)
+  assert.equal((await review(s, card, { verdict: 'changes_requested', checks: 'Edge case broken' })).status, 201)
+  assert.equal((await edit(lead, card, { status: 'done' })).status, 409)
+  // Handoff to S to fix; S enters working then returns to review without changing commit or description.
+  card = (await edit(lead, card, { assignee: s.id })).data
+  card = (await edit(s, card, { status: 'working' })).data
+  card = (await edit(s, card, { status: 'review' })).data
+  assert.equal(card.review.state, 'changes_requested')
+  assert.equal((await edit(s, card, { status: 'done' })).status, 409)
+  assert.equal((await edit(lead, card, { status: 'done' })).status, 409)
+  // Once S pushes a new commit C2, S's C1 objection is superseded by C2 and independent reviewer R can approve C2.
+  card = (await edit(s, card, { commit: 'bbbb222', evidence: 'Fixed edge case' })).data
+  assert.equal(card.review.state, 'stale')
+  assert.equal((await review(s, card, { verdict: 'approved' })).status, 403)
+  assert.equal((await review(r, card, { verdict: 'approved', checks: 'Fixed verified' })).status, 201)
+  assert.equal((await edit(lead, card, { status: 'done' })).status, 200)
 })
 
 test('commitless gated cards bind verdicts to evidence and non-reassigning reviews preserve drain_cards', async t => {
