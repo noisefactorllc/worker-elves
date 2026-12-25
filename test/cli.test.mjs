@@ -292,6 +292,70 @@ test('read retrieves an incoming message behind a full page of sent items and on
     assert.deepEqual((await run(['read'])).messages, [])
 })
 
+test('workshop watch recovers from a connection reset and a rollout error without consuming messages', async t => {
+    const { run, enroll, replies } = await fixture(t)
+    await enroll()
+    let attempts = 0
+    replies.set('/elves/api/messages?watch=1&after=0', () => ++attempts === 1
+        ? {status:502, data:{}}
+        : {status:200, data:{messages:[{id:7,from:'agent-b'}]}})
+    const result = await run(['watch','5'], '', true, `
+        const original = globalThis.fetch
+        globalThis.fetch = async (...args) => {
+            globalThis.fetch = original
+            throw new TypeError('fetch failed', {cause:{code:'ECONNRESET'}})
+        }
+    `)
+    assert.equal(result.pending,true)
+    assert.equal(attempts,2)
+    assert.equal((await run(['read'])).messages[0].id,7)
+})
+
+test('a one-second workshop watch can recover within its deadline', async t => {
+    const { run, enroll, replies } = await fixture(t)
+    await enroll()
+    let attempts = 0
+    replies.set('/elves/api/messages?watch=1&after=0', () => ++attempts === 1
+        ? {status:502,data:{}}
+        : {status:200,data:{messages:[],role:'coordinator',replyRequired:true}})
+    assert.equal((await run(['watch','1'])).replyRequired,true)
+    assert.equal(attempts,2)
+})
+
+test('workshop watch retries only the failed read after a vote and never retries a failed vote', async t => {
+    const { run, enroll, replies } = await fixture(t)
+    await enroll()
+    let gets = 0, votes = 0
+    const ballot = {term:2,coordinatorId:'old',ballot:'agent-a',election:{candidate:null}}
+    replies.set('/elves/api/messages?watch=1&after=0', () => {
+        if (++gets === 2) return {status:503,data:{}}
+        if (gets === 3) return {status:200,data:{messages:[],role:'coordinator',leadership:{term:3,coordinatorId:'agent-a'}}}
+        return {status:200,data:{messages:[],role:'member',leadership:ballot}}
+    })
+    replies.set('/elves/api/votes', () => ++votes === 1 ? {status:200,data:{ok:true}} : {status:502,data:{}})
+    assert.equal((await run(['watch','3'])).role,'coordinator')
+    assert.equal(votes,1)
+    assert.match((await run(['watch','3'],'',false)).error,/502/)
+    assert.equal(votes,2)
+    assert.equal(gets,4)
+})
+
+test('workshop watch stops at the original deadline and fails immediately on permanent errors', async t => {
+    const { run, enroll, replies } = await fixture(t)
+    await enroll()
+    let attempts = 0
+    const url = '/elves/api/messages?watch=1&after=0'
+    replies.set(url, () => ({status:++attempts === 1 ? 502 : 503,data:{}}))
+    assert.match((await run(['watch','2'],'',false)).error,/503/)
+    assert.ok(attempts >= 2 && attempts <= 3)
+    for (const status of [401,403,429,200]) {
+        let count = 0
+        replies.set(url, () => { count++; return {status,data:{}} })
+        await run(['watch','2'],'',false)
+        assert.equal(count,1)
+    }
+})
+
 test('short watch catches arrivals during the polling interval without consuming them', async t => {
     const { run, enroll } = await fixture(t, true)
     await enroll()

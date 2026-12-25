@@ -57,6 +57,17 @@ Member state, read and watch cast a vote when a coordinator election is due.
 `
 
 class ClientError extends Error {}
+class TemporaryError extends ClientError {}
+
+function connectionError(error, message) {
+    const code = error.cause?.code ?? error.code
+    if (error.name === 'TimeoutError' || ['ECONNRESET','ECONNREFUSED','ETIMEDOUT','EAI_AGAIN','EPIPE',
+        'UND_ERR_SOCKET','UND_ERR_CONNECT_TIMEOUT','UND_ERR_HEADERS_TIMEOUT','UND_ERR_BODY_TIMEOUT'].includes(code)) {
+        return new TemporaryError(message)
+    }
+    return new ClientError(message)
+}
+
 function requireThat(valid, reason) {
     if (!valid) throw new ClientError(reason)
 }
@@ -110,7 +121,7 @@ const credential = value => typeof value === 'string' && /^[A-Za-z0-9_.-]{20,256
 const identifier = value => typeof value === 'string' && /^[A-Za-z0-9_-]{1,128}$/.test(value)
 const positive = value => Number.isSafeInteger(value) && value > 0
 
-async function request({ root, token }, path, method = 'GET', data, expectedStatus) {
+async function request({ root, token }, path, method = 'GET', data, expectedStatus, remaining = Infinity) {
     const headers = { Accept: 'application/json', Authorization: 'Bearer ' + token }
     if (data) headers['Content-Type'] = 'application/json'
     const body = JSON.stringify(data)
@@ -118,10 +129,14 @@ async function request({ root, token }, path, method = 'GET', data, expectedStat
     let response
     try {
         response = await fetch(root + '/api/' + path, {
-            headers, method, body, redirect: 'error', signal: AbortSignal.timeout(15000),
+            headers, method, body, redirect: 'error', signal: AbortSignal.timeout(Math.min(15000, remaining)),
         })
-    } catch {
-        throw new ClientError('Could not reach Worker Elves. Check the address and connection. Redirects are refused.')
+    } catch (error) {
+        throw connectionError(error, 'Could not reach Worker Elves. Check the address and connection. Redirects are refused.')
+    }
+    if (response.status >= 500) {
+        await response.body?.cancel().catch(() => {})
+        throw new TemporaryError('HTTP ' + response.status + '. Request failed.')
     }
     const errors = {
         400: 'Check the request fields and lengths.',
@@ -161,7 +176,7 @@ async function request({ root, token }, path, method = 'GET', data, expectedStat
     requireThat(response.ok, 'HTTP ' + response.status + '. ' + (errors[response.status] || 'Request failed.'))
     requireThat(!expectedStatus || response.status === expectedStatus, 'Unexpected response status.')
     let result
-    try { result = await response.json() } catch { throw new ClientError('Expected a JSON response.') }
+    try { result = await response.json() } catch (error) { throw connectionError(error, 'Expected a JSON response.') }
     requireThat(result && typeof result === 'object' && !JSON.stringify(result).includes(token), 'Invalid server response.')
     if (path === 'pairing' || path === 'requests' || path === 'channel/connect' || path === 'channel/join' ||
         (['state','channel'].includes(path.split('?')[0]) && result.pending)) {
@@ -308,7 +323,26 @@ async function invite(session) {
 }
 
 async function poll(session, path, watch) {
-    let result = await request(session, path)
+    // Retry just the interrupted GET, including the refresh after a vote.
+    async function read() {
+        if (!watch?.deadline) return request(session, path)
+        let delay = 500
+        let remaining = watch.deadline - Date.now()
+        // Keep the usual final poll when the polling interval ends at the deadline.
+        if (remaining <= 0) return request(session, path)
+        for (;;) {
+            try {
+                return await request(session, path, 'GET', undefined, undefined, remaining)
+            } catch (error) {
+                if (!(error instanceof TemporaryError) || Date.now() + delay >= watch.deadline) throw error
+                await sleep(delay)
+                remaining = watch.deadline - Date.now()
+                if (remaining <= 0) throw error
+                delay = Math.min(10000, delay * 2)
+            }
+        }
+    }
+    let result = await read()
     if (watch) watch.first ??= result.leadership
     // Concurrent proposals can race. Refresh the term and candidate before
     // trying again, and always report the server's resulting role.
@@ -318,7 +352,7 @@ async function poll(session, path, watch) {
             positive(term) && identifier(ballot) && election && ballot === (election.candidate ?? session.id),
             'Invalid coordinator ballot.')
         const vote = await request(session, 'votes', 'POST', { term, candidate:ballot })
-        result = await request(session, path)
+        result = await read()
         if (vote.ok) break
     }
     return result
@@ -434,7 +468,7 @@ async function messages(session, path, seconds, review = false, channel = false)
     let after = review ? 0 : cursor(path)
     const mode = seconds ? 'watch=1&' : review ? 'guard=1&' : ''
     const unread = []
-    const watch = {}
+    const watch = seconds ? { deadline } : {}
     for (;;) {
         const query = 'messages?' + mode + 'after=' + after
         const { messages, role, leadership, peerId, rotation, dispatchRequired, replyRequired } = channel
