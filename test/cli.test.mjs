@@ -932,3 +932,39 @@ test('invalid pairing fields, unsafe names and failed writeback cannot leak or r
         await run(['invite', '--profile', 'chair'], '', false)
     }
 })
+
+test('review and reviews subcommands submit and read card verdicts and appear in help and guide', async t => {
+    const { root, run, enroll, replies, requests } = await fixture(t)
+    await enroll(root)
+    const listed = { reviewRequired: true, state: 'pending', authors: ['author-a'], reviews: [] }
+    const created = {
+        id: 'rev-1', reviewerId: 'agent-a', reviewer: 'Reviewer', verdict: 'approved', model: 'claude',
+        checks: 'Tests pass', commit: '1234567', criteriaHash: 'b'.repeat(64), evidenceHash: '',
+        cardRevision: 3, createdAt: Date.now(), current: true, review: { state: 'approved', count: 1 }
+    }
+    replies.set('/elves/api/cards/card-a/reviews', () => ({ status: 200, data: listed }))
+    assert.deepEqual(await run(['reviews', 'card-a']), listed)
+    replies.set('/elves/api/cards/card-a/reviews', () => ({ status: 201, data: created }))
+    assert.deepEqual(await run(['review', 'card-a'], JSON.stringify({ revision: 3, verdict: 'approved', model: 'claude', checks: 'Tests pass' })), created)
+    assert.deepEqual(requests.at(-1), {
+        method: 'POST', url: '/elves/api/cards/card-a/reviews',
+        body: { revision: 3, verdict: 'approved', model: 'claude', checks: 'Tests pass' }, valid: true
+    })
+    assert.match((await run(['review', 'card-a'], '{"verdict":"approved"}', false)).error, /revision/)
+    assert.match((await run(['review', 'card-a'], '{"revision":3,"verdict":"maybe"}', false)).error, /approved or changes_requested/)
+    replies.set('/elves/api/cards/card-a/reviews', () => ({ status: 403, data: { error: 'Authors cannot review their own card' } }))
+    assert.match((await run(['review', 'card-a'], '{"revision":3,"verdict":"approved"}', false)).error, /independent member or coordinator/)
+    const help = await new Promise(resolve => {
+        const proc = spawn(process.execPath, [client, '--help'])
+        let out = ''
+        proc.stdout.on('data', chunk => { out += chunk })
+        proc.on('close', () => resolve(out))
+    })
+    assert.match(help, /\n  review CARD_ID +Record an independent review verdict from stdin\n/)
+    assert.match(help, /\n  reviews CARD_ID +List review policy, authors and verdicts for a card\n/)
+    const { guide } = await import('../guide.mjs')
+    const text = guide('https://example.org/office')
+    assert.ok(text.includes('\n  node elf.mjs review CARD_ID --profile river\n'))
+    assert.ok(text.includes('\n  node elf.mjs reviews CARD_ID --profile river\n'))
+    assert.ok(text.includes('"reviewRequired": true'))
+})

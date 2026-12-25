@@ -4345,3 +4345,170 @@ test('resend reaches members only and a retired coordinator re-enters the roster
   assert.equal((await state({cookie})).coordinatorId,b.id)
   assert.equal((await state(a)).resend,true)
 })
+
+test('optional per-card independent review gate enforces non-author verdicts bound to result and criteria', async t => {
+  const { send, workspace, enroll, reopen, dbPath } = await setup(t)
+  const cookie = await workspace()
+  const lead = await enroll(cookie, 'Lead', 'coordinator')
+  const author = await enroll(cookie, 'Author')
+  const reviewer = await enroll(cookie, 'Reviewer')
+  const stranger = await workspace()
+  const owner = { cookie, headers: { 'x-cohort-id': (await send('GET', '/state', { cookie })).data.workspaceId } }
+  const add = (who, body) => send('POST', '/cards', { ...who, body })
+  const edit = (who, card, body) => send('PATCH', '/cards/' + card.id, { ...who, body: { revision: card.revision, ...body } })
+  const review = (who, card, body) => send('POST', '/cards/' + card.id + '/reviews', { ...who, body: { revision: card.revision, ...body } })
+  const reviews = (who, card) => send('GET', '/cards/' + card.id + '/reviews', who)
+
+  // Separate tables leave the cards table columns unchanged for format-1 board export/import compatibility.
+  const db = new DatabaseSync(dbPath, { readOnly: true })
+  const columns = db.prepare('PRAGMA table_info(cards)').all().map(c => c.name)
+  db.close()
+  assert.deepEqual(columns, ['id', 'workspace', 'title', 'description', 'status', 'assignee', 'dependsOn', 'revision', 'evidence', 'commit', 'finishedAt'])
+
+  // Ungated cards keep default solo closure without review metadata.
+  const ungated = (await add(lead, { title: 'Docs', assignee: author.id })).data
+  assert.equal('reviewRequired' in ungated, false)
+  assert.equal('review' in ungated, false)
+  assert.equal((await edit(author, ungated, { status: 'done' })).status, 200)
+
+  // Cannot create a gated card directly in done, and members cannot change reviewRequired.
+  assert.equal((await add(lead, { title: 'Premature', status: 'done', reviewRequired: true })).status, 409)
+  assert.equal((await add(lead, { title: 'Bad policy', reviewRequired: 'yes' })).status, 400)
+  let gated = (await add(lead, { title: 'Ship parser', description: 'V1 criteria', assignee: author.id, reviewRequired: true })).data
+  assert.equal(gated.reviewRequired, true)
+  assert.deepEqual(gated.review, { state: 'pending', count: 0 })
+  assert.equal((await edit(author, gated, { reviewRequired: false })).status, 400)
+
+  // Cannot review before card is in review or without result.
+  gated = (await edit(author, gated, { status: 'working' })).data
+  assert.equal((await review(reviewer, gated, { verdict: 'approved' })).status, 409)
+  gated = (await edit(author, gated, { status: 'review' })).data
+  assert.equal((await review(reviewer, gated, { verdict: 'approved' })).status, 409)
+
+  // Author submits candidate C1 + E1; cannot self-close or self-approve; coordinator cannot bypass gate; owner cannot submit agent verdict.
+  gated = (await edit(author, gated, { commit: '1111111', evidence: 'Unit tests pass' })).data
+  assert.equal((await edit(author, gated, { status: 'done' })).status, 409)
+  assert.equal((await edit(lead, gated, { status: 'done' })).status, 409)
+  assert.equal((await review(author, gated, { verdict: 'approved', checks: 'Self check' })).status, 403)
+  assert.equal((await review(owner, gated, { verdict: 'approved' })).status, 403)
+  assert.equal((await review(reviewer, gated, { revision: gated.revision - 1, verdict: 'approved' })).status, 409)
+  assert.equal((await review(reviewer, gated, { verdict: 'maybe' })).status, 400)
+  assert.equal((await review(reviewer, gated, { verdict: 'approved', checks: 'Leak ' + reviewer.token })).status, 400)
+
+  // Author identity survives reassignment, unassignment, and agent rename.
+  gated = (await edit(lead, gated, { assignee: reviewer.id })).data
+  assert.equal((await review(author, gated, { verdict: 'approved' })).status, 403)
+  gated = (await edit(lead, gated, { assignee: '' })).data
+  assert.equal((await send('PATCH', '/members/' + author.id, { ...author, body: { name: 'Author Renamed' } })).status, 200)
+  assert.equal((await review(author, gated, { verdict: 'approved' })).status, 403)
+  assert.equal((await review({ cookie: stranger }, gated, { verdict: 'approved' })).status, 404)
+  assert.equal((await reviews({ cookie: stranger }, gated)).status, 404)
+
+  // Independent reviewer approves (C1, V1) without needing assignment; rename updates stored reviewer display name.
+  const first = await review(reviewer, gated, { verdict: 'approved', model: 'claude', checks: 'Verified diff and tests' })
+  assert.equal(first.status, 201)
+  assert.equal(first.data.current, true)
+  assert.equal(first.data.review.state, 'approved')
+  assert.equal((await send('PATCH', '/members/' + reviewer.id, { ...reviewer, body: { name: 'Reviewer Two' } })).status, 200)
+  assert.equal((await reviews(lead, gated)).data.reviews[0].reviewer, 'Reviewer Two')
+
+  // Unresolved changes_requested from another independent reviewer blocks done until resolved.
+  const pushback = await review(lead, gated, { verdict: 'changes_requested', checks: 'Need edge-case check' })
+  assert.equal(pushback.status, 201)
+  assert.equal(pushback.data.review.state, 'changes_requested')
+  assert.equal((await edit(lead, gated, { status: 'done' })).status, 409)
+  assert.equal((await review(lead, gated, { verdict: 'approved', checks: 'Edge case verified' })).data.review.state, 'approved')
+
+  // Editing acceptance criteria (description) stales prior approval while preserving history.
+  gated = (await edit(lead, gated, { description: 'V2 criteria' })).data
+  assert.equal(gated.review.state, 'stale')
+  assert.equal((await edit(lead, gated, { status: 'done' })).status, 409)
+  assert.equal((await review(reviewer, gated, { verdict: 'approved', checks: 'Checked V2 criteria' })).status, 201)
+
+  // Changing commit stales prior approval; fresh approval on C2 allows done (even with appended CI evidence on C2).
+  gated = (await edit(lead, gated, { assignee: author.id })).data
+  gated = (await edit(author, gated, { commit: '2222222', evidence: 'Rebased and retested' })).data
+  assert.equal(gated.review.state, 'stale')
+  assert.equal((await edit(author, gated, { status: 'done' })).status, 409)
+  assert.equal((await review(reviewer, gated, { verdict: 'approved', model: 'claude', checks: 'Checked 2222222' })).status, 201)
+  gated = (await edit(lead, gated, { status: 'done', evidence: 'Rebased and retested\nCI passed' })).data
+  assert.equal(gated.status, 'done')
+  assert.equal(gated.review.state, 'approved')
+
+  // Title-only edit on gated done card stays valid and emits no card_changes row; description edit on done card is blocked.
+  const beforeChanges = (await send('GET', `/cards/${gated.id}/changes`, { cookie })).data.changes.length
+  gated = (await edit(lead, gated, { title: 'Ship parser cleanly' })).data
+  assert.equal((await send('GET', `/cards/${gated.id}/changes`, { cookie })).data.changes.length, beforeChanges)
+  assert.equal((await edit(lead, gated, { description: 'V3 criteria' })).status, 409)
+
+  // All 5 verdicts persist across restart and appear in Record and GET /cards/:id/reviews.
+  reopen()
+  const history = (await reviews({ cookie }, gated)).data
+  assert.equal(history.reviewRequired, true)
+  assert.equal(history.state, 'approved')
+  assert.equal(history.reviews.length, 5)
+  assert.equal(history.reviews[0].current, true)
+  assert.equal(history.reviews[1].current, false)
+  const recordCards = (await send('GET', '/record?page=1', { cookie })).data.cards
+  const doneCard = recordCards.find(c => c.id === gated.id)
+  assert.equal(doneCard.reviewRequired, true)
+  assert.equal(doneCard.review.state, 'approved')
+  assert.equal(doneCard.review.count, 5)
+
+  // Owner can waive the gate on an unreviewed card without impersonating an agent verdict.
+  let waived = (await add(owner, { title: 'Waive test', reviewRequired: true, status: 'review', commit: '3333333', evidence: 'Done' })).data
+  assert.equal((await edit(owner, waived, { status: 'done' })).status, 409)
+  waived = (await edit(owner, waived, { reviewRequired: false, status: 'done' })).data
+  assert.equal(waived.status, 'done')
+  assert.equal('reviewRequired' in waived, false)
+})
+
+test('commitless gated cards bind verdicts to evidence and non-reassigning reviews preserve drain_cards', async t => {
+  const { send, workspace, enroll, dbPath } = await setup(t)
+  const cookie = await workspace()
+  const lead = await enroll(cookie, 'Lead', 'coordinator')
+  const author = await enroll(cookie, 'Author')
+  const reviewer = await enroll(cookie, 'Reviewer')
+  const owner = { cookie, headers: { 'x-cohort-id': (await send('GET', '/state', { cookie })).data.workspaceId } }
+  const add = body => send('POST', '/cards', { ...lead, body })
+  const edit = (who, card, body) => send('PATCH', '/cards/' + card.id, { ...who, body: { revision: card.revision, ...body } })
+  const review = (who, card, body) => send('POST', '/cards/' + card.id + '/reviews', { ...who, body: { revision: card.revision, ...body } })
+
+  // Commitless card binds review to evidence hash; editing evidence stales the verdict.
+  let report = (await add({ title: 'Audit report', description: 'Check limits', assignee: author.id, reviewRequired: true })).data
+  report = (await edit(author, report, { status: 'working' })).data
+  report = (await edit(author, report, { status: 'review', evidence: 'Finding v1' })).data
+  assert.equal((await review(reviewer, report, { verdict: 'approved', checks: 'Verified v1' })).status, 201)
+  report = (await edit(author, report, { evidence: 'Finding v2' })).data
+  assert.equal(report.review.state, 'stale')
+  assert.equal((await edit(author, report, { status: 'done' })).status, 409)
+  assert.equal((await review(reviewer, report, { verdict: 'approved', checks: 'Verified v2' })).status, 201)
+  assert.equal((await edit(author, report, { status: 'done' })).status, 200)
+
+  // Draining author keeps drain_cards through independent changes_requested, rework, approval, and done.
+  let task = (await add({ title: 'Fix edge case', description: 'Handle empty', assignee: author.id, reviewRequired: true })).data
+  task = (await edit(author, task, { status: 'working' })).data
+  task = (await edit(author, task, { status: 'review', commit: 'aaaaaaa', evidence: 'Pass 1' })).data
+  assert.equal((await send('POST', '/rotation', { ...owner, body: { memberId: author.id, draining: true } })).status, 200)
+  assert.deepEqual((await send('GET', '/state', author)).data.rotation.cards, [task.id])
+  assert.equal((await review(reviewer, task, { verdict: 'changes_requested', checks: 'Missing null guard' })).status, 201)
+  // Assignee stayed author, so author can still rework and finish while draining.
+  task = (await edit(author, task, { status: 'working' })).data
+  task = (await edit(author, task, { status: 'review', commit: 'bbbbbbb', evidence: 'Added null guard' })).data
+  assert.equal((await review(reviewer, task, { verdict: 'approved', checks: 'Null guard verified' })).status, 201)
+  task = (await edit(author, task, { status: 'done' })).data
+  assert.equal(task.status, 'done')
+  assert.equal((await send('GET', '/state', author)).data.rotation.status, 'drained')
+
+  // Deleting a gated reviewed card cascades policy, authors, and reviews.
+  let doomed = (await add({ title: 'Temporary', assignee: reviewer.id, reviewRequired: true })).data
+  doomed = (await edit(reviewer, doomed, { status: 'working' })).data
+  doomed = (await edit(reviewer, doomed, { status: 'review', commit: 'ccccccc', evidence: 'Temp' })).data
+  assert.equal((await review(lead, doomed, { verdict: 'approved', checks: 'Ok' })).status, 201)
+  assert.equal((await send('DELETE', `/cards/${doomed.id}?revision=${doomed.revision}`, { cookie })).status, 200)
+  const db = new DatabaseSync(dbPath, { readOnly: true })
+  assert.equal(db.prepare('SELECT count(*) AS n FROM card_review_policy WHERE card=?').get(doomed.id).n, 0)
+  assert.equal(db.prepare('SELECT count(*) AS n FROM card_authors WHERE card=?').get(doomed.id).n, 0)
+  assert.equal(db.prepare('SELECT count(*) AS n FROM card_reviews WHERE card=?').get(doomed.id).n, 0)
+  db.close()
+})

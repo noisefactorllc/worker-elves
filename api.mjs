@@ -54,7 +54,9 @@ function shortCode() {
   return code.slice(0, 4) + '-' + code.slice(4)
 }
 const statuses = new Set(['ready', 'working', 'blocked', 'review', 'done'])
+const reviewVerdicts = new Set(['approved', 'changes_requested'])
 const maxStages = 16
+const maxReviewsPerCard = 64
 const maxFeeds = 4
 // The assignee of a card that any cloud worker can take.
 const cloudGroup = 'cloud'
@@ -251,6 +253,33 @@ const schema = `
     stage TEXT NOT NULL REFERENCES stages(id) ON DELETE CASCADE
   );
   CREATE INDEX IF NOT EXISTS cards_by_stage ON card_stages(stage);
+  -- Optional per-card independent review gate, immutable candidate-author IDs, and verdict history.
+  -- Separate tables keep the cards table columns and board export/import shape unchanged.
+  CREATE TABLE IF NOT EXISTS card_review_policy (
+    card TEXT PRIMARY KEY REFERENCES cards(id) ON DELETE CASCADE ON UPDATE CASCADE
+  );
+  CREATE TABLE IF NOT EXISTS card_authors (
+    card TEXT NOT NULL REFERENCES cards(id) ON DELETE CASCADE ON UPDATE CASCADE,
+    actor TEXT NOT NULL,
+    PRIMARY KEY (card, actor)
+  );
+  CREATE TABLE IF NOT EXISTS card_reviews (
+    id TEXT PRIMARY KEY,
+    workspace TEXT NOT NULL REFERENCES workspaces(id) ON DELETE CASCADE,
+    card TEXT NOT NULL REFERENCES cards(id) ON DELETE CASCADE ON UPDATE CASCADE,
+    reviewerId TEXT NOT NULL,
+    reviewer TEXT NOT NULL,
+    verdict TEXT NOT NULL CHECK (verdict IN ('approved', 'changes_requested')),
+    model TEXT NOT NULL DEFAULT '',
+    checks TEXT NOT NULL DEFAULT '',
+    "commit" TEXT NOT NULL,
+    criteriaHash TEXT NOT NULL,
+    evidenceHash TEXT NOT NULL,
+    cardRevision INTEGER NOT NULL,
+    createdAt INTEGER NOT NULL
+  );
+  CREATE INDEX IF NOT EXISTS reviews_by_card ON card_reviews(card, createdAt);
+  CREATE INDEX IF NOT EXISTS reviews_by_team ON card_reviews(workspace);
   -- A card that changes status leaves a stage of its earlier status, whatever changed it.
   -- Each change of a card with its date. Triggers write it, so no writer can leave it out.
   -- An empty actor is a change that the service made itself.
@@ -436,10 +465,97 @@ function openChannels(db) {
     COMMIT;`)
 }
 
-const cardSelect = `SELECT c.id, c.title, c.description, c.status, c.assignee, c.dependsOn, c.revision, c.evidence, c."commit", c.finishedAt, s.stage
-  FROM cards c LEFT JOIN card_stages s ON s.card=c.id`
-function readCard({ stage, finishedAt, ...card }) {
-  return { ...card, dependsOn: JSON.parse(card.dependsOn), ...(stage ? { stage } : {}), ...(finishedAt ? { finishedAt } : {}) }
+const cardSelect = `SELECT c.id, c.title, c.description, c.status, c.assignee, c.dependsOn, c.revision, c.evidence, c."commit", c.finishedAt, s.stage,
+  (p.card IS NOT NULL) AS reviewRequired
+  FROM cards c LEFT JOIN card_stages s ON s.card=c.id LEFT JOIN card_review_policy p ON p.card=c.id`
+function readCard({ stage, finishedAt, reviewRequired, ...card }) {
+  return { ...card, dependsOn: JSON.parse(card.dependsOn), ...(stage ? { stage } : {}),
+    ...(finishedAt ? { finishedAt } : {}), ...(reviewRequired ? { reviewRequired: true } : {}) }
+}
+
+function reviewTarget(card) {
+  return { commit: card.commit, criteriaHash: hash(card.description), evidenceHash: card.commit ? '' : hash(card.evidence) }
+}
+
+function evaluateReviews(card, authors, rows) {
+  const target = reviewTarget(card)
+  const items = rows.map(row => ({
+    ...row,
+    current: row.commit === target.commit && row.criteriaHash === target.criteriaHash &&
+      row.evidenceHash === target.evidenceHash && !authors.has(row.reviewerId),
+  }))
+  const latestByReviewer = new Map()
+  for (const item of items) {
+    if (item.current && !latestByReviewer.has(item.reviewerId)) latestByReviewer.set(item.reviewerId, item)
+  }
+  const active = [...latestByReviewer.values()]
+  const state = active.some(r => r.verdict === 'changes_requested') ? 'changes_requested'
+    : active.some(r => r.verdict === 'approved') ? 'approved'
+    : items.length ? 'stale' : 'pending'
+  const latest = items[0] && {
+    id: items[0].id, reviewerId: items[0].reviewerId, reviewer: items[0].reviewer,
+    verdict: items[0].verdict, ...(items[0].model ? { model: items[0].model } : {}),
+    commit: items[0].commit, cardRevision: items[0].cardRevision, createdAt: items[0].createdAt, current: items[0].current,
+  }
+  const summary = (card.reviewRequired || items.length)
+    ? { state, count: items.length, ...(latest ? { latest } : {}) }
+    : undefined
+  return { state, items, summary }
+}
+
+function loadCardReviews(db, card, extraAuthors) {
+  const authors = new Set(db.prepare('SELECT actor FROM card_authors WHERE card=?').all(card.id).map(r => r.actor))
+  if (extraAuthors) for (const id of extraAuthors) authors.add(id)
+  const rows = db.prepare(`SELECT id, reviewerId, reviewer, verdict, model, checks, "commit", criteriaHash, evidenceHash, cardRevision, createdAt
+    FROM card_reviews WHERE card=? ORDER BY rowid DESC`).all(card.id)
+  return { authors, ...evaluateReviews(card, authors, rows) }
+}
+
+function attachReviews(db, workspace, cards) {
+  if (!cards.length) return cards
+  const hasGated = cards.some(c => c.reviewRequired)
+  const hasReviews = !!db.prepare('SELECT 1 FROM card_reviews WHERE workspace=? LIMIT 1').get(workspace)
+  if (!hasGated && !hasReviews) return cards
+  const authorsByCard = new Map()
+  for (const row of db.prepare('SELECT a.card, a.actor FROM card_authors a JOIN cards c ON c.id=a.card WHERE c.workspace=?').all(workspace)) {
+    let set = authorsByCard.get(row.card)
+    if (!set) authorsByCard.set(row.card, set = new Set())
+    set.add(row.actor)
+  }
+  const reviewsByCard = new Map()
+  if (hasReviews) {
+    for (const row of db.prepare(`SELECT id, card, reviewerId, reviewer, verdict, model, checks, "commit", criteriaHash, evidenceHash, cardRevision, createdAt
+      FROM card_reviews WHERE workspace=? ORDER BY rowid DESC`).all(workspace)) {
+      let list = reviewsByCard.get(row.card)
+      if (!list) reviewsByCard.set(row.card, list = [])
+      list.push(row)
+    }
+  }
+  for (const card of cards) {
+    const { summary } = evaluateReviews(card, authorsByCard.get(card.id) ?? new Set(), reviewsByCard.get(card.id) ?? [])
+    if (summary) card.review = summary
+  }
+  return cards
+}
+
+function collectAuthors(existing, card, actor) {
+  const ids = new Set()
+  const concrete = value => typeof value === 'string' && value !== '' && value !== cloudGroup
+  const actorId = actor.role === 'owner' ? 'owner' : actor.role === 'feed' ? '' : actor.id
+  const commitChanged = card.commit !== '' && card.commit !== (existing?.commit ?? '')
+  const commitlessEvidenceChanged = card.commit === '' && card.evidence !== '' && card.evidence !== (existing?.evidence ?? '')
+  const enteredWorking = card.status === 'working'
+  const enteredReview = card.status === 'review' && existing?.status !== 'review'
+  if (commitChanged || commitlessEvidenceChanged) {
+    if (actorId) ids.add(actorId)
+    if (existing?.status === 'working' && concrete(existing.assignee)) ids.add(existing.assignee)
+    if (['working', 'review'].includes(card.status) && concrete(card.assignee)) ids.add(card.assignee)
+  }
+  if (enteredWorking || enteredReview) {
+    if (concrete(card.assignee)) ids.add(card.assignee)
+    else if (actorId) ids.add(actorId)
+  }
+  return ids
 }
 
 function cardUsage(db, workspace, completed) {
@@ -470,11 +586,11 @@ function boardPage(db, workspace, requested, owner) {
   const pages = Math.max(1, Math.ceil(total / historySize))
   const page = Math.min(requested, pages)
   // Page completed work from the latest finished. A card from before its date was kept comes last. The board and guard always see every active card.
-  const cards = db.prepare(`${cardSelect} WHERE c.rowid IN (
+  const cards = attachReviews(db, workspace, db.prepare(`${cardSelect} WHERE c.rowid IN (
     SELECT rowid FROM cards WHERE workspace=? AND status<>'done'
     UNION ALL SELECT rid FROM (SELECT rowid AS rid FROM cards WHERE workspace=? AND status='done'
       ORDER BY finishedAt DESC, rowid DESC LIMIT ? OFFSET ?)
-    ) ORDER BY c.rowid`).all(workspace, workspace, historySize, (page - 1) * historySize).map(readCard)
+    ) ORDER BY c.rowid`).all(workspace, workspace, historySize, (page - 1) * historySize).map(readCard))
   if (pages === 1) return { ...result, cards }
   const visible = new Set(cards.map(c => c.id))
   const missing = [...new Set(cards.flatMap(c => c.dependsOn))].filter(id => !visible.has(id))
@@ -668,16 +784,20 @@ function changeCard(db, workspace, actor, method, id, input, url) {
     db.prepare('DELETE FROM cards WHERE workspace=? AND id=?').run(workspace, id)
     return { ok: true }
   }
-  const allowed = ['title', 'description', 'assignee', 'dependsOn', 'status', 'commit', 'evidence', 'stage']
+  const allowed = ['title', 'description', 'assignee', 'dependsOn', 'status', 'commit', 'evidence', 'stage', 'reviewRequired']
   if (patch) {
     check(input.revision === existing.revision, 409, 'Reload this card before editing')
     allowed.push('revision')
   }
   fields(input, allowed)
+  const reviewRequired = Object.hasOwn(input, 'reviewRequired') ? input.reviewRequired : Boolean(existing?.reviewRequired)
+  check(typeof reviewRequired === 'boolean', 400, 'Invalid review policy')
   const card = {
     title: '', description: '', assignee: '', dependsOn: [], status: 'ready', commit: '', evidence: '',
     ...existing, ...input, id: id || randomUUID(), revision: (existing?.revision || 0) + 1
   }
+  delete card.reviewRequired
+  delete card.review
   // A stage alone moves the card to the status of that stage. A card keeps its stage while it
   // keeps its status, and leaves the stage when only its status changes.
   let stage = null
@@ -764,12 +884,30 @@ function changeCard(db, workspace, actor, method, id, input, url) {
       check(used + delta <= cardBudget, 409, 'Active card storage is full. Complete or shorten a card.')
     }
   }
+  const addedAuthors = collectAuthors(existing, card, actor)
+  if (reviewRequired && card.status === 'done') {
+    const { state } = loadCardReviews(db, { ...card, reviewRequired }, addedAuthors)
+    if (state !== 'approved') {
+      const reason = state === 'changes_requested'
+        ? 'Changes were requested for this card. Address them and obtain a fresh approval.'
+        : state === 'stale'
+          ? 'Independent review is stale after changes to the result or acceptance criteria.'
+          : 'Independent review approval is required before marking this card done.'
+      throw new Problem(409, reason)
+    }
+  }
   const data = [card.title, card.description, card.assignee, JSON.stringify(card.dependsOn),
     card.status, card.commit, card.evidence, card.revision, workspace, card.id]
   if (patch) {
     db.prepare('UPDATE cards SET title=?,description=?,assignee=?,dependsOn=?,status=?,"commit"=?,evidence=?,revision=? WHERE workspace=? AND id=?').run(...data)
   } else {
     db.prepare('INSERT INTO cards (title,description,assignee,dependsOn,status,"commit",evidence,revision,workspace,id) VALUES (?,?,?,?,?,?,?,?,?,?)').run(...data)
+  }
+  if (reviewRequired) db.prepare('INSERT OR IGNORE INTO card_review_policy(card) VALUES(?)').run(card.id)
+  else db.prepare('DELETE FROM card_review_policy WHERE card=?').run(card.id)
+  if (addedAuthors.size) {
+    const recordAuthor = db.prepare('INSERT OR IGNORE INTO card_authors(card,actor) VALUES(?,?)')
+    for (const authorId of addedAuthors) recordAuthor.run(card.id, authorId)
   }
   if (stage?.status === card.status) {
     db.prepare('INSERT OR REPLACE INTO card_stages(card,stage) VALUES(?,?)').run(card.id, stage.id)
@@ -780,6 +918,9 @@ function changeCard(db, workspace, actor, method, id, input, url) {
   const { finishedAt } = db.prepare('SELECT finishedAt FROM cards WHERE id=?').get(card.id)
   if (finishedAt) card.finishedAt = finishedAt
   else delete card.finishedAt
+  if (reviewRequired) card.reviewRequired = true
+  const { summary } = loadCardReviews(db, card)
+  if (summary) card.review = summary
   return card
 }
 
@@ -921,9 +1062,9 @@ function recordPage(db, workspace, requested) {
   const { total } = db.prepare("SELECT count(*) AS total FROM cards WHERE workspace=? AND status='done'").get(workspace)
   const pages = Math.max(1, Math.ceil(total / historySize))
   const page = Math.min(requested, pages)
-  const cards = db.prepare(`${cardSelect} WHERE c.workspace=? AND c.status='done'
+  const cards = attachReviews(db, workspace, db.prepare(`${cardSelect} WHERE c.workspace=? AND c.status='done'
     ORDER BY c.finishedAt DESC, c.rowid DESC LIMIT ? OFFSET ?`)
-    .all(workspace, historySize, (page - 1) * historySize).map(readCard)
+    .all(workspace, historySize, (page - 1) * historySize).map(readCard))
   return { cards, page, pages, total }
 }
 
@@ -1838,6 +1979,42 @@ export function createApi({ dbPath, origin, basePath, trustProxy = false, client
         WHERE card=? AND revision>0 ORDER BY id DESC LIMIT 200`).all(changesOf)
         .map(row => Object.fromEntries(Object.entries(row).filter(([, value]) => value !== null))) }
     }
+    const reviewsOf = path.match(/^\/cards\/([a-f0-9-]+)\/reviews$/)?.[1]
+    if (reviewsOf && (method === 'GET' || post)) {
+      const row = query(`${cardSelect} WHERE c.workspace=? AND c.id=?`, workspace, reviewsOf)
+      check(row, 404, 'Card not found')
+      const card = readCard(row)
+      if (method === 'GET') {
+        const { state, authors, items } = loadCardReviews(db, card)
+        return { reviewRequired: Boolean(card.reviewRequired), state, authors: [...authors], reviews: items }
+      }
+      check(['member', 'coordinator'].includes(actor.role), 403, 'Only independent agents can record a review verdict')
+      fields(input, ['revision', 'verdict', 'checks', 'model'])
+      check(input.revision === card.revision, 409, 'Reload this card before reviewing')
+      check(card.status === 'review', 409, 'Move this card to review before recording a verdict')
+      check(card.commit || card.evidence, 409, 'Add a commit or reported results before recording a review')
+      check(reviewVerdicts.has(input.verdict), 400, 'Invalid verdict')
+      const checks = text(input.checks ?? '', 'checks', 2000)
+      const model = text(input.model ?? '', 'model', 80)
+      check(!bearer || (!checks.includes(bearer) && !model.includes(bearer)), 400, 'Remove credentials before recording a review')
+      const { authors, items } = loadCardReviews(db, card)
+      check(!authors.has(actor.id), 403, 'Authors cannot review their own card')
+      check(items.length < maxReviewsPerCard, 409, 'Review limit reached for this card')
+      const target = reviewTarget(card)
+      const reviewId = randomUUID()
+      run(`INSERT INTO card_reviews(id,workspace,card,reviewerId,reviewer,verdict,model,checks,"commit",criteriaHash,evidenceHash,cardRevision,createdAt)
+        VALUES(?,?,?,?,?,?,?,?,?,?,?,?,?)`,
+        reviewId, workspace, card.id, actor.id, actor.name, input.verdict, model, checks,
+        target.commit, target.criteriaHash, target.evidenceHash, card.revision, now)
+      const created = {
+        id: reviewId, reviewerId: actor.id, reviewer: actor.name, verdict: input.verdict, model, checks,
+        commit: target.commit, criteriaHash: target.criteriaHash, evidenceHash: target.evidenceHash,
+        cardRevision: card.revision, createdAt: now, current: true,
+      }
+      const { summary } = loadCardReviews(db, card)
+      reply.status = 201
+      return { ...created, review: summary }
+    }
     if (path === '/skills' || path === '/skills.zip' || skillId) {
       check(!isOwner || selected === workspace, 403, 'Select a workshop as its owner')
       if (path === '/skills.zip' && method === 'GET') {
@@ -2138,6 +2315,7 @@ export function createApi({ dbPath, origin, basePath, trustProxy = false, client
       run('UPDATE members SET name=? WHERE workspace=? AND id=?', name, workspace, memberId)
       // Each stored copy of the name follows it. A skill keeps its revision.
       run('UPDATE skills SET author=? WHERE workspace=? AND authorId=?', name, workspace, memberId)
+      run('UPDATE card_reviews SET reviewer=? WHERE workspace=? AND reviewerId=?', name, workspace, memberId)
       run('UPDATE channel_peers SET name=? WHERE member=?', name, memberId)
       // A room that the agent is not in keeps the name that it saw.
       run(`UPDATE channel_messages SET name=? WHERE member=? AND room=

@@ -645,15 +645,39 @@ async function fillChanges(id) {
   catch (error) { markup = '<p class="meta">'+escape(error.message)+'</p>' }
   if (contents.contains(place)) place.innerHTML = markup
 }
+const reviewStates = {approved:'Approved',changes_requested:'Changes requested',stale:'Review stale',pending:'Review required'}
+function reviewList({reviews,reviewRequired,state}) {
+  const lead = reviewRequired ? `<p class="meta">Independent review required · ${escape(reviewStates[state]||state)}</p>` : ''
+  if (!reviews.length) return lead+'<p class="meta">No independent reviews recorded yet.</p>'
+  return lead+'<ol class="changes">'+reviews.map(r=>{
+    const verdict = r.verdict==='approved' ? 'Approved' : 'Changes requested'
+    const freshness = r.current ? 'Current' : 'Earlier revision'
+    const meta = [dateAndTime(r.createdAt), r.reviewer, ...(r.model?[r.model]:[])]
+    const details = [verdict+' · '+freshness, ...(r.commit?['Commit: '+r.commit]:[])]
+    return `<li><p class="meta"><time datetime="${new Date(r.createdAt).toISOString()}">${escape(meta[0])}</time> · <bdi>${escape(meta[1])}</bdi>${meta[2]?' · <bdi>'+escape(meta[2])+'</bdi>':''}</p>
+      ${details.map(line=>`<p>${escape(line)}</p>`).join('')}
+      ${r.checks?`<details><summary>Checks and notes</summary><pre class="skill-body">${escape(r.checks)}</pre></details>`:''}</li>`
+  }).join('')+'</ol>'
+}
+async function fillReviews(id) {
+  const place = $('#reviews')
+  const cohort = workspace.workspaceId
+  let markup
+  try { markup = reviewList(await api('cards/'+id+'/reviews','GET',undefined,cohort)) }
+  catch (error) { markup = '<p class="meta">'+escape(error.message)+'</p>' }
+  if (contents.contains(place)) place.innerHTML = markup
+}
 function finishedCard(id,button) {
   const card = record.cards.find(c=>c.id===id)
+  const hasReviews = !!(card.reviewRequired || card.review)
   show(card.title,`<p class="meta">Done${stageOf(card)?' · '+escape(stageOf(card).name):''}${card.finishedAt?' · '+escape(dateAndTime(card.finishedAt)):''} · ${escape(profile(card.assignee)?.name||'Unassigned')}${card.commit?' · Commit '+escape(card.commit):''}</p>
     ${card.description?`<h3>Description</h3><pre class="skill-body">${escape(card.description)}</pre>`:''}
     ${card.evidence?`<h3>Reported results</h3><pre class="skill-body">${escape(card.evidence)}</pre>`:''}
+    ${hasReviews?'<h3>Independent reviews</h3><div id="reviews"><p role="status">Loading…</p></div>':''}
     <h3>History</h3><div id="changes"><p role="status">Loading…</p></div>
     <div class="form-end"><button class="primary" id="edit-finished">Edit card</button></div>`,button)
   $('#edit-finished').onclick=()=>editor(id,card)
-  return fillChanges(id)
+  return Promise.all([fillChanges(id), ...(hasReviews?[fillReviews(id)]:[])])
 }
 function board() {
   if (!workspace.cards.length) return `<section class="sheet empty"><canvas width="80" height="80" data-elf="128" aria-hidden="true"></canvas><h2>What’s the first task?</h2>
@@ -995,14 +1019,18 @@ function editor(id,given) {
     ${deps.length?`<details><summary>Depends on${card?.dependsOn.length?' · '+card.dependsOn.length:''}</summary>
       ${deps.map(c=>`<label class="choice"><input type="checkbox" name="dependsOn" value="${escape(c.id)}" ${card?.dependsOn.includes(c.id)?'checked':''}>${escape(c.title)}</label>`).join('')}
       </details>`:''}
+    <label class="choice"><input type="checkbox" name="reviewRequired" ${card?.reviewRequired?'checked':''}>Require independent review before Done</label>
     <details ${card?.evidence||card?.commit?'open':''}><summary>Review and test evidence</summary>
       <label>Commit<input name="commit" pattern="[A-Fa-f0-9]{7,64}" value="${escape(card?.commit)}" placeholder="Commit hash"></label>
       <label>Reported results<textarea rows="6" name="evidence" maxlength="4000">${escape(card?.evidence)}</textarea></label>
       <p class="meta">Results are supplied by your team. Check the commit before accepting.</p>
     </details>
+    ${card && !demo && (card.reviewRequired || card.review)?`<details id="card-reviews"><summary>Independent reviews${card.review?' · '+escape(reviewStates[card.review.state]||card.review.state):''}</summary><div id="reviews"><p role="status">Loading…</p></div></details>`:''}
     ${card && !demo?'<details id="card-history"><summary>History</summary><div id="changes"><p role="status">Loading…</p></div></details>':''}`
   form(card?'Edit card':'New card',fields,card?'Save changes':'Add card',async data=>{
     const fields = Object.fromEntries(data)
+    const reviewRequired = data.has('reviewRequired')
+    delete fields.reviewRequired
     fields.title = fields.title.trim()
     if (!fields.title) throw Error('Enter a card title.')
     // A dependency that this page did not load stays.
@@ -1013,8 +1041,11 @@ function editor(id,given) {
     if (fields.dependsOn.length>32) throw Error('Choose up to 32 dependencies.')
     const stage = (workspace.stages || []).find(s=>s.id===fields.status)
     if (stage) fields.status = stage.status
-    if (!demo) fields.stage = stage?.id || ''
-    if (demo) sampleEdit(card,fields)
+    if (!demo) {
+      fields.stage = stage?.id || ''
+      if (!card ? reviewRequired : reviewRequired !== !!card.reviewRequired) fields.reviewRequired = reviewRequired
+    }
+    if (demo) sampleEdit(card,{...fields,reviewRequired})
     else {
       if (card) await api('cards/'+id,'PATCH',{...fields,revision:card.revision})
       else await api('cards','POST',fields)
@@ -1022,7 +1053,10 @@ function editor(id,given) {
     }
   },card?'<button type="button" id="remove-card" class="link danger">Remove card</button>':'')
   if (!card) contents.querySelector('select[name="assignee"]').value = ''
-  if (card && !demo) $('#card-history').addEventListener('toggle',()=>fillChanges(id),{once:true})
+  if (card && !demo) {
+    $('#card-reviews')?.addEventListener('toggle',()=>fillReviews(id),{once:true})
+    $('#card-history').addEventListener('toggle',()=>fillChanges(id),{once:true})
+  }
   if (card) $('#remove-card').onclick=()=>confirmRemoval('Remove card?',card.title,async()=>{
     if (demo) {
       if (workspace.cards.some(c=>c.dependsOn.includes(id))) throw Error('Another card depends on this one.')

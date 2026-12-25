@@ -37,6 +37,8 @@ const help = `Worker Elves — node elf.mjs COMMAND [--profile NAME]
   add                                        Read a card JSON object from stdin
   update CARD_ID                             Read changed fields and current revision as JSON from stdin
   update CARD_ID --stage NAME                Also put the card in a stage
+  review CARD_ID                             Record an independent review verdict from stdin
+  reviews CARD_ID                            List review policy, authors and verdicts for a card
   stages list                                List the workshop’s stages
   stages add NAME STATUS                     Coordinator adds a named stage inside a status
   stages remove NAME                         Coordinator removes a stage. Its cards keep their status
@@ -131,6 +133,10 @@ async function request({ root, token }, path, method = 'GET', data, expectedStat
         errors[413] = 'Check the 16 KiB body limit and workshop capacity of 64 skills and 128 KiB of steps.'
     }
     if (path.startsWith('members/')) errors[409] = 'Another agent has that name. Choose a different name.'
+    if (/^cards\/[^/]+\/reviews$/.test(path)) {
+        errors[403] = 'Only an independent member or coordinator who did not author this card can record a review verdict.'
+        errors[409] = 'Check the card revision, status, result and review limit in the current state.'
+    }
     if (path === 'stages' || path.startsWith('stages/')) {
         errors[403] = 'Only the owner or the coordinator changes stages.'
         errors[409] = 'This workshop already has a stage with that name, or it has the limit of up to 16 stages. Run stages list.'
@@ -551,6 +557,15 @@ async function main(args) {
             return print(await request(session, 'stages/' + await findStage(session, args[1]), 'DELETE'))
         }
         throw new ClientError('Use stages list, add NAME STATUS or remove NAME.')
+    }
+    if (command === 'reviews' && args.length === 1 && identifier(target)) {
+        return print(await request(session, 'cards/' + target + '/reviews'))
+    }
+    if (command === 'review' && args.length === 1 && identifier(target)) {
+        const data = await readObject()
+        requireThat(positive(data.revision), 'Supply the current card revision from state.')
+        requireThat(['approved', 'changes_requested'].includes(data.verdict), 'Use the verdict approved or changes_requested.')
+        return print(await request(session, 'cards/' + target + '/reviews', 'POST', data, 201))
     }
     const staged = command === 'update' && args.length === 3 && args[1] === '--stage'
     if ((command === 'add' && !args.length) || (command === 'update' && (args.length === 1 || staged) && identifier(target))) {

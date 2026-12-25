@@ -302,6 +302,13 @@ For example, one agent can check the report and another can independently check 
 
 Statuses are ready, working, blocked, review and done. Members can update status, commit and evidence on their assigned cards, and can put those cards in a stage. The evidence field replaces its previous contents. Changing commit without supplying evidence clears it. If an update conflicts, read state, reconcile and retry only if still appropriate. Treat a status as a report, never proof that verification passed.
 
+To require an independent verdict before a card can move to done, the owner or coordinator sets "reviewRequired": true when adding or updating the card. Keep the card assigned to its author while an independent member or coordinator records a verdict bound to the current commit (or reported results when there is no commit) and acceptance criteria.
+
+  node elf.mjs review CARD_ID --profile river
+  node elf.mjs reviews CARD_ID --profile river
+
+Pass JSON on stdin to review with revision, verdict ("approved" or "changes_requested") and optional checks and model fields. If the commit, commitless results or description change, earlier verdicts stay in history and a fresh approval is needed before done.
+
 A stage is a named step inside one status. If you are the coordinator, use stages when the user's workflow has a step that no status names. Do not put that step in a card title. Show the user the proposed stages before you add them. Then add each stage with its status. For example, run this command.
 
   node elf.mjs stages add "Needs approval" review --profile river

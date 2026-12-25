@@ -1590,4 +1590,77 @@ test('dashboard views, focus restoration and small-screen dialog error visibilit
     assert.ok(demoMetrics.errorBottom <= demoMetrics.dialogBottom + 0.5, `Expected #error bottom (${demoMetrics.errorBottom}) <= dialog visible bottom (${demoMetrics.dialogBottom})`)
     assert.ok(demoMetrics.errorBottom <= 568, `Expected #error bottom (${demoMetrics.errorBottom}) within 568px viewport`)
   })
+
+  await t.test('optional review gate checkbox and independent review history work in card editor and record', async st => {
+    const { root } = await startApp(st)
+    const page = await browser.newPage(st)
+    await page.cdp('Emulation.setDeviceMetricsOverride', { width: 1280, height: 800, deviceScaleFactor: 1, mobile: false })
+    await createLiveWorkspace(page, root)
+    const ownerCall = (path, body, method = 'POST') => page.eval(`(async () => {
+      const response = await fetch(${JSON.stringify(root + '/api' + path)}, {
+        method:${JSON.stringify(method)}, headers:{'Content-Type':'application/json'}, body:${JSON.stringify(JSON.stringify(body))}
+      })
+      const data = await response.json()
+      return { status: response.status, data }
+    })()`)
+    const agentCall = async (token, path, body, method = 'POST') => {
+      const r = await fetch(root + '/api' + path, {
+        method,
+        headers: { Authorization: 'Bearer ' + token, ...(body ? { 'Content-Type': 'application/json' } : {}) },
+        body: body ? JSON.stringify(body) : undefined,
+      })
+      return { status: r.status, data: await r.json() }
+    }
+    const { data: leadInv } = await ownerCall('/invites', { role: 'coordinator' })
+    const { data: lead } = await agentCall(leadInv.token, '/join', { name: 'Lead', role: 'coordinator' })
+    const { data: revInv } = await ownerCall('/invites', { role: 'member' })
+    const { data: reviewer } = await agentCall(revInv.token, '/join', { name: 'Reviewer', role: 'member' })
+
+    // Create a gated card from the browser dialog using the checkbox.
+    await page.focus('[data-action="new"]')
+    await page.press('Enter')
+    await page.waitFor('!document.querySelector("#shade").hidden && document.querySelector("#contents input[name=reviewRequired]")')
+    await page.eval(`(() => {
+      const form = document.querySelector('#contents form')
+      form.elements.title.value = 'Gated UI card'
+      form.elements.description.value = 'Must be independently reviewed'
+      form.elements.reviewRequired.checked = true
+      form.requestSubmit()
+    })()`)
+    await page.waitFor('document.querySelector("#shade").hidden && document.querySelectorAll(".lanes .card").length === 1')
+    const cardId = await page.eval('document.querySelector(".lanes .card").dataset.id')
+
+    // Move card to review with commit, submit independent verdict, and inspect in editor + Record.
+    const moved = await agentCall(lead.token, '/cards/' + cardId, { revision: 1, status: 'review', commit: '1234567', evidence: 'Local pass' }, 'PATCH')
+    assert.equal(moved.status, 200)
+    const verdict = await agentCall(reviewer.token, '/cards/' + cardId + '/reviews', {
+      revision: moved.data.revision, verdict: 'approved', model: 'claude', checks: 'Independent diff check passed'
+    })
+    assert.equal(verdict.status, 201)
+    await page.eval('window.dispatchEvent(new Event("visibilitychange"))')
+    await page.waitFor(`document.querySelector('.card[data-id="${cardId}"] .status.review')`)
+
+    await page.eval(`document.querySelector('.card[data-id="${cardId}"]').click()`)
+    await page.waitFor('!document.querySelector("#shade").hidden && document.querySelector("#card-reviews")')
+    assert.equal(await page.eval('document.querySelector("#contents input[name=reviewRequired]").checked'), true)
+    assert.match(await page.eval('document.querySelector("#card-reviews summary").textContent'), /Independent reviews · Approved/)
+    await page.eval('document.querySelector("#card-reviews summary").click()')
+    await page.waitFor('document.querySelector("#card-reviews .changes li")?.textContent.includes("Independent diff check passed")')
+    const reviewText = await page.eval('document.querySelector("#card-reviews").textContent')
+    assert.match(reviewText, /Reviewer/)
+    assert.match(reviewText, /claude/)
+    assert.match(reviewText, /Approved · Current/)
+
+    // Move to Done via editor (now passes gate) and confirm Record shows Independent reviews.
+    await page.eval(`(() => {
+      const form = document.querySelector('#contents form')
+      form.elements.status.value = 'done'
+      form.requestSubmit()
+    })()`)
+    await page.waitFor('document.querySelector("#shade").hidden')
+    await page.eval('document.querySelector(".tabs [data-action=record]").click()')
+    await page.waitFor(`document.querySelector('.record [data-action=finished][data-id="${cardId}"]')`)
+    await page.eval(`document.querySelector('.record [data-action=finished][data-id="${cardId}"]').click()`)
+    await page.waitFor('!document.querySelector("#shade").hidden && document.querySelector("#reviews .changes li")?.textContent.includes("Approved · Current")')
+  })
 })
