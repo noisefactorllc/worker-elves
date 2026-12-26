@@ -134,11 +134,11 @@ async function request({ root, token }, path, method = 'GET', data, expectedStat
             headers, method, body, redirect: 'error', signal: AbortSignal.timeout(Math.min(15000, remaining)),
         })
     } catch (error) {
-        throw connectionError(error, 'Could not reach Worker Elves. Check the address and connection. Redirects are refused.')
+        throw Object.assign(connectionError(error, 'Could not reach Worker Elves. Check the address and connection. Redirects are refused.'), { indeterminate: true })
     }
     if (response.status >= 500) {
         await response.body?.cancel().catch(() => {})
-        throw new TemporaryError('HTTP ' + response.status + '. Request failed.')
+        throw Object.assign(new TemporaryError('HTTP ' + response.status + '. Request failed.'), { indeterminate: true })
     }
     const errors = {
         400: 'Check the request fields and lengths.',
@@ -172,13 +172,17 @@ async function request({ root, token }, path, method = 'GET', data, expectedStat
     if (data?.stage) errors[400] = 'Check the fields. The stage belongs to the status that stages list shows.'
     if (path === 'guard/idle') errors[409] = 'Run guard again. This member is not waiting for a card.'
     if (path === 'guard/defer') errors[409] = 'Check the dispatch reason and run guard again for the current assignments.'
+    if (method === 'PATCH' && /^cards\/[^/]+$/.test(path) && data &&
+        Object.hasOwn(data, 'commit') && Object.hasOwn(data, 'evidence')) {
+        errors[409] = 'Reload the current card revision, clear or update unchanged evidence when changing commit, and check review approval, ownership and dependencies in the current state.'
+    }
     if (response.status === 409 && (path === 'guard/dismiss' || data?.replyTo !== undefined)) {
         throw new ClientError('Messages changed or were not read. Run read and guard again before replying or dismissing.')
     }
     requireThat(response.ok, 'HTTP ' + response.status + '. ' + (errors[response.status] || 'Request failed.'))
     requireThat(!expectedStatus || response.status === expectedStatus, 'Unexpected response status.')
     let result
-    try { result = await response.json() } catch (error) { throw connectionError(error, 'Expected a JSON response.') }
+    try { result = await response.json() } catch (error) { throw Object.assign(connectionError(error, 'Expected a JSON response.'), { indeterminate: true }) }
     requireThat(result && typeof result === 'object' && !JSON.stringify(result).includes(token), 'Invalid server response.')
     if (path === 'pairing' || path === 'requests' || path === 'channel/connect' || path === 'channel/join' ||
         (['state','channel'].includes(path.split('?')[0]) && result.pending)) {
@@ -712,7 +716,14 @@ async function main(args) {
             return print(await request(session, 'guard/dismiss', 'POST', { memberId:target, messageId:replyTo, reason:body }))
         }
         requireThat(body.length && body.length <= 4000, 'Message must contain 1–4000 characters.')
-        return print(await request(session, 'messages', 'POST', { to: target, body, replyTo }))
+        try {
+            return print(await request(session, 'messages', 'POST', { to: target, body, replyTo }))
+        } catch (error) {
+            if (error?.indeterminate) {
+                throw new ClientError(error.message + ' Delivery is unknown. Check ordinary read for your own sent message and guard for the current pending message ID before retrying.')
+            }
+            throw error
+        }
     }
     if (command === 'skills') {
         if (target === 'list' && args.length === 1) return print(await request(session,'skills'))

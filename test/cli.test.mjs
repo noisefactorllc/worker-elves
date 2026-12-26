@@ -532,6 +532,91 @@ test('guard is profile scoped, leaves messages unread and distinguishes action f
     await run(guard, '', false)
 })
 
+test('ee4dc90a: card PATCH 409 with commit+evidence gives fixed hint and indeterminate send/reply advises read+guard without retrying writes', async t => {
+    const {run, enroll, replies, requests, root} = await fixture(t)
+    await enroll(undefined, true, 'river')
+    const profile = ['--profile', 'river']
+
+    // 1. PATCH cards/<id> with own commit + evidence returning 409 gives fixed hint and NEVER echoes arbitrary response body.
+    replies.set('/elves/api/cards/card-1', () => ({ status: 409, data: { error: 'UNTRUSTED_CANARY_409_TEXT' } }))
+    const commitEv409 = await run(['update', 'card-1', ...profile], JSON.stringify({ revision: 2, commit: 'a'.repeat(40), evidence: 'same' }), false)
+    assert.match(commitEv409.error, /clear or update unchanged evidence when changing commit/)
+    assert.match(commitEv409.error, /Reload the current card revision/)
+    assert.doesNotMatch(commitEv409.error, /UNTRUSTED_CANARY_409_TEXT/)
+
+    // Stale revision without commit keeps generic 409 wording (no commit+evidence hint).
+    const noCommit409 = await run(['update', 'card-1', ...profile], JSON.stringify({ revision: 2, evidence: 'updated' }), false)
+    assert.doesNotMatch(noCommit409.error, /changing commit/)
+    assert.match(noCommit409.error, /card revision/)
+
+    // Review route 409 keeps review wording.
+    replies.set('/elves/api/cards/card-1/reviews', () => ({ status: 409, data: { error: 'UNTRUSTED_REVIEW_CANARY' } }))
+    const rev409 = await run(['review', 'card-1', ...profile], JSON.stringify({ revision: 2, verdict: 'approved', summary: 'ok', checks: 'ok' }), false)
+    assert.match(rev409.error, /review limit/)
+    assert.doesNotMatch(rev409.error, /changing commit|UNTRUSTED_REVIEW_CANARY/)
+
+    // 2. Indeterminate send / --reply-to failures (5xx, bad JSON, socket drop) emit fixed advice with exactly ONE outbound POST; 4xx keeps 4xx wording.
+    const sendPostsBefore = requests.filter(r => r.method === 'POST' && r.url === '/elves/api/messages').length
+    replies.set('/elves/api/messages', () => ({ status: 503, data: {} }))
+    const send503 = await run(['send', 'agent-b', ...profile], 'hello', false)
+    assert.match(send503.error, /Delivery is unknown\. Check ordinary read for your own sent message and guard for the current pending message ID before retrying\./)
+    assert.equal(requests.filter(r => r.method === 'POST' && r.url === '/elves/api/messages').length, sendPostsBefore + 1)
+
+    const reply503 = await run(['send', 'agent-b', '--reply-to', '7', ...profile], 'ans', false)
+    assert.match(reply503.error, /Delivery is unknown\. Check ordinary read for your own sent message and guard for the current pending message ID before retrying\./)
+    assert.equal(requests.filter(r => r.method === 'POST' && r.url === '/elves/api/messages').length, sendPostsBefore + 2)
+
+    // 409 on --reply-to keeps 4xx wording (NOT indeterminate advice).
+    replies.set('/elves/api/messages', () => ({ status: 409, data: {} }))
+    const reply409 = await run(['send', 'agent-b', '--reply-to', '7', ...profile], 'ans', false)
+    assert.match(reply409.error, /read and guard/)
+    assert.doesNotMatch(reply409.error, /Delivery is unknown/)
+
+    // Real HTTP server testing lost response socket drop & unreadable 201 JSON (1 POST each, fixed advice).
+    const { createServer } = await import('node:http')
+    const { writeFileSync, mkdtempSync, mkdirSync, rmSync } = await import('node:fs')
+    const { tmpdir } = await import('node:os')
+    const { join } = await import('node:path')
+    const { execFile } = await import('node:child_process')
+    const home = mkdtempSync(join(tmpdir(), 'elves-ee4-'))
+    t.after(() => rmSync(home, { recursive: true, force: true }))
+    const profDir = join(home, 'p')
+    mkdirSync(profDir, { mode: 0o700 })
+    let mode = 'drop', seenPosts = 0
+    const srv = createServer((req, res) => {
+        if (req.method === 'POST' && req.url === '/elves/api/messages') {
+            seenPosts++
+            req.resume()
+            req.on('end', () => {
+                if (mode === 'drop') { res.socket.destroy(); return }
+                res.writeHead(201, { 'Content-Type': 'application/json' }).end('not-json{')
+            })
+            return
+        }
+        res.writeHead(404).end('{}')
+    })
+    await new Promise(r => srv.listen(0, '127.0.0.1', r))
+    t.after(() => srv.close())
+    writeFileSync(join(profDir, 'drop.json'), JSON.stringify({
+        root: `http://127.0.0.1:${srv.address().port}/elves`, id: 'agent-a', token: 'tok_12345678901234567890', name: 'Lead',
+    }), { mode: 0o600 })
+    const runDrop = (args, input) => new Promise(resolve => {
+        const child = execFile(process.execPath, [new URL('../elf.mjs', import.meta.url).pathname, ...args, '--profile', 'drop'],
+            { env: { ...process.env, WORKER_ELVES_HOME: profDir } }, (err, stdout, stderr) => resolve({ code: err?.code ?? 0, stdout, stderr }))
+        child.stdin.end(input)
+    })
+    const droppedPlain = await runDrop(['send', 'agent-b'], 'hi')
+    assert.notEqual(droppedPlain.code, 0)
+    assert.match(droppedPlain.stderr, /Delivery is unknown\. Check ordinary read for your own sent message and guard for the current pending message ID before retrying\./)
+    assert.equal(seenPosts, 1)
+
+    mode = 'badjson'
+    const badJsonReply = await runDrop(['send', 'agent-b', '--reply-to', '9'], 'reply')
+    assert.notEqual(badJsonReply.code, 0)
+    assert.match(badJsonReply.stderr, /Delivery is unknown\. Check ordinary read for your own sent message and guard for the current pending message ID before retrying\./)
+    assert.equal(seenPosts, 2)
+})
+
 test('guard keeps the turn open for a member without a card and records a reason', async t => {
     const {run, enroll, replies, requests} = await fixture(t)
     await enroll(undefined, true, 'river')
