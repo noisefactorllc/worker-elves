@@ -623,6 +623,68 @@ function stagesOf(status) {
 function stageOf(card) {
   return stagesOf(card.status).find(s=>s.id===card.stage)
 }
+const webUrlPattern = /(https?:\/\/[^\s<>"'`\\|]+)/gi
+function safeWebUrl(href) {
+  if (typeof href !== 'string' || !URL.canParse(href)) return null
+  const url = new URL(href)
+  if ((url.protocol !== 'http:' && url.protocol !== 'https:') || url.username || url.password) return null
+  return url
+}
+function trimUrlCandidate(raw) {
+  if (raw.length > 2048) return ''
+  let end = raw.length
+  while (end > 0 && '.,;:!?*'.includes(raw[end - 1])) end--
+  let parenDiff = 0, bracketDiff = 0
+  for (let i = 0; i < end; i++) {
+    const ch = raw[i]
+    if (ch === '(') parenDiff--
+    else if (ch === ')') parenDiff++
+    else if (ch === '[') bracketDiff--
+    else if (ch === ']') bracketDiff++
+  }
+  while (end > 0) {
+    const ch = raw[end - 1]
+    if (ch === ')' && parenDiff > 0) { end--; parenDiff-- }
+    else if (ch === ']' && bracketDiff > 0) { end--; bracketDiff-- }
+    else if ('.,;:!?*'.includes(ch)) { end-- }
+    else break
+  }
+  return raw.slice(0, end)
+}
+function cleanLinkText(value) {
+  return String(value ?? '').replace(/\p{Cf}+/gu, '').replace(/\p{Cc}+/gu, ' ').replace(/\s+/g, ' ').trim()
+}
+function webAnchor(url, label = '', { showUrl = false } = {}) {
+  const host = `<bdi dir="ltr">${escape(url.host)}</bdi>`
+  let text
+  if (showUrl) {
+    text = `<bdi dir="ltr">${escape(url.href)}</bdi>`
+  } else {
+    const caption = cleanLinkText(label)
+    text = caption && caption.toLowerCase() !== url.host.toLowerCase()
+      ? `<bdi>${escape(caption)}</bdi> · ${host}`
+      : host
+  }
+  return `<a href="${escape(url.href)}" target="_blank" rel="noopener noreferrer">${text}</a>`
+}
+const maxAttentionLinks = 5
+function attentionLinks(card) {
+  if (card.status !== 'blocked') return ''
+  const links = new Map()
+  for (const line of [card.description, card.evidence].filter(Boolean).join('\n').split(/\r?\n/)) {
+    for (const match of line.matchAll(webUrlPattern)) {
+      const url = safeWebUrl(trimUrlCandidate(match[0]))
+      if (!url || links.has(url.href)) continue
+      const label = line.slice(0, match.index).trim().match(/^([^:]{1,48}):$/)?.[1]
+      const filename = url.pathname.split('/').filter(Boolean).at(-1)
+      links.set(url.href, webAnchor(url, label || filename || ''))
+      if (links.size >= maxAttentionLinks) break
+    }
+    if (links.size >= maxAttentionLinks) break
+  }
+  if (!links.size) return ''
+  return '<div class="attention-links" role="group" aria-label="Links for this card">' + [...links.values()].join('') + '</div>'
+}
 function cardRow(c) {
   const agent = profile(c.assignee)
   const stage = stageOf(c)
@@ -637,7 +699,7 @@ function cardRow(c) {
     <span class="status ${c.status}${stage?' staged':''}">${states[c.status]}${stage?' · <bdi>'+escape(stage.name)+'</bdi>':''}</span>
     <span class="task">${escape(c.title)}${note?`<small class="${pending.length?'waiting':''}">${escape(note)}</small>`:''}</span>
     <span class="owner">${avatar(c.assignee)}${escape(agent?.name||'Unassigned')}</span>
-    <span class="chevron" aria-hidden="true">›</span></button></li>`
+    <span class="chevron" aria-hidden="true">›</span></button>${attentionLinks(c)}</li>`
 }
 // The finished cards that the board shows, latest first. A card from before its date was kept comes last.
 const latest = cards => demo ? cards : cards.map((c,i)=>[c,i])
@@ -814,9 +876,10 @@ function changeList(changes) {
     if (c.assignee!==undefined) lines.push(c.assignee?'Agent: '+c.assignee:'Unassigned')
     if (c.commit!==undefined) lines.push(c.commit?'Commit: '+c.commit:'Commit cleared')
     if (c.evidence==='') lines.push('Results cleared')
+    const preview = c.evidence ? resultsPreview(c.evidence) : ''
     return `<li><p class="meta"><time datetime="${new Date(c.at).toISOString()}">${escape(dateAndTime(c.at))}</time> · <bdi>${escape(c.actor||'Worker Elves')}</bdi></p>
       ${lines.map(line=>`<p>${escape(line)}</p>`).join('')}
-      ${c.evidence?`<details><summary>Reported results</summary><pre class="skill-body">${escape(c.evidence)}</pre></details>`:''}</li>`
+      ${preview?`<details><summary>Reported results</summary><div class="results-preview">${preview}</div></details>`:''}</li>`
   }).join('')+'</ol>'
 }
 async function fillChanges(id) {
@@ -865,9 +928,10 @@ async function finishedCard(id,button,loadedCard=null) {
     if (!contents.contains(loading) || selected!==cohort) return
   }
   const hasReviews = !!(card.reviewRequired || card.review)
+  const preview = card.evidence ? resultsPreview(card.evidence) : ''
   show(card.title,`<p class="meta">Done${stageOf(card)?' · '+escape(stageOf(card).name):''}${card.finishedAt?' · '+escape(dateAndTime(card.finishedAt)):''} · ${escape(profile(card.assignee)?.name||'Unassigned')}${card.commit?' · Commit '+escape(card.commit):''}</p>
     ${card.description?`<h3>Description</h3><pre class="skill-body">${escape(card.description)}</pre>`:''}
-    ${card.evidence?`<h3>Reported results</h3><pre class="skill-body">${escape(card.evidence)}</pre>`:''}
+    ${preview?`<h3>Reported results</h3><div class="results-preview">${preview}</div>`:''}
     ${hasReviews?'<h3>Independent reviews</h3><div id="reviews"><p role="status">Loading…</p></div>':''}
     <h3>History</h3><div id="changes"><p role="status">Loading…</p></div>
     <div class="form-end"><button class="primary" id="edit-finished">Edit card</button></div>`,button)
@@ -1273,6 +1337,20 @@ function stages() {
       if (cohort===selected && contents.contains(current)) stages()
     })
 }
+function resultsPreview(value) {
+  const lines = String(value ?? '').split(/\r?\n/)
+  return lines.filter(line=>line.trim()).map(line=>{
+    const parts = line.split(webUrlPattern)
+    const content = parts.map((part,index)=>{
+      if (index%2===0) return escape(part)
+      const trimmed = trimUrlCandidate(part)
+      const url = safeWebUrl(trimmed)
+      if (!url) return escape(part)
+      return webAnchor(url, '', { showUrl: true }) + escape(part.slice(trimmed.length))
+    }).join('')
+    return '<p>'+content+'</p>'
+  }).join('')
+}
 function editor(id,given) {
   const card = workspace.cards.find(c=>c.id===id) || given
   const deps = [...cardsById.values()].filter(c=>c.id!==id)
@@ -1282,6 +1360,7 @@ function editor(id,given) {
   // One control sets the status and the stage. Each stage follows its status.
   const steps = Object.fromEntries(Object.entries(states).flatMap(([status,label])=>
     [[status,label],...stagesOf(status).map(stage=>[stage.id,label+' · '+stage.name])]))
+  const preview = card?.evidence ? resultsPreview(card.evidence) : ''
   const fields = `
     <label>Title<input required maxlength="180" name="title" value="${escape(card?.title)}"></label>
     <div class="fields">
@@ -1296,7 +1375,10 @@ function editor(id,given) {
     <label class="choice"><input type="checkbox" name="reviewRequired" ${card?.reviewRequired?'checked':''}>Require independent review before Done</label>
     <details ${card?.evidence||card?.commit?'open':''}><summary>Review and test evidence</summary>
       <label>Commit<input name="commit" pattern="[A-Fa-f0-9]{7,64}" value="${escape(card?.commit)}" placeholder="Commit hash"></label>
-      <label>Reported results<textarea rows="6" name="evidence" maxlength="4000">${escape(card?.evidence)}</textarea></label>
+      ${preview?`<section class="results-preview" aria-label="Reported results">
+        <h3>Reported results</h3>${preview}
+      </section><details><summary>Edit reported results</summary>` : ''}
+      <label>Reported results<textarea rows="6" name="evidence" maxlength="4000">${escape(card?.evidence)}</textarea></label>${preview?'</details>':''}
       <p class="meta">Results are supplied by your team. Check the commit before accepting.</p>
     </details>
     ${card && !demo && (card.reviewRequired || card.review)?`<details id="card-reviews"><summary>Independent reviews${card.review?' · '+escape(reviewStates[card.review.state]||card.review.state):''}</summary><div id="reviews"><p role="status">Loading…</p></div></details>`:''}
@@ -1947,7 +2029,8 @@ async function refresh() {
         if (replacement && replacement.dataset.id===focused.dataset.id &&
             replacement.dataset.role===focused.dataset.role && replacement.dataset.verification===focused.dataset.verification &&
             replacement.dataset.choice===focused.dataset.choice &&
-            replacement.dataset.action===focused.dataset.action && replacement.tagName===focused.tagName) {
+            replacement.dataset.action===focused.dataset.action && replacement.tagName===focused.tagName &&
+            (replacement.tagName!=='A' || replacement.href===focused.href)) {
           replacement.focus({preventScroll:true})
         }
       }
