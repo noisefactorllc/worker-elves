@@ -7103,3 +7103,50 @@ test('service_coordination: legacy coordinator gets one 10m owner reminder witho
   const oldLeadWatch = (await send('GET', `/messages?watch=1&after=${q3.id}`, lead)).data
   assert.equal(oldLeadWatch.messages.some(m => m.from === 'owner'), false)
 })
+
+test('537ca374 F2: quiet card key activity renews a non-empty workshop at most once per minute', async t => {
+  let clock = Date.now()
+  t.mock.method(Date, 'now', () => clock)
+  const { send, feed, key, sql } = await feedSetup(t)
+  const day = 24 * 60 * 60_000
+  const daysLeft = () => (sql('SELECT max(expires) AS at FROM workspaces').at - clock) / day
+  const setTwoDaysLeft = () => sql('UPDATE workspaces SET expires=?', clock + 2 * day)
+
+  // Empty board without cards: quiet feed activity does NOT renew past 2 days.
+  setTwoDaysLeft()
+  clock += 61_000
+  assert.equal((await send('GET', '/feed?key=none', { token: key })).status, 200)
+  assert.ok(daysLeft() <= 2.01, 'empty board must not renew on quiet GET /feed')
+
+  // First added card inside the same minute STILL renews the board to 30 days.
+  const added = await feed({ key: 'monitor', title: 'Monitor', from: 'a1', to: 'b2' })
+  assert.equal(added.status, 200)
+  assert.equal(added.data.result, 'added')
+  assert.ok(daysLeft() > 29, 'first added card must renew board')
+
+  // Second call within the same minute is throttled (no renewal write).
+  setTwoDaysLeft()
+  assert.equal((await send('GET', '/feed?key=monitor', { token: key })).status, 200)
+  assert.ok(daysLeft() <= 2.01, 'second call in the same minute must not renew')
+
+  // Refused call (400) after >1m rolls back and does NOT renew.
+  clock += 61_000
+  setTwoDaysLeft()
+  const bad = await feed({ key: 'monitor', title: '', to: 'x9' })
+  assert.equal(bad.status, 400)
+  assert.ok(daysLeft() <= 2.01, 'refused 400 call must not renew')
+
+  // After >1m: GET (read), repeat, baseline, and gap each renew a non-empty board to 30 days.
+  for (const [label, call] of [
+    ['GET read', () => send('GET', '/feed?key=monitor', { token: key })],
+    ['repeat', () => feed({ key: 'monitor', title: 'Monitor', from: 'a1', to: 'b2' })],
+    ['baseline', () => feed({ key: 'monitor-base', title: 'Base', to: 's1', baseline: true })],
+    ['gap', () => feed({ key: 'monitor', title: 'Monitor', from: 'wrong', to: 'c3' })],
+  ]) {
+    clock += 61_000
+    setTwoDaysLeft()
+    const res = await call()
+    assert.equal(res.status, 200, `${label} should succeed`)
+    assert.ok(daysLeft() > 29, `${label} should renew non-empty workshop to ~30 days`)
+  }
+})

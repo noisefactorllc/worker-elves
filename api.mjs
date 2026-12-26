@@ -2826,7 +2826,10 @@ export function createApi({ dbPath, origin, basePath, trustProxy = false, client
       check(feed, 401, 'Invalid token')
       check(['GET', 'POST', 'DELETE'].includes(method), 405, 'Method not allowed')
       feedCalls(feed.id)
-      if (!(feed.lastUsed > now - minute)) run('UPDATE feeds SET lastUsed=? WHERE id=?', now, feed.id)
+      if (!(feed.lastUsed > now - minute)) {
+        run('UPDATE feeds SET lastUsed=? WHERE id=?', now, feed.id)
+        renew(feed.workspace)
+      }
       const result = feedCard(db, { ...feed, role: 'feed' }, method, input, url)
       if (method === 'DELETE') {
         shorten(feed.workspace)
