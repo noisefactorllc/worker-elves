@@ -4005,8 +4005,9 @@ test('existing links backfill once across pages, enforce per-card and per-worksh
   assert.equal((await send('PATCH','/cards/'+cardB.id,{cookie,body:{revision:1,evidence:''}})).status,200)
   assert.deepEqual((await send('GET','/links?page=1',owner)).data.links,[])
 
-  // Fill the per-workshop link byte budget (~512 KiB): subsequent card writes still succeed (skip indexing),
-  // while explicit POST /links returns 413.
+  // Fill the per-workshop link byte budget (~512 KiB) with card links:
+  // a new card evicts oldest source='card' links and appears FIRST, explicit POST /links succeeds (201),
+  // and first-start backfill keeps newest cards first while preserving id order.
   const pad='x'.repeat(1850)
   for (let c=0; c<70; c++) {
     const res=await send('POST','/cards',{cookie,body:{
@@ -4016,12 +4017,47 @@ test('existing links backfill once across pages, enforce per-card and per-worksh
     }})
     assert.equal(res.status,201)
   }
-  const extraUrl='https://example.org/overflow-card/'+pad
-  const extra=await send('POST','/cards',{cookie,body:{title:'After full budget',evidence:extraUrl}})
-  assert.equal(extra.status,201)
-  assert.equal((await send('GET','/links?page=1',owner)).data.links.some(l=>l.url===extraUrl),false)
-  const afterShare=await send('POST','/links',{...lead,body:{card:extra.data.id,url:'https://example.org/overflow-share/'+pad}})
-  assert.equal(afterShare.status,413)
+  const newestUrl='https://example.org/newest-card/'+pad
+  const newestCard=await send('POST','/cards',{cookie,body:{title:'Newest after full budget',evidence:newestUrl}})
+  assert.equal(newestCard.status,201)
+  assert.equal((await send('GET','/links?page=1',owner)).data.links[0].url,newestUrl)
+  const shareInFull=await send('POST','/links',{...lead,body:{card:newestCard.data.id,url:'https://example.org/share-in-full/'+pad}})
+  assert.equal(shareInFull.status,201)
+  assert.equal((await send('GET','/links?page=1',owner)).data.links[0].url,'https://example.org/share-in-full/'+pad)
+
+  // First-start backfill above budget keeps the newest cards first (createdAt null).
+  reopen(()=>{
+    const db=new DatabaseSync(dbPath)
+    db.exec('DROP TABLE card_links')
+    db.close()
+  })
+  const backfilled=(await send('GET','/links?page=1',owner)).data
+  assert.equal(backfilled.links[0].url,newestUrl)
+  assert.equal(backfilled.links[0].createdAt,null)
+
+  // When explicit shares nearly fill the budget plus a small card link: a huge card link or share
+  // that cannot fit even after evicting that card link leaves both shares and the small card link intact,
+  // and POST /links returns 413.
+  const db=new DatabaseSync(dbPath)
+  let shareCountBefore=0
+  try {
+    db.exec("DELETE FROM card_links")
+    const ins=db.prepare("INSERT INTO card_links(workspace,card,url,source,createdAt) VALUES(?,?,?,'share',?)")
+    for (let i=0; i<269; i++) {
+      ins.run(wsId,newestCard.data.id,`https://example.org/held-share/${i}/${pad}`,Date.now())
+    }
+    db.prepare("INSERT INTO card_links(workspace,card,url,source,createdAt) VALUES(?,?,?,'card',?)")
+      .run(wsId,newestCard.data.id,'https://example.org/kept-small-card',Date.now())
+    shareCountBefore=db.prepare("SELECT count(*) AS n FROM card_links WHERE workspace=? AND source='share'").get(wsId).n
+  } finally { db.close() }
+  const cardWhileSharesFull=await send('POST','/cards',{cookie,body:{title:'Card while shares full',evidence:'https://example.org/after-shares/'+pad}})
+  assert.equal(cardWhileSharesFull.status,201)
+  assert.equal((await send('POST','/links',{...lead,body:{card:cardWhileSharesFull.data.id,url:'https://example.org/share-over-limit/'+pad}})).status,413)
+  const dbCheck=new DatabaseSync(dbPath)
+  try {
+    assert.equal(dbCheck.prepare("SELECT count(*) AS n FROM card_links WHERE workspace=? AND source='share'").get(wsId).n,shareCountBefore)
+    assert.equal(dbCheck.prepare("SELECT count(*) AS n FROM card_links WHERE workspace=? AND url='https://example.org/kept-small-card'").get(wsId).n,1)
+  } finally { dbCheck.close() }
 })
 
 test('workshop resource pins preserve order, filter unsafe links and stay separate from results',async t=>{

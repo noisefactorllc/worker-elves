@@ -333,7 +333,6 @@ ul{padding:0;margin:0;list-style:none}
 .shared-links li{padding-block:var(--hf-space-4);border-top:var(--hf-border-width) solid var(--hf-border-subtle)}
 .shared-links li{min-width:0;overflow-wrap:anywhere;display:grid;gap:var(--hf-space-1)}
 .shared-url{display:block;overflow-wrap:anywhere;width:fit-content;max-width:100%;padding-block:var(--hf-space-1)}
-@media(max-height:500px){.lane h2.status{position:static}}
 
 #shade{position:fixed;inset:0;z-index:5;background:var(--hf-backdrop);display:grid;place-items:center;padding:var(--hf-space-4)}
 .modal{overflow:hidden}

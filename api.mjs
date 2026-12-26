@@ -1376,6 +1376,24 @@ function linkUsage(db, workspace) {
     FROM card_links WHERE workspace=?`).get(workspace)
 }
 
+function makeLinkRoom(db, workspace, rowBytes) {
+  const used = linkUsage(db, workspace)
+  if (used.n < maxWorkshopLinks && used.bytes + rowBytes <= linkBudget) return true
+  const evict = []
+  let n = used.n, bytes = used.bytes
+  for (const old of db.prepare("SELECT id, octet_length(url) AS bytes FROM card_links WHERE workspace=? AND source='card' ORDER BY id ASC").iterate(workspace)) {
+    evict.push(old.id)
+    n--
+    bytes -= old.bytes + linkRowOverhead
+    if (n < maxWorkshopLinks && bytes + rowBytes <= linkBudget) {
+      const del = db.prepare('DELETE FROM card_links WHERE id=?')
+      for (const id of evict) del.run(id)
+      return true
+    }
+  }
+  return false
+}
+
 function indexCardLinks(db, workspace, card, previous, time) {
   if (previous?.description === card.description && previous?.evidence === card.evidence) return
   if (!previous && !/https?:/i.test(card.description+card.evidence)) return
@@ -1386,17 +1404,14 @@ function indexCardLinks(db, workspace, card, previous, time) {
     for (const {id,url} of existing) if (!urls.delete(url)) db.prepare('DELETE FROM card_links WHERE id=?').run(id)
   }
   if (!urls.size) return
-  const used = linkUsage(db, workspace)
   for (const url of urls) {
     const rowBytes = Buffer.byteLength(url) + linkRowOverhead
-    if (used.n >= maxWorkshopLinks || used.bytes + rowBytes > linkBudget) break
+    if (!makeLinkRoom(db, workspace, rowBytes)) break
     shareLink(db,workspace,card.id,url,'card',time)
-    used.n++
-    used.bytes += rowBytes
   }
 }
 
-// Backfill once in creation order. The old board has no timestamps for these links.
+// Backfill once keeping the newest cards within budget, inserted in creation order so id order matches age order.
 function openLinks(db) {
   if (db.prepare("SELECT 1 FROM sqlite_master WHERE type='table' AND name='card_links'").get()) return
   db.exec(`BEGIN IMMEDIATE;
@@ -1409,18 +1424,31 @@ function openLinks(db) {
     CREATE INDEX links_by_card ON card_links(card);
     CREATE INDEX recent_links ON card_links(workspace,id DESC);
     CREATE INDEX link_sources ON card_links(workspace,url,id DESC);`)
-  const insert = db.prepare('INSERT INTO card_links(workspace,card,url,source,createdAt) VALUES(?,?,?,?,NULL)')
   const usage = new Map()
-  for (const card of db.prepare("SELECT id,workspace,description,evidence FROM cards WHERE description LIKE '%http%' OR evidence LIKE '%http%' ORDER BY rowid").iterate()) {
+  const keptByWorkspace = new Map()
+  for (const card of db.prepare("SELECT id,workspace,description,evidence FROM cards WHERE description LIKE '%http%' OR evidence LIKE '%http%' ORDER BY rowid DESC").iterate()) {
     let used = usage.get(card.workspace)
     if (!used) { used = { n: 0, bytes: 0 }; usage.set(card.workspace, used) }
     if (used.n >= maxWorkshopLinks || used.bytes >= linkBudget) continue
+    const kept = []
     for (const url of extractCardLinks(card)) {
       const rowBytes = Buffer.byteLength(url) + linkRowOverhead
       if (used.n >= maxWorkshopLinks || used.bytes + rowBytes > linkBudget) break
-      insert.run(card.workspace, card.id, url, 'card')
+      kept.push(url)
       used.n++
       used.bytes += rowBytes
+    }
+    if (kept.length) {
+      let list = keptByWorkspace.get(card.workspace)
+      if (!list) { list = []; keptByWorkspace.set(card.workspace, list) }
+      list.push({ cardId: card.id, urls: kept })
+    }
+  }
+  const insert = db.prepare('INSERT INTO card_links(workspace,card,url,source,createdAt) VALUES(?,?,?,?,NULL)')
+  for (const [workspace, list] of keptByWorkspace) {
+    for (let i = list.length - 1; i >= 0; i--) {
+      const { cardId, urls } = list[i]
+      for (const url of urls) insert.run(workspace, cardId, url, 'card')
     }
   }
   db.exec('COMMIT')
@@ -2687,7 +2715,7 @@ export function createApi({ dbPath, origin, basePath, trustProxy = false, client
       }
       return room
     }
-    function dashboard(id, historyPage, links = 1) {
+    function dashboard(id, historyPage) {
       const result = inspect(id, ownerActor, now, historyPage)
       const cohorts = available.filter(w=>w.id!==id).map(({id,name})=>({id,name}))
       cohorts.push({id,name:result.name})
@@ -3666,9 +3694,8 @@ export function createApi({ dbPath, origin, basePath, trustProxy = false, client
       run("DELETE FROM card_links WHERE card=? AND url=? AND source='share'",card,url)
       check(query("SELECT count(*) n FROM card_links WHERE card=? AND source='share'",card).n < maxCardLinks,
         409,'This card already has 32 shared links')
-      const used = linkUsage(db, workspace)
       const rowBytes = Buffer.byteLength(url) + linkRowOverhead
-      check(used.n < maxWorkshopLinks && used.bytes + rowBytes <= linkBudget, 413, 'Workshop link storage is full.')
+      check(makeLinkRoom(db, workspace, rowBytes), 413, 'Workshop link storage is full.')
       shareLink(db,workspace,card,url,'share',now)
       reply.status = 201
       return {card,url}

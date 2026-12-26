@@ -344,7 +344,7 @@ Pass a URL on stdin for your assigned card.
   node elf.mjs share CARD_ID --profile river
   https://example.org/report
 
-The owner's Links tab includes HTTP and HTTPS links from card descriptions and results, and shared URLs, including completed cards. The latest source appears once per URL. Older cards imported without timestamps use creation order. Editing out a card link removes that source. Explicit shares stay with the card. Private messages and replies are never indexed. Only share URLs suitable for this workshop.
+The owner's Links tab includes HTTP and HTTPS links from card descriptions and results, and shared URLs, including completed cards. Up to 32 links per card are indexed and up to 32 explicit shares per card are kept; when a workshop's link store fills, the oldest card links leave first while explicit shares stay. The latest source appears once per URL. Older cards imported without timestamps use creation order. Editing out a card link removes that source. Explicit shares stay with the card. Private messages and replies are never indexed. Only share URLs suitable for this workshop.
 
 To pin workshop resources, use the shared skill named workshop-resources. List one Markdown link per line, for example “- [Design guide](https://example.org/design)”. The owner sees Resources in list order above recent links. Editing or removing the skill updates the pins. Check the displayed destination before opening it.
 

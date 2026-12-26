@@ -58,6 +58,31 @@ test('dashboard views, focus restoration and small-screen dialog error visibilit
       await click('[data-action=list]')
     }
     assert.equal(await page.eval('performance.getEntriesByType("resource").filter(r=>r.name.includes("/api/state")).length-initialCount'),0)
+    // Client attentionLinks/resultsPreview and server GET /links extract identical addresses from Markdown-delimited text.
+    const parityText = [
+      '`https://example.org/p/1`',
+      '**https://example.org/p/2**',
+      'https://example.org/p/3\\nNext',
+      'https://example.org/p/4|tail',
+      '(https://example.org/p/wiki_(ok)).',
+      'https://example.org/p/long/' + ')'.repeat(3000)
+    ].join('\n')
+    const parityCard = await post('cards',{title:'Parity card',status:'blocked',assignee:id,evidence:parityText})
+    await page.eval('window.dispatchEvent(new Event("visibilitychange"))')
+    await page.waitFor(`document.querySelector('[data-action=edit][data-id="${parityCard.id}"]')`)
+    const boardHrefs = await page.eval(`[...document.querySelector('[data-action=edit][data-id="${parityCard.id}"]').parentElement.querySelectorAll('.attention-links a')].map(a=>a.href)`)
+    const expectedHrefs = [
+      'https://example.org/p/1',
+      'https://example.org/p/2',
+      'https://example.org/p/3',
+      'https://example.org/p/4',
+      'https://example.org/p/wiki_(ok)'
+    ]
+    assert.deepEqual(boardHrefs, expectedHrefs)
+    await click('[data-action=links]')
+    await page.waitFor('document.querySelector(".shared-links a[href=\\"https://example.org/p/1\\"]")')
+    const tabHrefs = await page.eval('[...document.querySelectorAll(".shared-links > ul a")].map(a=>a.href).filter(h=>h.startsWith("https://example.org/p/"))')
+    assert.deepEqual([...tabHrefs].sort(), [...expectedHrefs].sort())
   })
 
   await t.test('blocked cards link to evidence while preserving editable source',async t=>{
