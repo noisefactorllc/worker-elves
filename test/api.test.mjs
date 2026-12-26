@@ -6116,7 +6116,37 @@ test('extension seams enforce selected cohort on GET cloud routes, renew cookies
   serviceHookMode = 'ok'
   assert.equal(receivedServiceMessages.length, 3)
   assert.equal(receivedServiceMessages[0].msg.body, 'All green')
-  assert.equal((await send('POST', '/messages', { ...leadA, body: { to: 'assistant', body: 'bad replyTo', replyTo: 1 } })).status, 400)
+  // e2db4d6a: Service -> lead message + real member pending request; dismiss & --reply-to against service return 400
+  // with clear plain-send guidance without invoking callback, inserting a message, or disturbing real member requests.
+  const memberAsk = await send('POST', '/messages', { ...peerA, body: { to: leadA.id, body: 'Real member question' } })
+  assert.equal(memberAsk.status, 201)
+  hostCtx.db.exec('BEGIN IMMEDIATE')
+  const svcToLead = hostCtx.postServiceMessage(wsA, leadA.id, 'Service check-in')
+  hostCtx.db.exec('COMMIT')
+  const leadRead = (await send('GET', '/messages', leadA)).data.messages
+  assert.ok(leadRead.some(m => m.id === svcToLead.id && m.from === 'assistant'))
+  const expectedSvc400 = 'Only direct requests from workshop members can be dismissed or answered with --reply-to. To respond to an active service, use send ID without --reply-to.'
+  const badSvcDismiss = await send('POST', '/guard/dismiss', { ...leadA, body: { memberId: 'assistant', messageId: svcToLead.id, reason: 'No action' } })
+  assert.equal(badSvcDismiss.status, 400)
+  assert.equal(badSvcDismiss.data.error, expectedSvc400)
+  const badSvcReply = await send('POST', '/messages', { ...leadA, body: { to: 'assistant', body: 'bad replyTo', replyTo: svcToLead.id } })
+  assert.equal(badSvcReply.status, 400)
+  assert.equal(badSvcReply.data.error, expectedSvc400)
+  assert.equal(receivedServiceMessages.length, 3, 'failed replyTo must not invoke service callback')
+  // Non-lead checks stay 403; unknown recipient stays 400 Unknown recipient; plain service send still 201 once.
+  assert.equal((await send('POST', '/guard/dismiss', { ...peerA, body: { memberId: 'assistant', messageId: svcToLead.id, reason: 'No' } })).status, 403)
+  assert.equal((await send('POST', '/messages', { ...peerA, body: { to: 'assistant', body: 'No', replyTo: svcToLead.id } })).status, 403)
+  const unknownReply = await send('POST', '/messages', { ...leadA, body: { to: 'missing-id', body: 'x', replyTo: 1 } })
+  assert.equal(unknownReply.status, 400)
+  assert.equal(unknownReply.data.error, 'Unknown recipient')
+  const plainSvcReply = await send('POST', '/messages', { ...leadA, body: { to: 'assistant', body: 'Plain reply ok' } })
+  assert.equal(plainSvcReply.status, 201)
+  assert.equal(receivedServiceMessages.length, 4)
+  // Stale real member ID still returns 409; latest seen real member request stays pending and succeeds with 201.
+  assert.equal((await send('POST', '/guard/dismiss', { ...leadA, body: { memberId: peerA.id, messageId: memberAsk.data.id + 999, reason: 'Stale' } })).status, 409)
+  const leadGuardBefore = (await send('GET', '/state', leadA)).data.guard
+  assert.ok(leadGuardBefore.issues.some(i => i.action === 'reply' && i.memberId === peerA.id && i.messageId === memberAsk.data.id))
+  assert.equal((await send('POST', '/messages', { ...leadA, body: { to: peerA.id, body: 'Real answer', replyTo: memberAsk.data.id } })).status, 201)
   // handleOwner returning a Promise directly fails loudly (never silent 200 {}).
   assert.equal((await send('GET', '/cloud/room/bad-promise', { cookie: cookieA, headers: { 'x-cohort-id': wsA } })).status, 500)
 

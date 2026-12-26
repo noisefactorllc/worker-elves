@@ -973,6 +973,11 @@ function render() {
   membersById = new Map(workspace.members.map(m=>[m.id,m]))
   cardsById = new Map(workspace.cards.map(c=>[c.id,c]))
   for (const c of workspace.history?.dependencies || []) cardsById.set(c.id,{...c,status:'done'})
+  const tabSlots = new Set(['board','list','team','record','skills'])
+  const renderExtTabs = slot => extTabs
+    .filter(t => slot ? t.after === slot : !tabSlots.has(t.after))
+    .map(t=>`<button data-action="ext-tab" data-id="${escape(t.id)}" aria-pressed="${tab===t.id}"><bdi>${escape(t.label)}</bdi>${t.badge?` <span class="tab-badge" aria-label="${escape(t.badgeLabel||'Unread')}">${escape(String(t.badge))}</span>`:''}</button>`)
+    .join('')
   const beforeMarkup = `
     ${demo?`<div class="ribbon">Interactive demo · Changes stay in this tab. <a class="under" href="#home">Start your own workshop →</a></div>`:''}
     <div class="heading flex"><h1>${demo?escape(workspace.name):`<button class="switch" data-action="cohorts" aria-label="Switch workshop, current workshop ${escape(workspace.name)}" aria-haspopup="dialog"><bdi>${escape(workspace.name)}</bdi><svg width="22" height="22" viewBox="0 0 24 24" aria-hidden="true"><path d="m5 9 7 7 7-7"/></svg></button>`}</h1>
@@ -980,12 +985,12 @@ function render() {
     ${(workspace.notices || []).map(body => `<p class="ribbon" role="status"><span><strong>System notice</strong> · <bdi>${escape(body)}</bdi></span></p>`).join('')}
     ${capacityWarning(workspace.capacity)}
     <div class="tools flex"><div class="tabs" role="group" aria-label="Workspace view">
-      <button data-action="board" aria-pressed="${tab==='board'}">Board</button>
-      <button data-action="list" aria-pressed="${tab==='list'}">List</button>
-      <button data-action="team" aria-pressed="${tab==='team'}">Workshop</button>
-      ${demo?'':`<button data-action="record" aria-pressed="${tab==='record'}">Record</button>`}
-      ${demo?'':`<button data-action="skills" aria-pressed="${tab==='skills'}">Skills</button>`}
-      ${extTabs.map(t=>`<button data-action="ext-tab" data-id="${escape(t.id)}" aria-pressed="${tab===t.id}"><bdi>${escape(t.label)}</bdi>${t.badge?` <span class="tab-badge" aria-label="${escape(t.badgeLabel||'Unread')}">${escape(String(t.badge))}</span>`:''}</button>`).join('')}
+      <button data-action="board" aria-pressed="${tab==='board'}">Board</button>${renderExtTabs('board')}
+      <button data-action="list" aria-pressed="${tab==='list'}">List</button>${renderExtTabs('list')}
+      <button data-action="team" aria-pressed="${tab==='team'}">Workshop</button>${renderExtTabs('team')}
+      ${demo?'':`<button data-action="record" aria-pressed="${tab==='record'}">Record</button>${renderExtTabs('record')}`}
+      ${demo?'':`<button data-action="skills" aria-pressed="${tab==='skills'}">Skills</button>${renderExtTabs('skills')}`}
+      ${renderExtTabs(null)}
     </div>
     <div class="cohort-tools flex">
       ${tab==='skills'?`<button class="link" data-action="skills-zip">Download ZIP</button>

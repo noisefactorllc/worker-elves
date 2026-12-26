@@ -163,7 +163,9 @@ async function request({ root, token }, path, method = 'GET', data, expectedStat
     }
     if (path === 'decisions' || path.startsWith('decisions/')) {
         errors[403] = 'Check your role for this decision action.'
-        errors[409] = 'Reload decisions and check the current status, revision and open decision limit.'
+        errors[409] = path === 'decisions'
+            ? 'Reload decisions and check the current status, revision and open decision limit.'
+            : 'Reload decisions and check the current status and revision.'
     }
     if (path === 'stages' || path.startsWith('stages/')) {
         errors[403] = 'Only the owner or the coordinator changes stages.'
@@ -179,8 +181,11 @@ async function request({ root, token }, path, method = 'GET', data, expectedStat
         Object.hasOwn(data, 'commit') && Object.hasOwn(data, 'evidence')) {
         errors[409] = 'Reload the current card revision, clear or update unchanged evidence when changing commit, and check review approval, ownership and dependencies in the current state.'
     }
+    if (method === 'POST' && (path === 'guard/dismiss' || (path === 'messages' && data?.replyTo !== undefined))) {
+        errors[400] = 'Only direct requests from workshop members can be dismissed or answered with --reply-to. To respond to an active service, use send ID without --reply-to. Check the target and message ID.'
+    }
     if (response.status === 409 && (path === 'guard/dismiss' || data?.replyTo !== undefined)) {
-        throw new ClientError('Messages changed or were not read. Run read and guard again before replying or dismissing.')
+        throw new ClientError('Messages changed or were not read. For a member request, run read and guard again before replying or dismissing. Service messages need no dismissal.')
     }
     requireThat(response.ok, 'HTTP ' + response.status + '. ' + (errors[response.status] || 'Request failed.'))
     requireThat(!expectedStatus || response.status === expectedStatus, 'Unexpected response status.')
@@ -834,7 +839,10 @@ async function main(args) {
             return print(await request(session, 'messages', 'POST', { to: target, body, replyTo }))
         } catch (error) {
             if (error?.indeterminate) {
-                throw new ClientError(error.message + ' Delivery is unknown. Check ordinary read for your own sent message and guard for the current pending message ID before retrying.')
+                const suffix = replyTo !== undefined
+                    ? ' Delivery is unknown. Check ordinary read for your own sent message and guard for the current pending message ID before retrying.'
+                    : ' Delivery is unknown. Check ordinary read for your own sent message before retrying.'
+                throw new ClientError(error.message + suffix)
             }
             throw error
         }

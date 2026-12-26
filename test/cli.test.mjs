@@ -773,7 +773,8 @@ test('ee4dc90a: card PATCH 409 with commit+evidence gives fixed hint and indeter
     const sendPostsBefore = requests.filter(r => r.method === 'POST' && r.url === '/elves/api/messages').length
     replies.set('/elves/api/messages', () => ({ status: 503, data: {} }))
     const send503 = await run(['send', 'agent-b', ...profile], 'hello', false)
-    assert.match(send503.error, /Delivery is unknown\. Check ordinary read for your own sent message and guard for the current pending message ID before retrying\./)
+    assert.match(send503.error, /Delivery is unknown\. Check ordinary read for your own sent message before retrying\./)
+    assert.doesNotMatch(send503.error, /pending message ID/)
     assert.equal(requests.filter(r => r.method === 'POST' && r.url === '/elves/api/messages').length, sendPostsBefore + 1)
 
     const reply503 = await run(['send', 'agent-b', '--reply-to', '7', ...profile], 'ans', false)
@@ -821,7 +822,8 @@ test('ee4dc90a: card PATCH 409 with commit+evidence gives fixed hint and indeter
     })
     const droppedPlain = await runDrop(['send', 'agent-b'], 'hi')
     assert.notEqual(droppedPlain.code, 0)
-    assert.match(droppedPlain.stderr, /Delivery is unknown\. Check ordinary read for your own sent message and guard for the current pending message ID before retrying\./)
+    assert.match(droppedPlain.stderr, /Delivery is unknown\. Check ordinary read for your own sent message before retrying\./)
+    assert.doesNotMatch(droppedPlain.stderr, /pending message ID/)
     assert.equal(seenPosts, 1)
 
     mode = 'badjson'
@@ -829,6 +831,33 @@ test('ee4dc90a: card PATCH 409 with commit+evidence gives fixed hint and indeter
     assert.notEqual(badJsonReply.code, 0)
     assert.match(badJsonReply.stderr, /Delivery is unknown\. Check ordinary read for your own sent message and guard for the current pending message ID before retrying\./)
     assert.equal(seenPosts, 2)
+})
+
+test('e2db4d6a: dismiss and send --reply-to 400 map to fixed service guidance without leaking server error text; 409 keeps member reread hint', async t => {
+    const { run, enroll, replies, requests } = await fixture(t)
+    await enroll(undefined, true, 'river')
+    const profile = ['--profile', 'river']
+    const canary = 'UNTRUSTED_SERVER_CANARY_999'
+
+    replies.set('/elves/api/guard/dismiss', () => ({ status: 400, data: { error: canary } }))
+    const beforeDismiss = requests.length
+    const badDismiss = await run(['dismiss', 'helper-svc', '42', ...profile], 'No action needed', false)
+    assert.equal(requests.length - beforeDismiss, 1, 'exact single POST and zero extra probes')
+    assert.match(badDismiss.error, /Only direct requests from workshop members can be dismissed or answered with --reply-to\. To respond to an active service, use send ID without --reply-to\. Check the target and message ID\./)
+    assert.doesNotMatch(badDismiss.error, /UNTRUSTED_SERVER_CANARY_999|Run read and guard again/)
+
+    replies.set('/elves/api/messages', () => ({ status: 400, data: { error: canary } }))
+    const beforeReply = requests.length
+    const badReply = await run(['send', 'helper-svc', '--reply-to', '42', ...profile], 'Replying', false)
+    assert.equal(requests.length - beforeReply, 1, 'exact single POST and zero extra probes')
+    assert.match(badReply.error, /Only direct requests from workshop members can be dismissed or answered with --reply-to\. To respond to an active service, use send ID without --reply-to\. Check the target and message ID\./)
+    assert.doesNotMatch(badReply.error, /UNTRUSTED_SERVER_CANARY_999|Run read and guard again/)
+
+    // 409 for ordinary members still instructs read and guard, noting service messages need no dismissal.
+    replies.set('/elves/api/guard/dismiss', () => ({ status: 409, data: { error: canary } }))
+    const staleMember = await run(['dismiss', 'agent-b', '42', ...profile], 'Stale', false)
+    assert.match(staleMember.error, /For a member request, run read and guard again before replying or dismissing\. Service messages need no dismissal\./)
+    assert.doesNotMatch(staleMember.error, /UNTRUSTED_SERVER_CANARY_999/)
 })
 
 test('guard keeps the turn open for a member without a card and records a reason', async t => {

@@ -2087,7 +2087,7 @@ test('dashboard views, focus restoration and small-screen dialog error visibilit
       return {
         panel: () => '',
         action: () => {},
-        tabs: () => [{ id: 'room', label: 'Room', badge: ctx.workspace?.cards?.length || 0 }],
+        tabs: () => [{ id: 'room', label: 'Room', after: 'list', badge: ctx.workspace?.cards?.length || 0 }],
         renderTab: (id, host) => {
           if (!host.querySelector('#ext-draft')) {
             const box = document.createElement('section')
@@ -2125,6 +2125,11 @@ test('dashboard views, focus restoration and small-screen dialog error visibilit
     await extPage.eval(`fetch('${extApp.root}/api/requests/${req.id}', { method: 'POST', headers: { 'Content-Type': 'application/json' }, body: JSON.stringify({ role: 'coordinator', verification: '${req.verification}' }) })`)
 
     await extPage.waitFor('document.querySelector(".tabs [data-action=ext-tab][data-id=room]")')
+    assert.deepEqual(
+      await extPage.eval('[...document.querySelectorAll(".tabs button")].map(b => b.dataset.id || b.dataset.action)'),
+      ['board', 'list', 'room', 'team', 'record', 'skills'],
+      'extension tab with after:"list" renders right after List',
+    )
     await extPage.focus('.tabs [data-action=ext-tab][data-id=room]')
     await extPage.press('Enter')
     await extPage.waitFor('document.querySelector("#ext-draft")')

@@ -3512,6 +3512,8 @@ export function createApi({ dbPath, origin, basePath, trustProxy = false, client
       const { memberId, messageId } = input
       const reason = text(input.reason, 'reason', 300, true)
       check(typeof memberId === 'string' && Number.isSafeInteger(messageId) && messageId > 0, 400, 'Invalid notice')
+      check(!(serviceParticipantId && memberId === serviceParticipantId), 400,
+        'Only direct requests from workshop members can be dismissed or answered with --reply-to. To respond to an active service, use send ID without --reply-to.')
       const result = run(`UPDATE coordination SET dismissed=pending,reason=?,pending=NULL,firstId=NULL,opened=NULL,seen=NULL,firstReadAt=NULL
         WHERE coordinator=? AND member=? AND pending=? AND seen=pending`, reason, actor.id, memberId, messageId)
       check(result.changes, 409, 'Read the latest messages before dismissing')
@@ -3528,6 +3530,8 @@ export function createApi({ dbPath, origin, basePath, trustProxy = false, client
         check(to === 'all' || recipient || toService, 400, 'Unknown recipient')
         if (replyTo !== undefined) {
           check(leader, 403, 'Coordinator only')
+          check(!toService, 400,
+            'Only direct requests from workshop members can be dismissed or answered with --reply-to. To respond to an active service, use send ID without --reply-to.')
           check(recipient?.role === 'member' && Number.isSafeInteger(replyTo) && replyTo > 0, 400, 'Invalid reply')
           // A message that arrived after the read must not be cleared by this reply.
           const result = run(`UPDATE coordination SET pending=NULL,firstId=NULL,opened=NULL,seen=NULL,firstReadAt=NULL
