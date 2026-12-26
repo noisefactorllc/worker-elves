@@ -5702,6 +5702,19 @@ test('local idle_reasons follow monotone subset rules, keep legacy 64-hex fallba
   assert.match(storedOverLimit, /^[0-9a-f]{64}$/)
   assert.equal(await dispatch(), undefined)
   assert.deepEqual((await mg(b)).issues, [])
+
+  // Manually seeded over-limit raw JSON array (>maxActiveCards short IDs under 195001 bytes) must NOT pass fast path.
+  const allOverIds = (() => {
+    const d = new DatabaseSync(dbPath)
+    try { return d.prepare("SELECT id FROM cards WHERE workspace=? AND status='ready' AND assignee=''").all(ws).map(r => r.id).sort() }
+    finally { d.close() }
+  })()
+  assert.ok(allOverIds.length > 5000)
+  const rawOverJson = JSON.stringify(allOverIds)
+  assert.ok(Buffer.byteLength(rawOverJson) <= 195001)
+  setRawWork(rawOverJson)
+  assert.deepEqual((await dispatch())?.members, [b.id])
+  assert.equal((await mg(b)).issues[0]?.action, 'requestCard')
 })
 
 test('FTS5 search survives nested finishedAt triggers, enforces tenant isolation, sanitizes hostile/Unicode queries, and degrades cleanly on startup failure', async t => {

@@ -1149,7 +1149,7 @@ function localOpenWork(db, workspace) {
 
 function idleWorkCovers(savedWork, current) {
   if (typeof savedWork !== 'string') return false
-  if (savedWork === current.arrayJson) return true
+  if (savedWork === current.storedWork) return true
   if (legacyWorkDigest.test(savedWork)) return savedWork === current.work
   if (Buffer.byteLength(savedWork) > maxIdleWorkBytes) return false
   let parsed
