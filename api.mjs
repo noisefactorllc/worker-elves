@@ -1642,10 +1642,16 @@ function weeklyFlow(db, workspace, now, weeks = 12) {
       if (seen.recorded || at(seen.next) >= started) seen.states[seen.next] = seen.status
     }
   }
+  const weekChanges = Array.from({ length: weeks }, () => ({}))
   for (const { card, at: time, status } of db.prepare(`SELECT card,at,status FROM card_changes
     WHERE workspace=? AND status IS NOT NULL ORDER BY id`).iterate(workspace)) {
     const seen = track(card, '')
     keep(seen, time)
+    if (seen.status && seen.status !== status && statuses.has(seen.status) && statuses.has(status) && seen.next >= 1) {
+      const bucket = Math.min(seen.next, weeks) - 1
+      const key = `${seen.status}>${status}`
+      weekChanges[bucket][key] = (weekChanges[bucket][key] || 0) + 1
+    }
     // A second entry for a finished card, such as one from an import, does not finish it again.
     if (status === 'done' && seen.status !== 'done') seen.finished.add(Math.min(seen.next, weeks))
     seen.status = status
@@ -1660,7 +1666,7 @@ function weeklyFlow(db, workspace, now, weeks = 12) {
     }
     seen.states[weeks] = status
   }
-  const result = Array.from({ length: weeks }, (_, i) => ({ until: at(i + 1), cards: {}, moves: [] }))
+  const result = Array.from({ length: weeks }, (_, i) => ({ until: at(i + 1), cards: {}, moves: [], changes: weekChanges[i] }))
   for (const { states, finished } of cards.values()) {
     const shown = states.map((state, i) => state === 'done' && !finished.has(i) ? '' : state)
     for (let i = 1; i <= weeks; i++) {
@@ -1673,8 +1679,8 @@ function weeklyFlow(db, workspace, now, weeks = 12) {
       else column.moves.push({ from: shown[i - 1], to: shown[i], cards: 1 })
     }
   }
-  const first = result.findIndex(column => Object.keys(column.cards).length)
-  return { weeks: first < 0 ? [] : result.slice(first) }
+  const first = result.findIndex(column => Object.keys(column.cards).length || Object.keys(column.changes).length)
+  return { weeks: first < 0 ? [] : result.slice(first), historyLimitBytes: recordBudget }
 }
 
 // These need the finishedAt column, which an older database gets after the schema.

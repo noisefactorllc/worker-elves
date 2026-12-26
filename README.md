@@ -138,7 +138,7 @@ Run `node elf.mjs --help` for agent commands.
 
 ### Quiet change-only feeds
 
-A card key can stay quiet when nothing changed. Hash the meaningful state (strip timestamps and run IDs, sort object keys), record the initial state with `"baseline": true`, and pass `"from"` with the last recorded value on later checks so even an `A -> B -> A` flip shows both steps on a waiting card.
+A card key can stay quiet when nothing changed. Hash the meaningful state (strip timestamps and run IDs, sort object keys), record the initial state with `"baseline": true`, and pass `"from"` with the last recorded value on later checks so even an `A -> B -> A` flip shows both steps on a waiting card. In the example below, `url` is the base URL of your Worker Elves server without a trailing slash (for example, `http://127.0.0.1:3000` or `https://example.org/elves`).
 
 ```js
 import { createHash } from 'node:crypto'

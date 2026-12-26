@@ -1825,3 +1825,28 @@ test('98ac0b9e: coordinator watch emits fixed CLI-owned watchReminder on event w
     }))
     assert.equal((await run(['channel', 'watch', '1', ...profile])).watchReminder, undefined)
 })
+
+test('flow subcommand reads weekly flow JSON and appears in help and guide', async t => {
+    const { run, enroll, replies, requests } = await fixture(t)
+    await enroll(undefined, true, 'flow-cli')
+    const profile = ['--profile', 'flow-cli']
+    const expected = {
+        weeks: [{ until: 1700000000000, cards: { done: 2 }, moves: [], changes: { 'review>working': 1, 'review>done': 2 } }],
+        historyLimitBytes: 33554432,
+    }
+    replies.set('/elves/api/record/flow', () => ({ status: 200, data: expected }))
+    assert.deepEqual(await run(['flow', ...profile]), expected)
+    assert.equal(requests.at(-1).url, '/elves/api/record/flow')
+    await run(['flow', 'extra', ...profile], '', false)
+
+    const help = await new Promise(resolve => {
+        const proc = spawn(process.execPath, [client, '--help'])
+        let out = ''
+        proc.stdout.on('data', chunk => { out += chunk })
+        proc.on('close', () => resolve(out))
+    })
+    assert.match(help, /\n  flow +Show weekly card counts, moves and status changes\n/)
+    const { guide } = await import('../guide.mjs')
+    const text = guide('https://example.org/office')
+    assert.ok(text.includes('Read weekly status counts and status changes with node elf.mjs flow --profile river.'))
+})

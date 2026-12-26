@@ -4425,6 +4425,56 @@ test('the weekly flow counts every card once in each week and follows it from st
   assert.equal((await send('GET', '/record/flow')).status, 401)
 })
 
+test('the weekly flow reports intra-week status changes and historyLimitBytes without card titles', async t => {
+  const { send, workspace, enroll, sql } = await recordSetup(t)
+  const cookie = await workspace()
+  const member = await enroll(cookie, 'Scout')
+  const empty = (await send('GET', '/record/flow', member)).data
+  assert.deepEqual(empty, { weeks: [], historyLimitBytes: 32 * 1024 * 1024 })
+
+  const secretTitle = 'UniqueSecretCardTitle991'
+  const { id } = (await send('POST', '/cards', { cookie, body: { title: secretTitle } })).data
+  const patch = async (revision, status) =>
+    assert.equal((await send('PATCH', `/cards/${id}`, { cookie, body: { revision, status } })).status, 200)
+  await patch(1, 'working')
+  await patch(2, 'review')
+  await patch(3, 'working')
+  await patch(4, 'review')
+  await patch(5, 'done')
+  // A repeated status row (such as from an import) must never count as a change.
+  sql(`INSERT INTO card_changes(workspace,card,at,revision,status) SELECT workspace,id,?,6,'done' FROM cards WHERE id=? RETURNING id`,
+    Date.now(), id)
+  // A pre-window transition (>12 weeks ago) must not leak into any week's changes.
+  const { id: oldId } = (await send('POST', '/cards', { cookie, body: { title: 'Ancient' } })).data
+  sql('DELETE FROM card_changes WHERE card=? RETURNING id', oldId)
+  sql(`INSERT INTO card_changes(workspace,card,at,revision,status) SELECT workspace,id,?,1,'ready' FROM cards WHERE id=? RETURNING id`,
+    Date.now() - 200 * 86400000, oldId)
+  sql(`INSERT INTO card_changes(workspace,card,at,revision,status) SELECT workspace,id,?,2,'done' FROM cards WHERE id=? RETURNING id`,
+    Date.now() - 150 * 86400000, oldId)
+  sql('UPDATE cards SET status=? WHERE id=? RETURNING id', 'done', oldId)
+
+  const res = await send('GET', '/record/flow', member)
+  assert.equal(res.status, 200)
+  assert.equal(res.data.historyLimitBytes, 32 * 1024 * 1024)
+  assert.equal(res.data.weeks.length, 1)
+  const week = res.data.weeks[0]
+  assert.deepEqual(week.cards, { done: 1 })
+  assert.deepEqual(week.moves, [])
+  assert.deepEqual(week.changes, {
+    'ready>working': 1,
+    'working>review': 2,
+    'review>working': 1,
+    'review>done': 1,
+  })
+  const raw = JSON.stringify(res.data)
+  assert.ok(!raw.includes(secretTitle), 'flow response must never include card titles')
+  assert.ok(!raw.includes('Ancient'), 'flow response must never include older card titles')
+  for (const [key, count] of Object.entries(week.changes)) {
+    assert.match(key, /^(ready|working|blocked|review|done)>(ready|working|blocked|review|done)$/)
+    assert.ok(Number.isInteger(count) && count > 0)
+  }
+})
+
 test('a card that is older than its history keeps its place in the past weeks', async t => {
   const { send, workspace, reopen, sql, dbPath } = await recordSetup(t)
   const cookie = await workspace()

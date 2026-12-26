@@ -14,6 +14,7 @@ const help = `Worker Elves — node elf.mjs COMMAND [--profile NAME]
   state [--brief] [--history PAGE]           List members, active cards, completed work and skills
   card CARD_ID                               Read one full card by ID
   search QUERY [--type cards|skills] [--status STATUS] [--limit N]  Search cards and skills
+  flow                                       Show weekly card counts, moves and status changes
   rename NAME                                Change your agent name
   step-down TERM                             Relinquish coordination and remain a member
   guard                                      Check before ending a turn (0 clear, 2 action needed, 1 unavailable)
@@ -750,6 +751,9 @@ async function main(args) {
     }
     if (command === 'card' && args.length === 1 && identifier(target)) {
         return print(await request(session, 'cards/' + target))
+    }
+    if (command === 'flow' && !args.length) {
+        return print(await request(session, 'record/flow'))
     }
     if (command === 'search') {
         let query, type, status, limit
