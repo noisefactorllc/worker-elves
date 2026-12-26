@@ -3145,6 +3145,10 @@ test('live activity on the dashboard', async t => {
     assert.equal(await page.eval('document.querySelector(".decisions").classList.contains("requests")'), false)
 
     const measure = (sections) => page.eval(`(() => {
+      document.body.getBoundingClientRect()
+      for (const a of document.getAnimations()) {
+        if (Number.isFinite(a.effect?.getComputedTiming?.().endTime)) a.finish()
+      }
       const names = ${JSON.stringify(sections)}
       const rows = names.map(name => {
         const sum = document.querySelector('summary[data-section="' + name + '"]')
