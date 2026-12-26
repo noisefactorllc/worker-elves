@@ -2820,13 +2820,17 @@ test('live activity on the dashboard', async t => {
     await refresh()
     await page.waitFor('document.querySelector(".decisions summary") && document.querySelector(".overview summary") && document.querySelector(".recent summary") && document.querySelector(".requests:not(.decisions)")')
 
-    // All three sections default open with >=44px summary height; Join requests stays uncollapsible.
+    // All three sections default open with >=44px summary height and >=16px SVG disclosure arrow; Join requests stays uncollapsible.
     const initial = await page.eval(`(() => ({
       decisionsOpen: document.querySelector('details[data-section="decisions"]').open,
       overviewOpen: document.querySelector('details[data-section="overview"]').open,
       recentOpen: document.querySelector('details[data-section="recent"]').open,
       joinInsideDetails: Boolean(document.querySelector('.requests:not(.decisions) details')),
       heights: ['decisions','overview','recent'].map(s => Math.round(document.querySelector('summary[data-section="'+s+'"]').getBoundingClientRect().height)),
+      arrows: ['decisions','overview','recent'].map(s => {
+        const r = document.querySelector('summary[data-section="'+s+'"] svg.section-arrow').getBoundingClientRect()
+        return { w: Math.round(r.width), h: Math.round(r.height) }
+      }),
       countHiddenWhenOpen: getComputedStyle(document.querySelector('.decisions .section-count')).display,
       firstCardTopOpen: Math.round(document.querySelector('.board .card').getBoundingClientRect().top)
     }))()`)
@@ -2835,7 +2839,13 @@ test('live activity on the dashboard', async t => {
     assert.equal(initial.recentOpen, true)
     assert.equal(initial.joinInsideDetails, false)
     assert.ok(initial.heights.every(h => h >= 44), `summary heights must be >=44px: ${JSON.stringify(initial.heights)}`)
+    assert.ok(initial.arrows.every(a => a.w >= 16 && a.h >= 16), `1280px arrows must be >=16px: ${JSON.stringify(initial.arrows)}`)
     assert.equal(initial.countHiddenWhenOpen, 'none')
+
+    // Deny the temporary join request so we can measure exact closed-section cardTop <=500px at 1280px.
+    await page.eval('document.querySelector(".requests:not(.decisions) [data-action=deny]").click()')
+    await page.waitFor('!document.querySelector(".requests:not(.decisions)")')
+    const openTopWithoutJoin = await page.eval('Math.round(document.querySelector(".board .card").getBoundingClientRect().top)')
 
     // Collapse Decisions via mouse click, Agent status via Enter, Recent activity via Space.
     await page.eval('document.querySelector("summary[data-section=decisions]").click()')
@@ -2859,8 +2869,10 @@ test('live activity on the dashboard', async t => {
     assert.equal(closedState.countText, '· 1')
     assert.notEqual(closedState.countDisplay, 'none')
     assert.deepEqual(closedState.stored, ['closed', 'closed', 'closed'])
-    assert.ok(closedState.firstCardTopClosed < initial.firstCardTopOpen - 80,
-      `closing all top sections should raise first board card (${closedState.firstCardTopClosed} vs ${initial.firstCardTopOpen})`)
+    assert.ok(closedState.firstCardTopClosed < openTopWithoutJoin - 80,
+      `closing all top sections should raise first board card (${closedState.firstCardTopClosed} vs ${openTopWithoutJoin})`)
+    assert.ok(closedState.firstCardTopClosed <= 500,
+      `all three closed at 1280px must place first board card <=500px (got ${closedState.firstCardTopClosed})`)
 
     // New decision + redraw never auto-opens closed sections and updates closed open count.
     await agentCall(lead.token, 'decisions', { title: 'Second open question?', options: ['Yes', 'No'] })
@@ -2942,6 +2954,8 @@ test('live activity on the dashboard', async t => {
     for (const [width, height] of [[1280, 800], [390, 844], [320, 568]]) {
       await page.cdp('Emulation.setDeviceMetricsOverride', { width, height, deviceScaleFactor: 1, mobile: width < 1000 })
       assert.equal(await page.eval('document.documentElement.scrollWidth <= document.documentElement.clientWidth'), true, `fit at ${width}px`)
+      const arrow = await page.eval('(() => { const r = document.querySelector("summary[data-section=overview] svg.section-arrow").getBoundingClientRect(); return { w: Math.round(r.width), h: Math.round(r.height) } })()')
+      assert.ok(arrow.w >= 16 && arrow.h >= 16, `overview arrow must be >=16px at ${width}px: ${JSON.stringify(arrow)}`)
       if (width <= 640) {
         assert.equal(await page.eval('getComputedStyle(document.querySelector(".recent")).display'), 'none', `recent hidden at ${width}px`)
       }
@@ -2970,28 +2984,30 @@ test('live activity on the dashboard', async t => {
     await page.waitFor('document.querySelector("details[data-section=overview]")')
     assert.equal(await page.eval('document.querySelector("details[data-section=overview]").open'), false, 'closed overview preference applies across workshops')
 
-    // Blocked localStorage: toggling works in memory without errors across redraws.
-    const blocked = await browser.newPage(st)
-    await blocked.cdp('Page.addScriptToEvaluateOnNewDocument', {
-      source: `(() => {
-        window.__blockedErrors = []
-        window.addEventListener('error', e => window.__blockedErrors.push(String(e.message)))
-        window.addEventListener('unhandledrejection', e => window.__blockedErrors.push(String(e.reason)))
-        const deny = () => { throw new DOMException('Storage blocked', 'SecurityError') }
-        Object.defineProperty(Storage.prototype, 'getItem', { value: deny, configurable: true })
-        Object.defineProperty(Storage.prototype, 'setItem', { value: deny, configurable: true })
-      })()`,
-    })
-    await blocked.goto(root + '#demo')
-    await blocked.waitFor('document.querySelector("details[data-section=overview]")')
-    assert.equal(await blocked.eval('document.querySelector("details[data-section=overview]").open'), true)
-    await blocked.eval('document.querySelector("summary[data-section=overview]").click()')
-    assert.equal(await blocked.eval('document.querySelector("details[data-section=overview]").open'), false)
-    // Switch tabs to trigger render() -> closed state survives in memory even when storage throws.
-    await blocked.eval('document.querySelector("[data-action=list]").click()')
-    await blocked.waitFor('document.querySelector("[data-action=list][aria-pressed=true]")')
-    assert.equal(await blocked.eval('document.querySelector("details[data-section=overview]").open'), false)
-    assert.deepEqual(await blocked.eval('window.__blockedErrors'), [])
+    // Blocked and read-only (quota-exceeded) localStorage: toggling works in memory without errors across redraws.
+    for (const readThrows of [true, false]) {
+      const blocked = await browser.newPage(st)
+      await blocked.cdp('Page.addScriptToEvaluateOnNewDocument', {
+        source: `(() => {
+          window.__blockedErrors = []
+          window.addEventListener('error', e => window.__blockedErrors.push(String(e.message)))
+          window.addEventListener('unhandledrejection', e => window.__blockedErrors.push(String(e.reason)))
+          const deny = () => { throw new DOMException('Storage blocked', ${readThrows ? "'SecurityError'" : "'QuotaExceededError'"}) }
+          Object.defineProperty(Storage.prototype, 'getItem', { value: ${readThrows ? 'deny' : '() => null'}, configurable: true })
+          Object.defineProperty(Storage.prototype, 'setItem', { value: deny, configurable: true })
+        })()`,
+      })
+      await blocked.goto(root + '#demo')
+      await blocked.waitFor('document.querySelector("details[data-section=overview]")')
+      assert.equal(await blocked.eval('document.querySelector("details[data-section=overview]").open'), true)
+      await blocked.eval('document.querySelector("summary[data-section=overview]").click()')
+      assert.equal(await blocked.eval('document.querySelector("details[data-section=overview]").open'), false)
+      // Switch tabs to trigger render() -> closed state survives in memory even when storage cannot write.
+      await blocked.eval('document.querySelector("[data-action=list]").click()')
+      await blocked.waitFor('document.querySelector("[data-action=list][aria-pressed=true]")')
+      assert.equal(await blocked.eval('document.querySelector("details[data-section=overview]").open'), false, `readThrows=${readThrows}`)
+      assert.deepEqual(await blocked.eval('window.__blockedErrors'), [])
+    }
   })
 
   await t.test('agent status card caps .overview-body height with sticky header, Tab reachability, scroll preservation, and compact 1-task height', async st => {

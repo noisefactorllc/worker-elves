@@ -227,10 +227,12 @@ ul{padding:0;margin:0;list-style:none}
 .work-note{overflow-wrap:anywhere}
 .avatar-slot{position:relative;display:inline-flex;flex:none;align-items:center;justify-content:center}
 .overview,.recent{margin:0 0 var(--hf-space-5);min-width:0}
+.overview:has(>.section-toggle:not([open])),.recent:has(>.section-toggle:not([open])),.decisions:has(>.section-toggle:not([open])){margin-bottom:var(--hf-space-1)}
 .section-toggle>summary{display:flex;align-items:center;gap:var(--hf-space-2);min-height:calc(var(--hf-space-1) * 11);cursor:pointer;list-style:none;border-radius:var(--hf-radius)}
 .section-toggle>summary::-webkit-details-marker{display:none}
-.section-toggle>summary::before{content:'▸';flex:none;color:var(--hf-text-dim);font-size:var(--hf-size-base);line-height:1;transition:transform var(--hf-transition)}
-.section-toggle[open]>summary::before{transform:rotate(90deg)}
+.section-arrow{flex:none;width:var(--hf-space-5-half);height:var(--hf-space-5-half);padding:var(--hf-space-1);border-radius:var(--hf-radius-full);background:var(--hf-selected);stroke:currentColor;stroke-width:2.6;transform:rotate(-90deg);transition:transform var(--hf-transition),background var(--hf-transition)}
+.section-toggle[open]>summary .section-arrow{transform:rotate(0deg)}
+.section-toggle>summary:hover .section-arrow{background:var(--hf-highlight)}
 .section-toggle>summary:hover{color:var(--hf-accent)}
 .section-toggle>summary h2{margin:0;display:inline}
 .section-toggle>summary .section-count{margin-top:0;color:var(--hf-text-dim);font-size:var(--hf-size-ui);font-weight:var(--hf-weight-strong)}
@@ -303,7 +305,7 @@ ul{padding:0;margin:0;list-style:none}
 .requests strong{font-family:var(--hf-font-family-mono);font-size:var(--hf-size-xl);letter-spacing:.06em;font-variant-numeric:tabular-nums;color:var(--hf-accent)}
 .requests .flex{gap:var(--hf-space-4-half)}
 .requests .primary{font-size:var(--hf-size-ui);padding:var(--hf-space-2) var(--hf-space-4)}
-.decisions:has(>.section-toggle:not([open])){padding-block:var(--hf-space-2)}
+.decisions:has(>.section-toggle:not([open])){padding-block:var(--hf-space-half)}
 .decisions .section-toggle[open]>summary{margin-bottom:var(--hf-space-3)}
 .decisions ul{display:grid;grid-template-columns:minmax(0,1fr);gap:var(--hf-space-4)}
 .decision-card{display:grid;grid-template-columns:minmax(0,1fr);gap:var(--hf-space-2-half);padding-top:var(--hf-space-4);border-top:var(--hf-border-width) solid var(--hf-border-subtle)}

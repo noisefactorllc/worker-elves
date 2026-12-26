@@ -21,16 +21,14 @@ let workspace, sampleWorkspace, demo, tab, sortBy = 'status', generation = 0, ti
 const selectionKey = 'elves.cohort.' + base
 const sectionNames = new Set(['decisions','overview','recent'])
 const sectionKey = name => 'elves.section.' + base + '.' + name
+const sectionArrow = '<svg class="section-arrow" width="22" height="22" viewBox="0 0 24 24" aria-hidden="true"><path d="m5 9 7 7 7-7"/></svg>'
 const sectionPrefs = new Map()
 const tempOpenSections = new Set()
 function savedSectionOpen(name) {
-  try {
-    const raw = localStorage.getItem(sectionKey(name))
-    if (raw === 'open' || raw === 'closed') return raw === 'open'
-    if (raw === null) return true
-  } catch {
-    return sectionPrefs.get(name) !== 'closed'
-  }
+  let raw = null
+  try { raw = localStorage.getItem(sectionKey(name)) } catch {}
+  if (raw === 'open' || raw === 'closed') return raw === 'open'
+  if (sectionPrefs.has(name)) return sectionPrefs.get(name) !== 'closed'
   return true
 }
 function sectionOpen(name) {
@@ -39,8 +37,8 @@ function sectionOpen(name) {
 function setSectionOpen(name, open) {
   const value = open ? 'open' : 'closed'
   tempOpenSections.delete(name)
-  sectionPrefs.set(name, value)
-  try { localStorage.setItem(sectionKey(name), value) } catch {}
+  sectionPrefs.delete(name)
+  try { localStorage.setItem(sectionKey(name), value) } catch { sectionPrefs.set(name, value) }
 }
 let selected, skillSearch = '', recordSearch = '', recordComposing = false, searchResults = null, searchError = null, searchRequest = 0, searchTimer = null, record, flow, flowCards, linksData = null
 const latestDone = 10
@@ -533,7 +531,7 @@ function agentOverview() {
   </li>`
   return `<section class="overview" aria-labelledby="agent-overview-title">
     <details class="section-toggle" data-section="overview"${sectionOpen('overview')?' open':''}>
-      <summary data-section="overview"><h2 id="agent-overview-title">Agent status</h2></summary>
+      <summary data-section="overview">${sectionArrow}<h2 id="agent-overview-title">Agent status</h2></summary>
       ${active.length ? `<ul class="overview-list">${active.map(renderActive).join('')}</ul>` : ''}
       ${idle.length ? `<ul class="overview-idle">${idle.map(renderIdle).join('')}</ul>` : ''}
     </details>
@@ -545,7 +543,7 @@ function recentActivity() {
   if (!recent.length) return ''
   return `<section class="recent" aria-labelledby="recent-activity-title">
     <details class="section-toggle" data-section="recent"${sectionOpen('recent')?' open':''}>
-      <summary data-section="recent"><h2 id="recent-activity-title">Recent activity</h2></summary>
+      <summary data-section="recent">${sectionArrow}<h2 id="recent-activity-title">Recent activity</h2></summary>
       <ol class="recent-strip">${recent.map(c=>{
         const agent = profile(c.assignee)
         return `<li><button type="button" class="recent-item" data-action="show-card" data-id="${escape(c.id)}">
@@ -662,7 +660,7 @@ function decisionCards() {
   const openCount = items.filter(d => d.status === 'open').length
   return `<section class="sheet requests decisions" aria-labelledby="decisions-title">
     <details class="section-toggle" data-section="decisions"${sectionOpen('decisions')?' open':''}>
-      <summary data-section="decisions"><h2 id="decisions-title">Decisions</h2>${openCount?`<span class="section-count"> · ${openCount}</span>`:''}</summary>
+      <summary data-section="decisions">${sectionArrow}<h2 id="decisions-title">Decisions</h2>${openCount?`<span class="section-count"> · ${openCount}</span>`:''}</summary>
       <ul>${rows}</ul>
     </details>
   </section>`
