@@ -4275,7 +4275,11 @@ test('a card key does nothing else, and stops when it is replaced or removed', a
   const state = JSON.stringify((await send('GET', '/state', { cookie })).data)
   assert.ok(!state.includes(key) && state.includes('"Intake"'))
   assert.equal(sql('SELECT digest FROM feeds WHERE id=?', id).digest, createHash('sha256').update(key).digest('hex'))
-  assert.equal(JSON.stringify((await send('GET', '/state', { token: lead.token })).data).includes('Intake'), false)
+  const leadState = (await send('GET', '/state', { token: lead.token })).data
+  assert.equal(leadState.feeds, undefined)
+  assert.equal(JSON.stringify(leadState).includes(key), false)
+  assert.equal(JSON.stringify(leadState).includes('Second'), false)
+  assert.equal(leadState.cards.find(c => c.id === own.id).program, 'Intake')
 
   const fresh = (await send('POST', '/feeds/' + id, { ...owner, body: {} })).data.key
   assert.equal((await feed({ key: 'one', title: 'One', to: '2' })).status, 401)
@@ -4473,6 +4477,91 @@ test('the weekly flow reports intra-week status changes and historyLimitBytes wi
     assert.match(key, /^(ready|working|blocked|review|done)>(ready|working|blocked|review|done)$/)
     assert.ok(Number.isInteger(count) && count > 0)
   }
+})
+
+test('feed-created cards carry non-spoofable program name across views, edits, key deletion and DB migration while human cards omit it', async t => {
+  const { send, workspace, enroll, reopen, sql, dbPath } = await recordSetup(t)
+  const cookie = await workspace()
+  const lead = await enroll(cookie, 'Lead', 'coordinator')
+  const { workspaceId } = (await send('GET', '/state', { cookie })).data
+  const owner = { cookie, headers: { 'x-cohort-id': workspaceId } }
+
+  // Human and agent cards must strictly omit "program" and reject client-supplied "program".
+  const bad = await send('POST', '/cards', { ...owner, body: { title: 'Spoof', program: 'Fake' } })
+  assert.equal(bad.status, 400)
+  const humanCard = (await send('POST', '/cards', { ...owner, body: { title: 'HumanCardUnique' } })).data
+  assert.equal(Object.hasOwn(humanCard, 'program'), false)
+  const agentCard = (await send('POST', '/cards', { ...lead, body: { title: 'AgentCardUnique' } })).data
+  assert.equal(Object.hasOwn(agentCard, 'program'), false)
+
+  // Card key creates a card carrying "program": NAME across every card view.
+  const feedCreated = (await send('POST', '/feeds', { ...owner, body: { name: 'MonitorBot' } })).data
+  const feedId = feedCreated.id
+  const feedRes = await send('POST', '/feed', {
+    token: feedCreated.key,
+    body: { key: 'health', title: 'FeedCardUnique', description: 'Check sensor', to: 'v1' },
+  })
+  assert.equal(feedRes.status, 200)
+  const feedCardId = feedRes.data.card.id
+
+  const fullState = (await send('GET', '/state', lead)).data.cards
+  const briefState = (await send('GET', '/state?brief=1', lead)).data.cards
+  const singleFeed = (await send('GET', `/cards/${feedCardId}`, lead)).data
+  const singleHuman = (await send('GET', `/cards/${humanCard.id}`, lead)).data
+  assert.equal(fullState.find(c => c.id === feedCardId).program, 'MonitorBot')
+  assert.equal(briefState.find(c => c.id === feedCardId).program, 'MonitorBot')
+  assert.equal(singleFeed.program, 'MonitorBot')
+  assert.equal(Object.hasOwn(fullState.find(c => c.id === humanCard.id), 'program'), false)
+  assert.equal(Object.hasOwn(briefState.find(c => c.id === humanCard.id), 'program'), false)
+  assert.equal(Object.hasOwn(singleHuman, 'program'), false)
+
+  // Search carries "program" on feed cards and omits it on human cards.
+  const searchFeed = (await send('GET', '/search?q=FeedCardUnique&type=cards', lead)).data.results
+  assert.equal(searchFeed[0].program, 'MonitorBot')
+  const searchHuman = (await send('GET', '/search?q=HumanCardUnique&type=cards', lead)).data.results
+  assert.equal(Object.hasOwn(searchHuman[0], 'program'), false)
+
+  // Editing and finishing a feed card preserves "program", and PATCH rejects client-supplied "program".
+  const badPatch = await send('PATCH', `/cards/${humanCard.id}`, { ...owner, body: { revision: 1, program: 'Spoof' } })
+  assert.equal(badPatch.status, 400)
+  const patched = (await send('PATCH', `/cards/${feedCardId}`, { ...owner, body: { revision: 1, status: 'done', title: 'FeedCardEdited' } })).data
+  assert.equal(patched.program, 'MonitorBot')
+  const recordCards = (await send('GET', '/record', lead)).data.cards
+  assert.equal(recordCards.find(c => c.id === feedCardId).program, 'MonitorBot')
+
+  // Legacy migration backfills card_programs from feed_cards JOIN feeds and leaves human cards without program.
+  reopen(() => {
+    const db = new DatabaseSync(dbPath)
+    try {
+      db.exec('DELETE FROM card_programs')
+    } finally { db.close() }
+  })
+  assert.equal((await send('GET', `/cards/${feedCardId}`, lead)).data.program, 'MonitorBot')
+  assert.equal(Object.hasOwn((await send('GET', `/cards/${humanCard.id}`, lead)).data, 'program'), false)
+
+  // Deleting the card key keeps "program" on already-created cards so provenance is never erased.
+  assert.equal((await send('DELETE', `/feeds/${feedId}`, owner)).status, 200)
+  assert.equal((await send('GET', `/cards/${feedCardId}`, lead)).data.program, 'MonitorBot')
+  assert.equal(sql('SELECT name FROM card_programs WHERE card=?', feedCardId).name, 'MonitorBot')
+
+  // Workshop archive frontmatter includes program on feed cards and omits it on human cards.
+  const archRes = await send('GET', '/record/archive.zip', owner)
+  assert.equal(archRes.status, 200)
+  const buf = archRes.archive
+  const entries = new Map()
+  for (let off = 0; off + 30 <= buf.length && buf.readUInt32LE(off) === 0x04034b50; ) {
+    const compSize = buf.readUInt32LE(off + 18)
+    const nameLen = buf.readUInt16LE(off + 26)
+    const extraLen = buf.readUInt16LE(off + 28)
+    const name = buf.subarray(off + 30, off + 30 + nameLen).toString('utf8')
+    const dataStart = off + 30 + nameLen + extraLen
+    entries.set(name, buf.subarray(dataStart, dataStart + compSize).toString('utf8'))
+    off = dataStart + compSize
+  }
+  const feedEntry = [...entries.entries()].find(([k]) => k.includes(feedCardId.slice(0, 8)))?.[1] ?? ''
+  const humanEntry = [...entries.entries()].find(([k]) => k.includes(humanCard.id.slice(0, 8)))?.[1] ?? ''
+  assert.match(feedEntry, /\nprogram: "MonitorBot"\n/)
+  assert.doesNotMatch(humanEntry, /\nprogram: /)
 })
 
 test('a card that is older than its history keeps its place in the past weeks', async t => {

@@ -327,6 +327,10 @@ const schema = `
     feed TEXT NOT NULL REFERENCES feeds(id) ON DELETE CASCADE, name TEXT NOT NULL,
     first TEXT NOT NULL, last TEXT NOT NULL, text TEXT NOT NULL, started INTEGER NOT NULL DEFAULT 0
   );
+  CREATE TABLE IF NOT EXISTS card_programs (
+    card TEXT PRIMARY KEY REFERENCES cards(id) ON DELETE CASCADE ON UPDATE CASCADE,
+    name TEXT NOT NULL
+  );
   CREATE INDEX IF NOT EXISTS feed_cards_by_name ON feed_cards(feed,name);
   CREATE INDEX IF NOT EXISTS waiting_feed_cards ON feed_cards(feed) WHERE started=0;
   -- A card that has left Ready once stays with the people who worked on it.
@@ -545,11 +549,12 @@ function openChannels(db) {
 }
 
 const cardSelect = `SELECT c.id, c.title, c.description, c.status, c.assignee, c.dependsOn, c.revision, c.evidence, c."commit", c.finishedAt, s.stage,
-  (p.card IS NOT NULL) AS reviewRequired
-  FROM cards c LEFT JOIN card_stages s ON s.card=c.id LEFT JOIN card_review_policy p ON p.card=c.id`
-function readCard({ stage, finishedAt, reviewRequired, ...card }) {
+  (p.card IS NOT NULL) AS reviewRequired, cp.name AS program
+  FROM cards c LEFT JOIN card_stages s ON s.card=c.id LEFT JOIN card_review_policy p ON p.card=c.id LEFT JOIN card_programs cp ON cp.card=c.id`
+function readCard({ stage, finishedAt, reviewRequired, program, ...card }) {
   return { ...card, dependsOn: JSON.parse(card.dependsOn), ...(stage ? { stage } : {}),
-    ...(finishedAt ? { finishedAt } : {}), ...(reviewRequired ? { reviewRequired: true } : {}) }
+    ...(finishedAt ? { finishedAt } : {}), ...(reviewRequired ? { reviewRequired: true } : {}),
+    ...(program ? { program } : {}) }
 }
 
 function reviewTarget(card) {
@@ -907,6 +912,7 @@ function cardMarkdown(card, members, stages, reviews, changes) {
     'title: ' + JSON.stringify(card.title),
     'status: ' + JSON.stringify(card.status),
     ...(card.stage && stages.has(card.stage) ? ['stage: ' + JSON.stringify(stages.get(card.stage))] : []),
+    ...(card.program ? ['program: ' + JSON.stringify(card.program)] : []),
     'assignee: ' + JSON.stringify(card.assignee ? (members.get(card.assignee) || card.assignee) : ''),
     'revision: ' + card.revision,
     'reviewRequired: ' + Boolean(card.reviewRequired),
@@ -1075,14 +1081,14 @@ function searchWorkspace(db, workspace, { query: rawQuery, type = 'all', status 
   }
   const hits = []
   if (type !== 'skills') {
-    const sql = `SELECT id,title,status,assignee,revision,"commit",finishedAt,${pickSnippet([1, 2, 3, 4])} AS snippet,rank FROM (
-      SELECT c.id,c.title,c.status,c.assignee,c.revision,c."commit",c.finishedAt,
+    const sql = `SELECT id,title,status,assignee,revision,"commit",finishedAt,program,${pickSnippet([1, 2, 3, 4])} AS snippet,rank FROM (
+      SELECT c.id,c.title,c.status,c.assignee,c.revision,c."commit",c.finishedAt,cp.name AS program,
         snippet(cards_fts, 1, char(2), char(3), '…', 18) AS s1,
         snippet(cards_fts, 2, char(2), char(3), '…', 18) AS s2,
         snippet(cards_fts, 3, char(2), char(3), '…', 18) AS s3,
         snippet(cards_fts, 4, char(2), char(3), '…', 18) AS s4,
         bm25(cards_fts) AS rank
-      FROM cards_fts JOIN cards c ON c.rowid=cards_fts.rowid
+      FROM cards_fts JOIN cards c ON c.rowid=cards_fts.rowid LEFT JOIN card_programs cp ON cp.card=c.id
       WHERE cards_fts MATCH ? AND c.workspace=?${status ? ' AND c.status=?' : ''}
       ORDER BY rank, coalesce(c.finishedAt, 0) DESC, c.rowid DESC LIMIT ?
     )`
@@ -1101,6 +1107,7 @@ function searchWorkspace(db, workspace, { query: rawQuery, type = 'all', status 
           revision: row.revision,
           commit: row.commit,
           ...(row.finishedAt ? { finishedAt: row.finishedAt } : {}),
+          ...(row.program ? { program: row.program } : {}),
           snippet: row.snippet || '',
         },
       })
@@ -1334,6 +1341,8 @@ function changeCard(db, workspace, actor, method, id, input, url) {
   }
   delete card.reviewRequired
   delete card.review
+  const program = existing?.program ?? (actor.role === 'feed' ? (actor.name || '') : '')
+  delete card.program
   // A stage alone moves the card to the status of that stage. A card keeps its stage while it
   // keeps its status, and leaves the stage when only its status changes.
   let stage = null
@@ -1438,6 +1447,7 @@ function changeCard(db, workspace, actor, method, id, input, url) {
     db.prepare('UPDATE cards SET title=?,description=?,assignee=?,dependsOn=?,status=?,"commit"=?,evidence=?,revision=? WHERE workspace=? AND id=?').run(...data)
   } else {
     db.prepare('INSERT INTO cards (title,description,assignee,dependsOn,status,"commit",evidence,revision,workspace,id) VALUES (?,?,?,?,?,?,?,?,?,?)').run(...data)
+    if (program) db.prepare('INSERT OR REPLACE INTO card_programs(card,name) VALUES(?,?)').run(card.id, program)
   }
   if (reviewRequired) db.prepare('INSERT OR IGNORE INTO card_review_policy(card) VALUES(?)').run(card.id)
   else db.prepare('DELETE FROM card_review_policy WHERE card=?').run(card.id)
@@ -1455,6 +1465,7 @@ function changeCard(db, workspace, actor, method, id, input, url) {
   if (finishedAt) card.finishedAt = finishedAt
   else delete card.finishedAt
   if (reviewRequired) card.reviewRequired = true
+  if (program) card.program = program
   const { summary } = loadCardReviews(db, card)
   if (summary) card.review = summary
   return card
@@ -1803,6 +1814,8 @@ export function createApi({ dbPath, origin, basePath, trustProxy = false, client
   openChannels(db)
   const lacks = (table, column) => !db.prepare(`PRAGMA table_info(${table})`).all().some(col => col.name === column)
   if (lacks('cards', 'finishedAt')) db.exec('ALTER TABLE cards ADD COLUMN finishedAt INTEGER')
+  db.exec(`INSERT OR IGNORE INTO card_programs(card,name)
+    SELECT fc.card, f.name FROM feed_cards fc JOIN feeds f ON f.id=fc.feed`)
   if (lacks('leadership', 'handoffTerm')) db.exec('ALTER TABLE leadership ADD COLUMN handoffTerm INTEGER NOT NULL DEFAULT 0')
   const watchRecipientCol = db.prepare('PRAGMA table_info(watch_events)').all().find(col => col.name === 'recipient')
   if (watchRecipientCol?.notnull) {
