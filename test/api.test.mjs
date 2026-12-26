@@ -5536,6 +5536,156 @@ test('structured decision cards enforce CAS, idempotent requestId, Recorded vs S
   assert.equal((await send('POST', '/decisions/' + d3.id + '/cancel', { cookie, body: { revision: 1 } })).status, 409)
 })
 
+test('decisions support links, optionless written answers up to 2000 chars, and seamless upgrade of existing answered/expired rows', async t => {
+  const { send, workspace, enroll, reopen, dbPath } = await setup(t)
+  const cookie = await workspace()
+  const lead = await enroll(cookie, 'Lead', 'coordinator')
+  const member = await enroll(cookie, 'Member')
+
+  // Link validation: reject unsafe schemes, credentials, >6 links, and bearer token leakage; deduplicate valid links.
+  for (const badLinks of [
+    ['javascript:alert(1)'],
+    ['https://user:pass@example.org/secret'],
+    ['not-a-url'],
+    ['https://example.org/' + member.token],
+    Array.from({ length: 7 }, (_, i) => `https://example.org/${i}`),
+  ]) {
+    assert.equal((await send('POST', '/decisions', { ...member, body: { title: 'Links check', options: [], links: badLinks } })).status, 400)
+  }
+
+  // Optionless question (both explicit [] and omitted options) with deduplicated links.
+  const q1 = await send('POST', '/decisions', {
+    ...member,
+    body: {
+      title: 'Which API version should we target?',
+      rationale: 'Two upstream specs differ.',
+      options: [],
+      links: ['https://example.org/spec', 'https://example.org/spec', 'https://example.org/diff'],
+    },
+  })
+  assert.equal(q1.status, 201)
+  assert.deepEqual(q1.data.options, [])
+  assert.deepEqual(q1.data.links, ['https://example.org/spec', 'https://example.org/diff'])
+  assert.equal('choice' in q1.data, false)
+  assert.equal('delivery' in q1.data, false)
+
+  // Brief state omits rationale and links.
+  const briefItem = (await send('GET', '/state?brief=1', lead)).data.decisions.find(d => d.id === q1.data.id)
+  assert.equal('rationale' in briefItem, false)
+  assert.equal('links' in briefItem, false)
+
+  // Optionless answer validation: cannot supply choice, cannot leave note blank, cannot exceed 2000 chars or leak owner token.
+  assert.equal((await send('POST', '/decisions/' + q1.data.id + '/answer', { cookie, body: { revision: 1, choice: 0, requestId: 'req-optless-bad1', note: 'Hi' } })).status, 400)
+  assert.equal((await send('POST', '/decisions/' + q1.data.id + '/answer', { cookie, body: { revision: 1, requestId: 'req-optless-bad2', note: '   ' } })).status, 400)
+  assert.equal((await send('POST', '/decisions/' + q1.data.id + '/answer', { cookie, body: { revision: 1, requestId: 'req-optless-bad3', note: 'x'.repeat(2001) } })).status, 400)
+  const ownerToken = cookie.split('=')[1]
+  assert.equal((await send('POST', '/decisions/' + q1.data.id + '/answer', { cookie, body: { revision: 1, requestId: 'req-optless-bad4', note: 'Leak ' + ownerToken } })).status, 400)
+
+  // Record a 2000-char written-only answer -> Recorded, fixed wake text (no answer text leaked), idempotent retry & ack -> Seen.
+  const longNote = 'Target v2 with fallback. ' + 'a'.repeat(2000 - 25)
+  assert.equal(longNote.length, 2000)
+  const ans1 = await send('POST', '/decisions/' + q1.data.id + '/answer', {
+    cookie,
+    body: { revision: 1, requestId: 'req-written-001', note: longNote },
+  })
+  assert.equal(ans1.status, 200)
+  assert.equal(ans1.data.status, 'answered')
+  assert.equal(ans1.data.delivery, 'recorded')
+  assert.equal('choice' in ans1.data, false)
+  assert.equal('choiceLabel' in ans1.data, false)
+  assert.equal(ans1.data.note, longNote)
+  assert.ok(ans1.data.answeredAt > 0)
+  assert.equal(ans1.data.revision, 2)
+
+  // Idempotent retry on exact (requestId, null, longNote) succeeds without duplicate wake; different note -> 409.
+  const retry1 = await send('POST', '/decisions/' + q1.data.id + '/answer', {
+    cookie,
+    body: { revision: 1, requestId: 'req-written-001', note: longNote },
+  })
+  assert.equal(retry1.status, 200)
+  assert.equal(retry1.data.revision, 2)
+  assert.equal((await send('POST', '/decisions/' + q1.data.id + '/answer', {
+    cookie,
+    body: { revision: 1, requestId: 'req-written-001', note: 'Different text' },
+  })).status, 409)
+
+  const leadOwnerMsgs = (await send('GET', '/messages?after=0', lead)).data.messages.filter(m => m.from === 'owner')
+  assert.equal(leadOwnerMsgs.length, 1)
+  assert.ok(leadOwnerMsgs[0].body.includes(q1.data.id))
+  assert.equal(leadOwnerMsgs[0].body.includes('Target v2'), false)
+
+  const seen1 = await send('POST', '/decisions/' + q1.data.id + '/ack', { ...lead, body: { revision: 2 } })
+  assert.equal(seen1.status, 200)
+  assert.equal(seen1.data.status, 'seen')
+  assert.equal(seen1.data.delivery, 'seen')
+  assert.equal(seen1.data.note, longNote)
+
+  // Optioned decision can be answered with a written-only override (choice omitted/null) OR a choice + long note.
+  const q2 = (await send('POST', '/decisions', { ...lead, body: { title: 'Pick cover', options: ['Slate', 'Pine'] } })).data
+  const ans2 = await send('POST', '/decisions/' + q2.id + '/answer', {
+    cookie,
+    body: { revision: 1, choice: null, requestId: 'req-override-001', note: 'Use cedar instead' },
+  })
+  assert.equal(ans2.status, 200)
+  assert.equal('choice' in ans2.data, false)
+  assert.equal(ans2.data.note, 'Use cedar instead')
+  assert.equal(ans2.data.delivery, 'recorded')
+
+  // Upgrade compatibility: an older DB without decisions.links holding answered and expired rows opens unchanged.
+  const legacyAnswered = (await send('POST', '/decisions', { ...lead, body: { title: 'Legacy answered', options: ['Keep', 'Drop'] } })).data
+  await send('POST', '/decisions/' + legacyAnswered.id + '/answer', {
+    cookie, body: { revision: 1, choice: 0, requestId: 'req-legacy-001', note: 'Keep it' }
+  })
+  const legacyExpired = (await send('POST', '/decisions', { ...lead, body: { title: 'Legacy expired', options: ['Yes', 'No'] } })).data
+  reopen(() => {
+    const db = new DatabaseSync(dbPath)
+    try {
+      db.exec(`BEGIN IMMEDIATE;
+        UPDATE decisions SET expiresAt=${Date.now() - 5000} WHERE id='${legacyExpired.id}';
+        CREATE TABLE decisions_old (
+          id TEXT PRIMARY KEY,
+          workspace TEXT NOT NULL REFERENCES workspaces(id) ON DELETE CASCADE,
+          card TEXT REFERENCES cards(id) ON UPDATE CASCADE ON DELETE SET NULL,
+          title TEXT NOT NULL, rationale TEXT NOT NULL, options TEXT NOT NULL,
+          desktopFallback TEXT NOT NULL DEFAULT '', status TEXT NOT NULL DEFAULT 'open',
+          revision INTEGER NOT NULL DEFAULT 1, authorId TEXT NOT NULL, author TEXT NOT NULL,
+          createdAt INTEGER NOT NULL, expiresAt INTEGER NOT NULL, choice INTEGER, choiceLabel TEXT,
+          note TEXT NOT NULL DEFAULT '', requestId TEXT, answeredAt INTEGER,
+          seenBy TEXT, seenByName TEXT, seenAt INTEGER
+        );
+        INSERT INTO decisions_old SELECT id,workspace,card,title,rationale,options,desktopFallback,status,revision,
+          authorId,author,createdAt,expiresAt,choice,choiceLabel,note,requestId,answeredAt,seenBy,seenByName,seenAt
+          FROM decisions;
+        DROP TABLE decisions;
+        ALTER TABLE decisions_old RENAME TO decisions;
+        CREATE INDEX decisions_by_workspace ON decisions(workspace, createdAt DESC);
+        CREATE INDEX decisions_by_card ON decisions(card) WHERE card IS NOT NULL;
+        COMMIT;`)
+    } finally { db.close() }
+  })
+  const afterAnswered = (await send('GET', '/decisions/' + legacyAnswered.id, { cookie })).data
+  assert.equal(afterAnswered.status, 'answered')
+  assert.equal(afterAnswered.choice, 0)
+  assert.equal(afterAnswered.choiceLabel, 'Keep')
+  assert.equal(afterAnswered.note, 'Keep it')
+  assert.equal(afterAnswered.delivery, 'recorded')
+  assert.equal('links' in afterAnswered, false)
+  const afterExpired = (await send('GET', '/decisions/' + legacyExpired.id, { cookie })).data
+  assert.equal(afterExpired.status, 'expired')
+  assert.equal('links' in afterExpired, false)
+  // Creating a new decision with links after upgrade succeeds and foreign keys remain intact.
+  const postUpgrade = await send('POST', '/decisions', {
+    ...lead, body: { title: 'Post-upgrade links', links: ['https://example.org/after'] }
+  })
+  assert.equal(postUpgrade.status, 201)
+  assert.deepEqual(postUpgrade.data.options, [])
+  assert.deepEqual(postUpgrade.data.links, ['https://example.org/after'])
+  const checkDb = new DatabaseSync(dbPath, { readOnly: true })
+  try {
+    assert.deepEqual(checkDb.prepare('PRAGMA foreign_key_check').all(), [])
+  } finally { checkDb.close() }
+})
+
 test('memberGuard enforces continuous work, immediate card requests, unread reads and polling without leaking coordinator guard', async t => {
   let now = Date.now()
   t.mock.method(Date, 'now', () => now)

@@ -52,7 +52,7 @@ const decisionOverhead = 256
 const minDecisionExpiry = 5 * minute
 const maxDecisionExpiry = 7 * day
 const defaultDecisionExpiry = day
-const storedDecisionBytes = `${decisionOverhead} + octet_length(title) + octet_length(rationale) + octet_length(options) + octet_length(desktopFallback) + octet_length(author) + octet_length(coalesce(choiceLabel,'')) + octet_length(note) + octet_length(coalesce(seenByName,''))`
+const storedDecisionBytes = `${decisionOverhead} + octet_length(title) + octet_length(rationale) + octet_length(options) + octet_length(links) + octet_length(desktopFallback) + octet_length(author) + octet_length(coalesce(choiceLabel,'')) + octet_length(note) + octet_length(coalesce(seenByName,''))`
 const maxMessages = 2000
 const maxNotices = 3
 const messageOverhead = 224
@@ -432,6 +432,7 @@ const schema = `
     title TEXT NOT NULL,
     rationale TEXT NOT NULL,
     options TEXT NOT NULL,
+    links TEXT NOT NULL DEFAULT '[]',
     desktopFallback TEXT NOT NULL DEFAULT '',
     status TEXT NOT NULL DEFAULT 'open',
     revision INTEGER NOT NULL DEFAULT 1,
@@ -678,7 +679,7 @@ function cardUsage(db, workspace, completed) {
 function brief({ description, evidence, ...card }) {
   return card
 }
-function briefDecision({ rationale, ...decision }) {
+function briefDecision({ rationale, links, ...decision }) {
   return decision
 }
 
@@ -757,12 +758,14 @@ function listSkills(db, workspace) {
 
 function readDecision(row, now) {
   const status = row.status === 'open' && row.expiresAt <= now ? 'expired' : row.status
+  const links = row.links ? JSON.parse(row.links) : []
   return {
     id: row.id,
     ...(row.card ? { card: row.card } : {}),
     title: row.title,
     rationale: row.rationale,
     options: JSON.parse(row.options),
+    ...(links.length ? { links } : {}),
     ...(row.desktopFallback ? { desktopFallback: row.desktopFallback } : {}),
     status,
     revision: row.revision,
@@ -773,6 +776,8 @@ function readDecision(row, now) {
     ...(row.choice !== null ? {
       choice: row.choice,
       choiceLabel: row.choiceLabel,
+    } : {}),
+    ...(status === 'answered' || status === 'seen' ? {
       answeredAt: row.answeredAt,
       delivery: status === 'seen' ? 'seen' : 'recorded',
     } : {}),
@@ -783,17 +788,17 @@ function readDecision(row, now) {
 
 function listDecisions(db, workspace, now, all = false) {
   if (all) {
-    return db.prepare(`SELECT id,card,title,rationale,options,desktopFallback,status,revision,authorId,author,
+    return db.prepare(`SELECT id,card,title,rationale,options,links,desktopFallback,status,revision,authorId,author,
       createdAt,expiresAt,choice,choiceLabel,note,answeredAt,seenBy,seenByName,seenAt
       FROM decisions WHERE workspace=? ORDER BY createdAt DESC, rowid DESC`).all(workspace).map(r => readDecision(r, now))
   }
-  const open = db.prepare(`SELECT id,card,title,rationale,options,desktopFallback,status,revision,authorId,author,
+  const open = db.prepare(`SELECT id,card,title,rationale,options,links,desktopFallback,status,revision,authorId,author,
     createdAt,expiresAt,choice,choiceLabel,note,answeredAt,seenBy,seenByName,seenAt
     FROM decisions WHERE workspace=? AND status='open' AND expiresAt>? ORDER BY expiresAt ASC, rowid ASC`).all(workspace, now)
-  const answered = db.prepare(`SELECT id,card,title,rationale,options,desktopFallback,status,revision,authorId,author,
+  const answered = db.prepare(`SELECT id,card,title,rationale,options,links,desktopFallback,status,revision,authorId,author,
     createdAt,expiresAt,choice,choiceLabel,note,answeredAt,seenBy,seenByName,seenAt
     FROM decisions WHERE workspace=? AND status='answered' ORDER BY answeredAt DESC, rowid DESC`).all(workspace)
-  const seen = db.prepare(`SELECT id,card,title,rationale,options,desktopFallback,status,revision,authorId,author,
+  const seen = db.prepare(`SELECT id,card,title,rationale,options,links,desktopFallback,status,revision,authorId,author,
     createdAt,expiresAt,choice,choiceLabel,note,answeredAt,seenBy,seenByName,seenAt
     FROM decisions WHERE workspace=? AND status='seen' AND seenAt>? ORDER BY seenAt DESC, rowid DESC LIMIT 5`).all(workspace, now - day)
   return [...open, ...answered, ...seen].map(r => readDecision(r, now))
@@ -2126,6 +2131,9 @@ export function createApi({ dbPath, origin, basePath, trustProxy = false, client
       INSERT INTO archive_service SELECT 1 WHERE EXISTS (SELECT 1 FROM retired_browsers);
       COMMIT;`)
   }
+  if (lacks('decisions', 'links')) {
+    db.exec("ALTER TABLE decisions ADD COLUMN links TEXT NOT NULL DEFAULT '[]'")
+  }
   if (lacks('decision_expiry_alerts', 'decision')) {
     // Alert-once suppression for expired unanswered decisions (status stays 'open' for 128-cap compatibility).
     // Mark decisions that were already expired before this table existed so first upgrade never floods coordinators.
@@ -3332,7 +3340,7 @@ export function createApi({ dbPath, origin, basePath, trustProxy = false, client
       }
       if (path === '/decisions' && post) {
         check(['member', 'coordinator'].includes(actor.role), 403, 'Only agents can file decision cards')
-        fields(input, ['title', 'rationale', 'options', 'card', 'desktopFallback', 'expiresInSeconds'])
+        fields(input, ['title', 'rationale', 'options', 'links', 'card', 'desktopFallback', 'expiresInSeconds'])
         const singleLine = (value, field, limit) => {
           check(typeof value === 'string' && !/[\p{C}\p{Zl}\p{Zp}\p{Default_Ignorable_Code_Point}]/u.test(value),
             400, 'Invalid ' + field)
@@ -3341,11 +3349,19 @@ export function createApi({ dbPath, origin, basePath, trustProxy = false, client
         const title = singleLine(input.title, 'title', 120)
         const rationale = text(input.rationale ?? '', 'rationale', 2000)
         const desktopFallback = text(input.desktopFallback ?? '', 'desktopFallback', 300)
-        check(Array.isArray(input.options) && input.options.length >= 2 && input.options.length <= 6,
-          400, 'Provide 2 to 6 decision options')
-        const options = input.options.map(opt => singleLine(opt, 'option', 80))
+        const rawOptions = input.options === undefined ? [] : input.options
+        check(Array.isArray(rawOptions) && (rawOptions.length === 0 || (rawOptions.length >= 2 && rawOptions.length <= 6)),
+          400, 'Provide 0 or 2 to 6 decision options')
+        const options = rawOptions.map(opt => singleLine(opt, 'option', 80))
         const seenOptions = new Set(options.map(opt => opt.toLowerCase()))
         check(seenOptions.size === options.length, 400, 'Decision options must be distinct')
+        const rawLinks = input.links === undefined ? [] : input.links
+        check(Array.isArray(rawLinks) && rawLinks.length <= 6, 400, 'Provide up to 6 decision links')
+        const links = [...new Set(rawLinks.map(value => {
+          const url = webLink(text(value, 'link', 2048, true))
+          check(url, 400, 'Use an HTTP or HTTPS link without credentials')
+          return url
+        }))]
         let card = null
         if (input.card !== undefined && input.card !== null && input.card !== '') {
           check(typeof input.card === 'string' && query('SELECT 1 FROM cards WHERE workspace=? AND id=?', workspace, input.card),
@@ -3359,7 +3375,7 @@ export function createApi({ dbPath, origin, basePath, trustProxy = false, client
             400, 'Invalid decision expiry')
           ttl = input.expiresInSeconds * 1000
         }
-        const texts = [title, rationale, desktopFallback, ...options]
+        const texts = [title, rationale, desktopFallback, ...options, ...links]
         check(!bearer || !texts.some(v => v.includes(bearer)), 400, 'Remove credentials before filing a decision')
         const openCount = query("SELECT count(*) AS n FROM decisions WHERE workspace=? AND status='open' AND expiresAt>?", workspace, now).n
         check(openCount < maxOpenDecisions, 409, 'Too many open decisions. Resolve or cancel one first.')
@@ -3377,15 +3393,16 @@ export function createApi({ dbPath, origin, basePath, trustProxy = false, client
             : 'Decision limit reached. The coordinator must acknowledge answered decisions first.')
         }
         const optionsJson = JSON.stringify(options)
+        const linksJson = JSON.stringify(links)
         const entryBytes = decisionOverhead + Buffer.byteLength(title) + Buffer.byteLength(rationale) +
-          Buffer.byteLength(optionsJson) + Buffer.byteLength(desktopFallback) + Buffer.byteLength(actor.name)
+          Buffer.byteLength(optionsJson) + Buffer.byteLength(linksJson) + Buffer.byteLength(desktopFallback) + Buffer.byteLength(actor.name)
         const usedBytes = query(`SELECT coalesce(sum(${storedDecisionBytes}),0) AS used FROM decisions WHERE workspace=?`, workspace).used
         check(usedBytes + entryBytes <= decisionBudget, 413, 'Workshop decision storage is full.')
         const expiresAt = Math.min(now + ttl, query('SELECT expires FROM workspaces WHERE id=?', workspace).expires)
         const id = randomUUID()
-        run(`INSERT INTO decisions(id,workspace,card,title,rationale,options,desktopFallback,status,revision,authorId,author,createdAt,expiresAt)
-          VALUES(?,?,?,?,?,?,?,'open',1,?,?,?,?)`,
-          id, workspace, card, title, rationale, optionsJson, desktopFallback, actor.id, actor.name, now, expiresAt)
+        run(`INSERT INTO decisions(id,workspace,card,title,rationale,options,links,desktopFallback,status,revision,authorId,author,createdAt,expiresAt)
+          VALUES(?,?,?,?,?,?,?,?,'open',1,?,?,?,?)`,
+          id, workspace, card, title, rationale, optionsJson, linksJson, desktopFallback, actor.id, actor.name, now, expiresAt)
         reply.status = 201
         return readDecision(query('SELECT * FROM decisions WHERE workspace=? AND id=?', workspace, id), now)
       }
@@ -3400,21 +3417,27 @@ export function createApi({ dbPath, origin, basePath, trustProxy = false, client
           check(Number.isInteger(input.revision) && input.revision >= 1, 400, 'Supply the current decision revision')
           check(typeof input.requestId === 'string' && /^[A-Za-z0-9_-]{8,64}$/.test(input.requestId), 400, 'Supply a valid requestId')
           const options = JSON.parse(row.options)
-          check(Number.isInteger(input.choice) && input.choice >= 0 && input.choice < options.length, 400, 'Choose one of the listed options')
-          const note = text(input.note ?? '', 'note', 300)
+          const note = text(input.note ?? '', 'note', 2000)
           check(!owners.some(token => note.includes(token)), 400, 'Remove credentials before answering a decision')
+          const hasChoice = input.choice !== undefined && input.choice !== null
+          if (hasChoice) {
+            check(Number.isInteger(input.choice) && input.choice >= 0 && input.choice < options.length, 400, 'Choose one of the listed options')
+          } else {
+            check(note.length > 0, 400, options.length ? 'Choose an option or write an answer' : 'Write an answer')
+          }
+          const choice = hasChoice ? input.choice : null
+          const choiceLabel = hasChoice ? options[choice] : null
           // Idempotent retry on exact (requestId, choice, note) returns the recorded/seen decision without duplicate wake messages.
           if ((row.status === 'answered' || row.status === 'seen') && row.requestId === input.requestId) {
-            check(row.choice === input.choice && row.note === note, 409, 'This request ID was already used for a different choice.')
+            check(row.choice === choice && row.note === note, 409, 'This request ID was already used for a different choice.')
             return readDecision(row, now)
           }
           check(row.status === 'open', 409, 'This decision is already closed.')
           check(row.expiresAt > now, 409, 'This decision has expired.')
           check(input.revision === row.revision, 409, 'This decision changed. Reload before answering.')
-          const choiceLabel = options[input.choice]
           const changed = run(`UPDATE decisions SET status='answered',choice=?,choiceLabel=?,note=?,requestId=?,answeredAt=?,revision=revision+1
             WHERE workspace=? AND id=? AND revision=?`,
-            input.choice, choiceLabel, note, input.requestId, now, workspace, decisionId, row.revision)
+            choice, choiceLabel, note, input.requestId, now, workspace, decisionId, row.revision)
           check(changed.changes === 1, 409, 'This decision changed. Reload before answering.')
           const lead = query("SELECT id FROM members WHERE workspace=? AND role='coordinator'", workspace)
           const authorMember = query("SELECT id FROM members WHERE workspace=? AND id=? AND role IN ('member','coordinator')", workspace, row.authorId)

@@ -646,12 +646,20 @@ function decisionCards() {
       const delivery = d.status === 'seen'
         ? `Seen by <bdi>${escape(d.seenByName || 'coordinator')}</bdi>`
         : 'Recorded · waiting for coordinator'
+      const choice = d.choiceLabel ? `Choice: <strong><bdi>${escape(d.choiceLabel)}</bdi></strong> · ` : ''
+      const more = d.note
+        ? ` · <button type="button" class="link decision-more" data-action="view-decision" data-id="${escape(d.id)}">Read full answer</button>`
+        : ''
       return `<li class="decision-card decision-recorded" data-decision-id="${escape(d.id)}">
         <div class="decision-head">
           <h3><bdi>${escape(d.title)}</bdi></h3>
-          <span class="meta">${linked ? `Card: <bdi>${escape(linked)}</bdi> · ` : ''}Choice: <strong><bdi>${escape(d.choiceLabel)}</bdi></strong>${d.note ? ` · <bdi>${escape(d.note)}</bdi>` : ''} · ${delivery}</span>
-        </div></li>`
+          <span class="meta">${linked ? `Card: <bdi>${escape(linked)}</bdi> · ` : ''}${choice}${delivery}${more}</span>
+        </div>
+        ${d.note ? `<p class="decision-answer">${d.choiceLabel ? '' : 'Answer: '}<bdi>${escape(d.note)}</bdi></p>` : ''}
+      </li>`
     }
+    const links = (d.links || []).map(sharedAnchor).filter(Boolean).join('')
+    const hasOptions = Array.isArray(d.options) && d.options.length > 0
     return `<li class="decision-card" tabindex="-1" data-decision-id="${escape(d.id)}">
       <div class="decision-head">
         <h3><bdi>${escape(d.title)}</bdi></h3>
@@ -659,8 +667,10 @@ function decisionCards() {
       </div>
       ${d.rationale ? `<p class="decision-rationale"><bdi>${escape(d.rationale)}</bdi></p>` : ''}
       ${d.desktopFallback ? `<p class="decision-desktop"><strong>Finish on desktop:</strong> <bdi>${escape(d.desktopFallback)}</bdi></p>` : ''}
+      ${links ? `<div class="decision-links">${links}</div>` : ''}
       <div class="decision-options">
-        ${d.options.map((opt, idx) => `<button class="${idx===0?'primary':'pill'}" data-action="answer-decision" data-id="${escape(d.id)}" data-revision="${d.revision}" data-choice="${idx}"><bdi>${escape(opt)}</bdi></button>`).join('')}
+        ${hasOptions ? d.options.map((opt, idx) => `<button class="${idx===0?'primary':'pill'}" data-action="answer-decision" data-id="${escape(d.id)}" data-revision="${d.revision}" data-choice="${idx}"><bdi>${escape(opt)}</bdi></button>`).join('') : ''}
+        <button class="${hasOptions?'pill':'primary'}" data-action="write-decision" data-id="${escape(d.id)}" data-revision="${d.revision}">Write an answer</button>
         <button class="link danger" data-action="cancel-decision" data-id="${escape(d.id)}" data-revision="${d.revision}">Cancel</button>
       </div></li>`
   }).join('')
@@ -1652,6 +1662,78 @@ const decisionRequests = new Map()
 function newRequestId() {
   return crypto.randomUUID?.() || Array.from(crypto.getRandomValues(new Uint8Array(16)), b => b.toString(16).padStart(2, '0')).join('')
 }
+function writeDecision(id) {
+  const d = (workspace?.decisions || []).find(item => item.id === id && item.status === 'open')
+  if (!d || demo) return
+  const cohort = workspace.workspaceId
+  const linked = d.card && cardsById.get(d.card)?.title
+  const links = (d.links || []).map(sharedAnchor).filter(Boolean).join('')
+  const hasOptions = Array.isArray(d.options) && d.options.length > 0
+  form('Answer decision',`
+    <div class="decision-head">
+      <h3><bdi>${escape(d.title)}</bdi></h3>
+      <span class="meta">${linked ? `Card: <bdi>${escape(linked)}</bdi> · ` : ''}Asked by <bdi>${escape(d.author)}</bdi> · Expires ${escape(dateAndTime(d.expiresAt))}</span>
+    </div>
+    ${d.rationale ? `<p class="decision-rationale"><bdi>${escape(d.rationale)}</bdi></p>` : ''}
+    ${d.desktopFallback ? `<p class="decision-desktop"><strong>Finish on desktop:</strong> <bdi>${escape(d.desktopFallback)}</bdi></p>` : ''}
+    ${links ? `<div class="decision-links">${links}</div>` : ''}
+    ${hasOptions ? `<fieldset class="decision-choices"><legend>Choose an option or write your own</legend>
+      ${d.options.map((opt, idx) => `<label><input type="radio" name="choice" value="${idx}"><bdi>${escape(opt)}</bdi></label>`).join('')}
+      <label><input type="radio" name="choice" value="" checked>Write my own</label>
+    </fieldset>` : ''}
+    <label>${hasOptions ? 'Your answer or note' : 'Your answer'}<textarea name="note" rows="4" maxlength="2000"></textarea></label>
+    <p class="meta">Workshop decisions only. Security approvals stay in the originating app.</p>`,
+    'Record answer', async data => {
+      const rawChoice = data.get('choice')
+      const choice = rawChoice !== null && rawChoice !== '' ? Number(rawChoice) : null
+      const note = String(data.get('note') || '').trim()
+      if (choice === null && !note) throw Error(hasOptions ? 'Choose an option or write an answer.' : 'Write an answer.')
+      if (note.length > 2000) throw Error('Keep your answer within 2,000 characters.')
+      const key = `${cohort}:${id}:${d.revision}:write:${choice ?? ''}:${note}`
+      let reqId = decisionRequests.get(key)
+      if (!reqId) {
+        if (decisionRequests.size >= 64) decisionRequests.clear()
+        reqId = newRequestId()
+        decisionRequests.set(key, reqId)
+      }
+      try {
+        await api('decisions/' + encodeURIComponent(id) + '/answer', 'POST', {
+          revision: d.revision,
+          ...(choice !== null ? { choice } : {}),
+          note,
+          requestId: reqId,
+        }, cohort)
+        decisionRequests.delete(key)
+      } catch (error) {
+        if (error.status === 409) decisionRequests.delete(key)
+        throw error
+      }
+      if (selected !== cohort) return
+      close()
+      notice('Decision recorded.')
+      await refresh()
+    }, '<button type="button" class="link" data-action="cancel">Cancel</button>')
+  if (!hasOptions) contents.querySelector('textarea[name="note"]')?.focus()
+}
+function viewDecision(id) {
+  const d = (workspace?.decisions || []).find(item => item.id === id && item.status !== 'open')
+  if (!d || demo) return
+  const linked = d.card && cardsById.get(d.card)?.title
+  const delivery = d.status === 'seen'
+    ? `Seen by <bdi>${escape(d.seenByName || 'coordinator')}</bdi>`
+    : 'Recorded · waiting for coordinator'
+  const links = (d.links || []).map(sharedAnchor).filter(Boolean).join('')
+  show('Recorded answer',`
+    <div class="decision-head">
+      <h3><bdi>${escape(d.title)}</bdi></h3>
+      <span class="meta">${linked ? `Card: <bdi>${escape(linked)}</bdi> · ` : ''}${d.choiceLabel ? `Choice: <strong><bdi>${escape(d.choiceLabel)}</bdi></strong> · ` : ''}${delivery}</span>
+    </div>
+    ${d.rationale ? `<p class="decision-rationale"><bdi>${escape(d.rationale)}</bdi></p>` : ''}
+    ${links ? `<div class="decision-links">${links}</div>` : ''}
+    ${d.note ? '<pre class="skill-body decision-full-answer"></pre>' : ''}
+    <div class="form-end"><button type="button" class="primary" data-action="cancel">Done</button></div>`)
+  if (d.note) $('.decision-full-answer').textContent = d.note
+}
 async function handleDecision(button) {
   if (demo || busy || !desk.contains(button)) return
   const { action, id, revision, choice } = button.dataset
@@ -1928,6 +2010,8 @@ async function action(button) {
     case 'invite': await invite(button);break
     case 'approve': case 'deny': case 'approve-browser': case 'deny-browser': await decide(button);break
     case 'answer-decision': case 'cancel-decision': await handleDecision(button);break
+    case 'write-decision': writeDecision(id);break
+    case 'view-decision': viewDecision(id);break
     case 'explain': explain();break
     case 'drain': case 'allow-work': {
       if (demo || busy || !desk.contains(button)) break

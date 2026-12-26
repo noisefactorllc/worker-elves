@@ -1655,7 +1655,7 @@ test('decision card subcommands file, list, read, ack, cancel and surface unacke
         proc.stdout.on('data', chunk => { out += chunk })
         proc.on('close', () => resolve(out))
     })
-    assert.match(help, /\n  decide +File an owner decision card JSON \(title, 2–6 options\) from stdin\n/)
+    assert.match(help, /\n  decide +File an owner decision card JSON \(title, optional 2–6 options, links\) from stdin\n/)
     assert.match(help, /\n  ack DECISION_ID REVISION +Coordinator acknowledges a recorded owner decision\n/)
     const { guide } = await import('../guide.mjs')
     const text = guide('https://example.org/office')

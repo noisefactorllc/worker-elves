@@ -301,10 +301,20 @@ ul{padding:0;margin:0;list-style:none}
 .decision-head h3,.decision-rationale,.decision-desktop{margin:0;overflow-wrap:anywhere}
 .decision-rationale{white-space:pre-wrap;font-size:var(--hf-size-ui)}
 .decision-desktop{background:var(--hf-warning-bg);color:var(--hf-warning);padding:var(--hf-space-2-half) var(--hf-space-3-half);border-radius:var(--hf-radius-lg);font-size:var(--hf-size-base);font-weight:var(--hf-weight-semibold)}
+.decision-links{display:grid;gap:var(--hf-space-1);min-width:0}
+.decision-choices{border:0;padding:0;min-width:0;margin:var(--hf-space-4) 0;display:grid;gap:var(--hf-space-2)}
+.decision-choices legend{font-weight:var(--hf-weight-action);margin-bottom:var(--hf-space-2)}
+#dialog .decision-choices label{margin:0;display:flex;align-items:center;gap:var(--hf-space-3);min-height:44px;border:var(--hf-border-width) solid var(--hf-border);border-radius:var(--hf-radius-xl);padding:var(--hf-space-2-half) var(--hf-space-3);overflow-wrap:anywhere;cursor:pointer}
+#dialog .decision-choices label:has(:checked){background:var(--hf-selected);border-color:var(--hf-accent)}
+#dialog .decision-choices input{appearance:auto;width:18px;height:18px;padding:0;margin:0;flex:none;accent-color:var(--hf-accent)}
 .decision-options{display:flex;flex-wrap:wrap;align-items:center;gap:var(--hf-space-2-half);margin-top:var(--hf-space-1)}
 .sheet.decisions .decision-options button{min-height:44px;white-space:normal;width:auto;max-width:100%;text-align:left;overflow-wrap:anywhere}
 .sheet.decisions strong{font-family:inherit;font-size:inherit;letter-spacing:normal;color:inherit}
 .sheet.decisions .decision-recorded .meta strong{color:var(--hf-text-normal)}
+.decision-recorded{gap:var(--hf-space-1-half)}
+.decision-answer{margin:0;color:var(--hf-text-dim);font-size:var(--hf-size-base);font-weight:var(--hf-weight-semibold);line-height:var(--hf-leading-compact);white-space:pre-wrap;overflow-wrap:anywhere;display:-webkit-box;-webkit-box-orient:vertical;-webkit-line-clamp:3;overflow:hidden}
+.decision-more{display:inline;font-size:inherit;padding:0;vertical-align:baseline}
+.decision-full-answer{margin:var(--hf-space-3-half) 0 0}
 .row{display:grid;align-items:center;grid-template-columns:152px 1fr 24% 18px;gap:var(--hf-space-3)}
 .board li{content-visibility:auto;contain-intrinsic-block-size:auto 71px}
 .row:hover{background:var(--hf-bg-muted)}

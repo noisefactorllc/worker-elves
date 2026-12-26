@@ -2048,6 +2048,114 @@ test('dashboard views, focus restoration and small-screen dialog error visibilit
     await page.waitFor(`/Seen by River/.test(document.querySelector('[data-decision-id="${d1.id}"]')?.textContent || '')`)
   })
 
+  await t.test('decision cards render safe links and support written answers at desktop and phone sizes without extra polls', async st => {
+    const { root } = await startApp(st)
+    const page = await browser.newPage(st)
+    await createLiveWorkspace(page, root)
+
+    const pairing = await page.eval(`fetch('${root}/api/pairing', { method: 'POST', headers: { 'Content-Type': 'application/json' }, body: '{}' }).then(r => r.json())`)
+    const token = randomBytes(32).toString('base64url')
+    const req = await fetch(root + '/api/requests', {
+      method: 'POST',
+      headers: { 'Content-Type': 'application/json', Authorization: 'Bearer ' + token },
+      body: JSON.stringify({ name: 'River', code: pairing.code }),
+    }).then(r => r.json())
+    await page.eval(`fetch('${root}/api/requests/${req.id}', { method: 'POST', headers: { 'Content-Type': 'application/json' }, body: JSON.stringify({ role: 'coordinator', verification: '${req.verification}' }) })`)
+
+    const postDecision = body => fetch(root + '/api/decisions', {
+      method: 'POST',
+      headers: { 'Content-Type': 'application/json', Authorization: 'Bearer ' + token },
+      body: JSON.stringify(body),
+    }).then(r => r.json())
+
+    const writtenOnly = await postDecision({
+      title: 'Which customer copy should we use?',
+      rationale: 'Drafts are ready for review.',
+      options: [],
+      links: ['https://example.org/copy-a', 'https://example.org/copy-b'],
+    })
+    const optioned = await postDecision({
+      title: 'Pick cover style',
+      options: ['Slate', 'Pine <img src=x>'],
+      links: ['https://example.org/covers'],
+    })
+
+    await page.eval('window.dispatchEvent(new Event("visibilitychange"))')
+    await page.waitFor(`document.querySelector('[data-decision-id="${writtenOnly.id}"] .decision-links a')`)
+    assert.deepEqual(
+      await page.eval(`[...document.querySelectorAll('[data-decision-id="${writtenOnly.id}"] .decision-links a')].map(a => a.href)`),
+      ['https://example.org/copy-a', 'https://example.org/copy-b']
+    )
+
+    const statePolls = () => page.eval('performance.getEntriesByType("resource").filter(r => r.name.includes("/api/state")).length')
+    const beforePolls = await statePolls()
+    for (const [width, height] of [[1440, 900], [390, 844], [320, 568]]) {
+      await page.cdp('Emulation.setDeviceMetricsOverride', { width, height, deviceScaleFactor: 1, mobile: width < 1000 })
+      assert.equal(await page.eval('document.documentElement.scrollWidth <= document.documentElement.clientWidth'), true, `page width ${width}`)
+      assert.equal(await page.eval('document.querySelector(".decisions").scrollWidth <= document.querySelector(".decisions").clientWidth'), true, `decisions width ${width}`)
+      const writeBtnH = await page.eval(`document.querySelector('[data-decision-id="${writtenOnly.id}"] [data-action="write-decision"]').getBoundingClientRect().height`)
+      assert.ok(writeBtnH >= 44, `Write button touch target at ${width}: ${writeBtnH}`)
+      await page.eval(`document.querySelector('[data-decision-id="${optioned.id}"] [data-action="write-decision"]').click()`)
+      await page.waitFor('!document.querySelector("#shade").hidden && !!document.querySelector("#contents textarea[name=note]")')
+      assert.equal(await page.eval('document.querySelector("#dialog").scrollWidth <= document.querySelector("#dialog").clientWidth'), true, `dialog width ${width}`)
+      assert.equal(await page.eval('document.querySelector(".decision-choices img")'), null)
+      await page.press('Escape')
+      await page.waitFor('document.querySelector("#shade").hidden')
+    }
+    assert.equal(await statePolls(), beforePolls)
+
+    // Submit a written answer on the optionless decision (focus starts in textarea) -> Recorded, then ack -> Seen.
+    await page.eval(`document.querySelector('[data-decision-id="${writtenOnly.id}"] [data-action="write-decision"]').click()`)
+    await page.waitFor('!document.querySelector("#shade").hidden && !!document.querySelector("#contents textarea[name=note]")')
+    assert.equal(await page.eval('document.activeElement?.name'), 'note')
+    await page.eval(`document.querySelector('#contents textarea[name=note]').value = 'Use copy A with shorter heading.'`)
+    await page.eval(`document.querySelector('#contents .primary').click()`)
+    await page.waitFor(`document.querySelector("#shade").hidden && /Recorded · waiting for coordinator/.test(document.querySelector('[data-decision-id="${writtenOnly.id}"] .meta')?.textContent || '')`)
+    assert.equal(await page.eval(`document.querySelector('[data-decision-id="${writtenOnly.id}"] .decision-answer')?.textContent`), 'Answer: Use copy A with shorter heading.')
+
+    const ack = await fetch(root + '/api/decisions/' + writtenOnly.id + '/ack', {
+      method: 'POST',
+      headers: { 'Content-Type': 'application/json', Authorization: 'Bearer ' + token },
+      body: JSON.stringify({ revision: 2 }),
+    })
+    assert.equal(ack.status, 200)
+    await page.eval('window.dispatchEvent(new Event("visibilitychange"))')
+    await page.waitFor(`/Seen by River/.test(document.querySelector('[data-decision-id="${writtenOnly.id}"]')?.textContent || '')`)
+
+    // Submit a 2,000-character multi-line answer on the optioned decision -> row stays compact (< 150px at 390px) and dialog opens full text with line breaks.
+    await page.cdp('Emulation.setDeviceMetricsOverride', { width: 390, height: 844, deviceScaleFactor: 1, mobile: true })
+    const longLead = 'First line with <img src=x onerror=alert(1)> and guidance.\nSecond paragraph: '
+    const longTail = 'Keep cedar grain consistent across every panel. '.repeat(50)
+    const longAnswer = (longLead + longTail).slice(0, 1999) + '.'
+    assert.equal(longAnswer.length, 2000)
+    assert.ok(longAnswer.includes('\n'))
+    await page.eval(`document.querySelector('[data-decision-id="${optioned.id}"] [data-action="write-decision"]').click()`)
+    await page.waitFor('!document.querySelector("#shade").hidden && !!document.querySelector("#contents .decision-choices")')
+    await page.eval(`document.querySelector('#contents textarea[name=note]').value = ${JSON.stringify(longAnswer)}`)
+    await page.eval(`document.querySelector('#contents .primary').click()`)
+    await page.waitFor(`document.querySelector("#shade").hidden && /Recorded · waiting for coordinator/.test(document.querySelector('[data-decision-id="${optioned.id}"] .meta')?.textContent || '')`)
+    const rowHeight = await page.eval(`document.querySelector('[data-decision-id="${optioned.id}"]').getBoundingClientRect().height`)
+    assert.ok(rowHeight < 150, `Expected compact recorded row < 150px at 390px, got ${rowHeight}`)
+    assert.equal(await page.eval('document.querySelector(".decisions").scrollWidth <= document.querySelector(".decisions").clientWidth'), true)
+    assert.equal(await page.eval('document.querySelectorAll(".decisions img").length'), 0)
+
+    await page.eval(`document.querySelector('[data-decision-id="${optioned.id}"] [data-action="view-decision"]').click()`)
+    await page.waitFor('!document.querySelector("#shade").hidden && !!document.querySelector(".decision-full-answer")')
+    assert.equal(await page.eval('document.querySelector(".decision-full-answer").textContent'), longAnswer)
+    assert.equal(await page.eval('getComputedStyle(document.querySelector(".decision-full-answer")).whiteSpace'), 'pre-wrap')
+    assert.equal(await page.eval('document.querySelectorAll("#contents img").length'), 0)
+    assert.equal(await page.eval('document.querySelector("#dialog").scrollWidth <= document.querySelector("#dialog").clientWidth'), true)
+    // Live poll redraw while viewing full answer must not close the dialog, and Escape returns focus to Read full answer.
+    await page.eval('window.dispatchEvent(new Event("visibilitychange"))')
+    await new Promise(r => setTimeout(r, 150))
+    assert.equal(await page.eval('document.querySelector("#shade").hidden'), false)
+    assert.equal(await page.eval('document.querySelector(".decision-full-answer").textContent'), longAnswer)
+    await page.press('Escape')
+    await page.waitFor('document.querySelector("#shade").hidden')
+    assert.equal(await page.eval('document.activeElement?.dataset?.action'), 'view-decision')
+    assert.equal(await page.eval('document.activeElement?.dataset?.id'), optioned.id)
+  })
+
   await t.test('Workshop shows Watching vs Silent liveness without re-rendering Board on timestamp churn', async st => {
     const { root } = await startApp(st, '/elves')
     const page = await browser.newPage(st)
