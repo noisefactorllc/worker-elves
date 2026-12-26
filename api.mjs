@@ -3532,7 +3532,7 @@ export function createApi({ dbPath, origin, basePath, trustProxy = false, client
           const watching = isLead && !review && watchFlag
           const dispatch = watching && cloud?.onWatch?.(currentActor.workspace, currentActor.id)
           const replyRequired = watching && query('SELECT 1 FROM coordination WHERE coordinator=? AND pending IS NOT NULL', currentActor.id)
-          if (isLead) {
+          if (isLead && !review) {
             const silenceCutoff = stamp - 15 * minute
             const silentCards = db.prepare(`SELECT c.id AS card, m.id AS member
               FROM cards c
@@ -3540,13 +3540,16 @@ export function createApi({ dbPath, origin, basePath, trustProxy = false, client
               WHERE c.workspace=? AND c.status='working' AND m.role='member'
                 AND max(coalesce(m.lastSeen,0), coalesce(m.lastWatch,0), coalesce(m.lastRead,0))<=?
               ORDER BY c.rowid`).all(currentActor.workspace, silenceCutoff)
+            let alerted = false
             for (const row of silentCards) {
               if (run('INSERT OR IGNORE INTO card_silence(card,member,at) VALUES(?,?,?)', row.card, row.member, stamp).changes) {
                 run(`INSERT INTO messages(id,workspace,sender,recipient,body,createdAt) VALUES(?,?,'owner',?,?,?)`,
                   messageId('messages', currentActor.workspace), currentActor.workspace, currentActor.id,
                   `Card ${row.card} has been Working with no check-in for 15 minutes. Check its status before reassigning.`, stamp)
+                alerted = true
               }
             }
+            if (alerted) prune('messages', currentActor.workspace, messageOverhead)
           }
           const open = review ? `AND EXISTS (SELECT 1 FROM coordination c
             WHERE c.member=sender AND c.coordinator=recipient AND messages.id BETWEEN c.firstId AND c.pending)` : ''

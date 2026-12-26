@@ -6283,9 +6283,32 @@ test('278aed96: removing an agent blocks Working cards with watch event, alerts 
   const newLeadWatch = (await send('GET', '/messages?after=0&watch=1', workerC)).data
   assert.equal(newLeadWatch.messages.filter(m => m.body.includes(silentCard.id)).length, 0)
 
-  // WorkerA checks in again -> clears card_silence; another 15m silence fires exactly 1 fresh alert!
+  // WorkerA checks in again -> clears card_silence; read --guard alone must NOT create hidden silence alert
+  // or write card_silence, and message retention must stay bounded at maxMessages (2000) when alert fires.
   assert.equal((await send('GET', '/state', workerA)).status, 200)
   setLastActivity(workerA.id, 15 * 60_000 + 2000)
-  const reArmed = (await send('GET', '/messages?after=0&watch=1', workerC)).data
+  const guardOnly = (await send('GET', '/messages?after=0&guard=1', workerC)).data
+  assert.equal(guardOnly.messages.filter(m => m.body.includes(silentCard.id)).length, 0)
+  let seededCursor = 0
+  {
+    const db = new DatabaseSync(dbPath)
+    assert.equal(db.prepare('SELECT count(*) AS n FROM card_silence WHERE card=?').get(silentCard.id).n, 0,
+      'guard=1 read must not create hidden card_silence row')
+    const { ws, maxId } = db.prepare('SELECT workspace AS ws, coalesce(max(id),0) AS maxId FROM messages').get()
+    const existing = db.prepare("SELECT count(*) AS n FROM messages WHERE workspace=? AND sender<>'system'").get(ws).n
+    const insert = db.prepare("INSERT INTO messages(id,workspace,sender,recipient,body,createdAt) VALUES(?,?,?,'all','seed',?)")
+    const stamp = Date.now()
+    for (let i = 1; i <= 2000 - existing; i++) insert.run(maxId + i, ws, workerA.id, stamp)
+    seededCursor = maxId + (2000 - existing)
+    assert.equal(db.prepare("SELECT count(*) AS n FROM messages WHERE workspace=? AND sender<>'system'").get(ws).n, 2000)
+    db.close()
+  }
+  const reArmed = (await send('GET', `/messages?after=${seededCursor}&watch=1`, workerC)).data
   assert.equal(reArmed.messages.filter(m => m.from === 'owner' && m.body.includes(silentCard.id)).length, 1)
+  {
+    const db = new DatabaseSync(dbPath)
+    const { n } = db.prepare("SELECT count(*) AS n FROM messages WHERE sender<>'system'").get()
+    db.close()
+    assert.equal(n, 2000, 'silence alert insert must prune messages to stay within maxMessages')
+  }
 })
