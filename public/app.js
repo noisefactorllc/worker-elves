@@ -645,12 +645,14 @@ const latest = cards => demo ? cards : cards.map((c,i)=>[c,i])
 function lane(status,stage) {
   const all = workspace.cards.filter(c=>c.status===status && stageOf(c)===stage)
   const cards = status==='done' ? latest(all) : all
+  const count = status==='done' && !stage && !stagesOf('done').length && workspace.history
+    ? workspace.history.total : all.length
   // Older finished cards are in the record.
   const more = status==='done' && (cards.length<all.length || workspace.history)
   const id = 'lane-'+escape(stage?.id || status)
   const label = stage ? `<span class="stage"><bdi>${escape(stage.name)}</bdi> <small>${states[status]}</small></span>` : states[status]
   return `<section class="lane" aria-labelledby="${id}">
-    <h2 class="status ${status}" id="${id}">${label} <span>${cards.length}</span></h2>
+    <h2 class="status ${status}" id="${id}">${label} <span>${count}</span></h2>
     ${cards.length?`<ul>${cards.map(cardRow).join('')}</ul>`:`<p class="meta">${more?'No recent cards':'No cards'}</p>`}
     ${more?'<button class="link" data-action="record">All finished cards</button>':''}
   </section>`

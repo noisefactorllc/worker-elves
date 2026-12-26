@@ -233,17 +233,32 @@ test('dashboard views, focus restoration and small-screen dialog error visibilit
       }
       const zero=await add({title:'Zero',status:'done'})
       const first=await add({title:'First',description:'Why <b>first</b>',status:'done',evidence:'Original',commit:'abcdef1',dependsOn:[zero.id]})
-      for(let i=0;i<50;i++)await add({title:'Done '+i,status:'done'})
+      for(let i=0;i<10;i++)await add({title:'Done '+i,status:'done'})
+      window.dispatchEvent(new Event('visibilitychange'))
+    })()`)
+    await page.waitFor('document.querySelectorAll("#lane-done ~ ul .card").length===10')
+    assert.equal(await page.eval('document.querySelector("#lane-done span").textContent'),'12')
+    await page.eval(`(async()=>{
+      const add=async body=>{
+        const response=await fetch('${root}/api/cards',{method:'POST',headers:{'Content-Type':'application/json'},body:JSON.stringify(body)})
+        if(!response.ok) throw Error(await response.text())
+        return response.json()
+      }
+      const state=await (await fetch('${root}/api/state')).json()
+      const first=state.cards.find(c=>c.title==='First')
+      for(let i=10;i<50;i++)await add({title:'Done '+i,status:'done'})
       await add({title:'Next',dependsOn:[first.id]})
       const last=await add({title:'Begun first'})
       window.lateCard=last.id
       window.dispatchEvent(new Event('visibilitychange'))
     })()`)
     await page.waitFor('document.querySelectorAll(".card").length===12')
+    assert.equal(await page.eval('document.querySelector("#lane-done span").textContent'),'52')
     // The card that was finished last comes first.
     await page.eval(`fetch('${root}/api/cards/'+lateCard,{method:'PATCH',headers:{'Content-Type':'application/json'},body:JSON.stringify({revision:1,status:'done'})})
       .then(()=>window.dispatchEvent(new Event('visibilitychange')))`)
     await page.waitFor('document.querySelectorAll(".card").length===11')
+    assert.equal(await page.eval('document.querySelector("#lane-done span").textContent'),'53')
     assert.equal(await page.eval('document.querySelector("#lane-done ~ ul .task").textContent'),'Begun first')
     assert.equal(await page.eval('document.documentElement.scrollWidth'),320)
     assert.equal(await page.eval('document.querySelectorAll("#lane-done ~ ul .task")[1].textContent'),'Done 49')
