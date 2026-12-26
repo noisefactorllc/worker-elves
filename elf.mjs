@@ -174,6 +174,15 @@ async function request({ root, token }, path, method = 'GET', data, expectedStat
     if (data?.stage) errors[400] = 'Check the fields. The stage belongs to the status that stages list shows.'
     if (path === 'guard/idle') errors[409] = 'Run guard again. This member is not waiting for a card.'
     if (path === 'guard/defer') errors[409] = 'Check the dispatch reason (local-only is refused when connected repositories exist) and run guard again for the current assignments.'
+    if (method === 'POST' && path === 'step-down') {
+        errors[409] = 'Run state and check your role and the current leadership term before stepping down.'
+    }
+    if (method === 'POST' && path === 'channel/join') {
+        errors[409] = 'Run channel state to check for an existing membership or pending request. The channel may also be full.'
+    }
+    if (method === 'POST' && path === 'channel/connect') {
+        errors[409] = 'The channel is full. Try again after another coordinator leaves.'
+    }
     if (method === 'POST' && path === 'channel/messages') {
         errors[409] = 'Run channel state and use the current peer ID.'
     }

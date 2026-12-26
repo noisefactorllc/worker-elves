@@ -834,7 +834,7 @@ test('ee4dc90a: card PATCH 409 with commit+evidence gives fixed hint and indeter
 })
 
 test('e2db4d6a: dismiss and send --reply-to 400 map to fixed service guidance without leaking server error text; 409 keeps member reread hint', async t => {
-    const { run, enroll, replies, requests } = await fixture(t)
+    const { run, enroll, replies, requests, root } = await fixture(t)
     await enroll(undefined, true, 'river')
     const profile = ['--profile', 'river']
     const canary = 'UNTRUSTED_SERVER_CANARY_999'
@@ -858,6 +858,22 @@ test('e2db4d6a: dismiss and send --reply-to 400 map to fixed service guidance wi
     const staleMember = await run(['dismiss', 'agent-b', '42', ...profile], 'Stale', false)
     assert.match(staleMember.error, /For a member request, run read and guard again before replying or dismissing\. Service messages need no dismissal\./)
     assert.doesNotMatch(staleMember.error, /UNTRUSTED_SERVER_CANARY_999/)
+
+    // 5796eb7f: step-down, channel/join, and channel/connect 409 return targeted recovery copy (not card-revision text).
+    replies.set('/elves/api/step-down', () => ({ status: 409, data: { error: canary } }))
+    const staleStepDown = await run(['step-down', '1', ...profile], '', false)
+    assert.match(staleStepDown.error, /Run state and check your role and the current leadership term before stepping down\./)
+    assert.doesNotMatch(staleStepDown.error, /card revision|UNTRUSTED_SERVER_CANARY_999/)
+
+    replies.set('/elves/api/channel/join', () => ({ status: 409, data: { error: canary } }))
+    const dupJoin = await run(['channel', 'join', 'ABCD-2345', ...profile], '', false)
+    assert.match(dupJoin.error, /Run channel state to check for an existing membership or pending request\. The channel may also be full\./)
+    assert.doesNotMatch(dupJoin.error, /card revision|UNTRUSTED_SERVER_CANARY_999/)
+
+    replies.set('/elves/api/channel/connect', () => ({ status: 409, data: { error: canary } }))
+    const fullConnect = await run(['connect', root, 'Sky', 'ABCD-2345', 'Non-Elves', 'Studio team', '--profile', 'ext-full'], '', false)
+    assert.match(fullConnect.error, /The channel is full\. Try again after another coordinator leaves\./)
+    assert.doesNotMatch(fullConnect.error, /card revision|UNTRUSTED_SERVER_CANARY_999/)
 })
 
 test('guard keeps the turn open for a member without a card and records a reason', async t => {
