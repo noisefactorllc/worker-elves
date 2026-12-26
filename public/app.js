@@ -658,10 +658,10 @@ function decisionCards() {
       </div></li>`
   }).join('')
   const openCount = items.filter(d => d.status === 'open').length
-  return `<section class="sheet requests decisions" aria-labelledby="decisions-title">
+  return `<section class="decisions" aria-labelledby="decisions-title">
     <details class="section-toggle" data-section="decisions"${sectionOpen('decisions')?' open':''}>
       <summary data-section="decisions">${sectionArrow}<h2 id="decisions-title">Decisions</h2>${openCount?`<span class="section-count"> · ${openCount}</span>`:''}</summary>
-      <ul>${rows}</ul>
+      <ul class="sheet">${rows}</ul>
     </details>
   </section>`
 }
@@ -2117,7 +2117,7 @@ async function action(button) {
 }
 // A poll can replace an entire row between pressing and releasing the pointer.
 let pressedRequest
-document.addEventListener('pointerdown',e=>{pressedRequest=e.target.closest('.requests button')})
+document.addEventListener('pointerdown',e=>{pressedRequest=e.target.closest('.requests button,.decisions button')})
 document.addEventListener('command',event=>{
   if (event.command==='--copy') copyFrom(event.source,event.target)
 },true)
@@ -2135,7 +2135,7 @@ document.addEventListener('click',e=>{
   if (e.target.closest('#contents a[href="#dashboard"]') && !desk.hidden && !demo) return close()
   const button=e.target.closest('button')
   if (!button) return
-  if (button.closest('.requests') && e.detail && (button!==pressedRequest || e.detail>1)) return
+  if (button.closest('.requests,.decisions') && e.detail && (button!==pressedRequest || e.detail>1)) return
   opener = button
   try {
     if (button===copyButton) invite(button).catch(report)

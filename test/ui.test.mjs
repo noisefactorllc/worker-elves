@@ -3103,4 +3103,148 @@ test('live activity on the dashboard', async t => {
       assert.deepEqual(seen, busyCardIds, `all 12 links must be reachable via Tab at ${width}px`)
     }
   })
+
+  await t.test('Decisions header matches Agent status and Recent activity flat style at 1280px and 390px, open and closed', async st => {
+    const { root } = await startApp(st)
+    const page = await browser.newPage(st)
+    const code = await createLiveWorkspace(page, root)
+    const call = (path, body, method = 'POST') => page.eval(`(async () => {
+      const response = await fetch(${JSON.stringify(root + '/api/' + path)}, {
+        method: ${JSON.stringify(method)}, headers: {'Content-Type': 'application/json'}, body: ${JSON.stringify(JSON.stringify(body))}
+      })
+      if (!response.ok) throw Error(await response.text())
+      return response.json()
+    })()`)
+    const join = async (name, role) => {
+      const token = randomBytes(32).toString('base64url')
+      const { id, verification } = await submitJoinRequest(root, code, name, token)
+      await call('requests/' + id, { role, verification })
+      return { id, token }
+    }
+    const agentCall = async (token, path, body, method = 'POST') => {
+      const response = await fetch(root + '/api/' + path, {
+        method, headers: { Authorization: 'Bearer ' + token, 'Content-Type': 'application/json' }, body: JSON.stringify(body)
+      })
+      const text = await response.text()
+      assert.ok(response.ok, text)
+      return JSON.parse(text)
+    }
+    const lead = await join('River', 'coordinator')
+    const worker = await join('Lake', 'member')
+    const card = await call('cards', { title: 'Align section headers', assignee: worker.id, status: 'working' })
+    await agentCall(worker.token, 'cards/' + card.id, { revision: card.revision, activity: 'Checking layout' }, 'PATCH')
+    await agentCall(lead.token, 'decisions', { title: 'First open choice', options: ['Ship', 'Hold'], rationale: 'Ready' })
+    await agentCall(lead.token, 'decisions', { title: 'Second open choice', options: ['Left', 'Right'] })
+    await submitJoinRequest(root, code, 'PendingElf', randomBytes(32).toString('base64url'))
+    await page.eval('window.dispatchEvent(new Event("visibilitychange"))')
+    await page.waitFor('document.querySelectorAll(".decisions .decision-card").length === 2 && document.querySelector(".overview summary") && document.querySelector(".recent summary")')
+
+    // Join requests stays in a sheet box outside collapsible headers.
+    assert.equal(await page.eval('Boolean(document.querySelector(".sheet.requests h2"))'), true)
+    assert.equal(await page.eval('document.querySelector(".decisions").classList.contains("sheet")'), false)
+    assert.equal(await page.eval('document.querySelector(".decisions").classList.contains("requests")'), false)
+
+    const measure = (sections) => page.eval(`(() => {
+      const names = ${JSON.stringify(sections)}
+      const rows = names.map(name => {
+        const sum = document.querySelector('summary[data-section="' + name + '"]')
+        const arrow = sum.querySelector('svg.section-arrow')
+        const h2 = sum.querySelector('h2')
+        const sr = sum.getBoundingClientRect()
+        const ar = arrow.getBoundingClientRect()
+        const hs = getComputedStyle(h2)
+        const ss = getComputedStyle(sum)
+        return {
+          name,
+          arrowLeft: Math.round(ar.left),
+          fontSize: hs.fontSize,
+          letterSpacing: hs.letterSpacing,
+          height: Math.round(sr.height),
+          top: Math.round(sr.top),
+          bottom: Math.round(sr.bottom),
+          marginTop: ss.marginTop,
+          marginBottom: ss.marginBottom,
+        }
+      })
+      const decSum = document.querySelector('summary[data-section="decisions"]')
+      let borderedAncestor = false
+      for (let el = decSum; el && el.id !== 'desk'; el = el.parentElement) {
+        const s = getComputedStyle(el)
+        if (parseFloat(s.borderTopWidth) > 0 || parseFloat(s.borderLeftWidth) > 0 || parseFloat(s.borderRightWidth) > 0 || parseFloat(s.borderBottomWidth) > 0) {
+          borderedAncestor = true
+        }
+      }
+      const list = document.querySelector('.decisions ul.sheet')
+      const listStyle = getComputedStyle(list)
+      const listRect = list.getBoundingClientRect()
+      const decSecRect = document.querySelector('.decisions').getBoundingClientRect()
+      const count = document.querySelector('.decisions .section-count')
+      return {
+        rows,
+        borderedAncestor,
+        docFits: document.documentElement.scrollWidth <= document.documentElement.clientWidth,
+        sectionHeight: Math.round(decSecRect.height),
+        listHasBox: parseFloat(listStyle.borderTopWidth) > 0 && parseFloat(listStyle.paddingTop) > 0 && listStyle.backgroundColor !== 'rgba(0, 0, 0, 0)',
+        listVisible: list.checkVisibility ? list.checkVisibility() : listRect.height > 0,
+        listHeight: Math.round(listRect.height),
+        listTop: Math.round(listRect.top),
+        countText: count?.textContent?.trim(),
+        countDisplay: getComputedStyle(count).display,
+      }
+    })()`)
+
+    for (const [width, height, sections] of [[1280, 800, ['decisions', 'overview', 'recent']], [390, 844, ['decisions', 'overview']]]) {
+      await page.cdp('Emulation.setDeviceMetricsOverride', { width, height, deviceScaleFactor: 1, mobile: width < 1000 })
+      // Open state.
+      const openM = await measure(sections)
+      assert.equal(openM.docFits, true, `open overflow at ${width}px`)
+      assert.equal(openM.borderedAncestor, false, `Decisions header must have no bordered wrapper when open at ${width}px`)
+      assert.equal(openM.listHasBox, true, `Decisions list body must keep sheet box when open at ${width}px`)
+      assert.equal(openM.listVisible, true, `Decisions list must be visible when open at ${width}px`)
+      assert.ok(openM.listHeight > 40, `Decisions list must have height when open at ${width}px`)
+      assert.ok(openM.listTop >= openM.rows[0].bottom - 9, `Decisions list sits below header at ${width}px`)
+      assert.ok(openM.rows[1].top >= openM.listTop + openM.listHeight, `Agent status header must not overlap open Decisions box at ${width}px`)
+      for (const r of openM.rows) {
+        assert.equal(r.arrowLeft, openM.rows[0].arrowLeft, `open arrow left mismatch at ${width}px: ${JSON.stringify(openM.rows)}`)
+        assert.equal(r.fontSize, openM.rows[0].fontSize, `open h2 fontSize mismatch at ${width}px: ${JSON.stringify(openM.rows)}`)
+        assert.equal(r.letterSpacing, openM.rows[0].letterSpacing, `open h2 letterSpacing mismatch at ${width}px: ${JSON.stringify(openM.rows)}`)
+        assert.equal(r.height, 44, `open summary height must be 44px at ${width}px: ${JSON.stringify(openM.rows)}`)
+        assert.equal(r.marginBottom, openM.rows[0].marginBottom, `open summary marginBottom mismatch at ${width}px`)
+      }
+
+      // Close all collapsible sections.
+      for (const s of ['decisions', 'overview', 'recent']) {
+        const isOpen = await page.eval(`document.querySelector('details[data-section="${s}"]').open`)
+        if (isOpen) await page.eval(`document.querySelector('summary[data-section="${s}"]').click()`)
+      }
+      const closedM = await measure(sections)
+      assert.equal(closedM.docFits, true, `closed overflow at ${width}px`)
+      assert.equal(closedM.borderedAncestor, false, `Decisions header must have no bordered wrapper when closed at ${width}px`)
+      assert.equal(closedM.listVisible, false, `closed Decisions must hide list box (no empty box) at ${width}px`)
+      assert.equal(closedM.sectionHeight, 44, `closed Decisions section must collapse to header height 44px at ${width}px`)
+      assert.equal(closedM.countText, '· 2', `closed count suffix at ${width}px`)
+      assert.notEqual(closedM.countDisplay, 'none', `closed count visible at ${width}px`)
+      for (const r of closedM.rows) {
+        assert.equal(r.arrowLeft, closedM.rows[0].arrowLeft, `closed arrow left mismatch at ${width}px: ${JSON.stringify(closedM.rows)}`)
+        assert.equal(r.fontSize, closedM.rows[0].fontSize, `closed h2 fontSize mismatch at ${width}px: ${JSON.stringify(closedM.rows)}`)
+        assert.equal(r.letterSpacing, closedM.rows[0].letterSpacing, `closed h2 letterSpacing mismatch at ${width}px: ${JSON.stringify(closedM.rows)}`)
+        assert.equal(r.height, 44, `closed summary height must be 44px at ${width}px: ${JSON.stringify(closedM.rows)}`)
+      }
+      const gaps = []
+      for (let i = 1; i < closedM.rows.length; i++) {
+        const gap = closedM.rows[i].top - closedM.rows[i - 1].bottom
+        assert.ok(gap >= 0, `closed summaries must not overlap at ${width}px: ${JSON.stringify(closedM.rows)}`)
+        gaps.push(gap)
+      }
+      for (const g of gaps) {
+        assert.ok(Math.abs(g - gaps[0]) <= 1, `distance between closed headers must be equal at ${width}px: ${JSON.stringify(gaps)}`)
+      }
+
+      // Re-open all for next width check.
+      for (const s of ['decisions', 'overview', 'recent']) {
+        const isOpen = await page.eval(`document.querySelector('details[data-section="${s}"]').open`)
+        if (!isOpen) await page.eval(`document.querySelector('summary[data-section="${s}"]').click()`)
+      }
+    }
+  })
 })
