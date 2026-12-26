@@ -475,7 +475,7 @@ function spinArrow() {
 }
 function liveLine(c) {
   if (c.status !== 'working') return ''
-  const note = c.activity ? `<span class="live-text">${escape(c.activity)}</span>${c.activityAt?' '+timeTag(c.activityAt):''}`
+  const note = c.activity ? `<span class="live-text">${escape(c.activity)}</span>${c.activityAt?' · '+timeTag(c.activityAt):''}`
     : '<span class="live-text" aria-hidden="true">In progress</span>'
   return `<span class="live-line">${spinArrow()}${note}</span>`
 }
@@ -510,7 +510,7 @@ function workStatus(m) {
   if (!cards.length) return '<div class="activity"><span class="status">Idle</span></div>'
   return cards.map(c=>{
     const stage = stageOf(c)
-    const note = c.activity ? `<span class="work-note"> · ${escape(c.activity)}${c.activityAt?' '+timeTag(c.activityAt):''}</span>` : ''
+    const note = c.activity ? `<span class="work-note"> · ${escape(c.activity)}${c.activityAt?' · '+timeTag(c.activityAt):''}</span>` : ''
     return `<div class="activity"><span class="status working">Working</span>
       <span><bdi>${escape(c.title)}</bdi>${stage?' <small>· <bdi>'+escape(stage.name)+'</bdi></small>':''}${note}</span></div>`
   }).join('')
@@ -537,7 +537,7 @@ function agentOverview() {
   const renderActive = ({ m, state }) => {
     const detail = state.cards.map(c => `<span class="overview-task">
       <button type="button" class="task-link" data-action="show-card" data-id="${escape(c.id)}" aria-label="Open card ${escape(c.title)}"><bdi>${escape(c.title)}</bdi></button>
-      ${c.activity ? `<span class="overview-note">${escape(c.activity)}${c.activityAt ? ' ' + timeTag(c.activityAt) : ''}</span>` : ''}
+      ${c.activity ? `<span class="overview-note">${escape(c.activity)}${c.activityAt ? ' · ' + timeTag(c.activityAt) : ''}</span>` : ''}
     </span>`).join('')
     return `<li class="overview-agent" data-member="${escape(m.id)}">
       ${avatarSlot(m.id)}
@@ -1180,6 +1180,8 @@ function render() {
   if (!activeExt && !['board','list','team','record','skills','links'].includes(tab)) tab = 'board'
   const showingCards = tab==='board' || tab==='list'
   const scrollLeft = previous && desk.querySelector('.lanes')?.scrollLeft
+  const idleLeft = previous && desk.querySelector('.overview-idle')?.scrollLeft
+  const recentLeft = previous && desk.querySelector('.recent-strip')?.scrollLeft
   const flowLeft = desk.querySelector('.flow-scroll')?.scrollLeft
   const numbers = desk.querySelector('.weekly details')?.open
   const reading = drawnFlow===flow && desk.querySelector('.flow-note')?.textContent
@@ -1247,6 +1249,10 @@ function render() {
   const lanes = desk.querySelector('.lanes')
   if (tab==='skills') filterSkills()
   if (lanes && scrollLeft) lanes.scrollLeft = scrollLeft
+  const idleRow = desk.querySelector('.overview-idle')
+  if (idleRow && idleLeft) idleRow.scrollLeft = idleLeft
+  const recentRow = desk.querySelector('.recent-strip')
+  if (recentRow && recentLeft) recentRow.scrollLeft = recentLeft
   // On a narrow screen the latest weeks come first.
   const chart = desk.querySelector('.flow-scroll')
   if (chart) {

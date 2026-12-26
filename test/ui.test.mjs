@@ -2418,13 +2418,18 @@ test('live activity on the dashboard', async t => {
     await page.waitFor('document.querySelector(".recent-item")')
     assert.equal(await polls(), initialPolls + 2)
     assert.equal(await page.eval('document.querySelector(".card .live-line .live-text").textContent'), 'Running the browser checks')
+    assert.match(await page.eval('document.querySelector(".card .live-line").textContent'), /Running the browser checks · /)
     assert.equal(await page.eval('document.querySelector(".card .live-line time").getAttribute("datetime")'), new Date(stamped.activityAt).toISOString())
-    assert.match((await page.eval(`document.querySelector('.overview-agent[data-member="${member}"]').textContent`)).replace(/\s+/g,' '), /Working.*Build dashboard.*Running the browser checks/)
+    assert.match((await page.eval(`document.querySelector('.overview-agent[data-member="${member}"]').textContent`)).replace(/\s+/g,' '), /Working.*Build dashboard.*Running the browser checks · /)
+    assert.equal(await page.eval('getComputedStyle(document.querySelector(".recent-strip")).listStyleType'), 'none')
     const recent = `.recent-item[data-id="${card.id}"]`
     assert.equal(await page.eval(`document.querySelector('${recent}').dataset.action`), 'show-card')
     assert.match((await page.eval(`document.querySelector('${recent}').textContent`)).replace(/\s+/g,' '), /Lake.*Running the browser checks.*Build dashboard/)
     assert.equal(await page.eval(`document.querySelector('${recent} time').getAttribute('datetime')`), new Date(stamped.activityAt).toISOString())
-    assert.match(await page.eval(`document.querySelector('${recent} time').getAttribute('title')`), /2026|2025/)
+    assert.equal(
+      await page.eval(`document.querySelector('${recent} time').getAttribute('title')`),
+      await page.eval(`new Date(${JSON.stringify(stamped.activityAt)}).toLocaleString()`)
+    )
     assert.equal(await page.eval(`document.querySelector('${recent}').hasAttribute('aria-label')`), false)
 
     // The strip item opens the same card editor and returns focus after closing.
@@ -2568,7 +2573,7 @@ test('live activity on the dashboard', async t => {
     assert.deepEqual(afterAllRemoved, { tag: 'BUTTON', inTabs: true, pressed: 'true', sameLive: true })
   })
 
-  await t.test('8-agent phone layout collapses idle agents onto one line and keeps board cards visible', async st => {
+  await t.test('8-agent phone layout collapses idle agents onto one line, hides Recent activity and keeps board cards visible', async st => {
     const { root } = await startApp(st)
     const page = await browser.newPage(st)
     const code = await createLiveWorkspace(page, root)
@@ -2580,39 +2585,73 @@ test('live activity on the dashboard', async t => {
       return response.json()
     })()`)
     const join = async (name, role) => {
-      const { id, verification } = await submitJoinRequest(root, code, name)
+      const token = randomBytes(32).toString('base64url')
+      const { id, verification } = await submitJoinRequest(root, code, name, token)
       await call('requests/' + id, { role, verification })
-      return id
+      return { id, token }
+    }
+    const agentPatch = async (token, path, body) => {
+      const response = await fetch(root + '/api/' + path, {
+        method: 'PATCH', headers: { Authorization: 'Bearer ' + token, 'Content-Type': 'application/json' }, body: JSON.stringify(body)
+      })
+      const text = await response.text()
+      assert.ok(response.ok, text)
+      return JSON.parse(text)
     }
     const lead = await join('River', 'coordinator')
+    const workers = [lead]
     for (const name of ['Lake', 'Pine', 'Ash', 'Bramble', 'Fern', 'Hazel', 'Pip']) {
-      await join(name, 'member')
+      workers.push(await join(name, 'member'))
     }
-    await call('cards', { title: 'Ship phone layout', assignee: lead, status: 'working' })
+    const card1 = await call('cards', { title: 'Ship phone layout', assignee: workers[0].id, status: 'working' })
+    await agentPatch(workers[0].token, 'cards/' + card1.id, { revision: card1.revision, activity: 'Checking phone layout' })
     await call('cards', { title: 'Queued card', status: 'ready' })
     await page.eval('window.dispatchEvent(new Event("visibilitychange"))')
     await page.waitFor('document.querySelectorAll(".overview-agent").length === 8 && document.querySelector(".card")')
 
-    for (const [width, height] of [[320, 568], [390, 844]]) {
+    const measure = async (width, height) => {
       await page.cdp('Emulation.setDeviceMetricsOverride', { width, height, deviceScaleFactor: 1, mobile: true })
       await page.eval('window.scrollTo(0,0)')
-      const report = JSON.parse(await page.eval(`(() => {
+      return JSON.parse(await page.eval(`(() => {
         const idle = document.querySelector('.overview-idle')
+        const recent = document.querySelector('.recent')
         const firstCard = document.querySelector('.board .card')
         return JSON.stringify({
           documentWidth: document.documentElement.scrollWidth,
           idleHeight: idle ? Math.round(idle.getBoundingClientRect().height) : 0,
           idleCount: document.querySelectorAll('.overview-idle .overview-agent').length,
+          recentDisplay: recent ? getComputedStyle(recent).display : 'missing',
           cardTop: firstCard ? Math.round(firstCard.getBoundingClientRect().top) : 9999,
           overflowing: [...document.querySelectorAll('.overview,.overview-agent,.card,.live-line')]
             .filter(el => el.scrollWidth > el.clientWidth + 1).map(el => el.className)
         })
       })()`))
+    }
+
+    // 1 Working with note + 7 Idle: fits cleanly at both 320x568 and 390x844 with Recent activity hidden.
+    for (const [width, height] of [[320, 568], [390, 844]]) {
+      const report = await measure(width, height)
       assert.ok(report.documentWidth <= width, JSON.stringify({ ...report, width, height }))
       assert.deepEqual(report.overflowing, [], JSON.stringify({ ...report, width, height }))
       assert.equal(report.idleCount, 7, JSON.stringify(report))
+      assert.equal(report.recentDisplay, 'none', JSON.stringify(report))
       assert.ok(report.idleHeight > 0 && report.idleHeight <= 56, `Idle row must stay one compact line: ${JSON.stringify({ ...report, width, height })}`)
       assert.ok(report.cardTop < height - 40, `First board card must be visible on first phone screen: ${JSON.stringify({ ...report, width, height })}`)
     }
+
+    // 3 Working agents with live notes + 5 Idle at 390x844: first board card stays on the first screen.
+    const card2 = await call('cards', { title: 'Verify storage trigger', assignee: workers[1].id, status: 'working' })
+    const card3 = await call('cards', { title: 'Audit mobile spacing', assignee: workers[2].id, status: 'working' })
+    await agentPatch(workers[1].token, 'cards/' + card2.id, { revision: card2.revision, activity: 'Testing direct SQL clear' })
+    await agentPatch(workers[2].token, 'cards/' + card3.id, { revision: card3.revision, activity: 'Measuring first viewport' })
+    await page.eval('window.dispatchEvent(new Event("visibilitychange"))')
+    await page.waitFor('document.querySelectorAll(".overview-list .overview-agent").length === 3')
+    const threeWorking = await measure(390, 844)
+    assert.ok(threeWorking.documentWidth <= 390, JSON.stringify(threeWorking))
+    assert.deepEqual(threeWorking.overflowing, [], JSON.stringify(threeWorking))
+    assert.equal(threeWorking.idleCount, 5, JSON.stringify(threeWorking))
+    assert.equal(threeWorking.recentDisplay, 'none', JSON.stringify(threeWorking))
+    assert.ok(threeWorking.idleHeight > 0 && threeWorking.idleHeight <= 56, JSON.stringify(threeWorking))
+    assert.ok(threeWorking.cardTop < 844 - 40, `First board card must stay visible at 390x844 with 3 working notes: ${JSON.stringify(threeWorking)}`)
   })
 })
