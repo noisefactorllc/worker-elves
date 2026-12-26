@@ -960,7 +960,9 @@ test('the guide gives the workshop working procedure for decisions, review, repo
     assert.ok(text.includes('Never launch a headless model CLI such as claude -p for review or delegation.'))
     assert.ok(text.includes('Never spawn a headless model CLI such as claude -p (or any equivalent non-interactive subscription CLI invocation) for review or delegation.'))
     assert.ok(text.includes("Use only your harness's built-in subagent mechanism; never spawn a headless model CLI such as claude -p."))
-    // Product-level ban on busywork, unrelated work, and unrelated files.
+    // Product-level ban on idle workers while approved work remains, alongside ban on busywork.
+    assert.ok(text.includes('All workers must work: idle workers are banned while approved work remains.'))
+    assert.ok(text.includes('All workers must work: idle workers are banned while approved board or roadmap work remains.'))
     assert.ok(text.includes('Meaningful tasks only: assign work that directly advances the user’s approved goal, and never invent busywork, unrelated work, or unrelated files to keep members occupied; record an idle reason instead when no meaningful task can be split.'))
     assert.ok(text.includes('Never invent work, and never add busywork, unrelated work, or unrelated files, exceed usage limits, or dismiss a request to clear the guard.'))
     assert.doesNotMatch(text, /\bcloud\b|\bhosted\b/i)
