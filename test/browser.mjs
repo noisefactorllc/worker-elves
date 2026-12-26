@@ -238,6 +238,7 @@ export async function launchBrowser(t) {
             Enter: { key: 'Enter', code: 'Enter', windowsVirtualKeyCode: 13, text: '\r' },
             Space: { key: ' ', code: 'Space', windowsVirtualKeyCode: 32, text: ' ' },
             Escape: { key: 'Escape', code: 'Escape', windowsVirtualKeyCode: 27 },
+            Tab: { key: 'Tab', code: 'Tab', windowsVirtualKeyCode: 9 },
           }
           const def = defs[key]
           assert.ok(def, 'Unknown key ' + key)

@@ -19,12 +19,36 @@ const startHere = 'Start each trusted coding agent in its own copy of your share
 let workspace, sampleWorkspace, demo, tab, sortBy = 'status', generation = 0, timer, polling, previous, previousWorkspace = null, focusBack, opener, busy = false
 // Selection is per tab. Only the independent HttpOnly grants convey access.
 const selectionKey = 'elves.cohort.' + base
+const sectionNames = new Set(['decisions','overview','recent'])
+const sectionKey = name => 'elves.section.' + base + '.' + name
+const sectionPrefs = new Map()
+const tempOpenSections = new Set()
+function savedSectionOpen(name) {
+  try {
+    const raw = localStorage.getItem(sectionKey(name))
+    if (raw === 'open' || raw === 'closed') return raw === 'open'
+    if (raw === null) return true
+  } catch {
+    return sectionPrefs.get(name) !== 'closed'
+  }
+  return true
+}
+function sectionOpen(name) {
+  return tempOpenSections.has(name) || savedSectionOpen(name)
+}
+function setSectionOpen(name, open) {
+  const value = open ? 'open' : 'closed'
+  tempOpenSections.delete(name)
+  sectionPrefs.set(name, value)
+  try { localStorage.setItem(sectionKey(name), value) } catch {}
+}
 let selected, skillSearch = '', recordSearch = '', recordComposing = false, searchResults = null, searchError = null, searchRequest = 0, searchTimer = null, record, flow, flowCards, linksData = null
 const latestDone = 10
 try { selected = sessionStorage.getItem(selectionKey) } catch {}
 function selectCohort(id) {
   if (selected !== id) {
     notifyExtensionTab(null, true)
+    tempOpenSections.clear()
     skillSearch = ''
     recordSearch = ''
     recordComposing = false
@@ -508,9 +532,11 @@ function agentOverview() {
     ${avatarSlot(m.id)}<bdi class="overview-name">${escape(memberName(m))}</bdi><span class="status ${state.tone}">${escape(state.label)}</span>
   </li>`
   return `<section class="overview" aria-labelledby="agent-overview-title">
-    <h2 id="agent-overview-title">Agent status</h2>
-    ${active.length ? `<ul class="overview-list">${active.map(renderActive).join('')}</ul>` : ''}
-    ${idle.length ? `<ul class="overview-idle">${idle.map(renderIdle).join('')}</ul>` : ''}
+    <details class="section-toggle" data-section="overview"${sectionOpen('overview')?' open':''}>
+      <summary data-section="overview"><h2 id="agent-overview-title">Agent status</h2></summary>
+      ${active.length ? `<ul class="overview-list">${active.map(renderActive).join('')}</ul>` : ''}
+      ${idle.length ? `<ul class="overview-idle">${idle.map(renderIdle).join('')}</ul>` : ''}
+    </details>
   </section>`
 }
 function recentActivity() {
@@ -518,18 +544,20 @@ function recentActivity() {
     .sort((a,b)=>b.activityAt-a.activityAt).slice(0,6)
   if (!recent.length) return ''
   return `<section class="recent" aria-labelledby="recent-activity-title">
-    <h2 id="recent-activity-title">Recent activity</h2>
-    <ol class="recent-strip">${recent.map(c=>{
-      const agent = profile(c.assignee)
-      return `<li><button type="button" class="recent-item" data-action="show-card" data-id="${escape(c.id)}">
-        ${avatarSlot(c.assignee)}
-        <span class="recent-body">
-          <span class="recent-top"><bdi class="recent-agent">${escape(memberName(agent))}</bdi>${timeTag(c.activityAt)}</span>
-          <span class="recent-note">${escape(c.activity)}</span>
-          <span class="recent-card"><bdi>${escape(c.title)}</bdi></span>
-        </span>
-      </button></li>`
-    }).join('')}</ol>
+    <details class="section-toggle" data-section="recent"${sectionOpen('recent')?' open':''}>
+      <summary data-section="recent"><h2 id="recent-activity-title">Recent activity</h2></summary>
+      <ol class="recent-strip">${recent.map(c=>{
+        const agent = profile(c.assignee)
+        return `<li><button type="button" class="recent-item" data-action="show-card" data-id="${escape(c.id)}">
+          ${avatarSlot(c.assignee)}
+          <span class="recent-body">
+            <span class="recent-top"><bdi class="recent-agent">${escape(memberName(agent))}</bdi>${timeTag(c.activityAt)}</span>
+            <span class="recent-note">${escape(c.activity)}</span>
+            <span class="recent-card"><bdi>${escape(c.title)}</bdi></span>
+          </span>
+        </button></li>`
+      }).join('')}</ol>
+    </details>
   </section>`
 }
 function agentList(members) {
@@ -631,8 +659,13 @@ function decisionCards() {
         <button class="link danger" data-action="cancel-decision" data-id="${escape(d.id)}" data-revision="${d.revision}">Cancel</button>
       </div></li>`
   }).join('')
-  return `<section class="sheet requests decisions"><h2>Decisions</h2>
-    <ul>${rows}</ul></section>`
+  const openCount = items.filter(d => d.status === 'open').length
+  return `<section class="sheet requests decisions" aria-labelledby="decisions-title">
+    <details class="section-toggle" data-section="decisions"${sectionOpen('decisions')?' open':''}>
+      <summary data-section="decisions"><h2 id="decisions-title">Decisions</h2>${openCount?`<span class="section-count"> · ${openCount}</span>`:''}</summary>
+      <ul>${rows}</ul>
+    </details>
+  </section>`
 }
 function browserName(b) {
   return b.name ?? 'First browser'
@@ -1118,6 +1151,12 @@ function render() {
   const scrollLeft = previous && desk.querySelector('.lanes')?.scrollLeft
   const idleLeft = previous && desk.querySelector('.overview-idle')?.scrollLeft
   const recentLeft = previous && desk.querySelector('.recent-strip')?.scrollLeft
+  const overviewScrolls = previous ? new Map(
+    [...desk.querySelectorAll('.overview-agent[data-member]')].flatMap(li => {
+      const top = li.querySelector('.overview-body')?.scrollTop || 0
+      return top ? [[li.dataset.member, top]] : []
+    })
+  ) : null
   const flowLeft = desk.querySelector('.flow-scroll')?.scrollLeft
   const numbers = desk.querySelector('.weekly details')?.open
   const reading = drawnFlow===flow && desk.querySelector('.flow-note')?.textContent
@@ -1187,6 +1226,13 @@ function render() {
   if (lanes && scrollLeft) lanes.scrollLeft = scrollLeft
   const idleRow = desk.querySelector('.overview-idle')
   if (idleRow && idleLeft) idleRow.scrollLeft = idleLeft
+  if (overviewScrolls?.size) {
+    for (const li of desk.querySelectorAll('.overview-agent[data-member]')) {
+      const top = overviewScrolls.get(li.dataset.member)
+      const body = top ? li.querySelector('.overview-body') : null
+      if (body) body.scrollTop = top
+    }
+  }
   const recentRow = desk.querySelector('.recent-strip')
   if (recentRow && recentLeft) recentRow.scrollLeft = recentLeft
   // On a narrow screen the latest weeks come first.
@@ -2147,6 +2193,18 @@ desk.addEventListener('keydown',e=>{
     runRecordSearch(recordSearch).catch(report)
   }
 })
+desk.addEventListener('click',e=>{
+  const summary = e.target.closest('summary[data-section]')
+  if (!summary) return
+  const name = summary.dataset.section
+  const details = summary.parentElement
+  if (!sectionNames.has(name) || details?.tagName !== 'DETAILS') return
+  setSectionOpen(name, !details.open)
+})
+desk.addEventListener('elves:temp-open',e=>{
+  const name = e.target?.closest?.('details[data-section]')?.dataset?.section
+  if (name && sectionNames.has(name)) tempOpenSections.add(name)
+})
 desk.addEventListener('change',e=>{
   if(e.target.id==='sort') {sortBy=e.target.value;render();$('#sort').focus()}
 })
@@ -2166,13 +2224,20 @@ function milestoneChanges(prior, next) {
     return [{id:card.id, title:card.title, status:card.status, member:card.assignee || fallback}]
   })
 }
+function visibleAvatar(selector) {
+  for (const el of desk.querySelectorAll(selector)) {
+    if (!el.closest('details:not([open])') && el.getClientRects().length > 0) return el
+  }
+  return null
+}
 function celebrate(changes) {
   const latest = new Map()
   for (const change of changes) if (change.member) latest.set(change.member, change)
   for (const [member, change] of latest) {
-    const slot = desk.querySelector(`.overview-agent [data-avatar="${CSS.escape(member)}"]`) ||
-      desk.querySelector(`.agent [data-avatar="${CSS.escape(member)}"]`) ||
-      desk.querySelector(`[data-avatar="${CSS.escape(member)}"]`)
+    const id = CSS.escape(member)
+    const slot = visibleAvatar(`.overview-agent [data-avatar="${id}"]`) ||
+      visibleAvatar(`.agent [data-avatar="${id}"]`) ||
+      visibleAvatar(`[data-avatar="${id}"]`)
     if (!slot) continue
     for (const old of slot.querySelectorAll('.elf-reaction')) old.remove()
     const bubble = document.createElement('span')
@@ -2235,15 +2300,19 @@ async function refresh() {
       // Heartbeats must not destroy keyboard focus on otherwise unchanged controls.
       const focused = document.activeElement
       const inExtHost = extensionHost.contains(focused)
-      const focusedRowAttr = !inExtHost && focused?.tagName === 'LI' && focused.hasAttribute('tabindex')
+      const focusedSection = !inExtHost && focused?.tagName === 'SUMMARY' ? focused.dataset.section || null : null
+      const focusedRowAttr = !inExtHost && !focusedSection && focused?.tagName === 'LI' && focused.hasAttribute('tabindex')
         ? (focused.dataset.requestId ? ['data-request-id', focused.dataset.requestId]
           : focused.dataset.decisionId ? ['data-decision-id', focused.dataset.decisionId] : null)
         : null
-      const row = inExtHost || focusedRowAttr ? null : ['edit','skill','finished','search-card','show-card'].includes(focused.dataset.action) ? captureFocus(focused) : null
-      const at = (inExtHost || focusedRowAttr || row) ? -1 : [...desk.querySelectorAll('button,a,select,summary')].indexOf(focused)
+      const row = inExtHost || focusedSection || focusedRowAttr ? null : ['edit','skill','finished','search-card','show-card'].includes(focused.dataset.action) ? captureFocus(focused) : null
+      const at = (inExtHost || focusedSection || focusedRowAttr || row) ? -1 : [...desk.querySelectorAll('button,a,select,summary')].indexOf(focused)
       render()
       if (inExtHost) {
         // Extension tab host DOM is preserved across render(); keep its focus untouched.
+      } else if (focusedSection) {
+        const sameSummary = desk.querySelector(`summary[data-section="${CSS.escape(focusedSection)}"]`)
+        ;(sameSummary || desk.querySelector('.tabs [aria-pressed=true]'))?.focus({preventScroll:true})
       } else if (focusedRowAttr) {
         const sameRow = desk.querySelector(`li[${focusedRowAttr[0]}="${CSS.escape(focusedRowAttr[1])}"]`)
         ;(sameRow || desk.querySelector('.tabs [aria-pressed=true]'))?.focus({preventScroll:true})
@@ -2307,6 +2376,7 @@ async function route() {
   requestId++
   clearInterval(polling)
   notifyExtensionTab(null)
+  tempOpenSections.clear()
   close(false)
   window.scrollTo(0,0)
   demo=location.hash==='#demo'

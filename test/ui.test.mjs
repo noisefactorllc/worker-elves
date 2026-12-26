@@ -2781,4 +2781,310 @@ test('live activity on the dashboard', async t => {
     assert.ok(threeWorking.idleHeight > 0 && threeWorking.idleHeight <= 56, JSON.stringify(threeWorking))
     assert.ok(threeWorking.cardTop < 844 - 40, `First board card must stay visible at 390x844 with 3 working notes: ${JSON.stringify(threeWorking)}`)
   })
+
+  await t.test('expandable top section headers remember preferences, survive redraws, handle keyboard, T1/T2/T3, and blocked storage', async st => {
+    const { root } = await startApp(st)
+    const page = await browser.newPage(st)
+    await page.cdp('Emulation.setDeviceMetricsOverride', { width: 1280, height: 800, deviceScaleFactor: 1, mobile: false })
+    const code = await createLiveWorkspace(page, root)
+    const call = (path, body, method = 'POST') => page.eval(`(async () => {
+      const response = await fetch(${JSON.stringify(root + '/api/' + path)}, {
+        method: ${JSON.stringify(method)}, headers: {'Content-Type': 'application/json'}, body: ${JSON.stringify(JSON.stringify(body))}
+      })
+      if (!response.ok) throw Error(await response.text())
+      return response.json()
+    })()`)
+    const join = async (name, role) => {
+      const token = randomBytes(32).toString('base64url')
+      const { id, verification } = await submitJoinRequest(root, code, name, token)
+      await call('requests/' + id, { role, verification })
+      return { id, token }
+    }
+    const agentCall = async (token, path, body, method = 'POST') => {
+      const response = await fetch(root + '/api/' + path, {
+        method, headers: { Authorization: 'Bearer ' + token, 'Content-Type': 'application/json' }, body: JSON.stringify(body)
+      })
+      const text = await response.text()
+      assert.ok(response.ok, text)
+      return JSON.parse(text)
+    }
+    const refresh = () => page.eval('window.dispatchEvent(new Event("visibilitychange"))')
+
+    const lead = await join('River', 'coordinator')
+    const worker = await join('Lake', 'member')
+    const card = await call('cards', { title: 'Ship expandable sections', assignee: worker.id, status: 'working' })
+    const stamped = await agentCall(worker.token, 'cards/' + card.id, { revision: card.revision, activity: 'Drafting section toggle' }, 'PATCH')
+    await agentCall(lead.token, 'decisions', { title: 'Pick header icon?', options: ['Chevron', 'Arrow'], rationale: 'Needs quick choice' })
+    // Also add a pending join request to confirm Join requests stays outside <details>.
+    await submitJoinRequest(root, code, 'PendingElf', randomBytes(32).toString('base64url'))
+    await refresh()
+    await page.waitFor('document.querySelector(".decisions summary") && document.querySelector(".overview summary") && document.querySelector(".recent summary") && document.querySelector(".requests:not(.decisions)")')
+
+    // All three sections default open with >=44px summary height; Join requests stays uncollapsible.
+    const initial = await page.eval(`(() => ({
+      decisionsOpen: document.querySelector('details[data-section="decisions"]').open,
+      overviewOpen: document.querySelector('details[data-section="overview"]').open,
+      recentOpen: document.querySelector('details[data-section="recent"]').open,
+      joinInsideDetails: Boolean(document.querySelector('.requests:not(.decisions) details')),
+      heights: ['decisions','overview','recent'].map(s => Math.round(document.querySelector('summary[data-section="'+s+'"]').getBoundingClientRect().height)),
+      countHiddenWhenOpen: getComputedStyle(document.querySelector('.decisions .section-count')).display,
+      firstCardTopOpen: Math.round(document.querySelector('.board .card').getBoundingClientRect().top)
+    }))()`)
+    assert.equal(initial.decisionsOpen, true)
+    assert.equal(initial.overviewOpen, true)
+    assert.equal(initial.recentOpen, true)
+    assert.equal(initial.joinInsideDetails, false)
+    assert.ok(initial.heights.every(h => h >= 44), `summary heights must be >=44px: ${JSON.stringify(initial.heights)}`)
+    assert.equal(initial.countHiddenWhenOpen, 'none')
+
+    // Collapse Decisions via mouse click, Agent status via Enter, Recent activity via Space.
+    await page.eval('document.querySelector("summary[data-section=decisions]").click()')
+    await page.focus('summary[data-section="overview"]')
+    await page.press('Enter')
+    await page.focus('summary[data-section="recent"]')
+    await page.press('Space')
+
+    const closedState = await page.eval(`(() => ({
+      decisionsOpen: document.querySelector('details[data-section="decisions"]').open,
+      overviewOpen: document.querySelector('details[data-section="overview"]').open,
+      recentOpen: document.querySelector('details[data-section="recent"]').open,
+      countText: document.querySelector('.decisions .section-count')?.textContent?.trim(),
+      countDisplay: getComputedStyle(document.querySelector('.decisions .section-count')).display,
+      stored: ['decisions','overview','recent'].map(s => localStorage.getItem('elves.section..' .replace('..', '.' + document.documentElement.dataset.base + '.') + s)),
+      firstCardTopClosed: Math.round(document.querySelector('.board .card').getBoundingClientRect().top)
+    }))()`)
+    assert.equal(closedState.decisionsOpen, false)
+    assert.equal(closedState.overviewOpen, false)
+    assert.equal(closedState.recentOpen, false)
+    assert.equal(closedState.countText, '· 1')
+    assert.notEqual(closedState.countDisplay, 'none')
+    assert.deepEqual(closedState.stored, ['closed', 'closed', 'closed'])
+    assert.ok(closedState.firstCardTopClosed < initial.firstCardTopOpen - 80,
+      `closing all top sections should raise first board card (${closedState.firstCardTopClosed} vs ${initial.firstCardTopOpen})`)
+
+    // New decision + redraw never auto-opens closed sections and updates closed open count.
+    await agentCall(lead.token, 'decisions', { title: 'Second open question?', options: ['Yes', 'No'] })
+    await refresh()
+    await page.waitFor('document.querySelector(".decisions .section-count")?.textContent?.includes("2")')
+    assert.equal(await page.eval('document.querySelector("details[data-section=decisions]").open'), false)
+    assert.equal(await page.eval('document.querySelector("details[data-section=overview]").open'), false)
+    assert.equal(await page.eval('document.querySelector("details[data-section=recent]").open'), false)
+
+    // T1 contract: elves:temp-open keeps Decisions open across redraws without altering localStorage; reload restores closed.
+    await page.eval(`(() => {
+      const d = document.querySelector('details[data-section="decisions"]')
+      d.open = true
+      d.dispatchEvent(new CustomEvent('elves:temp-open', { bubbles: true }))
+    })()`)
+    const stamped2 = await agentCall(worker.token, 'cards/' + card.id, { revision: stamped.revision, activity: 'Checking temp open survival' }, 'PATCH')
+    await refresh()
+    await page.waitFor('/Checking temp open survival/.test(document.querySelector(".recent")?.textContent || "")')
+    assert.equal(await page.eval('document.querySelector("details[data-section=decisions]").open'), true)
+    assert.equal(await page.eval('localStorage.getItem("elves.section." + document.documentElement.dataset.base + ".decisions")'), 'closed')
+
+    // Leaving and returning to dashboard clears visit-only temp-open, and full reload restores saved closed state.
+    await page.goto(root + '#home')
+    await page.goto(root + '#dashboard')
+    await page.waitFor('document.querySelector("details[data-section=decisions]") && document.querySelector("details[data-section=overview]") && document.querySelector("details[data-section=recent]")')
+    assert.equal(await page.eval('document.querySelector("details[data-section=decisions]").open'), false)
+    assert.equal(await page.eval('document.querySelector("details[data-section=overview]").open'), false)
+    assert.equal(await page.eval('document.querySelector("details[data-section=recent]").open'), false)
+    await page.eval('window.__beforeReload = true')
+    await page.eval('location.reload()').catch(() => {})
+    await page.waitFor('!window.__beforeReload && document.querySelector("details[data-section=decisions]") && document.querySelector("details[data-section=overview]") && document.querySelector("details[data-section=recent]")')
+    assert.equal(await page.eval('document.querySelector("details[data-section=decisions]").open'), false)
+    assert.equal(await page.eval('document.querySelector("details[data-section=overview]").open'), false)
+    assert.equal(await page.eval('document.querySelector("details[data-section=recent]").open'), false)
+
+    // T2: celebrate() picks visible avatar when Agent status is closed (not inside closed <details>).
+    await agentCall(worker.token, 'cards/' + card.id, { revision: stamped2.revision, status: 'review', evidence: 'Checks passed' }, 'PATCH')
+    await refresh()
+    await page.waitFor('document.querySelector(".elf-reaction")?.textContent === "👀"')
+    const reactionInfo = await page.eval(`(() => {
+      const r = document.querySelector('.elf-reaction')
+      return {
+        inClosedDetails: Boolean(r?.closest('details:not([open])')),
+        inBoardCard: Boolean(r?.closest('.board')),
+        liveText: document.getElementById('live-updates')?.textContent || ''
+      }
+    })()`)
+    assert.equal(reactionInfo.inClosedDetails, false)
+    assert.equal(reactionInfo.inBoardCard, true)
+    assert.equal(reactionInfo.liveText, 'Ship expandable sections: In review.')
+
+    // T3: focus on Agent status summary survives Decisions disappearing above it; Recent activity disappearing falls back to active tab.
+    await page.focus('summary[data-section="overview"]')
+    const decs = await page.eval(`fetch('${root}/api/state').then(r=>r.json()).then(s=>s.decisions)`)
+    for (const d of decs) {
+      await page.eval(`fetch('${root}/api/decisions/${d.id}/cancel',{method:'POST',headers:{'Content-Type':'application/json'},body:JSON.stringify({revision:${d.revision}})})`)
+    }
+    await refresh()
+    await page.waitFor('!document.querySelector(".decisions")')
+    assert.equal(await page.eval('document.activeElement?.tagName'), 'SUMMARY')
+    assert.equal(await page.eval('document.activeElement?.dataset?.section'), 'overview')
+
+    // Re-add activity so Recent activity appears, focus its summary, then clear activity -> focus falls back to active tab.
+    const cardB = await call('cards', { title: 'Ephemeral activity card', assignee: worker.id, status: 'working' })
+    const b1 = await agentCall(worker.token, 'cards/' + cardB.id, { revision: cardB.revision, activity: 'Working briefly' }, 'PATCH')
+    await refresh()
+    await page.waitFor('document.querySelector("summary[data-section=recent]")')
+    await page.focus('summary[data-section="recent"]')
+    await agentCall(worker.token, 'cards/' + cardB.id, { revision: b1.revision, status: 'review', evidence: 'Done' }, 'PATCH')
+    await refresh()
+    await page.waitFor('!document.querySelector(".recent")')
+    assert.equal(await page.eval('document.activeElement?.closest(".tabs")?.querySelector("[aria-pressed=true]") === document.activeElement'), true)
+
+    // Viewport fit at 1280, 390, and 320px (Recent stays hidden <=640px).
+    const cardC = await call('cards', { title: 'Viewport card', assignee: worker.id, status: 'working' })
+    await agentCall(worker.token, 'cards/' + cardC.id, { revision: cardC.revision, activity: 'Viewport check' }, 'PATCH')
+    await refresh()
+    await page.waitFor('document.querySelector(".recent")')
+    for (const [width, height] of [[1280, 800], [390, 844], [320, 568]]) {
+      await page.cdp('Emulation.setDeviceMetricsOverride', { width, height, deviceScaleFactor: 1, mobile: width < 1000 })
+      assert.equal(await page.eval('document.documentElement.scrollWidth <= document.documentElement.clientWidth'), true, `fit at ${width}px`)
+      if (width <= 640) {
+        assert.equal(await page.eval('getComputedStyle(document.querySelector(".recent")).display'), 'none', `recent hidden at ${width}px`)
+      }
+    }
+    await page.cdp('Emulation.setDeviceMetricsOverride', { width: 1280, height: 800, deviceScaleFactor: 1, mobile: false })
+
+    // Workshop switch preserves browser expand/collapse preferences.
+    await page.eval('document.querySelector("#desk [data-action=create]").click()')
+    await page.waitFor('document.querySelector("#contents form input[name=name]")')
+    await page.eval(`(() => { const f = document.querySelector('#contents form'); f.elements.name.value = 'Second Workshop'; f.requestSubmit() })()`)
+    await page.waitFor('document.querySelector("#shade").hidden && document.querySelector(".heading .switch")?.textContent?.includes("Second Workshop")')
+    await page.eval('document.querySelector("#desk [data-action=invite]").click()')
+    await page.waitFor('!document.querySelector("#shade").hidden && document.querySelector("#contents strong")')
+    const code2 = await page.eval(`(() => {
+      const m = (document.querySelector('#contents strong')?.textContent || '').match(/join ([A-Z0-9]{4}-[A-Z0-9]{4})/)
+      return m ? m[1] : null
+    })()`)
+    assert.ok(code2)
+    await page.press('Escape')
+    await page.waitFor('document.querySelector("#shade").hidden')
+    const ws2Id = await page.eval('sessionStorage.getItem("elves.cohort." + document.documentElement.dataset.base)')
+    const tok2 = randomBytes(32).toString('base64url')
+    const req2 = await submitJoinRequest(root, code2, 'Pine', tok2)
+    assert.equal(await page.eval(`fetch('${root}/api/requests/${req2.id}',{method:'POST',headers:{'Content-Type':'application/json','X-Cohort-Id':'${ws2Id}'},body:${JSON.stringify(JSON.stringify({role:'coordinator',verification:req2.verification}))}}).then(r=>r.status)`), 200)
+    await refresh()
+    await page.waitFor('document.querySelector("details[data-section=overview]")')
+    assert.equal(await page.eval('document.querySelector("details[data-section=overview]").open'), false, 'closed overview preference applies across workshops')
+
+    // Blocked localStorage: toggling works in memory without errors across redraws.
+    const blocked = await browser.newPage(st)
+    await blocked.cdp('Page.addScriptToEvaluateOnNewDocument', {
+      source: `(() => {
+        window.__blockedErrors = []
+        window.addEventListener('error', e => window.__blockedErrors.push(String(e.message)))
+        window.addEventListener('unhandledrejection', e => window.__blockedErrors.push(String(e.reason)))
+        const deny = () => { throw new DOMException('Storage blocked', 'SecurityError') }
+        Object.defineProperty(Storage.prototype, 'getItem', { value: deny, configurable: true })
+        Object.defineProperty(Storage.prototype, 'setItem', { value: deny, configurable: true })
+      })()`,
+    })
+    await blocked.goto(root + '#demo')
+    await blocked.waitFor('document.querySelector("details[data-section=overview]")')
+    assert.equal(await blocked.eval('document.querySelector("details[data-section=overview]").open'), true)
+    await blocked.eval('document.querySelector("summary[data-section=overview]").click()')
+    assert.equal(await blocked.eval('document.querySelector("details[data-section=overview]").open'), false)
+    // Switch tabs to trigger render() -> closed state survives in memory even when storage throws.
+    await blocked.eval('document.querySelector("[data-action=list]").click()')
+    await blocked.waitFor('document.querySelector("[data-action=list][aria-pressed=true]")')
+    assert.equal(await blocked.eval('document.querySelector("details[data-section=overview]").open'), false)
+    assert.deepEqual(await blocked.eval('window.__blockedErrors'), [])
+  })
+
+  await t.test('agent status card caps .overview-body height with sticky header, Tab reachability, scroll preservation, and compact 1-task height', async st => {
+    const { root } = await startApp(st)
+    const page = await browser.newPage(st)
+    const code = await createLiveWorkspace(page, root)
+    const call = (path, body, method = 'POST') => page.eval(`(async () => {
+      const response = await fetch(${JSON.stringify(root + '/api/' + path)}, {
+        method: ${JSON.stringify(method)}, headers: {'Content-Type': 'application/json'}, body: ${JSON.stringify(JSON.stringify(body))}
+      })
+      if (!response.ok) throw Error(await response.text())
+      return response.json()
+    })()`)
+    const join = async (name, role) => {
+      const token = randomBytes(32).toString('base64url')
+      const { id, verification } = await submitJoinRequest(root, code, name, token)
+      await call('requests/' + id, { role, verification })
+      return { id, token }
+    }
+    const busy = await join('Bramble', 'coordinator')
+    const light = await join('Fern', 'member')
+    const busyCardIds = []
+    for (let i = 1; i <= 12; i++) {
+      const c = await call('cards', { title: `Blocked item ${String(i).padStart(2, '0')} needing review`, assignee: busy.id, status: 'blocked' })
+      busyCardIds.push(c.id)
+    }
+    await call('cards', { title: 'Single active item', assignee: light.id, status: 'working' })
+    await page.eval('window.dispatchEvent(new Event("visibilitychange"))')
+    await page.waitFor(`document.querySelectorAll('.overview-agent[data-member="${busy.id}"] .task-link').length === 12`)
+
+    for (const [width, height, maxBody] of [[1280, 800, 160], [390, 844, 112]]) {
+      await page.cdp('Emulation.setDeviceMetricsOverride', { width, height, deviceScaleFactor: 1, mobile: width < 1000 })
+      const metrics = await page.eval(`(() => {
+        const busyCard = document.querySelector('.overview-agent[data-member="${busy.id}"]')
+        const busyBody = busyCard.querySelector('.overview-body')
+        const busyHead = busyCard.querySelector('.overview-head')
+        const lightCard = document.querySelector('.overview-agent[data-member="${light.id}"]')
+        const lightBody = lightCard.querySelector('.overview-body')
+        busyBody.scrollTop = 90
+        const bodyRect = busyBody.getBoundingClientRect()
+        const headRect = busyHead.getBoundingClientRect()
+        return {
+          docFits: document.documentElement.scrollWidth <= document.documentElement.clientWidth,
+          busyCardFits: busyCard.scrollWidth <= busyCard.clientWidth + 1,
+          busyBodyFits: busyBody.scrollWidth <= busyBody.clientWidth + 1,
+          busyBodyHeight: Math.round(bodyRect.height),
+          busyScrolls: busyBody.scrollHeight > busyBody.clientHeight + 20,
+          headPosition: getComputedStyle(busyHead).position,
+          headPinnedTop: Math.abs(headRect.top - bodyRect.top) <= 2,
+          avatarOutsideBody: !busyBody.contains(busyCard.querySelector('[data-avatar]')),
+          lightBodyHeight: Math.round(lightBody.getBoundingClientRect().height),
+          lightDoesNotScroll: lightBody.scrollHeight <= lightBody.clientHeight + 1
+        }
+      })()`)
+      assert.equal(metrics.docFits, true, `doc overflow at ${width}px`)
+      assert.equal(metrics.busyCardFits, true, `busy card overflow at ${width}px`)
+      assert.equal(metrics.busyBodyFits, true, `busy body horizontal overflow at ${width}px`)
+      assert.ok(metrics.busyBodyHeight <= maxBody + 1, `busy .overview-body height ${metrics.busyBodyHeight} must be <= ${maxBody} at ${width}px`)
+      assert.equal(metrics.busyScrolls, true, `12 cards must scroll at ${width}px`)
+      assert.equal(metrics.headPosition, 'sticky')
+      assert.equal(metrics.headPinnedTop, true, `sticky header must stay pinned at top while scrolled at ${width}px`)
+      assert.equal(metrics.avatarOutsideBody, true)
+      assert.ok(metrics.lightBodyHeight < maxBody - 20, `1-task agent should keep compact height (${metrics.lightBodyHeight}) at ${width}px`)
+      assert.equal(metrics.lightDoesNotScroll, true, `1-task agent must not scroll at ${width}px`)
+
+      // Redraw preserves .overview-body scrollTop by member ID.
+      await call('cards', { title: `Extra ready card ${width}`, status: 'ready' })
+      await page.eval('window.dispatchEvent(new Event("visibilitychange"))')
+      await page.waitFor(`document.querySelectorAll('.board .card').length >= ${width === 1280 ? 14 : 15}`)
+      const preservedTop = await page.eval(`document.querySelector('.overview-agent[data-member="${busy.id}"] .overview-body').scrollTop`)
+      assert.ok(Math.abs(preservedTop - 90) <= 2, `redraw must preserve .overview-body scrollTop (~90), got ${preservedTop} at ${width}px`)
+
+      // All 12 task links are reachable via Tab without clipping horizontal focus ring bounds.
+      await page.eval(`document.querySelector('.overview-agent[data-member="${busy.id}"] .overview-body').scrollTop = 0`)
+      await page.focus(`.overview-agent[data-member="${busy.id}"] .task-link`)
+      const seen = []
+      for (let i = 0; i < 12; i++) {
+        const info = await page.eval(`(() => {
+          const el = document.activeElement
+          const body = el.closest('.overview-body')
+          const er = el.getBoundingClientRect()
+          const br = body.getBoundingClientRect()
+          return {
+            id: el?.dataset?.id || '',
+            leftPad: er.left - br.left,
+            rightPad: br.right - er.right
+          }
+        })()`)
+        seen.push(info.id)
+        assert.ok(info.leftPad >= 5, `left focus ring space must be >=5px (got ${info.leftPad}) at ${width}px`)
+        if (i < 11) await page.press('Tab')
+      }
+      assert.deepEqual(seen, busyCardIds, `all 12 links must be reachable via Tab at ${width}px`)
+    }
+  })
 })
