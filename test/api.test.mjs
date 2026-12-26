@@ -6312,3 +6312,135 @@ test('278aed96: removing an agent blocks Working cards with watch event, alerts 
     assert.equal(n, 2000, 'silence alert insert must prune messages to stay within maxMessages')
   }
 })
+
+test('8e95d13e: vacancy preserves review/blocked/feed watch_events across step-down, reopen & election, and handoffTerm tracks promotions only', async t => {
+  const { dbPath, send, workspace, reopen, enroll } = await setup(t)
+  const cookie = await workspace()
+  const lead = await enroll(cookie, 'Lead', 'coordinator')
+  const memberA = await enroll(cookie, 'MemberA')
+  const memberB = await enroll(cookie, 'MemberB')
+  const otherCookie = await workspace()
+  const otherLead = await enroll(otherCookie, 'OtherLead', 'coordinator')
+
+  // Seed a prior event cursor on MemberA (so we can prove drained vacancy events get fresh IDs > prior cursor).
+  const preCard = (await send('POST', '/cards', { ...lead, body: { title: 'Pre', assignee: memberA.id } })).data
+  const preWatch = (await send('GET', '/messages?after=0&watch=1', memberA)).data
+  const memberAPriorCursor = Math.max(...preWatch.events.map(e => e.id))
+  assert.ok(memberAPriorCursor > 0)
+  // MemberA acks its assigned wake; MemberB sends an unanswered DM to Lead so MemberB gets resend on handoff.
+  await send('GET', `/messages?after=0&watch=1&afterEvent=${memberAPriorCursor}`, memberA)
+  assert.equal((await send('POST', '/messages', { ...memberB, body: { to: lead.id, body: 'Need review' } })).status, 201)
+
+  // Queue review card, a card that will move review->blocked during vacancy, and a card that will finish during vacancy.
+  const reviewCard = (await send('POST', '/cards', { ...lead, body: { title: 'Keep Review', status: 'working', assignee: memberA.id } })).data
+  const toBlockCard = (await send('POST', '/cards', { ...lead, body: { title: 'Review Then Block', status: 'working', assignee: memberA.id } })).data
+  const toDoneCard = (await send('POST', '/cards', { ...lead, body: { title: 'Review Then Done', status: 'working', assignee: memberA.id } })).data
+  await send('PATCH', '/cards/' + reviewCard.id, { ...memberA, body: { status: 'review', revision: reviewCard.revision } })
+  await send('PATCH', '/cards/' + toBlockCard.id, { ...memberA, body: { status: 'review', revision: toBlockCard.revision } })
+  await send('PATCH', '/cards/' + toDoneCard.id, { ...memberA, body: { status: 'review', revision: toDoneCard.revision } })
+
+  // Step down Lead without successor -> vacancy!
+  const termBefore = (await send('GET', '/state', lead)).data.leadership.term
+  assert.equal((await send('POST', '/step-down', { ...lead, body: { term: termBefore } })).status, 200)
+
+  // Former lead polling watch cannot consume NULL vacancy rows.
+  const formerPoll = (await send('GET', '/messages?after=0&watch=1', lead)).data
+  assert.equal(formerPoll.events, undefined)
+  // During vacancy, MemberB sees resend:true but NO handoffTerm (no current coordinator).
+  const vacantStateB = (await send('GET', '/state', memberB)).data
+  assert.equal(vacantStateB.leadership.resend, true)
+  assert.equal(vacantStateB.leadership.handoffTerm, undefined)
+  // Other workspace sees zero leakage.
+  assert.equal((await send('GET', '/messages?after=0&watch=1', otherLead)).data.events, undefined)
+
+  // During vacancy: review->blocked coalesces to blocked; toDone->done clears; feed adds a card during vacancy.
+  const curBlock = (await send('GET', '/cards/' + toBlockCard.id, memberA)).data
+  await send('PATCH', '/cards/' + toBlockCard.id, { ...memberA, body: { status: 'blocked', revision: curBlock.revision } })
+  const curDone = (await send('GET', '/cards/' + toDoneCard.id, memberA)).data
+  await send('PATCH', '/cards/' + toDoneCard.id, { ...memberA, body: { status: 'done', revision: curDone.revision } })
+  const { workspaceId } = (await send('GET', '/state', { cookie })).data
+  const feedRes = (await send('POST', '/feeds', { cookie, headers: { 'x-cohort-id': workspaceId }, body: { name: 'CI' } })).data
+  const feedPush = (await send('POST', '/feed', { token: feedRes.key, body: { key: 'vacant:feed', title: 'Feed item', description: 'Item', from: 'a1', to: 'b2' } })).data
+  assert.equal(feedPush.result, 'added')
+
+  // Reopen DB across server restart, then elect MemberA by majority vote.
+  reopen()
+  const ballotStateA = (await send('GET', '/state', memberA)).data
+  const ballotStateB = (await send('GET', '/state', memberB)).data
+  assert.equal((await send('POST', '/votes', { ...memberA, body: { term: ballotStateA.leadership.term, candidate: ballotStateA.leadership.ballot } })).status, 200)
+  assert.equal((await send('POST', '/votes', { ...memberB, body: { term: ballotStateB.leadership.term, candidate: ballotStateA.leadership.ballot } })).status, 200)
+  assert.equal((await send('GET', '/state', memberA)).data.role, 'coordinator')
+
+  // MemberA's first watch drains all 3 live vacancy events with fresh IDs > memberAPriorCursor; no done card, no DM forwarding.
+  const drained = (await send('GET', `/messages?after=0&watch=1&afterEvent=${memberAPriorCursor}`, memberA)).data
+  assert.ok(Array.isArray(drained.events) && drained.events.length === 3, `expected 3 drained wakes, got ${JSON.stringify(drained.events)}`)
+  assert.ok(drained.events.every(e => e.id > memberAPriorCursor), 'drained IDs must exceed prior successor cursor')
+  const byCard = new Map(drained.events.map(e => [e.cardId, e.kind]))
+  assert.equal(byCard.get(reviewCard.id), 'review')
+  assert.equal(byCard.get(toBlockCard.id), 'blocked')
+  assert.equal(byCard.get(feedPush.card.id), 'feed_added')
+  assert.equal(byCard.has(toDoneCard.id), false)
+  assert.equal(drained.messages.some(m => m.body === 'Need review'), false, 'private DMs must never forward on handoff')
+
+  // Acking drained events makes subsequent watch quiet.
+  const maxDrained = Math.max(...drained.events.map(e => e.id))
+  const afterAck = (await send('GET', `/messages?after=0&watch=1&afterEvent=${maxDrained}`, memberA)).data
+  assert.equal(afterAck.events, undefined)
+
+  // handoffTerm exposed ONLY to MemberB (resend + current lead), NEVER to coordinator or member without resend.
+  const promotedStateB = (await send('GET', '/state', memberB)).data
+  const hTerm = promotedStateB.leadership.handoffTerm
+  assert.equal(promotedStateB.leadership.resend, true)
+  assert.equal(hTerm, promotedStateB.leadership.term)
+  assert.equal((await send('GET', '/state', memberA)).data.leadership.handoffTerm, undefined)
+  assert.equal((await send('GET', '/state', lead)).data.leadership.handoffTerm, undefined)
+
+  // Roster change bumps term, NEVER handoffTerm.
+  const memberC = await enroll(cookie, 'MemberC')
+  const afterRosterB = (await send('GET', '/state', memberB)).data
+  assert.ok(afterRosterB.leadership.term > hTerm)
+  assert.equal(afterRosterB.leadership.handoffTerm, hTerm)
+
+  // Explicit send to new coordinator clears resend and handoffTerm.
+  assert.equal((await send('POST', '/messages', { ...memberB, body: { to: memberA.id, body: 'Resent' } })).status, 201)
+  const clearedB = (await send('GET', '/state', memberB)).data
+  assert.equal(clearedB.leadership.resend, undefined)
+  assert.equal(clearedB.leadership.handoffTerm, undefined)
+
+  // Direct owner handoff transfers pending wakes and bumps handoffTerm; removing coordinator records vacancy blocked wake.
+  assert.equal((await send('POST', '/messages', { ...memberC, body: { to: memberA.id, body: 'Ask A' } })).status, 201)
+  const ownWork = (await send('POST', '/cards', { ...memberA, body: { title: 'Lead Own Work', status: 'working', assignee: memberA.id } })).data
+  const { id: wsId } = (await send('GET', '/state', memberA)).data
+  assert.equal((await send('DELETE', `/members/${memberA.id}`, { cookie })).status, 200)
+  // Elect MemberC by owner delegation -> drains coordinator's own removed Working->Blocked wake!
+  const postRemoveTerm = (await send('GET', '/state', memberB)).data.leadership.term
+  assert.equal((await send('POST', '/coordinator', { cookie, body: { term: postRemoveTerm, memberId: memberC.id } })).status, 200)
+  const cWatch = (await send('GET', '/messages?after=0&watch=1', memberC)).data
+  assert.ok(cWatch.events?.some(e => e.cardId === ownWork.id && e.kind === 'blocked'))
+
+  // Pre-upgrade DB migration preserves existing watch_events while enabling NULL recipient & handoffTerm.
+  reopen(() => {
+    const db = new DatabaseSync(dbPath)
+    db.exec(`PRAGMA foreign_keys=OFF;
+      CREATE TABLE watch_events_old (
+        id INTEGER NOT NULL, workspace TEXT NOT NULL REFERENCES workspaces(id) ON DELETE CASCADE,
+        recipient TEXT NOT NULL REFERENCES members(id) ON DELETE CASCADE,
+        card TEXT NOT NULL REFERENCES cards(id) ON DELETE CASCADE ON UPDATE CASCADE,
+        revision INTEGER NOT NULL, kind TEXT NOT NULL, createdAt INTEGER NOT NULL,
+        PRIMARY KEY (workspace, id), UNIQUE(workspace, recipient, card)
+      );
+      INSERT INTO watch_events_old SELECT * FROM watch_events;
+      DROP TABLE watch_events;
+      ALTER TABLE watch_events_old RENAME TO watch_events;
+      PRAGMA foreign_keys=ON;`)
+    db.close()
+  })
+  {
+    const db = new DatabaseSync(dbPath)
+    const col = db.prepare('PRAGMA table_info(watch_events)').all().find(c => c.name === 'recipient')
+    const countBefore = db.prepare('SELECT count(*) AS n FROM watch_events').get().n
+    db.close()
+    assert.equal(col.notnull, 0, 'pre-upgrade watch_events.recipient must migrate to nullable')
+    assert.ok(countBefore >= 1, 'existing watch_events rows must survive migration')
+  }
+})

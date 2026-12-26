@@ -481,10 +481,26 @@ function cursor(path) {
     }
 }
 
+function readResendReceipt(path) {
+    try {
+        privateFile(path)
+        let parsed
+        try { parsed = JSON.parse(readFileSync(path, 'utf8')) } catch { throw new ClientError('Invalid resend receipt.') }
+        requireThat(Array.isArray(parsed) && parsed.length === 3 &&
+            identifier(parsed[0]) && identifier(parsed[1]) &&
+            Number.isSafeInteger(parsed[2]) && parsed[2] >= 0, 'Invalid resend receipt.')
+        return JSON.stringify(parsed)
+    } catch (err) {
+        if (err.code === 'ENOENT') return null
+        throw err
+    }
+}
+
 async function messages(session, path, seconds, review = false, channel = false) {
     const deadline = Date.now() + seconds * 1000
     let after = review ? 0 : cursor(path)
     const eventPath = seconds && !channel ? path.replace(/\.cursor$/, '.events') : null
+    const resendPath = seconds && !channel ? path.replace(/\.cursor$/, '.resend') : null
     const afterEvent = eventPath ? cursor(eventPath) : 0
     const mode = seconds ? 'watch=1&' : review ? 'guard=1&' : ''
     const unread = []
@@ -531,12 +547,22 @@ async function messages(session, path, seconds, review = false, channel = false)
             return
         }
         const changed = watch.first?.coordinatorId !== leadership?.coordinatorId
-        const resend = changed && !channel && role==='member' && leadership?.resend===true && !!leadership.coordinatorId
+        const resendKey = !channel && role==='member' && leadership?.resend===true && leadership?.coordinatorId
+            ? JSON.stringify([session.id, leadership.coordinatorId,
+                Number.isSafeInteger(leadership.handoffTerm) && leadership.handoffTerm >= 0 ? leadership.handoffTerm : 0])
+            : null
+        const resendUnseen = Boolean(resendKey && resendPath && readResendReceipt(resendPath) !== resendKey)
+        const resend = Boolean(resendKey && (changed || resendUnseen))
         const pending = resend || status.replyRequired===true || status.dispatchRequired===true ||
             Boolean(validEvents?.length) ||
             messages.some(item => item.from !== (channel ? peerId : session.id))
         if (pending || changed) {
             await print({ pending, ...status })
+            if (resend && resendPath && resendKey) {
+                const temp = resendPath + '.' + randomBytes(12).toString('hex')
+                writeFileSync(temp, resendKey, { flag: 'wx', mode: 0o600 })
+                renameSync(temp, resendPath)
+            }
             if (eventPath && validEvents?.length) {
                 const maxEvent = Math.max(...validEvents.map(ev => ev.id))
                 if (maxEvent > cursor(eventPath)) {

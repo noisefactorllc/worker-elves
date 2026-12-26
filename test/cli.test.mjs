@@ -488,6 +488,56 @@ test('watch wakes for an open reply or a resend to a new coordinator with no unr
     assert.equal((await run(['read'])).messages[0].id,7)
 })
 
+test('8e95d13e: post-election watch wakes once per [session,coordinator,handoffTerm] via .resend receipt without touching .events or guard', async t => {
+    const {run, enroll, replies, home} = await fixture(t)
+    await enroll(undefined, true, 'm1')
+    await enroll(undefined, true, 'm2')
+    const p1 = ['--profile', 'm1']
+    const p2 = ['--profile', 'm2']
+    const { existsSync, statSync } = await import('node:fs')
+    const { join } = await import('node:path')
+
+    // Start a fresh watch process AFTER election (changed=false, messages empty, resend=true, handoffTerm=4).
+    const data = { messages: [], role: 'member', leadership: { term: 4, coordinatorId: 'lead-b', resend: true, handoffTerm: 4 } }
+    replies.set('/elves/api/messages?watch=1&after=0', () => ({ status: 200, data }))
+    assert.deepEqual(await run(['watch', '1', ...p1]), { pending: true, role: 'member', leadership: data.leadership })
+    const resendFile = join(home, 'm1.json.resend')
+    assert.equal(existsSync(resendFile), true)
+    assert.equal(statSync(resendFile).mode & 0o777, 0o600)
+    assert.equal(existsSync(join(home, 'm1.json.events')), false, 'resend receipt must not touch .events')
+
+    // Second watch process with same key times out quietly, while guard still reports resend.
+    assert.deepEqual(await run(['watch', '1', ...p1]), { pending: false, role: 'member', leadership: data.leadership })
+    replies.set('/elves/api/state', () => ({
+        status: 200,
+        data: { id: 'agent-a', role: 'member', leadership: data.leadership, members: [{ id: 'lead-b', role: 'coordinator' }, { id: 'agent-a', role: 'member' }], memberGuard: { issues: [{ action: 'resend', coordinatorId: 'lead-b' }] } },
+    }))
+    assert.deepEqual(await run(['guard', ...p1], '', 2), { clear: false, issues: [{ action: 'resend', coordinatorId: 'lead-b' }] })
+
+    // Roster/write bumps term (4 -> 5) without changing handoffTerm (4) -> stays quiet.
+    data.leadership = { term: 5, coordinatorId: 'lead-b', resend: true, handoffTerm: 4 }
+    assert.deepEqual(await run(['watch', '1', ...p1]), { pending: false, role: 'member', leadership: data.leadership })
+
+    // Next promotion bumps handoffTerm (4 -> 7), even with same coordinatorId returning -> wakes pending ONCE!
+    data.leadership = { term: 7, coordinatorId: 'lead-b', resend: true, handoffTerm: 7 }
+    assert.deepEqual(await run(['watch', '1', ...p1]), { pending: true, role: 'member', leadership: data.leadership })
+    assert.deepEqual(await run(['watch', '1', ...p1]), { pending: false, role: 'member', leadership: data.leadership })
+
+    // Profile isolation: m2 has not seen [agent-a, lead-b, 7] in its own .resend file, so m2 still wakes once.
+    assert.deepEqual(await run(['watch', '1', ...p2]), { pending: true, role: 'member', leadership: data.leadership })
+    assert.deepEqual(await run(['watch', '1', ...p2]), { pending: false, role: 'member', leadership: data.leadership })
+
+    // Simultaneous board event + new handoffTerm writes both .resend and .events independently.
+    data.leadership = { term: 9, coordinatorId: 'lead-c', resend: true, handoffTerm: 9 }
+    data.events = [{ id: 555, cardId: 'card-1', kind: 'assigned', revision: 2 }]
+    const both = await run(['watch', '1', ...p1])
+    assert.equal(both.pending, true)
+    assert.equal(both.events[0].id, 555)
+    assert.equal(existsSync(join(home, 'm1.json.events')), true)
+    delete data.events
+    assert.deepEqual(await run(['watch', '1', ...p1]), { pending: false, role: 'member', leadership: data.leadership })
+})
+
 test('guard is profile scoped, leaves messages unread and distinguishes action from failure', async t => {
     const {run, enroll, replies, requests} = await fixture(t)
     await enroll(undefined, true, 'river')

@@ -217,7 +217,8 @@ const schema = `
   CREATE TABLE IF NOT EXISTS leadership (
     workspace TEXT PRIMARY KEY REFERENCES workspaces(id) ON DELETE CASCADE,
     term INTEGER NOT NULL, activeAt INTEGER NOT NULL, retired TEXT,
-    candidate TEXT, deadline INTEGER
+    candidate TEXT, deadline INTEGER,
+    handoffTerm INTEGER NOT NULL DEFAULT 0
   );
   INSERT OR IGNORE INTO leadership(workspace,term,activeAt)
     SELECT workspace,1,lastSeen FROM members WHERE role='coordinator';
@@ -334,10 +335,11 @@ const schema = `
     UPDATE feed_cards SET started=1 WHERE card=NEW.id AND started=0;
   END;
   -- Coalesced board and feed transition wakes delivered to watching agents without altering private chat history.
+  -- recipient IS NULL holds coordinator-bound wakes during a coordinator vacancy until the next promotion.
   CREATE TABLE IF NOT EXISTS watch_events (
     id INTEGER NOT NULL,
     workspace TEXT NOT NULL REFERENCES workspaces(id) ON DELETE CASCADE,
-    recipient TEXT NOT NULL REFERENCES members(id) ON DELETE CASCADE,
+    recipient TEXT REFERENCES members(id) ON DELETE CASCADE,
     card TEXT NOT NULL REFERENCES cards(id) ON DELETE CASCADE ON UPDATE CASCADE,
     revision INTEGER NOT NULL,
     kind TEXT NOT NULL,
@@ -345,6 +347,7 @@ const schema = `
     PRIMARY KEY (workspace, id),
     UNIQUE(workspace, recipient, card)
   );
+  CREATE UNIQUE INDEX IF NOT EXISTS watch_events_vacancy_card ON watch_events(workspace, card) WHERE recipient IS NULL;
   CREATE INDEX IF NOT EXISTS watch_events_by_recipient ON watch_events(workspace, recipient, id);
   CREATE INDEX IF NOT EXISTS watch_events_by_card ON watch_events(card);
   CREATE INDEX IF NOT EXISTS watch_events_by_member ON watch_events(recipient);
@@ -1769,6 +1772,32 @@ export function createApi({ dbPath, origin, basePath, trustProxy = false, client
   openChannels(db)
   const lacks = (table, column) => !db.prepare(`PRAGMA table_info(${table})`).all().some(col => col.name === column)
   if (lacks('cards', 'finishedAt')) db.exec('ALTER TABLE cards ADD COLUMN finishedAt INTEGER')
+  if (lacks('leadership', 'handoffTerm')) db.exec('ALTER TABLE leadership ADD COLUMN handoffTerm INTEGER NOT NULL DEFAULT 0')
+  const watchRecipientCol = db.prepare('PRAGMA table_info(watch_events)').all().find(col => col.name === 'recipient')
+  if (watchRecipientCol?.notnull) {
+    db.exec(`BEGIN IMMEDIATE;
+      CREATE TABLE watch_events_next (
+        id INTEGER NOT NULL,
+        workspace TEXT NOT NULL REFERENCES workspaces(id) ON DELETE CASCADE,
+        recipient TEXT REFERENCES members(id) ON DELETE CASCADE,
+        card TEXT NOT NULL REFERENCES cards(id) ON DELETE CASCADE ON UPDATE CASCADE,
+        revision INTEGER NOT NULL,
+        kind TEXT NOT NULL,
+        createdAt INTEGER NOT NULL,
+        PRIMARY KEY (workspace, id),
+        UNIQUE(workspace, recipient, card)
+      );
+      INSERT INTO watch_events_next(id,workspace,recipient,card,revision,kind,createdAt)
+        SELECT id,workspace,recipient,card,revision,kind,createdAt FROM watch_events;
+      DROP TABLE watch_events;
+      ALTER TABLE watch_events_next RENAME TO watch_events;
+      CREATE UNIQUE INDEX IF NOT EXISTS watch_events_vacancy_card ON watch_events(workspace, card) WHERE recipient IS NULL;
+      CREATE INDEX IF NOT EXISTS watch_events_by_recipient ON watch_events(workspace, recipient, id);
+      CREATE INDEX IF NOT EXISTS watch_events_by_card ON watch_events(card);
+      CREATE INDEX IF NOT EXISTS watch_events_by_member ON watch_events(recipient);
+      COMMIT;`)
+  }
+  db.exec('CREATE UNIQUE INDEX IF NOT EXISTS watch_events_vacancy_card ON watch_events(workspace, card) WHERE recipient IS NULL')
   db.exec(recordSchema)
   let searchAvailable = true
   if (lacks('cards_fts', 'title') || lacks('skills_fts', 'name')) {
@@ -1988,7 +2017,11 @@ export function createApi({ dbPath, origin, basePath, trustProxy = false, client
     else queueMicrotask(() => wakeWorkspace(workspace))
   }
   function recordWatchEvent(workspace, recipient, card, revision, kind, now) {
-    db.prepare('DELETE FROM watch_events WHERE workspace=? AND recipient=? AND card=?').run(workspace, recipient, card)
+    if (recipient === null) {
+      db.prepare('DELETE FROM watch_events WHERE workspace=? AND recipient IS NULL AND card=?').run(workspace, card)
+    } else {
+      db.prepare('DELETE FROM watch_events WHERE workspace=? AND recipient=? AND card=?').run(workspace, recipient, card)
+    }
     db.prepare('INSERT INTO watch_events(id,workspace,recipient,card,revision,kind,createdAt) VALUES(?,?,?,?,?,?,?)')
       .run(watchEventId(workspace), workspace, recipient, card, revision, kind, now)
   }
@@ -2042,8 +2075,8 @@ export function createApi({ dbPath, origin, basePath, trustProxy = false, client
     }
     if (['review', 'blocked'].includes(card.status) && card.status !== prior?.status) {
       const lead = db.prepare("SELECT id FROM members WHERE workspace=? AND role='coordinator'").get(workspace)
-      if (lead && actor.id !== lead.id) {
-        recordWatchEvent(workspace, lead.id, card.id, card.revision, card.status, now)
+      if (!lead || actor.id !== lead.id) {
+        recordWatchEvent(workspace, lead?.id ?? null, card.id, card.revision, card.status, now)
       }
     }
     if (['ready', 'working'].includes(card.status) && card.assignee && card.assignee !== actor.id &&
@@ -2173,9 +2206,7 @@ export function createApi({ dbPath, origin, basePath, trustProxy = false, client
         WHERE workspace=? AND recipient=? AND kind IN ('review','blocked','feed_added','feed_merged') ORDER BY id`).all(workspace, previous.id)
       db.prepare(`DELETE FROM watch_events WHERE workspace=? AND recipient=? AND kind IN ('review','blocked','feed_added','feed_merged')`)
         .run(workspace, previous.id)
-      if (successor) {
-        for (const row of pendingEvents) recordWatchEvent(workspace, successor, row.card, row.revision, row.kind, row.createdAt)
-      }
+      for (const row of pendingEvents) recordWatchEvent(workspace, successor ?? null, row.card, row.revision, row.kind, row.createdAt)
       db.prepare("UPDATE members SET role='member' WHERE id=?").run(previous.id)
     }
     if (successor) {
@@ -2183,9 +2214,24 @@ export function createApi({ dbPath, origin, basePath, trustProxy = false, client
       check(promoted.changes && previous?.id !== successor, 409, 'Choose a current member')
       db.prepare('DELETE FROM resend WHERE member=?').run(successor)
       db.prepare("DELETE FROM invites WHERE workspace=? AND role='coordinator'").run(workspace)
+      const vacantEvents = db.prepare(`SELECT e.card,e.revision,e.kind,e.createdAt,c.status
+        FROM watch_events e JOIN cards c ON c.id=e.card AND c.workspace=e.workspace
+        WHERE e.workspace=? AND e.recipient IS NULL AND e.kind IN ('review','blocked','feed_added','feed_merged')
+        ORDER BY e.id`).all(workspace)
+      db.prepare('DELETE FROM watch_events WHERE workspace=? AND recipient IS NULL').run(workspace)
+      for (const row of vacantEvents) {
+        const live = (row.kind === 'review' && row.status === 'review') ||
+          (row.kind === 'blocked' && row.status === 'blocked') ||
+          ((row.kind === 'feed_added' || row.kind === 'feed_merged') && row.status !== 'done')
+        if (live) recordWatchEvent(workspace, successor, row.card, row.revision, row.kind, row.createdAt)
+      }
     }
     nextTerm(workspace)
-    db.prepare('UPDATE leadership SET activeAt=?,retired=? WHERE workspace=?').run(now, retired, workspace)
+    if (successor) {
+      db.prepare('UPDATE leadership SET activeAt=?,retired=?,handoffTerm=term WHERE workspace=?').run(now, retired, workspace)
+    } else {
+      db.prepare('UPDATE leadership SET activeAt=?,retired=? WHERE workspace=?').run(now, retired, workspace)
+    }
   }
 
   // The first delivery starts the time to answer. Further reads and unrelated
@@ -2201,7 +2247,10 @@ export function createApi({ dbPath, origin, basePath, trustProxy = false, client
     if (!record) return { term:0, coordinatorId:null }
     const { id, activeAt, lastSeen, lastWatch, lastRead, retired } = record
     const result = { term:record.term, coordinatorId:id }
-    if (actor.role === 'member' && db.prepare('SELECT 1 FROM resend WHERE member=?').get(actor.id)) result.resend = true
+    if (actor.role === 'member' && db.prepare('SELECT 1 FROM resend WHERE member=?').get(actor.id)) {
+      result.resend = true
+      if (id) result.handoffTerm = record.handoffTerm ?? 0
+    }
     // A watch process can still be polling while nobody is handling the inbox.
     let reason
     if (!id) reason = 'vacant'
@@ -2685,8 +2734,8 @@ export function createApi({ dbPath, origin, basePath, trustProxy = false, client
       } else if (['added', 'merged'].includes(result.result)) {
         renew(feed.workspace)
         const lead = query("SELECT id FROM members WHERE workspace=? AND role='coordinator'", feed.workspace)
-        if (lead && result.card?.id) {
-          recordWatchEvent(feed.workspace, lead.id, result.card.id, result.card.revision, 'feed_' + result.result, now)
+        if (result.card?.id) {
+          recordWatchEvent(feed.workspace, lead?.id ?? null, result.card.id, result.card.revision, 'feed_' + result.result, now)
         }
         markWake(feed.workspace)
       }
@@ -3352,10 +3401,8 @@ export function createApi({ dbPath, origin, basePath, trustProxy = false, client
         status=CASE WHEN status='working' THEN 'blocked' WHEN status='review' THEN 'ready' ELSE status END
         WHERE workspace=? AND assignee=?`, workspace, memberId)
       run("UPDATE card_changes SET actor='Owner' WHERE workspace=? AND at>=? AND actor=''", workspace, now)
-      const lead = query("SELECT id FROM members WHERE workspace=? AND role='coordinator'", workspace)?.id
-      if (lead) {
-        for (const c of blockedCards) recordWatchEvent(workspace, lead, c.id, c.revision, 'blocked', now)
-      }
+      const lead = query("SELECT id FROM members WHERE workspace=? AND role='coordinator'", workspace)?.id ?? null
+      for (const c of blockedCards) recordWatchEvent(workspace, lead, c.id, c.revision, 'blocked', now)
       return { ok: true }
     }
     const feedId = path.match(/^\/feeds\/([a-f0-9-]+)$/)?.[1]
