@@ -58,7 +58,7 @@ test('dashboard views, focus restoration and small-screen dialog error visibilit
       await click('[data-action=list]')
     }
     assert.equal(await page.eval('performance.getEntriesByType("resource").filter(r=>r.name.includes("/api/state")).length-initialCount'),0)
-    // Client attentionLinks/resultsPreview and server GET /links extract identical addresses from Markdown-delimited text.
+    // Client resultsPreview and server GET /links extract identical addresses from Markdown-delimited text.
     const parityText = [
       '`https://example.org/p/1`',
       '**https://example.org/p/2**',
@@ -70,7 +70,10 @@ test('dashboard views, focus restoration and small-screen dialog error visibilit
     const parityCard = await post('cards',{title:'Parity card',status:'blocked',assignee:id,evidence:parityText})
     await page.eval('window.dispatchEvent(new Event("visibilitychange"))')
     await page.waitFor(`document.querySelector('[data-action=edit][data-id="${parityCard.id}"]')`)
-    const boardHrefs = await page.eval(`[...document.querySelector('[data-action=edit][data-id="${parityCard.id}"]').parentElement.querySelectorAll('.attention-links a')].map(a=>a.href)`)
+    assert.equal(await page.eval(`document.querySelector('[data-action=edit][data-id="${parityCard.id}"]').parentElement.querySelectorAll('.attention-links, a').length`), 0)
+    await page.eval(`document.querySelector('[data-action=edit][data-id="${parityCard.id}"]').click()`)
+    await page.waitFor('document.querySelector(".results-preview a")')
+    const previewHrefs = await page.eval('[...document.querySelectorAll(".results-preview a")].map(a=>a.href)')
     const expectedHrefs = [
       'https://example.org/p/1',
       'https://example.org/p/2',
@@ -78,14 +81,16 @@ test('dashboard views, focus restoration and small-screen dialog error visibilit
       'https://example.org/p/4',
       'https://example.org/p/wiki_(ok)'
     ]
-    assert.deepEqual(boardHrefs, expectedHrefs)
+    assert.deepEqual(previewHrefs, expectedHrefs)
+    await page.press('Escape')
+    await page.waitFor('document.querySelector("#shade").hidden')
     await click('[data-action=links]')
     await page.waitFor('document.querySelector(".shared-links a[href=\\"https://example.org/p/1\\"]")')
     const tabHrefs = await page.eval('[...document.querySelectorAll(".shared-links > ul a")].map(a=>a.href).filter(h=>h.startsWith("https://example.org/p/"))')
     assert.deepEqual([...tabHrefs].sort(), [...expectedHrefs].sort())
   })
 
-  await t.test('blocked cards link to evidence while preserving editable source',async t=>{
+  await t.test('blocked cards keep board and list clean while card dialog previews evidence links',async t=>{
     const {root} = await startApp(t)
     const page = await browser.newPage(t)
     await page.goto(root+'#demo')
@@ -93,6 +98,12 @@ test('dashboard views, focus restoration and small-screen dialog error visibilit
     await page.waitFor(`document.querySelector('${selector}')`)
     const open = ()=>page.eval(`document.querySelector('${selector}').click()`)
     await open()
+    const description = [
+      'Roadmap: https://github.com/example/repo/blob/main/docs/roadmap.md',
+      'Issue: https://github.com/example/repo/issues/288',
+      'Spec: https://example.org/docs/spec.html',
+      'Notes: https://example.org/notes/item'
+    ].join('\n')
     const evidence = [
       'Report: https://example.org/review.',
       'https://evil.example/github.com',
@@ -107,18 +118,29 @@ test('dashboard views, focus restoration and small-screen dialog error visibilit
       '  node C:\\new\\test.mjs',
       '<img src=x> https://user@example.org/private'
     ].join('\n')
+    await page.eval(`document.querySelector('[name=description]').value=${JSON.stringify(description)}`)
     await page.eval(`document.querySelector('[name=evidence]').value=${JSON.stringify(evidence)}`)
     await page.eval("document.querySelector('#contents .primary').click()")
     await page.waitFor("document.querySelector('#shade').hidden")
-    assert.equal(await page.eval('document.querySelector(".attention-links")?.getAttribute("role")'), 'group')
-    const shown = await page.eval('[...document.querySelectorAll(".attention-links a")].map(a=>({href:a.href,text:a.textContent,host:a.querySelector("bdi[dir=ltr]")?.textContent}))')
-    assert.deepEqual(shown, [
-      {href:'https://example.org/review',text:'Report · example.org',host:'example.org'},
-      {href:'https://evil.example/github.com',text:'github.com · evil.example',host:'evil.example'},
-      {href:'https://evil.example/x',text:'Your bank · evil.example',host:'evil.example'},
-      {href:'https://evil.example/y',text:'Alertgpj.exe · evil.example',host:'evil.example'},
-      {href:'https://example.org/',text:'example.org',host:'example.org'}
-    ])
+    for (const [width,height] of [[1280,800],[390,844]]) {
+      await page.cdp('Emulation.setDeviceMetricsOverride',{width,height,deviceScaleFactor:1,mobile:width<1000})
+      for (const view of ['board','list']) {
+        await page.eval(`document.querySelector('[data-action=${view}]').click()`)
+        await page.waitFor(`document.querySelector('${selector}')`)
+        const rowInfo = await page.eval(`(() => {
+          const item = document.querySelector('${selector}').parentElement
+          return {
+            attention: document.querySelectorAll('.attention-links').length,
+            links: item.querySelectorAll('a').length,
+            children: item.children.length,
+            tag: item.firstElementChild?.tagName
+          }
+        })()`)
+        assert.deepEqual(rowInfo, {attention:0,links:0,children:1,tag:'BUTTON'}, `${view} at ${width}px`)
+      }
+    }
+    await page.eval('document.querySelector("[data-action=board]").click()')
+    await page.waitFor(`document.querySelector('${selector}')`)
     await open()
     assert.equal(await page.eval('document.querySelector(".results-preview img")'),null)
     assert.equal(await page.eval('document.querySelectorAll(".results-preview a").length'),10)
@@ -132,7 +154,7 @@ test('dashboard views, focus restoration and small-screen dialog error visibilit
       assert.equal(await page.eval('document.querySelector("#dialog").scrollWidth <= document.querySelector("#dialog").clientWidth'),true)
     }
     await page.press('Escape')
-    // Markdown-wrapped links, literal \n suffixes, pipes, and overlong trailing parens stay exact on board and in results.
+    // Markdown-wrapped links, literal \n suffixes, pipes, and overlong trailing parens stay exact in results preview.
     await open()
     const mdEvidence = [
       '`https://example.org/run/1`',
@@ -144,10 +166,7 @@ test('dashboard views, focus restoration and small-screen dialog error visibilit
     await page.eval(`document.querySelector('[name=evidence]').value=${JSON.stringify(mdEvidence)}`)
     await page.eval("document.querySelector('#contents .primary').click()")
     await page.waitFor("document.querySelector('#shade').hidden")
-    assert.deepEqual(
-      await page.eval('[...document.querySelectorAll(".attention-links a")].map(a=>a.href)'),
-      ['https://example.org/run/1','https://example.org/run/2','https://example.org/run/3','https://example.org/run/4']
-    )
+    assert.equal(await page.eval('document.querySelectorAll(".attention-links").length'), 0)
     await open()
     assert.deepEqual(
       await page.eval('[...document.querySelectorAll(".results-preview a")].map(a=>a.href)'),

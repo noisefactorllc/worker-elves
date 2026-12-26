@@ -725,39 +725,8 @@ function trimUrlCandidate(raw) {
   }
   return raw.slice(0, end)
 }
-function cleanLinkText(value) {
-  return String(value ?? '').replace(/\p{Cf}+/gu, '').replace(/\p{Cc}+/gu, ' ').replace(/\s+/g, ' ').trim()
-}
-function webAnchor(url, label = '', { showUrl = false, className = '' } = {}) {
-  const host = `<bdi dir="ltr">${escape(url.host)}</bdi>`
-  let text
-  if (showUrl) {
-    text = `<bdi dir="ltr">${escape(url.href)}</bdi>`
-  } else {
-    const caption = cleanLinkText(label)
-    text = caption && caption.toLowerCase() !== url.host.toLowerCase()
-      ? `<bdi>${escape(caption)}</bdi> · ${host}`
-      : host
-  }
-  return `<a${className ? ` class="${escape(className)}"` : ''} href="${escape(url.href)}" target="_blank" rel="noopener noreferrer">${text}</a>`
-}
-const maxAttentionLinks = 5
-function attentionLinks(card) {
-  if (card.status !== 'blocked') return ''
-  const links = new Map()
-  for (const line of [card.description, card.evidence].filter(Boolean).join('\n').split(/\r?\n/)) {
-    for (const match of line.matchAll(webUrlPattern)) {
-      const url = safeWebUrl(trimUrlCandidate(match[0]))
-      if (!url || links.has(url.href)) continue
-      const label = line.slice(0, match.index).trim().match(/^([^:]{1,48}):$/)?.[1]
-      const filename = url.pathname.split('/').filter(Boolean).at(-1)
-      links.set(url.href, webAnchor(url, label || filename || ''))
-      if (links.size >= maxAttentionLinks) break
-    }
-    if (links.size >= maxAttentionLinks) break
-  }
-  if (!links.size) return ''
-  return '<div class="attention-links" role="group" aria-label="Links for this card">' + [...links.values()].join('') + '</div>'
+function webAnchor(url, className = '') {
+  return `<a${className ? ` class="${escape(className)}"` : ''} href="${escape(url.href)}" target="_blank" rel="noopener noreferrer"><bdi dir="ltr">${escape(url.href)}</bdi></a>`
 }
 function cardRow(c) {
   const agent = profile(c.assignee)
@@ -773,7 +742,7 @@ function cardRow(c) {
     <span class="status ${c.status}${stage?' staged':''}">${states[c.status]}${stage?' · <bdi>'+escape(stage.name)+'</bdi>':''}</span>
     <span class="task">${escape(c.title)}${note?`<small class="${pending.length?'waiting':''}">${escape(note)}</small>`:''}${liveLine(c)}</span>
     <span class="owner">${avatarSlot(c.assignee)}${escape(agent?.name||'Unassigned')}</span>
-    <span class="chevron" aria-hidden="true">›</span></button>${attentionLinks(c)}</li>`
+    <span class="chevron" aria-hidden="true">›</span></button></li>`
 }
 // The finished cards that the board shows, latest first. A card from before its date was kept comes last.
 const latest = cards => demo ? cards : cards.map((c,i)=>[c,i])
@@ -1100,7 +1069,7 @@ function capacityWarning(capacity) {
 // Reuse the shared URL validator and anchor helper; never replace a link's URL with agent-supplied label text.
 function sharedAnchor(value) {
   const url = safeWebUrl(value)
-  return url ? webAnchor(url, '', { showUrl: true, className: 'under shared-url' }) : ''
+  return url ? webAnchor(url, 'under shared-url') : ''
 }
 function sharedTime(time) {
   if (!time) return 'Earlier card'
@@ -1469,7 +1438,7 @@ function resultsPreview(value) {
       const trimmed = trimUrlCandidate(part)
       const url = safeWebUrl(trimmed)
       if (!url) return escape(part)
-      return webAnchor(url, '', { showUrl: true }) + escape(part.slice(trimmed.length))
+      return webAnchor(url) + escape(part.slice(trimmed.length))
     }).join('')
     return '<p>'+content+'</p>'
   }).join('')

@@ -552,12 +552,3 @@ body:has(#home[hidden]) #home-details{display:none}
 .results-preview p { margin: 0 0 var(--hf-space-3); max-inline-size: 70ch; white-space: pre-wrap; }
 .results-preview p:last-child { margin-block-end: 0; }
 .results-preview a { text-decoration: underline; text-underline-offset: .16em; }
-
-.attention-links {
-  display: flex;
-  flex-wrap: wrap;
-  gap: var(--hf-space-2) var(--hf-space-4);
-  overflow-wrap: anywhere;
-  padding: var(--hf-space-2) var(--hf-space-3);
-}
-.attention-links a { color: var(--hf-link-color); text-decoration: underline; text-underline-offset: .16em; }
