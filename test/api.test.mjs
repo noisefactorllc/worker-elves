@@ -1889,11 +1889,11 @@ test('a card in a stage follows the rules of its status, and leaves the stage wh
   const started = await send('POST', '/cards', { ...lead, body: { title: 'Started', stage: approval.id, assignee: member.id } })
   assert.deepEqual([started.status, started.data.status, started.data.stage], [201, 'review', approval.id])
 
-  // Removing the agent returns its active cards to Ready, outside their stage.
+  // Removing the agent moves its Working cards to Blocked and returns Review cards to Ready, outside their stage.
   reopen()
   assert.equal((await send('DELETE', '/members/' + member.id, { cookie })).status, 200)
   assert.deepEqual((await cards(lead)).map(c => [c.title, c.status, c.stage]),
-    [['Base work', 'done', approved.id], ['Next', 'ready', undefined], ['Started', 'ready', undefined]])
+    [['Base work', 'done', approved.id], ['Next', 'blocked', undefined], ['Started', 'ready', undefined]])
 
   // Removing a stage returns its cards to the plain status and keeps their revision.
   const before = (await cards(lead))[0]
@@ -2185,7 +2185,7 @@ test('agent rate exhaustion preserves owner access and revoked work returns to t
   }
   assert.equal((await send('DELETE', '/members/' + agents[0].id, { cookie })).status, 200)
   const cards = (await send('GET', '/state', { cookie })).data.cards
-  assert.deepEqual(cards.map(c => c.status), ['ready', 'ready', 'done', 'blocked'])
+  assert.deepEqual(cards.map(c => c.status), ['blocked', 'ready', 'done', 'blocked'])
   assert.ok(cards.every(c => c.assignee === '' && c.revision === 2))
 })
 
@@ -6175,4 +6175,117 @@ test('extension seams enforce selected cohort on GET cloud routes, renew cookies
   drain()
   const endChunk = await reader.read()
   assert.equal(endChunk.done, true)
+})
+
+test('278aed96: removing an agent blocks Working cards with watch event, alerts once on 15m silence, and warns on Working reassignment', async t => {
+  const { send, workspace, enroll, reopen, dbPath } = await setup(t)
+  const cookie = await workspace()
+  const lead = await enroll(cookie, 'Lead', 'coordinator')
+  const workerA = await enroll(cookie, 'WorkerA')
+  const workerB = await enroll(cookie, 'WorkerB')
+
+  // Step 3: reassigning another member's Working card succeeds with a warning (never 409).
+  const active = (await send('POST', '/cards', { ...lead, body: { title: 'Side effect deploy', status: 'working', assignee: workerA.id } })).data
+  const reassigned = await send('PATCH', '/cards/' + active.id, { ...lead, body: { revision: active.revision, assignee: workerB.id } })
+  assert.equal(reassigned.status, 200)
+  assert.match(reassigned.data.warning || '', /Working under another agent/i)
+
+  // Step 1 + 6fd849f5 regression: 50 queued Review cards + 1 Working card on removed agent ->
+  // Working becomes Blocked, Review becomes Ready, stale review events cleared so first watch sees the blocked event,
+  // and card history records Owner.
+  for (let i = 0; i < 50; i++) {
+    const c = (await send('POST', '/cards', { ...lead, body: { title: 'Rev ' + i, status: 'ready', assignee: workerB.id } })).data
+    const r = await send('PATCH', '/cards/' + c.id, { ...workerB, body: { revision: c.revision, status: 'review', evidence: 'ok' } })
+    assert.equal(r.status, 200)
+  }
+  assert.equal((await send('DELETE', '/members/' + workerB.id, { cookie })).status, 200)
+  const afterRemove = (await send('GET', '/cards/' + active.id, lead)).data
+  assert.equal(afterRemove.status, 'blocked')
+  assert.equal(afterRemove.assignee, '')
+  const history = (await send('GET', '/cards/' + active.id + '/changes', lead)).data.changes
+  assert.equal(history[0].actor, 'Owner')
+  assert.equal(history[0].status, 'blocked')
+  const watchAfterRemove = (await send('GET', '/messages?after=0&watch=1', lead)).data
+  assert.ok(watchAfterRemove.events?.some(e => e.cardId === active.id && e.kind === 'blocked'),
+    'first watch after removing agent with 50 Review + 1 Working card delivers blocked event')
+
+  // Step 2: silent Working member triggers exactly one owner-sender alert at 15m (never at 14m,
+  // never repeats across watches/restart/new coordinator, omits card title, ignores Review/cloud,
+  // and re-arms once the member checks in again).
+  const secretTitle = 'SecretDeploymentTitle-XYZ'
+  const silentCard = (await send('POST', '/cards', { ...lead, body: { title: secretTitle, status: 'working', assignee: workerA.id } })).data
+  const reviewCard = (await send('POST', '/cards', { ...lead, body: { title: 'ReviewOnlyCard', status: 'review', assignee: workerA.id } })).data
+  // Seed a silent cloud worker with a Working card (must never trigger a silence alert).
+  const cloudWorkerId = crypto.randomUUID()
+  const { workspaceId } = (await send('GET', '/state', { cookie })).data
+  let cloudCardId
+  reopen(() => {
+    const db = new DatabaseSync(dbPath)
+    const oldTs = Date.now() - 20 * 60_000
+    db.prepare("INSERT INTO members(id,workspace,name,role,lastSeen,lastWatch,lastRead,digest) VALUES(?,?,?,'cloud',?,?,?,?)")
+      .run(cloudWorkerId, workspaceId, 'CloudSilent', oldTs, oldTs, oldTs, fresh())
+    cloudCardId = crypto.randomUUID()
+    db.prepare(`INSERT INTO cards(id,workspace,title,description,status,assignee,dependsOn,revision,evidence,"commit")
+      VALUES(?,?,?,'','working',?,'[]',1,'','')`).run(cloudCardId, workspaceId, 'CloudWorking', cloudWorkerId)
+    db.close()
+  })
+
+  // Clear coordinator cursor to latest message.
+  const initialRead = (await send('GET', '/messages?after=0', lead)).data
+  let cursor = initialRead.messages.at(-1)?.id || 0
+
+  const setLastActivity = (memberId, agoMs) => {
+    reopen(() => {
+      const db = new DatabaseSync(dbPath)
+      const ts = Date.now() - agoMs
+      db.prepare('UPDATE members SET lastSeen=?, lastWatch=?, lastRead=? WHERE id=?').run(ts, ts, ts, memberId)
+      db.close()
+    })
+  }
+
+  // At 14 minutes: no silence alert.
+  setLastActivity(workerA.id, 14 * 60_000)
+  const watch14 = (await send('GET', `/messages?after=${cursor}&watch=1`, lead)).data
+  assert.equal(watch14.messages.filter(m => m.from === 'owner' && m.body.includes(silentCard.id)).length, 0)
+
+  // At 15 minutes: exactly one owner-sender alert with card ID and NO card title, card remains Working.
+  setLastActivity(workerA.id, 15 * 60_000 + 1000)
+  const watch15 = (await send('GET', `/messages?after=${cursor}&watch=1`, lead)).data
+  const alerts1 = watch15.messages.filter(m => m.from === 'owner' && m.body.includes(silentCard.id))
+  assert.equal(alerts1.length, 1)
+  assert.ok(!alerts1[0].body.includes(secretTitle), 'silence alert must never include card title')
+  assert.equal(watch15.messages.filter(m => m.body.includes(reviewCard.id)).length, 0, 'Review card must not alert')
+  assert.equal(watch15.messages.filter(m => m.body.includes(cloudCardId)).length, 0, 'Cloud Working card must not alert')
+  assert.equal((await send('GET', '/cards/' + silentCard.id, lead)).data.status, 'working')
+  assert.equal(watch15.replyRequired, undefined, 'owner silence notice must not trigger replyRequired')
+  cursor = watch15.messages.at(-1).id
+
+  // Next 3 watches + restart produce zero duplicate alerts.
+  for (let i = 0; i < 3; i++) {
+    const w = (await send('GET', `/messages?after=${cursor}&watch=1`, lead)).data
+    assert.equal(w.messages.filter(m => m.body.includes(silentCard.id)).length, 0)
+  }
+  reopen()
+  const afterRestart = (await send('GET', `/messages?after=${cursor}&watch=1`, lead)).data
+  assert.equal(afterRestart.messages.filter(m => m.body.includes(silentCard.id)).length, 0)
+
+  // A new coordinator does not get the same silence alert again.
+  const workerC = await enroll(cookie, 'WorkerC')
+  const { leadership: curLead } = (await send('GET', '/state', lead)).data
+  assert.equal((await send('POST', '/step-down', { ...lead, body: { term: curLead.term } })).status, 200)
+  // Elect WorkerC by polling state/messages after step-down.
+  reopen(() => {
+    const db = new DatabaseSync(dbPath)
+    db.prepare("UPDATE members SET role='member' WHERE id=?").run(lead.id)
+    db.prepare("UPDATE members SET role='coordinator' WHERE id=?").run(workerC.id)
+    db.close()
+  })
+  const newLeadWatch = (await send('GET', '/messages?after=0&watch=1', workerC)).data
+  assert.equal(newLeadWatch.messages.filter(m => m.body.includes(silentCard.id)).length, 0)
+
+  // WorkerA checks in again -> clears card_silence; another 15m silence fires exactly 1 fresh alert!
+  assert.equal((await send('GET', '/state', workerA)).status, 200)
+  setLastActivity(workerA.id, 15 * 60_000 + 2000)
+  const reArmed = (await send('GET', '/messages?after=0&watch=1', workerC)).data
+  assert.equal(reArmed.messages.filter(m => m.from === 'owner' && m.body.includes(silentCard.id)).length, 1)
 })

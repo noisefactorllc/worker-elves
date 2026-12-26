@@ -352,6 +352,16 @@ const schema = `
     workspace TEXT PRIMARY KEY REFERENCES workspaces(id) ON DELETE CASCADE,
     last INTEGER NOT NULL
   );
+  -- Alert-once suppression for Working cards whose assigned member has been silent for 15 minutes.
+  CREATE TABLE IF NOT EXISTS card_silence (
+    card TEXT PRIMARY KEY REFERENCES cards(id) ON DELETE CASCADE ON UPDATE CASCADE,
+    member TEXT NOT NULL,
+    at INTEGER NOT NULL
+  );
+  CREATE TRIGGER IF NOT EXISTS clear_card_silence AFTER UPDATE OF status, assignee ON cards
+    WHEN OLD.status='working' AND (NEW.status<>'working' OR NEW.assignee<>OLD.assignee) BEGIN
+    DELETE FROM card_silence WHERE card=NEW.id;
+  END;
   -- Without its last cloud worker, a workshop gets the cards of the group back.
   CREATE TRIGGER IF NOT EXISTS empty_group AFTER DELETE ON members
     WHEN OLD.role='cloud' AND NOT EXISTS (SELECT 1 FROM members WHERE workspace=OLD.workspace AND role='cloud')
@@ -2759,6 +2769,11 @@ export function createApi({ dbPath, origin, basePath, trustProxy = false, client
       actorWrites(actor.id)
       workspaceWrites(workspace)
       renew(workspace)
+      if (now - actor.lastSeen >= 15_000) {
+        run(`INSERT INTO pending_seen(id,lastSeen,lastRead,lastWatch) VALUES(?,?,NULL,NULL)
+          ON CONFLICT(id) DO UPDATE SET lastSeen=max(lastSeen,excluded.lastSeen)`, actor.id, now)
+      }
+      run('DELETE FROM card_silence WHERE member=?', actor.id)
       if (leader && path !== '/step-down') {
         run('UPDATE leadership SET activeAt=? WHERE workspace=?', now, workspace)
         if (query('SELECT 1 FROM leadership WHERE workspace=? AND candidate IS NOT NULL', workspace) &&
@@ -2780,6 +2795,7 @@ export function createApi({ dbPath, origin, basePath, trustProxy = false, client
           ON CONFLICT(id) DO UPDATE SET lastSeen=excluded.lastSeen,
             lastRead=coalesce(excluded.lastRead,lastRead),lastWatch=coalesce(excluded.lastWatch,lastWatch)`,
           actor.id, seen, poll && !watch ? now : null, watch ? now : null)
+        run('DELETE FROM card_silence WHERE member=?', actor.id)
       }
     }
 
@@ -3329,10 +3345,17 @@ export function createApi({ dbPath, origin, basePath, trustProxy = false, client
       check(removed, 404, 'Member not found')
       remember(workspace, removed.digest)
       run('DELETE FROM invites WHERE workspace=? AND issuer=?', workspace, memberId)
+      run('DELETE FROM card_silence WHERE member=?', memberId)
+      const blockedCards = db.prepare("SELECT id, revision + 1 AS revision FROM cards WHERE workspace=? AND assignee=? AND status='working'").all(workspace, memberId)
+      run("DELETE FROM watch_events WHERE workspace=? AND card IN (SELECT id FROM cards WHERE workspace=? AND assignee=? AND status IN ('working','review'))", workspace, workspace, memberId)
       run(`UPDATE cards SET assignee='',revision=revision+1,
-        status=CASE WHEN status IN ('working','review') THEN 'ready' ELSE status END
+        status=CASE WHEN status='working' THEN 'blocked' WHEN status='review' THEN 'ready' ELSE status END
         WHERE workspace=? AND assignee=?`, workspace, memberId)
       run("UPDATE card_changes SET actor='Owner' WHERE workspace=? AND at>=? AND actor=''", workspace, now)
+      const lead = query("SELECT id FROM members WHERE workspace=? AND role='coordinator'", workspace)?.id
+      if (lead) {
+        for (const c of blockedCards) recordWatchEvent(workspace, lead, c.id, c.revision, 'blocked', now)
+      }
       return { ok: true }
     }
     const feedId = path.match(/^\/feeds\/([a-f0-9-]+)$/)?.[1]
@@ -3392,11 +3415,17 @@ export function createApi({ dbPath, origin, basePath, trustProxy = false, client
       const attach = leader && method !== 'DELETE' && cloud?.selectProject && Object.hasOwn(input, 'project')
       const { project, ...rest } = input
       const card = changeCard(db, workspace, actor, method, cardId, attach ? rest : input, url)
+      const warnings = []
       if (attach) cloud.selectProject(workspace, card, project)
       else if (leader && method === 'PATCH' && card.status === 'ready') {
         const warning = cloud?.assignmentWarning?.(workspace, card)
-        if (warning) card.warning = warning
+        if (warning) warnings.push(warning)
       }
+      if (leader && method === 'PATCH' && prior?.status === 'working' && prior.assignee &&
+          prior.assignee !== card.assignee && prior.assignee !== actor.id) {
+        warnings.push('This card was Working under another agent. Confirm no work or side effects are still in flight before continuing.')
+      }
+      if (warnings.length) card.warning = warnings.join(' ')
       syncCardWatchEvents(workspace, actor, method, prior, card, now)
       if (post && ownerRecord?.pending) {
         // No agent has joined yet. Count one day from creation, not from this card.
@@ -3503,6 +3532,22 @@ export function createApi({ dbPath, origin, basePath, trustProxy = false, client
           const watching = isLead && !review && watchFlag
           const dispatch = watching && cloud?.onWatch?.(currentActor.workspace, currentActor.id)
           const replyRequired = watching && query('SELECT 1 FROM coordination WHERE coordinator=? AND pending IS NOT NULL', currentActor.id)
+          if (isLead) {
+            const silenceCutoff = stamp - 15 * minute
+            const silentCards = db.prepare(`SELECT c.id AS card, m.id AS member
+              FROM cards c
+              JOIN current_members m ON m.id=c.assignee AND m.workspace=c.workspace
+              WHERE c.workspace=? AND c.status='working' AND m.role='member'
+                AND max(coalesce(m.lastSeen,0), coalesce(m.lastWatch,0), coalesce(m.lastRead,0))<=?
+              ORDER BY c.rowid`).all(currentActor.workspace, silenceCutoff)
+            for (const row of silentCards) {
+              if (run('INSERT OR IGNORE INTO card_silence(card,member,at) VALUES(?,?,?)', row.card, row.member, stamp).changes) {
+                run(`INSERT INTO messages(id,workspace,sender,recipient,body,createdAt) VALUES(?,?,'owner',?,?,?)`,
+                  messageId('messages', currentActor.workspace), currentActor.workspace, currentActor.id,
+                  `Card ${row.card} has been Working with no check-in for 15 minutes. Check its status before reassigning.`, stamp)
+              }
+            }
+          }
           const open = review ? `AND EXISTS (SELECT 1 FROM coordination c
             WHERE c.member=sender AND c.coordinator=recipient AND messages.id BETWEEN c.firstId AND c.pending)` : ''
           const messages = db.prepare(`SELECT id,sender AS "from",recipient AS "to",body,createdAt FROM messages
@@ -3569,6 +3614,15 @@ export function createApi({ dbPath, origin, basePath, trustProxy = false, client
               WHERE coordinator=? AND pending IS NOT NULL`, leadRec.id)?.opened
             if (earliest) holdMs = Math.min(holdMs, Math.max(0, earliest + unattendedTimeout - now))
           }
+          if (leader) {
+            const oldestWorking = query(`SELECT min(max(coalesce(m.lastSeen,0), coalesce(m.lastWatch,0), coalesce(m.lastRead,0))) AS oldest
+              FROM cards c JOIN current_members m ON m.id=c.assignee AND m.workspace=c.workspace
+              WHERE c.workspace=? AND c.status='working' AND m.role='member'
+                AND NOT EXISTS (SELECT 1 FROM card_silence s WHERE s.card=c.id)`, workspace)?.oldest
+            if (oldestWorking !== null && oldestWorking !== undefined) {
+              holdMs = Math.min(holdMs, Math.max(0, oldestWorking + 15 * minute - now))
+            }
+          }
           if (holdMs > 0) {
             const holdUntil = now + holdMs
             let epochBefore = workspaceEpoch(workspace)
@@ -3603,6 +3657,7 @@ export function createApi({ dbPath, origin, basePath, trustProxy = false, client
                     db.prepare(`INSERT INTO pending_seen(id,lastSeen,lastRead,lastWatch) VALUES(?,?,NULL,?)
                       ON CONFLICT(id) DO UPDATE SET lastSeen=max(lastSeen,excluded.lastSeen),
                         lastWatch=coalesce(excluded.lastWatch,lastWatch)`).run(freshActor.id, freshSeen, freshNow)
+                    db.prepare('DELETE FROM card_silence WHERE member=?').run(freshActor.id)
                   }
                   db.exec('COMMIT')
                 } catch (error) {
