@@ -53,16 +53,47 @@ test('dashboard views, focus restoration and small-screen dialog error visibilit
       assert.equal(await page.eval('document.querySelector("#dialog").scrollWidth <= document.querySelector("#dialog").clientWidth'),true)
     }
     await page.press('Escape')
-    // Finished cards and card history reuse the same formatted results preview.
+    // Markdown-wrapped links, literal \n suffixes, pipes, and overlong trailing parens stay exact on board and in results.
+    await open()
+    const mdEvidence = [
+      '`https://example.org/run/1`',
+      '**https://example.org/run/2**',
+      'https://example.org/run/3\\nNext',
+      'https://example.org/run/4|extra',
+      'https://example.org/long/' + ')'.repeat(3000)
+    ].join('\n')
+    await page.eval(`document.querySelector('[name=evidence]').value=${JSON.stringify(mdEvidence)}`)
+    await page.eval("document.querySelector('#contents .primary').click()")
+    await page.waitFor("document.querySelector('#shade').hidden")
+    assert.deepEqual(
+      await page.eval('[...document.querySelectorAll(".attention-links a")].map(a=>a.href)'),
+      ['https://example.org/run/1','https://example.org/run/2','https://example.org/run/3','https://example.org/run/4']
+    )
+    await open()
+    assert.deepEqual(
+      await page.eval('[...document.querySelectorAll(".results-preview a")].map(a=>a.href)'),
+      ['https://example.org/run/1','https://example.org/run/2','https://example.org/run/3','https://example.org/run/4']
+    )
+    const mdParas = await page.eval('[...document.querySelectorAll(".results-preview p")].map(p=>p.textContent)')
+    assert.equal(mdParas[0], '`https://example.org/run/1`')
+    assert.equal(mdParas[1], '**https://example.org/run/2**')
+    assert.equal(mdParas[2], 'https://example.org/run/3\\nNext')
+    assert.equal(mdParas[3], 'https://example.org/run/4|extra')
+    await page.press('Escape')
+    // Finished cards (including long unbroken titles with no description) and card history reuse the formatted preview.
     await createLiveWorkspace(page, root)
     const doneEvidence = 'Checked https://example.org/pass and C:\\new\\run.mjs\n<img src=x>'
-    await page.eval(`fetch('${root}/api/cards',{method:'POST',headers:{'Content-Type':'application/json'},body:${JSON.stringify(JSON.stringify({title:'Done report',status:'done',evidence:doneEvidence}))}})
+    await page.eval(`fetch('${root}/api/cards',{method:'POST',headers:{'Content-Type':'application/json'},body:${JSON.stringify(JSON.stringify({title:'LongUnbrokenTitle'.repeat(10),status:'done',evidence:doneEvidence}))}})
       .then(()=>window.dispatchEvent(new Event('visibilitychange')))`)
     await page.waitFor('document.querySelector(".card")')
     await page.eval('document.querySelector("[data-action=record]").click()')
     await page.waitFor('document.querySelector(".record .row")')
     await page.eval('document.querySelector(".record .row").click()')
     await page.waitFor('document.querySelector("#contents .changes li")')
+    for (const [width,height] of [[1280,800],[390,844],[320,568]]) {
+      await page.cdp('Emulation.setDeviceMetricsOverride',{width,height,deviceScaleFactor:1,mobile:width<1000})
+      assert.equal(await page.eval('document.querySelector("#dialog").scrollWidth <= document.querySelector("#dialog").clientWidth'),true,'finished card dialog width '+width)
+    }
     assert.equal(await page.eval('document.querySelector("#contents .results-preview img")'),null)
     assert.equal(await page.eval('document.querySelector("#contents .results-preview a")?.href'),'https://example.org/pass')
     assert.equal(await page.eval('document.querySelector("#contents .results-preview p")?.textContent'),'Checked https://example.org/pass and C:\\new\\run.mjs')

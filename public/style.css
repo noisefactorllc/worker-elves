@@ -287,7 +287,7 @@ ul{padding:0;margin:0;list-style:none}
 .lane>.link,.board>.link{margin:var(--hf-space-2) var(--hf-space-3-half)}
 .skill-body{white-space:pre-wrap;overflow-wrap:anywhere;background:var(--hf-bg-muted);padding:var(--hf-space-3-half);border-radius:var(--hf-radius-lg);font-size:var(--hf-size-ui);line-height:var(--hf-leading-normal)}
 #dialog:has(.skill-body,.results-preview,#contents textarea[name=body],#contents textarea[name=description]){width:min(100%,680px)}
-#dialog:has(.skill-body) h2{overflow-wrap:anywhere}
+#dialog:has(.skill-body,.results-preview) h2{overflow-wrap:anywhere}
 .task,.owner{overflow-wrap:anywhere;min-width:0;font-weight:var(--hf-weight-link);font-size:var(--hf-size-label);line-height:var(--hf-leading-compact)}
 .task small{display:block;margin-top:var(--hf-space-1)}
 .owner{font-size:var(--hf-size-ui);font-weight:var(--hf-weight-strong);gap:var(--hf-space-2)}

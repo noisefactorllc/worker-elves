@@ -623,6 +623,7 @@ function stagesOf(status) {
 function stageOf(card) {
   return stagesOf(card.status).find(s=>s.id===card.stage)
 }
+const webUrlPattern = /(https?:\/\/[^\s<>"'`\\|]+)/gi
 function safeWebUrl(href) {
   if (typeof href !== 'string' || !URL.canParse(href)) return null
   const url = new URL(href)
@@ -630,13 +631,25 @@ function safeWebUrl(href) {
   return url
 }
 function trimUrlCandidate(raw) {
-  let value = raw.replace(/[.,;:!?]+$/, '')
-  while (value.endsWith(')') || value.endsWith(']')) {
-    const close = value.at(-1), open = close === ')' ? '(' : '['
-    if (value.split(close).length <= value.split(open).length) break
-    value = value.slice(0, -1).replace(/[.,;:!?]+$/, '')
+  if (raw.length > 2048) return ''
+  let end = raw.length
+  while (end > 0 && '.,;:!?*'.includes(raw[end - 1])) end--
+  let parenDiff = 0, bracketDiff = 0
+  for (let i = 0; i < end; i++) {
+    const ch = raw[i]
+    if (ch === '(') parenDiff--
+    else if (ch === ')') parenDiff++
+    else if (ch === '[') bracketDiff--
+    else if (ch === ']') bracketDiff++
   }
-  return value
+  while (end > 0) {
+    const ch = raw[end - 1]
+    if (ch === ')' && parenDiff > 0) { end--; parenDiff-- }
+    else if (ch === ']' && bracketDiff > 0) { end--; bracketDiff-- }
+    else if ('.,;:!?*'.includes(ch)) { end-- }
+    else break
+  }
+  return raw.slice(0, end)
 }
 function cleanLinkText(value) {
   return String(value ?? '').replace(/\p{Cf}+/gu, '').replace(/\p{Cc}+/gu, ' ').replace(/\s+/g, ' ').trim()
@@ -659,7 +672,7 @@ function attentionLinks(card) {
   if (card.status !== 'blocked') return ''
   const links = new Map()
   for (const line of [card.description, card.evidence].filter(Boolean).join('\n').split(/\r?\n/)) {
-    for (const match of line.matchAll(/https?:\/\/[^\s<>"']+/gi)) {
+    for (const match of line.matchAll(webUrlPattern)) {
       const url = safeWebUrl(trimUrlCandidate(match[0]))
       if (!url || links.has(url.href)) continue
       const label = line.slice(0, match.index).trim().match(/^([^:]{1,48}):$/)?.[1]
@@ -1327,7 +1340,7 @@ function stages() {
 function resultsPreview(value) {
   const lines = String(value ?? '').split(/\r?\n/)
   return lines.filter(line=>line.trim()).map(line=>{
-    const parts = line.split(/(https?:\/\/[^\s<>"']+)/gi)
+    const parts = line.split(webUrlPattern)
     const content = parts.map((part,index)=>{
       if (index%2===0) return escape(part)
       const trimmed = trimUrlCandidate(part)
@@ -2016,7 +2029,8 @@ async function refresh() {
         if (replacement && replacement.dataset.id===focused.dataset.id &&
             replacement.dataset.role===focused.dataset.role && replacement.dataset.verification===focused.dataset.verification &&
             replacement.dataset.choice===focused.dataset.choice &&
-            replacement.dataset.action===focused.dataset.action && replacement.tagName===focused.tagName) {
+            replacement.dataset.action===focused.dataset.action && replacement.tagName===focused.tagName &&
+            (replacement.tagName!=='A' || replacement.href===focused.href)) {
           replacement.focus({preventScroll:true})
         }
       }
