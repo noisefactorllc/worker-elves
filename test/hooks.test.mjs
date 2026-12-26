@@ -865,7 +865,7 @@ test('98ac0b9e: compact SessionStart guard handles watch-only, mixed, clear/drai
   assert.match(clearCompact.hookSpecificOutput.additionalContext, /Verify your current role, active card, and guard/)
   assert.doesNotMatch(clearCompact.hookSpecificOutput.additionalContext, /Keep watch running/i)
 
-  // 2. Compact watch-only guard -> prompts verify before more work after wake/compaction, re-arm only if absent.
+  // 2. Compact watch-only guard -> prompts verify before ending and before more work after wake/compaction, re-arm only if absent.
   const watchOnlyCompact = JSON.parse(handleHook({
     event: 'SessionStart',
     harness: 'codex',
@@ -873,9 +873,9 @@ test('98ac0b9e: compact SessionStart guard handles watch-only, mixed, clear/drai
     env,
     guardRunner: () => ({ ok: true, clear: false, issues: [{ action: 'watch' }], watchRequired: true }),
   }))
-  assert.match(watchOnlyCompact.hookSpecificOutput.additionalContext, /verify before more work after a wake or compaction, re-arm only if absent/)
+  assert.match(watchOnlyCompact.hookSpecificOutput.additionalContext, /verify before ending, and before more work after a wake or compaction, re-arm only if absent/)
 
-  // 3. Compact mixed guard (reply + watchRequired:true) -> includes reply AND verify-before-more-work suffix once.
+  // 3. Compact mixed guard (reply + watchRequired:true) -> includes reply AND verify-before-ending suffix once.
   const mixedCompact = JSON.parse(handleHook({
     event: 'SessionStart',
     harness: 'codex',
@@ -884,7 +884,7 @@ test('98ac0b9e: compact SessionStart guard handles watch-only, mixed, clear/drai
     guardRunner: () => ({ ok: true, clear: false, issues: [{ action: 'reply', memberId: 'M1', messageId: 42 }], watchRequired: true }),
   }))
   assert.match(mixedCompact.hookSpecificOutput.additionalContext, /reply to M1 \(message 42\)/)
-  assert.match(mixedCompact.hookSpecificOutput.additionalContext, /before more work after a wake or compaction \(re-arm "node elf\.mjs watch 300 --profile river" only if absent\)/)
+  assert.match(mixedCompact.hookSpecificOutput.additionalContext, /before ending, and before more work after a wake or compaction \(re-arm "node elf\.mjs watch 300 --profile river" only if absent\)/)
 
   // 4. Compact with confirmed Claude workshop watch -> suppresses watch issue and falls back neutrally when clear.
   const confirmedCompact = JSON.parse(handleHook({

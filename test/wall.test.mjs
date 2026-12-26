@@ -259,7 +259,26 @@ async function setupWall(t) {
   server.listen(0, '127.0.0.1')
   await once(server, 'listening')
   const local = 'http://127.0.0.1:' + server.address().port
-  const api = createApi({ dbPath, origin: local, basePath, clientHash })
+  let announceNotice = null
+  const api = createApi({
+    dbPath,
+    origin: local,
+    basePath,
+    clientHash,
+    cloudFactory: ({ db, announce }) => {
+      announceNotice = (workspace, body) => {
+        db.exec('BEGIN IMMEDIATE')
+        try {
+          announce(workspace, body, Date.now() + 3600_000)
+          db.exec('COMMIT')
+        } catch (err) {
+          if (db.isTransaction) db.exec('ROLLBACK')
+          throw err
+        }
+      }
+      return { state: () => ({}), close() {} }
+    },
+  })
 
   t.after(async () => {
     server.close()
@@ -323,7 +342,7 @@ async function setupWall(t) {
     }
   }
 
-  return { req, createWorkshop }
+  return { req, createWorkshop, announceNotice }
 }
 
 test('Epic 1 Card 1: api.mjs route table has zero undocumented or unparsed route patterns outside the wall manifest', () => {
@@ -370,7 +389,7 @@ function route({ req, path }) {
 })
 
 test('Epic 1 Card 1: cross-workshop isolation wall blocks every GET route, search, archive, watch, counts, and cross-write across separate workshops', async t => {
-  const { req, createWorkshop } = await setupWall(t)
+  const { req, createWorkshop, announceNotice } = await setupWall(t)
 
   const wsA = await createWorkshop('Shared Alpha Workshop', {
     coordName: 'AlphaLead',
@@ -416,12 +435,14 @@ test('Epic 1 Card 1: cross-workshop isolation wall blocks every GET route, searc
   })
   assert.equal(browserB.status, 200)
 
-  const invTempB = await req('POST', '/invites', { cookie: wsB.cookie, cohort: wsB.id, body: { role: 'member' } })
-  assert.equal(invTempB.status, 201)
-  const tempMemB = await req('POST', '/join', { token: invTempB.json.token, body: { name: 'WSB_MARK_SYSNOTICE_728' } })
-  assert.equal(tempMemB.status, 201)
-  const delTempB = await req('DELETE', `/members/${tempMemB.json.id}`, { cookie: wsB.cookie, cohort: wsB.id })
-  assert.equal(delTempB.status, 200)
+  // Real system notice via announce() (976cb668 O1: api.mjs:2317) + pending browser request (976cb668 O2: api.mjs:2477).
+  announceNotice(wsB.id, 'WSB_MARK_SYSNOTICE_728')
+  const waitCodeB = await req('POST', '/browsers/code', { cookie: wsB.cookie, cohort: wsB.id, body: {} })
+  assert.ok([200, 201].includes(waitCodeB.status))
+  const waitBrowserB = await req('POST', '/browsers/requests', {
+    body: { code: waitCodeB.json.code, name: 'WSB_MARK_WAITBROWSER_729' },
+  })
+  assert.equal(waitBrowserB.status, 201)
 
   const pairB = await req('POST', '/pairing', { cookie: wsB.cookie, cohort: wsB.id, body: {} })
   assert.ok([200, 201].includes(pairB.status))
@@ -591,6 +612,7 @@ test('Epic 1 Card 1: cross-workshop isolation wall blocks every GET route, searc
     'WSB_MARK_PENDING_726',
     'WSB_MARK_BROWSER_727',
     'WSB_MARK_SYSNOTICE_728',
+    'WSB_MARK_WAITBROWSER_729',
     wsB.id,
     cardB.json.id,
     doneCardB.json.id,
