@@ -2055,6 +2055,7 @@ function agentResults(db, workspace, actor) {
       if (!knownNames.has(row.member) && row.name) knownNames.set(row.member, row.name)
     }
   }
+  const resolvedNames = new Set(knownNames.keys())
   const finishedCards = db.prepare("SELECT id, assignee, finishedAt FROM cards WHERE workspace=? AND status='done'").all(workspace)
   const finishedById = new Map(finishedCards.map(c => [c.id, c]))
 
@@ -2074,8 +2075,8 @@ function agentResults(db, workspace, actor) {
 
   const reviewsByCard = new Map()
   const reviewerStats = new Map()
-  for (const row of db.prepare('SELECT card, reviewerId, reviewer, verdict, "commit", criteriaHash, evidenceHash, createdAt FROM card_reviews WHERE workspace=? ORDER BY createdAt, rowid').iterate(workspace)) {
-    if (!knownNames.has(row.reviewerId) && row.reviewer) knownNames.set(row.reviewerId, row.reviewer)
+  for (const row of db.prepare('SELECT card, reviewerId, reviewer, verdict FROM card_reviews WHERE workspace=? ORDER BY createdAt, rowid').iterate(workspace)) {
+    if (!resolvedNames.has(row.reviewerId) && row.reviewer) knownNames.set(row.reviewerId, row.reviewer)
     const cardAuthors = authorsByCard.get(row.card)
     if (cardAuthors?.has(row.reviewerId)) continue
     let rev = reviewerStats.get(row.reviewerId)
@@ -2142,16 +2143,13 @@ function agentResults(db, workspace, actor) {
     }
     const reviews = reviewsByCard.get(card.id) || []
     let rounds = 0
-    let prevTarget = ''
     let prevWasChanges = false
     for (const r of reviews) {
-      const target = `${r.commit}|${r.criteriaHash}|${r.evidenceHash}`
-      if (rounds === 0 || prevWasChanges || target !== prevTarget) rounds++
-      prevTarget = target
+      if (rounds === 0 || prevWasChanges) rounds++
       prevWasChanges = r.verdict === 'changes_requested'
     }
     const reviewed = reviews.length > 0
-    const firstRound = reviewed && rounds === 1 && !reviews.some(r => r.verdict === 'changes_requested')
+    const firstRound = reviewed && !reviews.some(r => r.verdict === 'changes_requested')
     const timing = timingByCard.get(card.id)
     const workingAt = timing?.workingAt ?? null
     const doneAt = card.finishedAt ?? timing?.doneAt ?? null
@@ -2354,7 +2352,8 @@ export function createApi({ dbPath, origin, basePath, trustProxy = false, client
   db.exec('CREATE UNIQUE INDEX IF NOT EXISTS watch_events_vacancy_card ON watch_events(workspace, card) WHERE recipient IS NULL')
   db.exec(recordSchema)
   db.exec(`INSERT OR IGNORE INTO member_history(workspace, member, name) SELECT workspace, id, name FROM members;
-    INSERT OR IGNORE INTO member_history(workspace, member, name) SELECT workspace, reviewerId, reviewer FROM card_reviews;`)
+    INSERT OR IGNORE INTO member_history(workspace, member, name)
+      SELECT workspace, reviewerId, reviewer FROM card_reviews ORDER BY createdAt DESC, rowid DESC;`)
   let searchAvailable = true
   if (lacks('cards_fts', 'title') || lacks('skills_fts', 'name')) {
     try {
