@@ -43,49 +43,6 @@ function selectCohort(id) {
   } catch {}
 }
 
-function rotateExamples() {
-  const examples = $('#examples')
-  const lines = examples.children
-  const reduced = matchMedia('(prefers-reduced-motion: reduce)')
-  let paused = reduced.matches, hovering = false, index = 0, visible = false, timeout
-
-  function schedule() {
-    clearTimeout(timeout)
-    if (paused || hovering || !visible || document.hidden || $('#home').hidden || $('#page').inert) return
-    timeout = setTimeout(() => {
-      lines[index].setAttribute('aria-hidden','true')
-      index = (index + 1) % lines.length
-      lines[index].removeAttribute('aria-hidden')
-      schedule()
-    }, 5500)
-  }
-  function setPaused(value) {
-    paused = value
-    examples.setAttribute('aria-pressed',String(paused))
-    examples.setAttribute('aria-description',paused ? 'Resume rotating examples' : 'Pause rotating examples')
-    schedule()
-  }
-  examples.onpointerenter = event => {
-    if (event.pointerType !== 'mouse') return
-    hovering = true
-    schedule()
-  }
-  examples.onpointerleave = () => { hovering = false; schedule() }
-  examples.onclick = () => {
-    hovering = false
-    setPaused(!paused)
-  }
-  reduced.addEventListener('change',() => { if (reduced.matches) setPaused(true) })
-  document.addEventListener('visibilitychange',schedule)
-  new MutationObserver(schedule).observe($('#page'),{attributes:true,attributeFilter:['inert']})
-  new IntersectionObserver(([entry]) => {
-    visible = entry.isIntersecting
-    schedule()
-  }).observe(examples)
-  setPaused(paused)
-}
-rotateExamples()
-
 async function api(path, method='GET', data, cohort=selected) {
   const isArchive = path === 'record/archive.zip'
   if (isArchive) {

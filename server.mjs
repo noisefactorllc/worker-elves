@@ -22,6 +22,28 @@ export function matchesIfNoneMatch(header, etag) {
   return false
 }
 
+export function applyLandingBlocks(html, blocks = {}) {
+  let out = html
+  for (const name of ['hook', 'hint', 'footer']) {
+    const tag = name.toUpperCase()
+    const open = `<!--@@${tag}@@-->`
+    const close = `<!--@@/${tag}@@-->`
+    const firstOpen = out.indexOf(open)
+    const lastOpen = out.lastIndexOf(open)
+    const firstClose = out.indexOf(close)
+    const lastClose = out.lastIndexOf(close)
+    if (firstOpen === -1 || firstOpen !== lastOpen || firstClose === -1 || firstClose !== lastClose || firstClose < firstOpen) {
+      throw Error(`Landing template must contain exactly one ${open}...${close} block`)
+    }
+    const start = firstOpen + open.length
+    const innerStart = out[start] === '\r' && out[start + 1] === '\n' ? start + 2 : out[start] === '\n' ? start + 1 : start
+    const innerEnd = out[firstClose - 1] === '\n' ? (out[firstClose - 2] === '\r' ? firstClose - 2 : firstClose - 1) : firstClose
+    const value = blocks[name] !== undefined ? String(blocks[name]) : out.slice(innerStart, innerEnd)
+    out = out.slice(0, firstOpen) + value + out.slice(firstClose + close.length)
+  }
+  return out
+}
+
 export function makeServer({ origin, basePath = '', dbPath, version = 'local', trustProxy = false, cloudFactory }) {
   const url = new URL(origin)
   if (url.origin !== origin || (url.protocol !== 'https:' &&
@@ -42,7 +64,6 @@ export function makeServer({ origin, basePath = '', dbPath, version = 'local', t
   for (const name of ['app', 'crowd', 'elf-atlas', 'noisemaker-shaders-core.esm.min']) add('/'+name+'.js', 'text/javascript; charset=utf-8', load('./public/'+name+'.js'))
   add('/nunito.ttf', 'font/ttf', load('./public/Nunito-VariableFont_wght.ttf'))
   add('/OFL.txt', 'text/plain; charset=utf-8', load('./public/OFL.txt'))
-  add('/noisefactor.svg', 'image/svg+xml', load('./public/noisefactor.svg'))
   add('/worker-elves.png', 'image/png', load('./public/worker-elves.png'))
   add('/hat.svg', 'image/svg+xml', load('./public/hat.svg'))
   for (const name of ['noisemaker-LICENSE.txt','elf.glsl']) {
@@ -57,7 +78,7 @@ export function makeServer({ origin, basePath = '', dbPath, version = 'local', t
   const connect = extra?.connect ? ' ' + new URL(extra.connect).origin : ''
   const frame = extra?.frame ? '; frame-src ' + new URL(extra.frame).origin : ''
   add('/style.css', 'text/css; charset=utf-8', load('./public/style.css').toString() + (extra?.style || ''))
-  add('/', 'text/html; charset=utf-8', page(load('./public/index.html').toString()).replaceAll('@@EXTRA_LINK@@', extra?.link || '')
+  add('/', 'text/html; charset=utf-8', page(applyLandingBlocks(load('./public/index.html').toString(), extra)).replaceAll('@@EXTRA_LINK@@', extra?.link || '')
     .replaceAll('@@EXTRA_VIDEO@@', extra?.video || ''))
   add('/up', 'application/json', JSON.stringify({status:'ok', service:'agent-channel-public', version}), 'no-store')
   if (dbPath !== ':memory:') mkdirSync(dirname(dbPath), {recursive:true, mode:0o700})

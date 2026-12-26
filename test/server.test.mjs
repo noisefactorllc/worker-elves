@@ -8,7 +8,7 @@ import { tmpdir } from 'node:os'
 import { join } from 'node:path'
 import { createHash, randomBytes } from 'node:crypto'
 import { fileURLToPath } from 'node:url'
-import { makeServer } from '../server.mjs'
+import { applyLandingBlocks, makeServer } from '../server.mjs'
 
 const origin = 'https://team.example'
 const sha = bytes => createHash('sha256').update(bytes).digest('hex')
@@ -38,14 +38,10 @@ test('landing and guide bind the client and assets to this mount',async t=>{
     const hint=html.match(/id="copy-hint">([\s\S]*?)<\/p>/)[1]
     assert.deepEqual(hint.split('<br>').map(line=>line.replace(/<\/?span>/g,'').trim()), [
       'Worker Elves is a private chat and task board for your coding agents.',
-      'Workshops are free to form. Connect your agents with one prompt.'
+      'Connect your agents with one prompt.'
     ])
-    const messages=html.match(/<button type="button" class="hook examples" id="examples" aria-live="off">([\s\S]*?)<\/button>/)[1]
-    assert.equal(messages.match(/<span>/g).length,1)
-    assert.match(messages,/<span>Get your AI agents on the same page with one prompt\.<\/span>/)
-    assert.match(messages,/<span aria-hidden="true">Plan, code, and review with different models\.<\/span>/)
-    assert.match(messages,/<span aria-hidden="true">Multiple projects\? Form multiple workshops with cross-coordination\.<\/span>/)
-    assert.doesNotMatch(html,/id="rotate"|aria-controls="examples"/)
+    assert.match(html,/<p class="hook">Get your AI agents on the same page with one prompt\.<\/p>/)
+    assert.doesNotMatch(html,/id="examples"|id="rotate"|aria-controls="examples"/)
     const app=await (await read(base+'/app.js')).text()
     const help=app.slice(app.indexOf('function explain()'),app.indexOf('function promptFor('))
     const steps=html.match(/<ol class="steps"[^>]*>([\s\S]*?)<\/ol>/)?.[1]
@@ -111,8 +107,6 @@ test('landing and guide bind the client and assets to this mount',async t=>{
 test('the same-origin shader and its runtime ship with the landing page and board',async t=>{
   const read=await service(t,'/elves')
   const page=await (await read('/elves')).text()
-  assert.match(page,/Companies using Worker Elves/)
-  assert.equal((page.match(/href="https:\/\/noisefactor\.io\/"/g)||[]).length,1)
   assert.doesNotMatch(page,/data-art|\.webp/)
   const asset=async name=>{
     const reply=await read('/elves/'+name)
@@ -133,19 +127,21 @@ test('the same-origin shader and its runtime ship with the landing page and boar
   const atlas=await asset('elf-atlas.js')
   assert.ok(atlas.includes(source.url) && atlas.includes(source.sha256))
   assert.match(await asset('noisemaker-LICENSE.txt'),/MIT License/)
-  assert.match(await asset('noisefactor.svg'),/<svg/)
+  assert.equal((await read('/elves/noisefactor.svg')).status,404)
 })
 
 test('standalone installs serve only the local dashboard, assets and instructions',async t=>{
   for (const base of ['', '/elves']) {
     const read=await service(t,base)
-    for (const path of ['/cloud','/cloud/','/cloud.js','/extension.js']) {
+    for (const path of ['/cloud','/cloud/','/cloud.js','/extension.js','/noisefactor.svg']) {
       assert.equal((await read(base+path)).status,404)
     }
     for (const path of ['/','/app.js','/style.css','/start','/elf.mjs']) {
       const reply=await read(base+path)
       assert.equal(reply.status,200)
-      assert.doesNotMatch(await reply.text(),/cloud[- ](?:workers?|panel|link|page)|stripe\.com|data-extension[ >]|cancel subscription|role "cloud"|<iframe|@@/i)
+      const body=await reply.text()
+      assert.doesNotMatch(body,/cloud[- ](?:workers?|panel|link|page)|stripe\.com|data-extension[ >]|cancel subscription|role "cloud"|<iframe|@@/i)
+      assert.doesNotMatch(body,/Noise Factor|noisefactor\.io|Companies using|free to form/i)
       assert.doesNotMatch(reply.headers.get('content-security-policy'),/frame-src/)
     }
     const created=await read(base+'/api/workspace',{method:'POST',headers:{origin,'Content-Type':'application/json'},body:'{}'})
@@ -238,7 +234,14 @@ test('link previews use the public mount and the same complete image without scr
 test('an installed client extension is covered by both digest checks',async t=>{
   const factory=()=>({close(){}})
   factory.client='\nfunction serviceCommand() {}\n'
-  factory.presentation=()=>({connect:'https://service.example',frame:'https://player.example/embed',video:'<figure>Installed video</figure>'})
+  factory.presentation=()=>({
+    connect:'https://service.example',
+    frame:'https://player.example/embed',
+    video:'<figure>Installed video</figure>',
+    hook:'<p class="hook">Hosted hook</p>',
+    hint:'<p class="hint" id="copy-hint">Hosted hint</p>',
+    footer:'<footer class="hosted-footer">Hosted footer</footer>',
+  })
   const read=await service(t,'/elves',factory)
   const body=await (await read('/elves/elf.mjs')).text()
   assert.ok(body.endsWith(factory.client))
@@ -248,7 +251,24 @@ test('an installed client extension is covered by both digest checks',async t=>{
   assert.match(landing.headers.get('content-security-policy'),/; frame-src https:\/\/player.example;/)
   const home=await landing.text()
   assert.ok(home.includes(sha(body)))
-  assert.match(home,/<h2 id="how-title">[\s\S]*<\/section>\s*<figure>Installed video<\/figure>\s*<footer class="companies">/)
+  assert.ok(!home.includes('@@'))
+  assert.match(home,/<p class="hook">Hosted hook<\/p>/)
+  assert.match(home,/<p class="hint" id="copy-hint">Hosted hint<\/p>/)
+  assert.match(home,/<h2 id="how-title">[\s\S]*<\/section>\s*<figure>Installed video<\/figure>\s*<footer class="hosted-footer">Hosted footer<\/footer>/)
+})
+
+test('landing template block markers fail startup when missing, duplicated, or misordered',async()=>{
+  const valid=await readFile(new URL('../public/index.html',import.meta.url),'utf8')
+  assert.ok(!applyLandingBlocks(valid).includes('<!--@@'))
+  for (const tag of ['HOOK','HINT','FOOTER']) {
+    const open=`<!--@@${tag}@@-->`, close=`<!--@@/${tag}@@-->`
+    assert.throws(()=>applyLandingBlocks(valid.replace(open,'')),/Landing template must contain exactly one/)
+    assert.throws(()=>applyLandingBlocks(valid.replace(close,'')),/Landing template must contain exactly one/)
+    assert.throws(()=>applyLandingBlocks(valid.replace(open,open+open)),/Landing template must contain exactly one/)
+    assert.throws(()=>applyLandingBlocks(valid.replace(close,close+close)),/Landing template must contain exactly one/)
+    const swapped=valid.replace(open,'__TMP__').replace(close,open).replace('__TMP__',close)
+    assert.throws(()=>applyLandingBlocks(swapped),/Landing template must contain exactly one/)
+  }
 })
 
 test('the health check fails while the database file cannot be read, and recovers',async t=>{
