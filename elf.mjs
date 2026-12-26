@@ -172,6 +172,9 @@ async function request({ root, token }, path, method = 'GET', data, expectedStat
     if (data?.stage) errors[400] = 'Check the fields. The stage belongs to the status that stages list shows.'
     if (path === 'guard/idle') errors[409] = 'Run guard again. This member is not waiting for a card.'
     if (path === 'guard/defer') errors[409] = 'Check the dispatch reason (local-only is refused when connected repositories exist) and run guard again for the current assignments.'
+    if (method === 'POST' && path === 'channel/messages') {
+        errors[409] = 'Run channel state and use the current peer ID.'
+    }
     if (method === 'PATCH' && /^cards\/[^/]+$/.test(path) && data &&
         Object.hasOwn(data, 'commit') && Object.hasOwn(data, 'evidence')) {
         errors[409] = 'Reload the current card revision, clear or update unchanged evidence when changing commit, and check review approval, ownership and dependencies in the current state.'
@@ -204,8 +207,13 @@ async function request({ root, token }, path, method = 'GET', data, expectedStat
     return result
 }
 
+function escapeTerminalJson(line) {
+    return line.replace(/[\u007f-\u009f\u061c\u200e\u200f\u2028-\u202e\u2066-\u2069]/g,
+        ch => '\\u' + ch.charCodeAt(0).toString(16).padStart(4, '0'))
+}
+
 async function print(result) {
-    const line = JSON.stringify(result, (key, value) => /^(token|authorization)$/i.test(key) ? undefined : value)
+    const line = escapeTerminalJson(JSON.stringify(result, (key, value) => /^(token|authorization)$/i.test(key) ? undefined : value))
     await new Promise((resolve, reject) => process.stdout.write(line + '\n', error => error ? reject(error) : resolve()))
 }
 
@@ -358,6 +366,7 @@ async function poll(session, path, watch) {
         }
     }
     let result = await read(true)
+    if (watch?.noBallot) return result
     if (result.previousLeadership !== undefined) {
         requireThat(typeof result.previousLeadership === 'object' && result.previousLeadership !== null, 'Invalid leadership.')
     }
@@ -412,7 +421,7 @@ async function state(session, guard, page, brief = false) {
         })
         if (!actions.length && result.memberGuard.watchRequired === true) actions.push({ action: 'watch' })
         if (!actions.length) return print({ clear: true })
-        console.error(JSON.stringify({ clear: false, issues: actions }))
+        console.error(escapeTerminalJson(JSON.stringify({ clear: false, issues: actions })))
         process.exitCode = 2
         return
     }
@@ -465,7 +474,7 @@ async function state(session, guard, page, brief = false) {
     }
     if (!actions.length && result.guard.watchRequired === true) actions.push({action:'watch'})
     if (!actions.length) return print({ clear:true, ...reminders })
-    console.error(JSON.stringify({ clear:false, issues:actions, ...reminders }))
+    console.error(escapeTerminalJson(JSON.stringify({ clear:false, issues:actions, ...reminders })))
     process.exitCode = 2
 }
 
@@ -496,23 +505,60 @@ function readResendReceipt(path) {
     }
 }
 
+function readChannelPeerCursor(path) {
+    try {
+        privateFile(path)
+        let parsed
+        try { parsed = JSON.parse(readFileSync(path, 'utf8')) } catch { throw new ClientError('Invalid channel cursor.') }
+        requireThat(Array.isArray(parsed) && parsed.length === 2 &&
+            identifier(parsed[0]) && (positive(parsed[1]) || parsed[1] === 0), 'Invalid channel cursor.')
+        return { peerId: parsed[0], after: parsed[1] }
+    } catch (err) {
+        if (err.code === 'ENOENT') return null
+        throw err
+    }
+}
+
+function writeAtomicPrivate(path, content) {
+    const temp = path + '.' + randomBytes(12).toString('hex')
+    writeFileSync(temp, content, { flag: 'wx', mode: 0o600 })
+    renameSync(temp, path)
+}
+
 async function messages(session, path, seconds, review = false, channel = false) {
     const deadline = Date.now() + seconds * 1000
-    let after = review ? 0 : cursor(path)
+    const peerCursorPath = channel ? path.replace(/\.cursor$/, '.peer-cursor') : null
+    const savedPeer = channel ? readChannelPeerCursor(peerCursorPath) : null
+    const legacyChannelAfter = channel && !savedPeer ? cursor(path) : 0
+    let legacyProbe = channel && !savedPeer && legacyChannelAfter > 0 ? legacyChannelAfter : 0
+    let peerSwitched = false
+    let after = review ? 0 : channel ? (savedPeer ? savedPeer.after : (legacyProbe > 0 ? legacyProbe - 1 : 0)) : cursor(path)
     const eventPath = seconds && !channel ? path.replace(/\.cursor$/, '.events') : null
     const resendPath = seconds && !channel ? path.replace(/\.cursor$/, '.resend') : null
     const afterEvent = eventPath ? cursor(eventPath) : 0
     const mode = seconds ? 'watch=1&' : review ? 'guard=1&' : ''
     const unread = []
-    const watch = seconds ? { deadline, longPoll: !channel, afterEvent } : {}
+    const watch = seconds ? { deadline, longPoll: !channel, afterEvent, noBallot: channel } : { noBallot: channel }
+    if (channel && savedPeer) watch.peer = savedPeer.peerId
     for (;;) {
         const start = Date.now()
         const query = 'messages?' + mode + 'after=' + after
-        const { messages, role, leadership, peerId, rotation, dispatchRequired, replyRequired, events, held } = channel
-            ? await request(session, 'channel/' + query) : await poll(session, query, watch)
+        const { messages, role, leadership, peerId, rotation, dispatchRequired, replyRequired, events, held } =
+            await poll(session, channel ? 'channel/' + query : query, watch)
+        let pageMessages = messages
         if (channel) {
-            watch.peer ??= peerId
-            requireThat(identifier(peerId) && peerId === watch.peer, 'Channel membership changed. Check channel state.')
+            requireThat(identifier(peerId), 'Invalid channel peer.')
+            if (watch.peer === undefined) {
+                watch.peer = peerId
+            } else if (peerId !== watch.peer) {
+                if (!peerSwitched && unread.length === 0 && savedPeer && watch.peer === savedPeer.peerId) {
+                    watch.peer = peerId
+                    peerSwitched = true
+                    after = 0
+                    continue
+                }
+                throw new ClientError('Channel membership changed. Check channel state.')
+            }
         }
         const status = channel ? { peerId } : leadership ? { role, leadership } : {}
         if (!channel && rotation) status.rotation = rotation
@@ -529,24 +575,45 @@ async function messages(session, path, seconds, review = false, channel = false)
             })
             if (validEvents.length) status.events = validEvents
         }
-        requireThat(Array.isArray(messages) && messages.length <= 100, 'Invalid messages response.')
-        for (const item of messages) {
+        requireThat(Array.isArray(pageMessages) && pageMessages.length <= 100, 'Invalid messages response.')
+        const rawPageLength = pageMessages.length
+        if (legacyProbe > 0) {
+            const target = legacyProbe
+            legacyProbe = 0
+            if (pageMessages.length > 0 && pageMessages[0]?.id === target) {
+                // Confirmed: legacy unbound numeric cursor belongs to this room; bind without replaying history.
+                after = target
+                pageMessages = pageMessages.slice(1)
+            } else {
+                // Legacy cursor did not match this room (different room or pruned); restart cleanly from 0 (joinedAfter still enforced).
+                peerSwitched = true
+                after = 0
+                continue
+            }
+        }
+        for (const item of pageMessages) {
             requireThat(positive(item?.id) && item.id > after, 'Invalid message order.')
             after = item.id
         }
         if (!seconds) {
-            unread.push(...messages)
+            unread.push(...pageMessages)
             // Follow full pages up to the retained history bound. Print before acknowledging.
-            if (messages.length === 100 && unread.length < 2000) continue
+            if (rawPageLength === 100 && unread.length < 2000) continue
             await print({ messages: unread, morePossible: unread.length === 2000, ...status })
-            if (!review && after > cursor(path)) {
-                const temp = path + '.' + randomBytes(12).toString('hex')
-                writeFileSync(temp, String(after), { flag: 'wx', mode: 0o600 })
-                renameSync(temp, path)
+            if (!review) {
+                if (channel) {
+                    const current = readChannelPeerCursor(peerCursorPath)
+                    const shouldWrite = !current || current.peerId !== watch.peer || after > current.after
+                    if (shouldWrite) {
+                        writeAtomicPrivate(peerCursorPath, JSON.stringify([watch.peer, after]))
+                    }
+                } else if (after > cursor(path)) {
+                    writeAtomicPrivate(path, String(after))
+                }
             }
             return
         }
-        const changed = watch.first?.coordinatorId !== leadership?.coordinatorId
+        const changed = !channel && watch.first?.coordinatorId !== leadership?.coordinatorId
         const resendKey = !channel && role==='member' && leadership?.resend===true && leadership?.coordinatorId
             ? JSON.stringify([session.id, leadership.coordinatorId,
                 Number.isSafeInteger(leadership.handoffTerm) && leadership.handoffTerm >= 0 ? leadership.handoffTerm : 0])
@@ -555,27 +622,23 @@ async function messages(session, path, seconds, review = false, channel = false)
         const resend = Boolean(resendKey && (changed || resendUnseen))
         const pending = resend || status.replyRequired===true || status.dispatchRequired===true ||
             Boolean(validEvents?.length) ||
-            messages.some(item => item.from !== (channel ? peerId : session.id))
+            pageMessages.some(item => item.from !== (channel ? peerId : session.id))
         if (pending || changed) {
             await print({ pending, ...status })
             if (resend && resendPath && resendKey) {
-                const temp = resendPath + '.' + randomBytes(12).toString('hex')
-                writeFileSync(temp, resendKey, { flag: 'wx', mode: 0o600 })
-                renameSync(temp, resendPath)
+                writeAtomicPrivate(resendPath, resendKey)
             }
             if (eventPath && validEvents?.length) {
                 const maxEvent = Math.max(...validEvents.map(ev => ev.id))
                 if (maxEvent > cursor(eventPath)) {
-                    const temp = eventPath + '.' + randomBytes(12).toString('hex')
-                    writeFileSync(temp, String(maxEvent), { flag: 'wx', mode: 0o600 })
-                    renameSync(temp, eventPath)
+                    writeAtomicPrivate(eventPath, String(maxEvent))
                 }
             }
             return
         }
         const wait = deadline - Date.now()
         if (wait <= 0) return print({ pending: false, ...status })
-        if (messages.length < 100) {
+        if (rawPageLength < 100) {
             if (held === true) {
                 const elapsed = Date.now() - start
                 if (elapsed < 250) await sleep(Math.min(wait, 250 - elapsed))
@@ -622,7 +685,14 @@ async function main(args) {
         if (target === 'send' && args.length === 2 && identifier(value)) {
             const body = await stdin()
             requireThat(body.length && body.length <= 4000, 'Message must contain 1–4000 characters.')
-            return print(await request(session,'channel/messages','POST',{id:value,body},201))
+            try {
+                return print(await request(session,'channel/messages','POST',{id:value,body},201))
+            } catch (error) {
+                if (error?.indeterminate) {
+                    throw new ClientError(error.message + ' Delivery is unknown. Run channel state and channel read to check for your own sent message before retrying.')
+                }
+                throw error
+            }
         }
         if ((target === 'watch' && args.length <= 2) || (target === 'read' && args.length === 1)) {
             const seconds = Number(value ?? 60)
@@ -810,6 +880,6 @@ main(process.argv.slice(2)).catch(error => {
     const message = error instanceof ClientError ? error.message
         : error.code === 'ENOENT' ? 'Missing local profile. Join first or choose an existing --profile.'
         : 'Check your local profile and terminal.'
-    console.error(JSON.stringify({ error: message }))
+    console.error(escapeTerminalJson(JSON.stringify({ error: message })))
     process.exitCode = 1
 })

@@ -4,7 +4,7 @@ import { createHash, randomBytes, randomUUID } from 'node:crypto'
 import { spawn } from 'node:child_process'
 import { createServer } from 'node:http'
 import { once } from 'node:events'
-import { mkdtempSync, readFileSync, readdirSync, rmSync, statSync } from 'node:fs'
+import { mkdtempSync, readFileSync, readdirSync, rmSync, statSync, unlinkSync, writeFileSync } from 'node:fs'
 import { join } from 'node:path'
 import { tmpdir } from 'node:os'
 import { fileURLToPath } from 'node:url'
@@ -41,7 +41,9 @@ async function fixture(t, delayed = false) {
             return res.end(JSON.stringify({ error: req.headers.authorization }))
         }
         if (replies.has(url)) {
-            const { status, data, date } = replies.get(url)(bearer, req.headers)
+            const reply = replies.get(url)(bearer, req.headers)
+            if (reply?.drop) { req.socket.destroy(); return }
+            const { status, data, date } = reply
             if (date) res.setHeader('Date', date)
             res.statusCode = status
             return res.end(JSON.stringify(data))
@@ -191,13 +193,139 @@ test('external coordinator profiles use only the channel and a separate cursor',
     assert.equal((await run(['channel','watch','1'])).pending,true)
     assert.deepEqual((await run(['channel','read'])).messages,[entry])
     assert.deepEqual((await run(['channel','read'])).messages,[])
-    assert.equal(readFileSync(join(home,'default.json.channel.cursor'),'utf8'),'19')
+    assert.deepEqual(JSON.parse(readFileSync(join(home,'default.json.channel.peer-cursor'),'utf8')),[id,19])
+    assert.ok(!readdirSync(home).includes('default.json.channel.cursor'))
     assert.ok(!readdirSync(home).includes('default.json.cursor'))
     await run(['channel','send',id],'Reply')
     assert.deepEqual(requests.at(-1).body,{id,body:'Reply'})
     await run(['channel','leave'])
     assert.equal(requests.at(-1).method,'DELETE')
     assert.ok(requests.every(r=>r.url.startsWith('/elves/api/channel')))
+})
+
+test('channel watch retries transient 502/reset without ballot or cursor writes; channel send reports indeterminate delivery and stale-peer 409', async t => {
+    const { run, root, requests, replies, home } = await fixture(t)
+    const id = randomUUID()
+    replies.set('/elves/api/channel/connect', () => ({ status: 201, data: {
+        id, verification: 'TEST-2222', expiresAt: Date.now() + 300000, pending: true,
+    }}))
+    await run(['connect', root, 'Sky', 'ABCD-2345', 'Non-Elves', 'Studio team'])
+
+    // 1. Channel watch: 502 then socket drop then 200 with ballot field -> retries within one watch, never POSTs votes, never writes cursor.
+    let watchAttempts = 0
+    replies.set('/elves/api/channel/messages?watch=1&after=0', () => {
+        watchAttempts++
+        if (watchAttempts === 1) return { status: 502, data: { error: 'Bad gateway' } }
+        if (watchAttempts === 2) return { drop: true }
+        return {
+            status: 200,
+            data: {
+                peerId: id,
+                leadership: { term: 2, ballot: 'other', election: { candidate: 'other' } },
+                messages: [{ id: 12, from: 'other', body: 'Hello after blip' }],
+            },
+        }
+    })
+    const watched = await run(['channel', 'watch', '5'])
+    assert.equal(watched.pending, true)
+    assert.equal(watched.peerId, id)
+    assert.equal(watchAttempts, 3)
+    assert.equal(requests.filter(r => r.url.includes('/votes')).length, 0, 'channel watch never casts workshop ballots')
+    assert.ok(!readdirSync(home).includes('default.json.channel.peer-cursor'), 'channel watch never writes cursor')
+
+    // Terminal 401/403/409 ends channel watch immediately without retry.
+    for (const status of [401, 403, 409]) {
+        let hits = 0
+        replies.set('/elves/api/channel/messages?watch=1&after=0', () => { hits++; return { status, data: { error: 'no' } } })
+        await run(['channel', 'watch', '3'], '', false)
+        assert.equal(hits, 1, `channel watch treats HTTP ${status} as terminal`)
+    }
+
+    // 2. Channel send: transport drop -> single POST + channel-specific indeterminate guidance; stale peer 409 -> channel state hint.
+    let sendPosts = 0
+    replies.set('/elves/api/channel/messages', () => {
+        sendPosts++
+        return { drop: true }
+    })
+    const dropped = await run(['channel', 'send', id], 'Did it land?', false)
+    assert.equal(sendPosts, 1, 'channel send never auto-retries POST')
+    assert.match(dropped.error, /Delivery is unknown\. Run channel state and channel read/)
+
+    replies.set('/elves/api/channel/messages', () => ({ status: 409, data: { error: 'stale' } }))
+    const stale409 = await run(['channel', 'send', id], 'Stale peer', false)
+    assert.match(stale409.error, /Run channel state and use the current peer ID\./)
+})
+
+test('channel peer-bound cursor handles room switch with lower IDs, legacy numeric cursor upgrade without replay, and mid-page peer abort', async t => {
+    const { run, root, requests, replies, home } = await fixture(t)
+    const peerA = randomUUID()
+    const peerB = randomUUID()
+    const peerC = randomUUID()
+    replies.set('/elves/api/channel/connect', () => ({ status: 201, data: {
+        id: peerA, verification: 'TEST-2222', expiresAt: Date.now() + 300000, pending: true,
+    }}))
+    await run(['connect', root, 'Sky', 'ABCD-2345', 'Non-Elves', 'Studio team'])
+
+    // 1. Legacy unbound numeric .channel.cursor = 100 in SAME room -> probe after=99 finds id 100, binds without replay!
+    writeFileSync(join(home, 'default.json.channel.cursor'), '100', { mode: 0o600 })
+    replies.set('/elves/api/channel/messages?after=99', () => ({ status: 200, data: {
+        peerId: peerA,
+        messages: [{ id: 100, from: 'other', body: 'old' }, { id: 101, from: 'other', body: 'new-in-A' }],
+    }}))
+    const rSame = await run(['channel', 'read'])
+    assert.deepEqual(rSame.messages.map(m => m.id), [101], 'legacy cursor bound in same room without replaying id 100')
+    assert.deepEqual(JSON.parse(readFileSync(join(home, 'default.json.channel.peer-cursor'), 'utf8')), [peerA, 101])
+    assert.equal(readFileSync(join(home, 'default.json.channel.cursor'), 'utf8'), '100', 'legacy .channel.cursor left intact for older clients')
+
+    // 2. Switch to peerB whose first message has lower ID (5 < 101): page 1 sees peerB != peerA -> discards & refetches after=0, writes [peerB, 5]!
+    replies.set('/elves/api/channel/messages?after=101', () => ({ status: 200, data: { peerId: peerB, messages: [] } }))
+    replies.set('/elves/api/channel/messages?after=0', () => ({ status: 200, data: {
+        peerId: peerB,
+        messages: [{ id: 5, from: 'other', body: 'hello-from-B' }],
+    }}))
+    const rSwitch = await run(['channel', 'read'])
+    assert.deepEqual(rSwitch.messages.map(m => m.id), [5])
+    assert.deepEqual(JSON.parse(readFileSync(join(home, 'default.json.channel.peer-cursor'), 'utf8')), [peerB, 5])
+
+    // 3. Legacy unbound numeric .channel.cursor = 100 in DIFFERENT room with lower ID (5): probe after=99 empty -> refetches after=0 -> reads id 5!
+    unlinkSync(join(home, 'default.json.channel.peer-cursor'))
+    replies.set('/elves/api/channel/messages?after=99', () => ({ status: 200, data: { peerId: peerB, messages: [] } }))
+    const rLegacyDiff = await run(['channel', 'read'])
+    assert.deepEqual(rLegacyDiff.messages.map(m => m.id), [5])
+    assert.deepEqual(JSON.parse(readFileSync(join(home, 'default.json.channel.peer-cursor'), 'utf8')), [peerB, 5])
+
+    // 4. Mid-page peer change on page 2 aborts with ZERO output and ZERO cursor write!
+    const page1 = Array.from({ length: 100 }, (_, i) => ({ id: 10 + i, from: 'other', body: 'm' + i }))
+    replies.set('/elves/api/channel/messages?after=5', () => ({ status: 200, data: { peerId: peerB, messages: page1 } }))
+    replies.set('/elves/api/channel/messages?after=109', () => ({ status: 200, data: { peerId: peerC, messages: [{ id: 110, from: 'other', body: 'cross-room' }] } }))
+    const aborted = await run(['channel', 'read'], '', false)
+    assert.match(aborted.error, /Channel membership changed/)
+    assert.deepEqual(JSON.parse(readFileSync(join(home, 'default.json.channel.peer-cursor'), 'utf8')), [peerB, 5], 'cursor unchanged on page-2 abort')
+})
+
+test('elf.mjs escapes C1 and Unicode bidi controls after JSON.stringify while preserving U+200D ZWJ and JSON.parse identity', async t => {
+    const { run, root, replies, home } = await fixture(t)
+    const id = randomUUID()
+    const trick = 'hi\u007f\u0085\u009b\u061c\u200e\u200f\u2028\u202e\u2066\u2069ok👨‍👩‍👧‍👦'
+    replies.set('/elves/api/channel/connect', () => ({ status: 201, data: {
+        id, verification: 'TEST-2222', expiresAt: Date.now() + 300000, pending: true,
+    }}))
+    replies.set('/elves/api/channel/messages?after=0', () => ({ status: 200, data: {
+        peerId: id, messages: [{ id: 1, from: 'other', body: trick }],
+    }}))
+    await run(['connect', root, 'Sky', 'ABCD-2345', 'Non-Elves', 'Studio team'])
+    const proc = spawn(process.execPath, [client, 'channel', 'read'], {
+        env: { ...process.env, WORKER_ELVES_HOME: home }, timeout: 10000,
+    })
+    let rawOut = '', rawErr = ''
+    proc.stdout.on('data', chunk => { rawOut += chunk })
+    proc.stderr.on('data', chunk => { rawErr += chunk })
+    proc.stdin.end()
+    const [code] = await once(proc, 'close')
+    assert.equal(code, 0, rawErr)
+    assert.equal(/[\u007f-\u009f\u061c\u200e\u200f\u2028-\u202e\u2066-\u2069]/.test(rawOut), false, 'raw stdout contains zero unescaped C1/DEL/bidi controls')
+    assert.ok(rawOut.includes('\u200d'), 'ZWJ U+200D preserved for emoji')
+    assert.equal(JSON.parse(rawOut).messages[0].body, trick, 'JSON.parse recovers exact original string')
 })
 
 test('watch signals without consuming, read advances the local cursor, sends target the requested member', async t => {
