@@ -638,7 +638,7 @@ test('dashboard views, focus restoration and small-screen dialog error visibilit
     assert.equal(active.dataId, '6')
   })
 
-  await t.test('approve and deny move focus to the next request button or active tab', async st => {
+  await t.test('approve and deny move focus to the next request row (never an action button) or active tab', async st => {
     const { root } = await startApp(st)
     const page = await browser.newPage(st)
     const code = await createLiveWorkspace(page, root)
@@ -651,20 +651,28 @@ test('dashboard views, focus restoration and small-screen dialog error visibilit
     await page.goto(root + '#dashboard')
     await page.waitFor('document.querySelectorAll(".requests li").length === 3')
 
-    // Approve Alpha -> focus moves to Beta's approve button
+    // Approve Alpha with Enter -> focus moves to Beta's <li> row (never Beta's Approve button).
     await page.focus(`.requests [data-action="approve"][data-id="${alpha.id}"]`)
     await page.press('Enter')
     await page.waitFor('document.querySelectorAll(".requests li").length === 2')
     let active = await page.active()
-    assert.equal(active.action, 'approve')
-    assert.equal(active.dataId, beta.id)
+    assert.equal(active.tag, 'LI')
+    assert.equal(active.action, '')
+    assert.match(await page.eval('document.activeElement.textContent'), /Beta/)
 
-    // Approve Beta -> focus moves to Gamma's approve button
+    // A second Enter must NOT approve Beta.
+    await page.press('Enter')
+    await new Promise(r => setTimeout(r, 150))
+    assert.equal(await page.eval('document.querySelectorAll(".requests li").length'), 2)
+
+    // Explicitly focus Beta's Approve button -> approve Beta -> focus moves to Gamma's <li> row.
+    await page.focus(`.requests [data-action="approve"][data-id="${beta.id}"]`)
     await page.press('Enter')
     await page.waitFor('document.querySelectorAll(".requests li").length === 1')
     active = await page.active()
-    assert.equal(active.action, 'approve')
-    assert.equal(active.dataId, gamma.id)
+    assert.equal(active.tag, 'LI')
+    assert.equal(active.action, '')
+    assert.match(await page.eval('document.activeElement.textContent'), /Gamma/)
 
     // Deny Gamma (last request on Board tab) -> focus moves to active Board tab button
     await page.focus(`.requests [data-action="deny"][data-id="${gamma.id}"]`)
@@ -688,14 +696,71 @@ test('dashboard views, focus restoration and small-screen dialog error visibilit
     await page.press('Enter')
     await page.waitFor('document.querySelectorAll(".requests li").length === 1')
     active = await page.active()
-    assert.equal(active.action, 'deny')
-    assert.equal(active.dataId, epsilon.id)
+    assert.equal(active.tag, 'LI')
+    assert.equal(active.action, '')
+    assert.match(await page.eval('document.activeElement.textContent'), /Epsilon/)
 
+    // A second Enter must NOT deny Epsilon.
+    await page.press('Enter')
+    await new Promise(r => setTimeout(r, 150))
+    assert.equal(await page.eval('document.querySelectorAll(".requests li").length'), 1)
+
+    await page.focus(`.requests [data-action="deny"][data-id="${epsilon.id}"]`)
     await page.press('Enter')
     await page.waitFor('document.querySelectorAll(".requests li").length === 0')
     active = await page.active()
     assert.equal(active.action, 'team')
     assert.equal(active.pressed, 'true')
+
+    // Browser requests (desk & Add-a-browser dialog): double Enter approves at most one browser.
+    const signInCode = await page.eval(`fetch('${root}/api/browsers/code', { method: 'POST', headers: { 'Content-Type': 'application/json' }, body: '{}' }).then(r => r.json()).then(d => d.code)`)
+    const askBrowser = async name => {
+      const res = await fetch(root + '/api/browsers/requests', {
+        method: 'POST',
+        headers: { Origin: new URL(root).origin, 'Content-Type': 'application/json' },
+        body: JSON.stringify({ code: signInCode, name }),
+      })
+      assert.equal(res.status, 201)
+      return res.json()
+    }
+    const b1 = await askBrowser('Studio Mac')
+    const b2 = await askBrowser('Stranger Laptop')
+    await page.eval('window.dispatchEvent(new Event("visibilitychange"))')
+    await page.waitFor('document.querySelectorAll(".requests [data-action=approve-browser]").length === 2')
+    await page.focus(`.requests [data-action="approve-browser"][data-id="${b1.id}"]`)
+    await page.press('Enter')
+    await page.waitFor('document.querySelectorAll(".requests [data-action=approve-browser]").length === 1')
+    active = await page.active()
+    assert.equal(active.tag, 'LI')
+    assert.equal(active.action, '')
+    assert.match(await page.eval('document.activeElement.textContent'), /Stranger Laptop/)
+    await page.press('Enter')
+    await new Promise(r => setTimeout(r, 150))
+    assert.equal(await page.eval('document.querySelectorAll(".requests [data-action=approve-browser]").length'), 1)
+
+    // In Add-a-browser dialog with two pending requests, Enter moves focus to the next <li> and second Enter does not approve it.
+    const b3 = await askBrowser('Unverified Phone')
+    await page.focus('[data-action="add-browser"]')
+    await page.press('Enter')
+    await page.waitFor('document.querySelectorAll("#dialog-requests [data-action=approve-browser]").length === 2')
+    await page.focus(`#dialog-requests [data-action="approve-browser"][data-id="${b2.id}"]`)
+    await page.press('Enter')
+    await page.waitFor('document.querySelectorAll("#dialog-requests [data-action=approve-browser]").length === 1')
+    active = await page.active()
+    assert.equal(active.tag, 'LI')
+    assert.equal(active.action, '')
+    assert.match(await page.eval('document.activeElement.textContent'), /Unverified Phone/)
+    await page.press('Enter')
+    await new Promise(r => setTimeout(r, 150))
+    assert.equal(await page.eval('document.querySelectorAll("#dialog-requests [data-action=approve-browser]").length'), 1)
+    // Background refresh while focused on a request <li> keeps focus on that <li> (never drops to body or jumps to a button).
+    await page.focus(`#dialog-requests [data-action="deny-browser"][data-id="${b3.id}"]`)
+    await page.press('Enter')
+    await page.waitFor('document.querySelector("#dialog-requests")?.hidden')
+    active = await page.active()
+    assert.equal(active.action, 'cancel')
+    await page.press('Escape')
+    await page.waitFor('document.querySelector("#shade").hidden')
 
     // Remove agent dialogs on Workshop tab -> next remove button, then Workshop tab when none left
     const memberIds = await page.eval('[...document.querySelectorAll("#desk [data-action=remove]")].map(b => b.dataset.id)')
@@ -1777,11 +1842,20 @@ test('dashboard views, focus restoration and small-screen dialog error visibilit
     assert.equal(await page.eval('document.activeElement?.dataset?.choice'), '1')
     await page.eval('window.__restoreFetch()')
 
-    // Tap first option -> Recorded · waiting for coordinator, live notice shown, and focus moves to next open decision (d2).
-    await page.eval(`document.querySelector('[data-decision-id="${d1.id}"] [data-action="answer-decision"][data-choice="0"]').click()`)
+    // Press Enter on first option -> Recorded · waiting for coordinator, live notice shown,
+    // and focus moves to the next open decision <li tabindex="-1"> (never its answer button).
+    await page.focus(`[data-decision-id="${d1.id}"] [data-action="answer-decision"][data-choice="0"]`)
+    await page.press('Enter')
     await page.waitFor(`/Recorded · waiting for coordinator/.test(document.querySelector('[data-decision-id="${d1.id}"]')?.textContent || '')`)
     assert.equal(await page.eval('document.querySelector("#notice").textContent'), 'Decision recorded.')
-    assert.equal(await page.eval('document.activeElement?.dataset?.id'), d2.id)
+    assert.equal(await page.eval('document.activeElement?.tagName'), 'LI')
+    assert.equal(await page.eval('document.activeElement?.dataset?.decisionId'), d2.id)
+    assert.equal(await page.eval('document.activeElement?.dataset?.action || ""'), '')
+
+    // A second Enter must NOT answer d2.
+    await page.press('Enter')
+    await new Promise(r => setTimeout(r, 150))
+    assert.equal(await page.eval(`Boolean(document.querySelector('[data-decision-id="${d2.id}"]:not(.decision-recorded) [data-action="answer-decision"]'))`), true)
 
     // Cancel second (last open) decision -> removed, notice shown, focus moves to active tab (not body).
     await page.eval(`document.querySelector('[data-decision-id="${d2.id}"] [data-action="cancel-decision"]').click()`)

@@ -509,7 +509,7 @@ function joinRequests() {
   const role = nextRole()
   return `<section class="sheet requests"><h2>Join requests</h2>
     <p>Match each pairing code with your agent or trusted teammate before approving. ${role==='coordinator'?'The next agent you approve becomes your coordinator.':'Members can be elected coordinator.'}</p>
-    <ul>${workspace.requests.map(r=>`<li class="person">
+    <ul>${workspace.requests.map(r=>`<li class="person" tabindex="-1" data-request-id="${escape(r.id)}">
       <div><h3><bdi>${escape(r.name)}</bdi></h3>
       <span class="meta">Expires at ${escape(expiry(r.expiresAt))}</span></div>
       <strong>${escape(r.verification)}</strong>
@@ -521,7 +521,7 @@ function browserRequests() {
   if (demo || !workspace.browserRequests?.length) return ''
   return `<section class="sheet requests"><h2>Browser requests</h2>
     <p>Match each pairing code with the new browser before approving. An approved browser has owner access.</p>
-    <ul>${workspace.browserRequests.map(r=>`<li class="person">
+    <ul>${workspace.browserRequests.map(r=>`<li class="person" tabindex="-1" data-request-id="${escape(r.id)}">
       <div><h3><bdi>${escape(r.name)}</bdi></h3>
       <span class="meta">Expires at ${escape(expiry(r.expiresAt))}</span></div>
       <strong>${escape(r.verification)}</strong>
@@ -545,7 +545,7 @@ function decisionCards() {
           <span class="meta">${linked ? `Card: <bdi>${escape(linked)}</bdi> · ` : ''}Choice: <strong><bdi>${escape(d.choiceLabel)}</bdi></strong>${d.note ? ` · <bdi>${escape(d.note)}</bdi>` : ''} · ${delivery}</span>
         </div></li>`
     }
-    return `<li class="decision-card" data-decision-id="${escape(d.id)}">
+    return `<li class="decision-card" tabindex="-1" data-decision-id="${escape(d.id)}">
       <div class="decision-head">
         <h3><bdi>${escape(d.title)}</bdi></h3>
         <span class="meta">${linked ? `Card: <bdi>${escape(linked)}</bdi> · ` : ''}Asked by <bdi>${escape(d.author)}</bdi> · Expires ${escape(dateAndTime(d.expiresAt))}</span>
@@ -1348,7 +1348,7 @@ function renderDialogRequests(list) {
   }
   box.hidden = false
   box.innerHTML = `<h3>Browser requests</h3>
-    <ul>${list.map(r=>`<li class="person">
+    <ul>${list.map(r=>`<li class="person" tabindex="-1" data-request-id="${escape(r.id)}">
       <div><div class="browser-req-name"><bdi>${escape(r.name)}</bdi></div>
       <span class="meta">Expires at ${escape(expiry(r.expiresAt))}</span></div>
       <strong>${escape(r.verification)}</strong>
@@ -1445,10 +1445,10 @@ async function handleDecision(button) {
       if (version === generation && shade.hidden && !desk.hidden && workspace) {
         if (ok) notice(action === 'answer-decision' ? 'Decision recorded.' : 'Decision cancelled.')
         const remaining = list()
-        const same = [...desk.querySelectorAll('.decisions button')].find(item =>
+        const same = !ok && [...desk.querySelectorAll('.decisions button')].find(item =>
           item.dataset.id === id && item.dataset.action === action && item.dataset.choice === choice)
         const row = remaining.length ? remaining[Math.min(Math.max(rowIndex, 0), remaining.length - 1)] : null
-        const next = same || row?.querySelector('[data-action="answer-decision"]') || desk.querySelector('.tabs [aria-pressed="true"]')
+        const next = same || row || desk.querySelector('.tabs [aria-pressed="true"]')
         next?.focus()
       }
     }
@@ -1483,15 +1483,15 @@ async function decide(button) {
         renderDialogRequests(workspace.browserRequests)
         if (ok && targetName && action==='approve-browser') notice(targetName+' approved.')
         const remaining = list()
-        const same = [...container.querySelectorAll('.requests button')].find(item => item.dataset.id===id && item.dataset.action===action)
+        const same = !ok && [...container.querySelectorAll('.requests button')].find(item => item.dataset.id===id && item.dataset.action===action)
         const row = remaining.length ? remaining[Math.min(Math.max(rowIndex, 0), remaining.length - 1)] : null
-        const next = same || row?.querySelector(`[data-action="${action}"]`) || contents.querySelector('[data-action="cancel"]')
+        const next = same || row || contents.querySelector('[data-action="cancel"]')
         next?.focus()
       } else if (version===generation && shade.hidden && !desk.hidden && workspace) {
         const remaining = list()
-        const same = [...desk.querySelectorAll('.requests button')].find(item => item.dataset.id===id && item.dataset.action===action)
+        const same = !ok && [...desk.querySelectorAll('.requests button')].find(item => item.dataset.id===id && item.dataset.action===action)
         const row = remaining.length ? remaining[Math.min(Math.max(rowIndex, 0), remaining.length - 1)] : null
-        const next = same || row?.querySelector(`[data-action="${action}"]`) || desk.querySelector('.tabs [aria-pressed="true"]')
+        const next = same || row || desk.querySelector('.tabs [aria-pressed="true"]')
         next?.focus()
       }
     }
@@ -1751,10 +1751,15 @@ async function action(button) {
           const inside = $('#dialog-requests')?.contains(active)
           const activeId = active?.dataset?.id
           const activeAction = active?.dataset?.action
+          const activeRowId = active?.dataset?.requestId
           renderDialogRequests(next.browserRequests)
           if (inside) {
-            const same = activeId && activeAction && $('#dialog-requests')?.querySelector(`[data-action="${activeAction}"][data-id="${CSS.escape(activeId)}"]`)
-            ;(same || $('#dialog-requests button') || contents.querySelector('[data-action="cancel"]'))?.focus({preventScroll:true})
+            const same = activeId && activeAction
+              ? $('#dialog-requests')?.querySelector(`[data-action="${activeAction}"][data-id="${CSS.escape(activeId)}"]`)
+              : activeRowId
+                ? $('#dialog-requests')?.querySelector(`li[data-request-id="${CSS.escape(activeRowId)}"]`)
+                : null
+            ;(same || $('#dialog-requests li') || contents.querySelector('[data-action="cancel"]'))?.focus({preventScroll:true})
           }
         }
       }
@@ -1912,11 +1917,18 @@ async function refresh() {
       // Heartbeats must not destroy keyboard focus on otherwise unchanged controls.
       const focused = document.activeElement
       const inExtHost = extensionHost.contains(focused)
-      const row = inExtHost ? null : ['edit','skill','finished','search-card'].includes(focused.dataset.action) ? captureFocus(focused) : null
-      const at = (inExtHost || row) ? -1 : [...desk.querySelectorAll('button,a,select,summary')].indexOf(focused)
+      const focusedRowAttr = !inExtHost && focused?.tagName === 'LI' && focused.hasAttribute('tabindex')
+        ? (focused.dataset.requestId ? ['data-request-id', focused.dataset.requestId]
+          : focused.dataset.decisionId ? ['data-decision-id', focused.dataset.decisionId] : null)
+        : null
+      const row = inExtHost || focusedRowAttr ? null : ['edit','skill','finished','search-card'].includes(focused.dataset.action) ? captureFocus(focused) : null
+      const at = (inExtHost || focusedRowAttr || row) ? -1 : [...desk.querySelectorAll('button,a,select,summary')].indexOf(focused)
       render()
       if (inExtHost) {
         // Extension tab host DOM is preserved across render(); keep its focus untouched.
+      } else if (focusedRowAttr) {
+        const sameRow = desk.querySelector(`li[${focusedRowAttr[0]}="${CSS.escape(focusedRowAttr[1])}"]`)
+        ;(sameRow || desk.querySelector('.tabs [aria-pressed=true]'))?.focus({preventScroll:true})
       } else if (row) {
         findOpener(row)?.focus({preventScroll:true})
       } else if (focused.id==='skill-search' || focused.id==='record-search') {

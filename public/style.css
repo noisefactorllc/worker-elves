@@ -62,7 +62,7 @@ a,button,input,textarea,select{font:inherit;color:inherit}
 a{text-decoration:none}
 button{background:transparent;border:0;padding:0;cursor:pointer}
 button,a{touch-action:manipulation}
-:is(button,a,input,textarea,select,summary):focus-visible{outline:var(--hf-focus-ring-width) solid var(--hf-focus-ring-color);outline-offset:var(--hf-focus-ring-offset)}
+:is(button,a,input,textarea,select,summary,.requests li[tabindex="-1"]):focus-visible{outline:var(--hf-focus-ring-width) solid var(--hf-focus-ring-color);outline-offset:var(--hf-focus-ring-offset)}
 button:disabled{opacity:.6;cursor:progress}
 :is(input,textarea,select):disabled{color:var(--hf-text-muted);cursor:not-allowed}
 :is(button,a,summary):active:not(:disabled){opacity:.85}
