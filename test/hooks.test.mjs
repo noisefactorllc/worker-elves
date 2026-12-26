@@ -601,4 +601,162 @@ test('bind/unbind, print-config with --node, offline check, and guide local sett
   assert.ok(text.includes('.claude/settings.local.json'))
   assert.ok(text.includes('~/.claude/settings.json'))
   assert.doesNotMatch(text, /(?:^|[^~\/])\.claude\/settings\.json\b/)
+  assert.match(text, /stop_hook_active is false/)
+})
+
+test('f81a1e14: strict workshop-only watch argv matching and bounded Stop watch enforcement', async t => {
+  const env = { WORKER_ELVES_PROFILE: 'river' }
+
+  // Negative cases: never treat channel watch, wrappers, unrelated scripts, bad flags/durations, or broken quotes as workshop watch.
+  const invalidTasks = [
+    { status: 'running', command: 'node elf.mjs channel watch 300 --profile river' },
+    { status: 'running', command: 'node /abs/elf.mjs channel watch --profile river' },
+    { status: 'running', command: 'echo watch --profile river' },
+    { status: 'running', command: 'node /abs/other.mjs watch 300 --profile river' },
+    { status: 'running', command: 'node elf.mjs watch 300 --profile river --profile river' },
+    { status: 'running', command: 'node elf.mjs watch 300' },
+    { status: 'running', command: 'node elf.mjs watch 300 --profile=river' },
+    { status: 'running', command: 'node elf.mjs watch 0 --profile river' },
+    { status: 'running', command: 'node elf.mjs watch 301 --profile river' },
+    { status: 'running', command: 'node elf.mjs watch 30.5 --profile river' },
+    { status: 'running', command: 'node "/abs/elf.mjs watch 300 --profile river' },
+    { status: 'running', command: 'node "" elf.mjs watch 300 --profile river' },
+    { status: 'running', command: 'node elf.mjs watch 300 --profile river && echo hi' },
+    { status: 'running', command: 'bash -c "node elf.mjs watch 300 --profile river"' },
+    { status: 'running', command: 'node elf.mjs watch 300 --profile river...' },
+    { status: 'running', type: 'agent', command: 'node elf.mjs watch 300 --profile river' },
+    { status: 'completed', type: 'shell', command: 'node elf.mjs watch 300 --profile river' },
+  ]
+  for (const task of invalidTasks) {
+    assert.equal(hasRunningWatch({ background_tasks: [task] }, 'river'), false, `must reject: ${JSON.stringify(task)}`)
+  }
+
+  // Positive cases: quoted absolute paths (POSIX/Windows), shell/monitor type, --profile before or after watch, default or valid seconds.
+  const validTasks = [
+    { status: 'running', command: '"/opt/homebrew/bin/node" "/Users/me/My Files/elf.mjs" watch 300 --profile river' },
+    { status: 'running', type: 'shell', command: '"C:\\Program Files\\nodejs\\node.exe" "C:\\Users\\me\\elf.mjs" --profile river watch 300' },
+    { status: 'running', type: 'monitor', command: "node '/abs/path/elf.mjs' watch --profile river" },
+    { status: 'running', command: 'node /abs/elf.mjs watch --profile river 60' },
+  ]
+  for (const task of validTasks) {
+    assert.equal(hasRunningWatch({ background_tasks: [task] }, 'river'), true, `must accept: ${JSON.stringify(task)}`)
+  }
+
+  // SessionStart with channel watch only MUST retain the workshop watch reminder.
+  const sessionChannelOnly = JSON.parse(handleHook({
+    event: 'SessionStart',
+    harness: 'claude',
+    payload: {
+      source: 'startup',
+      background_tasks: [{ status: 'running', command: 'node /abs/elf.mjs channel watch 300 --profile river' }],
+    },
+    env,
+    guardRunner: () => ({ ok: true, clear: false, issues: [{ action: 'watch' }] }),
+  }))
+  assert.match(sessionChannelOnly.hookSpecificOutput.additionalContext, /keep watch 300 running/)
+
+  // Both harnesses: explicit stop_hook_active:false + watch-only + unconfirmed task -> single bounded block; replay true -> silent & 0 guard calls.
+  for (const harness of ['claude', 'codex']) {
+    let calls = 0
+    const runner = () => { calls++; return { ok: true, clear: false, issues: [{ action: 'watch' }] } }
+    const first = handleHook({ event: 'Stop', harness, payload: { stop_hook_active: false }, env, guardRunner: runner })
+    assert.equal(calls, 1)
+    const parsed = JSON.parse(first)
+    assert.equal(parsed.decision, 'block')
+    assert.match(parsed.reason, /watch 300 --profile river/)
+    assert.match(parsed.reason, /never start a duplicate watch/)
+    assert.match(parsed.reason, /explicit user stop/)
+
+    const replay = handleHook({ event: 'Stop', harness, payload: { stop_hook_active: true }, env, guardRunner: runner })
+    assert.equal(replay, harness === 'codex' ? '{}\n' : '')
+    assert.equal(calls, 1, 'replay must not invoke guard again')
+  }
+
+  // Claude with real workshop watch + explicit stop_hook_active:false stays silent; channel-only watch blocks once.
+  assert.equal(handleHook({
+    event: 'Stop',
+    harness: 'claude',
+    payload: {
+      stop_hook_active: false,
+      background_tasks: [{ status: 'running', command: 'node /abs/elf.mjs watch 300 --profile river' }],
+    },
+    env,
+    guardRunner: () => ({ ok: true, clear: false, issues: [{ action: 'watch' }] }),
+  }), '')
+  const channelStop = JSON.parse(handleHook({
+    event: 'Stop',
+    harness: 'claude',
+    payload: {
+      stop_hook_active: false,
+      background_tasks: [{ status: 'running', command: 'node /abs/elf.mjs channel watch 300 --profile river' }],
+    },
+    env,
+    guardRunner: () => ({ ok: true, clear: false, issues: [{ action: 'watch' }] }),
+  }))
+  assert.equal(channelStop.decision, 'block')
+
+  // Claude real workshop watch + real reply still blocks for reply (without watch text).
+  const watchAndReply = JSON.parse(handleHook({
+    event: 'Stop',
+    harness: 'claude',
+    payload: {
+      stop_hook_active: false,
+      background_tasks: [{ status: 'running', command: 'node /abs/elf.mjs watch 300 --profile river' }],
+    },
+    env,
+    guardRunner: () => ({ ok: true, clear: false, issues: [{ action: 'reply', memberId: 'M9', messageId: 77 }, { action: 'watch' }] }),
+  }))
+  assert.equal(watchAndReply.decision, 'block')
+  assert.match(watchAndReply.reason, /reply to M9 \(message 77\)/)
+  assert.doesNotMatch(watchAndReply.reason, /keep watch 300 running/)
+
+  // Recovery after transient 503 and hung GET preserves pending reply ID and creates no cursor files.
+  const { home } = makeEnv(t)
+  const { createServer } = await import('node:http')
+  const { writeFileSync: writeF, existsSync, mkdirSync: mkdirS } = await import('node:fs')
+  const { dirname: dirOf } = await import('node:path')
+  const { spawn } = await import('node:child_process')
+  mkdirS(home, { recursive: true, mode: 0o700 })
+  let mode = '503'
+  const hung = []
+  const srv = createServer((req, res) => {
+    if (mode === '503') { res.writeHead(503).end('{}'); return }
+    if (mode === 'hang') { hung.push(res); return }
+    res.writeHead(200, { 'Content-Type': 'application/json' }).end(JSON.stringify({
+      id: 'lead-1', role: 'coordinator',
+      members: [{ id: 'lead-1', role: 'coordinator' }, { id: 'm-1', role: 'member' }],
+      guard: { issues: [{ memberId: 'm-1', action: 'reply', messageId: 99, waitingSeconds: 5 }] },
+    }))
+  })
+  await new Promise(r => srv.listen(0, '127.0.0.1', r))
+  t.after(() => { for (const r of hung) r.destroy(); srv.close() })
+  const port = srv.address().port
+  writeF(join(home, 'river.json'), JSON.stringify({
+    root: `http://127.0.0.1:${port}/elves`, id: 'lead-1', token: 'tok_12345678901234567890', name: 'Lead',
+  }), { mode: 0o600 })
+  const liveEnv = { ...process.env, WORKER_ELVES_HOME: home, WORKER_ELVES_PROFILE: 'river' }
+  const realElf = join(dirOf(hooksBin), 'elf.mjs')
+  const runStopAsync = timeout => new Promise((resolve, reject) => {
+    const child = spawn(process.execPath, [hooksBin, 'hook', 'Stop', '--harness', 'claude', '--client', realElf, '--timeout', String(timeout)], { env: liveEnv })
+    let stdout = ''
+    child.stdout.setEncoding('utf8')
+    child.stdout.on('data', chunk => { stdout += chunk })
+    child.on('error', reject)
+    child.on('close', code => resolve({ code, stdout }))
+    child.stdin.end(JSON.stringify({ stop_hook_active: false }))
+  })
+  const r503 = await runStopAsync(1000)
+  assert.equal(r503.code, 0)
+  assert.equal(r503.stdout, '')
+  mode = 'hang'
+  const rHang = await runStopAsync(200)
+  assert.equal(rHang.code, 0)
+  assert.equal(rHang.stdout, '')
+  mode = 'ok'
+  const rOk = await runStopAsync(2000)
+  assert.equal(rOk.code, 0)
+  const recovered = JSON.parse(rOk.stdout)
+  assert.equal(recovered.decision, 'block')
+  assert.match(recovered.reason, /reply to m-1 \(message 99\)/)
+  assert.equal(existsSync(join(home, 'river.json.cursor')), false, 'guard hook must never write cursor files')
 })

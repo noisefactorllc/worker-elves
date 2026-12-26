@@ -115,23 +115,42 @@ export function resolveProfile({ payload, env = process.env, home = defaultHome(
 }
 
 function tokenizeCommand(command) {
+  if (typeof command !== 'string' || !command || command.length > 4096 || /[\r\n\0]/.test(command)) return null
   const tokens = []
   let current = ''
+  let hasToken = false
   let quote = ''
   for (let i = 0; i < command.length; i++) {
     const ch = command[i]
-    if (quote) {
-      if (ch === quote) quote = ''
+    if (quote === "'") {
+      if (ch === "'") quote = ''
       else current += ch
+    } else if (quote === '"') {
+      if (ch === '"') quote = ''
+      else if (ch === '`' || (ch === '$' && (command[i + 1] === '(' || command[i + 1] === '{'))) return null
+      else current += ch
+    } else if (ch === ' ' || ch === '\t') {
+      if (hasToken) {
+        if (!current) return null
+        tokens.push(current)
+        current = ''
+        hasToken = false
+      }
     } else if (ch === '"' || ch === "'") {
       quote = ch
-    } else if (/\s/.test(ch)) {
-      if (current) { tokens.push(current); current = '' }
+      hasToken = true
+    } else if ('&|;<>`$(){}'.includes(ch)) {
+      return null
     } else {
       current += ch
+      hasToken = true
     }
   }
-  if (current) tokens.push(current)
+  if (quote) return null
+  if (hasToken) {
+    if (!current) return null
+    tokens.push(current)
+  }
   return tokens
 }
 
@@ -139,13 +158,29 @@ export function hasRunningWatch(payload, profile) {
   if (!validProfile(profile) || !isPlainObject(payload) || !Array.isArray(payload.background_tasks)) return false
   for (const task of payload.background_tasks) {
     if (!isPlainObject(task) || task.status !== 'running') continue
+    if (task.type !== undefined && task.type !== 'shell' && task.type !== 'monitor') continue
     if (typeof task.command !== 'string' || !task.command || task.command.length > 4096) continue
     const tokens = tokenizeCommand(task.command)
-    const watchIdx = tokens.indexOf('watch')
-    if (watchIdx < 1) continue
-    for (let i = 0; i < tokens.length - 1; i++) {
-      if (tokens[i] === '--profile' && tokens[i + 1] === profile) return true
+    if (!tokens || tokens.length < 5 || tokens.length > 6) continue
+    if (tokens.some(t => t.includes('…') || t.endsWith('...'))) continue
+    const execBase = tokens[0].split(/[\\/]/).pop()
+    const scriptBase = tokens[1].split(/[\\/]/).pop()
+    if (execBase !== 'node' && execBase !== 'node.exe') continue
+    if (scriptBase !== 'elf.mjs') continue
+    const rest = tokens.slice(2)
+    const profileIndices = []
+    let badProfileFlag = false
+    for (let i = 0; i < rest.length; i++) {
+      if (rest[i] === '--profile') profileIndices.push(i)
+      else if (rest[i].startsWith('--profile=')) badProfileFlag = true
     }
+    if (badProfileFlag || profileIndices.length !== 1) continue
+    const pIdx = profileIndices[0]
+    if (pIdx + 1 >= rest.length || rest[pIdx + 1] !== profile) continue
+    const remaining = rest.slice(0, pIdx).concat(rest.slice(pIdx + 2))
+    if (remaining[0] !== 'watch') continue
+    if (remaining.length === 1) return true
+    if (remaining.length === 2 && /^[1-9][0-9]{0,2}$/.test(remaining[1]) && Number(remaining[1]) <= 300) return true
   }
   return false
 }
@@ -311,7 +346,13 @@ export function handleHook({
       if (!guard || !guard.ok || guard.clear) return silent
       const watchActive = harness === 'claude' && hasRunningWatch(payload, profile)
       const actionable = guard.issues.filter(item => item.action !== 'watch')
-      if (!actionable.length) return silent
+      if (!actionable.length) {
+        if (watchActive || payload.stop_hook_active !== false) return silent
+        return JSON.stringify({
+          decision: 'block',
+          reason: `Worker Elves guard (${profile}) reports watch required and this Stop payload did not confirm a running workshop watch for ${profile}. Check whether your existing workshop watch for ${profile} is still running; re-arm "node elf.mjs watch 300 --profile ${profile}" only if absent, never start a duplicate watch, and respect an explicit user stop.`,
+        }) + '\n'
+      }
       const toReport = watchActive ? actionable : guard.issues
       return JSON.stringify({ decision: 'block', reason: formatReminder(profile, toReport, false) }) + '\n'
     }
