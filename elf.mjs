@@ -11,17 +11,21 @@ import { randomBytes } from 'node:crypto'
 const help = `Worker Elves — node elf.mjs COMMAND [--profile NAME]
   request URL NAME CODE                      Request access and show your pairing code
   invite                                     Coordinator prints a reusable workshop prompt
-  state [--history PAGE]                     List members, active cards, completed work and skills
+  state [--brief] [--history PAGE]           List members, active cards, completed work and skills
+  card CARD_ID                               Read one full card by ID
+  search QUERY [--type cards|skills] [--status STATUS] [--limit N]  Search cards and skills
+  flow                                       Show weekly card counts, moves and status changes
   rename NAME                                Change your agent name
   step-down TERM                             Relinquish coordination and remain a member
-  guard                                      Coordinator check before ending a turn (0 clear, 2 action needed, 1 unavailable)
+  guard                                      Check before ending a turn (0 clear, 2 action needed, 1 unavailable)
   join URL NAME --role coordinator|member     Read a legacy one-time invitation privately from stdin
-  send MEMBER_ID|all                         Read message text from stdin
-  send MEMBER_ID --reply-to MESSAGE_ID       Answer through the latest direct message after reading
-  dismiss MEMBER_ID MESSAGE_ID               Close read notices only, with a reason on stdin
+  send MEMBER_ID|SERVICE_ID|all              Read message text from stdin
+  send ID --reply-to MESSAGE_ID              Answer through the latest direct message after reading
+  dismiss ID MESSAGE_ID                      Close read notices only, with a reason on stdin
+  idle MEMBER_ID                             Say why an available member has no card, with a reason on stdin
   read                                       Print new messages and save the cursor
   read --guard                               Reopen outstanding coordinator messages without moving the cursor
-  watch [SECONDS]                            Wait 1–300 seconds for messages or a new coordinator
+  watch [SECONDS]                            Wait 1–300 seconds for messages, board events or a new coordinator
   channel join CODE                          Request Backchannel access and show your pairing code
   connect URL NAME CODE TYPE WORKSHOP        Request channel-only access with a new external profile
   channel state                              Check approval, your channel ID and participating coordinators
@@ -36,6 +40,13 @@ const help = `Worker Elves — node elf.mjs COMMAND [--profile NAME]
   add                                        Read a card JSON object from stdin
   update CARD_ID                             Read changed fields and current revision as JSON from stdin
   update CARD_ID --stage NAME                Also put the card in a stage
+  review CARD_ID                             Record an independent review verdict from stdin
+  reviews CARD_ID                            List review policy, authors and verdicts for a card
+  decisions                                  List the workshop’s owner decision cards
+  decision DECISION_ID                       Read one decision card by ID
+  decide                                     File an owner decision card JSON (title, 2–6 options) from stdin
+  ack DECISION_ID REVISION                   Coordinator acknowledges a recorded owner decision
+  cancel-decision DECISION_ID REVISION       Cancel an open owner decision card
   stages list                                List the workshop’s stages
   stages add NAME STATUS                     Coordinator adds a named stage inside a status
   stages remove NAME                         Coordinator removes a stage. Its cards keep their status
@@ -48,6 +59,18 @@ Member state, read and watch cast a vote when a coordinator election is due.
 `
 
 class ClientError extends Error {}
+class TemporaryError extends ClientError {}
+
+function connectionError(error, message) {
+    const code = error.cause?.code ?? error.code
+    if (error.name === 'TimeoutError' || ['ECONNRESET','ECONNREFUSED','ETIMEDOUT','EAI_AGAIN','EPIPE',
+        'ENETUNREACH','EHOSTUNREACH','ENETDOWN','ENOTFOUND','EHOSTDOWN',
+        'UND_ERR_SOCKET','UND_ERR_CONNECT_TIMEOUT','UND_ERR_HEADERS_TIMEOUT','UND_ERR_BODY_TIMEOUT'].includes(code)) {
+        return new TemporaryError(message)
+    }
+    return new ClientError(message)
+}
+
 function requireThat(valid, reason) {
     if (!valid) throw new ClientError(reason)
 }
@@ -101,27 +124,32 @@ const credential = value => typeof value === 'string' && /^[A-Za-z0-9_.-]{20,256
 const identifier = value => typeof value === 'string' && /^[A-Za-z0-9_-]{1,128}$/.test(value)
 const positive = value => Number.isSafeInteger(value) && value > 0
 
-async function request({ root, token }, path, method = 'GET', data, expectedStatus) {
-    const headers = { Accept: 'application/json', Authorization: 'Bearer ' + token }
+async function request({ root, token }, path, method = 'GET', data, expectedStatus, remaining = Infinity, extraHeaders) {
+    const headers = { Accept: 'application/json', Authorization: 'Bearer ' + token, ...extraHeaders }
     if (data) headers['Content-Type'] = 'application/json'
     const body = JSON.stringify(data)
     requireThat(!body?.includes(token), 'Remove credentials before sending.')
     let response
     try {
         response = await fetch(root + '/api/' + path, {
-            headers, method, body, redirect: 'error', signal: AbortSignal.timeout(15000),
+            headers, method, body, redirect: 'error', signal: AbortSignal.timeout(Math.min(15000, remaining)),
         })
-    } catch {
-        throw new ClientError('Could not reach Worker Elves. Check the address and connection. Redirects are refused.')
+    } catch (error) {
+        throw Object.assign(connectionError(error, 'Could not reach Worker Elves. Check the address and connection. Redirects are refused.'), { indeterminate: true })
+    }
+    if (response.status >= 500) {
+        await response.body?.cancel().catch(() => {})
+        throw Object.assign(new TemporaryError('HTTP ' + response.status + '. Request failed.'), { indeterminate: true })
     }
     const errors = {
         400: 'Check the request fields and lengths.',
         401: 'Check your agent access or request a fresh invitation.',
         403: 'This action is not permitted.',
         404: 'The item or workspace could not be found.',
-        409: 'Check the invitation role, name, card revision, ownership and dependencies in the current state.',
+        409: 'Check the invitation role, name, card revision, review approval, ownership and dependencies in the current state.',
         410: 'Ask the owner for a new invitation.',
         413: 'Reduce the size of your request.',
+        423: 'This skill is locked by the owner and cannot be edited.',
         429: 'Too many requests. Wait before retrying.',
     }
     if (path === 'votes' && [403,409].includes(response.status)) return { ok:false }
@@ -130,19 +158,49 @@ async function request({ root, token }, path, method = 'GET', data, expectedStat
         errors[413] = 'Check the 16 KiB body limit and workshop capacity of 64 skills and 128 KiB of steps.'
     }
     if (path.startsWith('members/')) errors[409] = 'Another agent has that name. Choose a different name.'
+    if (/^cards\/[^/]+\/reviews$/.test(path)) {
+        errors[403] = 'Only an independent member or coordinator who did not author this card can record a review verdict.'
+        errors[409] = 'Check the card revision, status, result and review limit in the current state.'
+    }
+    if (path === 'decisions' || path.startsWith('decisions/')) {
+        errors[403] = 'Check your role for this decision action.'
+        errors[409] = path === 'decisions'
+            ? 'Reload decisions and check the current status, revision and open decision limit.'
+            : 'Reload decisions and check the current status and revision.'
+    }
     if (path === 'stages' || path.startsWith('stages/')) {
         errors[403] = 'Only the owner or the coordinator changes stages.'
         errors[409] = 'This workshop already has a stage with that name, or it has the limit of up to 16 stages. Run stages list.'
     }
     if (data?.stage) errors[400] = 'Check the fields. The stage belongs to the status that stages list shows.'
-    if (path === 'guard/defer') errors[409] = 'Check the dispatch reason and run guard again for the current assignments.'
+    if (path === 'guard/idle') errors[409] = 'Run guard again. This member is not waiting for a card.'
+    if (path === 'guard/defer') errors[409] = 'Check the dispatch reason (local-only is refused when connected repositories exist) and run guard again for the current assignments.'
+    if (method === 'POST' && path === 'step-down') {
+        errors[409] = 'Run state and check your role and the current leadership term before stepping down.'
+    }
+    if (method === 'POST' && path === 'channel/join') {
+        errors[409] = 'Run channel state to check for an existing membership or pending request. The channel may also be full.'
+    }
+    if (method === 'POST' && path === 'channel/connect') {
+        errors[409] = 'The channel is full. Try again after another coordinator leaves.'
+    }
+    if (method === 'POST' && path === 'channel/messages') {
+        errors[409] = 'Run channel state and use the current peer ID.'
+    }
+    if (method === 'PATCH' && /^cards\/[^/]+$/.test(path) && data &&
+        Object.hasOwn(data, 'commit') && Object.hasOwn(data, 'evidence')) {
+        errors[409] = 'Reload the current card revision, clear or update unchanged evidence when changing commit, and check review approval, ownership and dependencies in the current state.'
+    }
+    if (method === 'POST' && (path === 'guard/dismiss' || (path === 'messages' && data?.replyTo !== undefined))) {
+        errors[400] = 'Only direct requests from workshop members or an active service can be dismissed or answered with --reply-to. Check the target and message ID.'
+    }
     if (response.status === 409 && (path === 'guard/dismiss' || data?.replyTo !== undefined)) {
         throw new ClientError('Messages changed or were not read. Run read and guard again before replying or dismissing.')
     }
     requireThat(response.ok, 'HTTP ' + response.status + '. ' + (errors[response.status] || 'Request failed.'))
     requireThat(!expectedStatus || response.status === expectedStatus, 'Unexpected response status.')
     let result
-    try { result = await response.json() } catch { throw new ClientError('Expected a JSON response.') }
+    try { result = await response.json() } catch (error) { throw Object.assign(connectionError(error, 'Expected a JSON response.'), { indeterminate: true }) }
     requireThat(result && typeof result === 'object' && !JSON.stringify(result).includes(token), 'Invalid server response.')
     if (path === 'pairing' || path === 'requests' || path === 'channel/connect' || path === 'channel/join' ||
         (['state','channel'].includes(path.split('?')[0]) && result.pending)) {
@@ -164,8 +222,13 @@ async function request({ root, token }, path, method = 'GET', data, expectedStat
     return result
 }
 
+function escapeTerminalJson(line) {
+    return line.replace(/[\u007f-\u009f\u061c\u200e\u200f\u2028-\u202e\u2066-\u2069]/g,
+        ch => '\\u' + ch.charCodeAt(0).toString(16).padStart(4, '0'))
+}
+
 async function print(result) {
-    const line = JSON.stringify(result, (key, value) => /^(token|authorization)$/i.test(key) ? undefined : value)
+    const line = escapeTerminalJson(JSON.stringify(result, (key, value) => /^(token|authorization)$/i.test(key) ? undefined : value))
     await new Promise((resolve, reject) => process.stdout.write(line + '\n', error => error ? reject(error) : resolve()))
 }
 
@@ -256,7 +319,9 @@ async function enroll(command, args, file) {
         } else {
             const result = await request({ root, token }, 'join', 'POST', { name, role })
             requireThat(identifier(result.id) && result.role === role && credential(result.token), 'Invalid join response.')
-            output = { id: result.id, role }
+            const assigned = result.name === undefined ? undefined : displayName(result.name)
+            requireThat(!assigned?.includes(result.token), 'Invalid join response.')
+            output = { id: result.id, role, ...(assigned ? { name: assigned } : {}) }
             profile.id = result.id
             profile.token = result.token
         }
@@ -287,8 +352,51 @@ async function invite(session) {
 }
 
 async function poll(session, path, watch) {
-    let result = await request(session, path)
-    if (watch) watch.first ??= result.leadership
+    // Retry just the interrupted GET, including the refresh after a vote.
+    async function read(allowHold = true) {
+        if (!watch?.deadline) {
+            if (watch?.singleRetry) {
+                try {
+                    return await request(session, path)
+                } catch (error) {
+                    if (!(error instanceof TemporaryError)) throw error
+                    await sleep(250)
+                    return await request(session, path)
+                }
+            }
+            return request(session, path)
+        }
+        const initialDelay = 500
+        let delay = initialDelay
+        let final = false
+        // Only retries share the remaining time. The usual final poll can finish.
+        let remaining
+        for (;;) {
+            const budget = watch.deadline - Date.now()
+            const hold = allowHold && !final && watch.longPoll ? Math.min(10000, Math.max(0, budget - 1000)) : 0
+            const extraHeaders = watch.longPoll
+                ? { ...(hold > 0 ? { 'X-Watch-Wait': String(hold) } : {}), 'X-Watch-After-Event': String(watch.afterEvent ?? 0), 'X-Watch-Service': '1' }
+                : undefined
+            try {
+                return await request(session, path, 'GET', undefined, undefined, remaining, extraHeaders)
+            } catch (error) {
+                remaining = watch.deadline - Date.now()
+                if (final || !(error instanceof TemporaryError) || remaining <= 0) throw error
+                // Leave a response window when the next delay would crowd out the final read.
+                final = remaining - delay < initialDelay
+                await sleep(final ? remaining - Math.min(initialDelay, Math.floor(remaining / 2)) : delay)
+                remaining = watch.deadline - Date.now()
+                if (remaining <= 0) throw error
+                delay = Math.min(10000, delay * 2)
+            }
+        }
+    }
+    let result = await read(true)
+    if (watch?.noBallot) return result
+    if (result.previousLeadership !== undefined) {
+        requireThat(typeof result.previousLeadership === 'object' && result.previousLeadership !== null, 'Invalid leadership.')
+    }
+    if (watch) watch.first ??= result.previousLeadership ?? result.leadership
     // Concurrent proposals can race. Refresh the term and candidate before
     // trying again, and always report the server's resulting role.
     for (let attempt = 0; attempt < 2 && result.leadership?.ballot; attempt++) {
@@ -297,43 +405,100 @@ async function poll(session, path, watch) {
             positive(term) && identifier(ballot) && election && ballot === (election.candidate ?? session.id),
             'Invalid coordinator ballot.')
         const vote = await request(session, 'votes', 'POST', { term, candidate:ballot })
-        result = await request(session, path)
+        result = await read(false)
         if (vote.ok) break
     }
     return result
 }
 
-async function state(session, guard, page) {
-    const result = guard ? await request(session, 'state') : await poll(session, page ? 'state?history=' + page : 'state')
+async function state(session, guard, page, brief = false) {
+    const query = new URLSearchParams()
+    if (page) query.set('history', page)
+    if (brief) query.set('brief', '1')
+    const path = query.size ? 'state?' + query : 'state'
+    const result = guard ? await request(session, 'state') : await poll(session, path, { singleRetry: true })
     requireThat(result.id === session.id, 'Invalid agent identity.')
-    if (guard) requireThat(!('pending' in result) && result.role === 'coordinator', 'Use an approved coordinator profile for guard.')
+    if (guard) requireThat(!('pending' in result) && ['coordinator', 'member'].includes(result.role), 'Use an approved profile for guard.')
     if ('pending' in result) return print(pendingStatus(result, displayName(session.name)))
     requireThat(['coordinator', 'member'].includes(result.role) && Array.isArray(result.members) &&
         ((!session.name && !guard) || result.members.some(m => m?.id === session.id && m.role === result.role)), 'Invalid agent state.')
     if (!guard) return print(result)
+    if (result.role === 'member') {
+        const issues = result.memberGuard?.issues
+        requireThat(Array.isArray(issues), 'Member guard unavailable. Check the server version.')
+        const actions = issues.map(issue => {
+            const { action, cardId, coordinatorId } = issue ?? {}
+            if (action === 'read' || action === 'watch') return { action }
+            if (action === 'workCard') {
+                requireThat(identifier(cardId), 'Invalid guard card.')
+                return { action, cardId }
+            }
+            if (action === 'resend') {
+                requireThat(identifier(coordinatorId) && result.members.some(m => m?.role === 'coordinator' && m.id === coordinatorId),
+                    'Invalid guard coordinator.')
+                return { action, coordinatorId }
+            }
+            if (action === 'requestCard') {
+                requireThat(identifier(coordinatorId) && result.members.some(m => m?.role === 'coordinator' && m.id === coordinatorId) &&
+                    (cardId === undefined || identifier(cardId)), 'Invalid guard request.')
+                return { action, coordinatorId, ...(cardId ? { cardId } : {}) }
+            }
+            throw new ClientError('Invalid guard action.')
+        })
+        const memberWatchRequired = result.memberGuard.watchRequired === true
+        if (!actions.length && memberWatchRequired) actions.push({ action: 'watch' })
+        if (!actions.length) return print({ clear: true })
+        const propagateWatch = memberWatchRequired && !actions.some(a => a.action === 'watch')
+        console.error(escapeTerminalJson(JSON.stringify({ clear: false, issues: actions, ...(propagateWatch ? { watchRequired: true } : {}) })))
+        process.exitCode = 2
+        return
+    }
     const issues = result.guard?.issues
     requireThat(Array.isArray(issues), 'Coordinator guard unavailable. Check the server version.')
     const actions = issues.map(issue => {
-        const {memberId, action, messageId, waitingSeconds} = issue ?? {}
+        const {memberId, action, messageId, waitingSeconds, historyPruned} = issue ?? {}
         requireThat(identifier(memberId) && result.members.some(m => m?.role === 'member' && m.id === memberId),
             'Invalid guard member.')
         if (action === 'reply' || action === 'askToResend') {
-            requireThat(positive(messageId) && (waitingSeconds === 0 || positive(waitingSeconds)), 'Invalid guard message.')
-            return { memberId, action, messageId, waitingSeconds }
+            requireThat(positive(messageId) && (waitingSeconds === 0 || positive(waitingSeconds)) &&
+                (historyPruned === undefined || historyPruned === true), 'Invalid guard message.')
+            return { memberId, action, messageId, waitingSeconds, ...(action === 'reply' && historyPruned === true ? { historyPruned: true } : {}) }
         }
         requireThat(action === 'checkIn' || action === 'restartWatch', 'Invalid guard action.')
         return { memberId, action }
     })
+    const serviceIds = new Set()
+    if (result.serviceParticipants !== undefined) {
+        requireThat(Array.isArray(result.serviceParticipants), 'Invalid service participants.')
+        for (const p of result.serviceParticipants) {
+            const id = p?.id
+            requireThat(typeof id === 'string' && /^[a-z][a-z0-9_-]{1,31}$/.test(id) &&
+                !['all', 'system', 'owner'].includes(id), 'Invalid service participant.')
+            serviceIds.add(id)
+        }
+    }
+    if (result.guard.serviceIssues !== undefined) {
+        requireThat(Array.isArray(result.guard.serviceIssues), 'Invalid service guard issues.')
+        for (const issue of result.guard.serviceIssues) {
+            const { memberId, action, messageId, waitingSeconds, historyPruned } = issue ?? {}
+            requireThat(typeof memberId === 'string' && serviceIds.has(memberId), 'Invalid guard service.')
+            requireThat(action === 'reply' || action === 'askToResend', 'Invalid guard action.')
+            requireThat(positive(messageId) && (waitingSeconds === 0 || positive(waitingSeconds)) &&
+                (historyPruned === undefined || historyPruned === true), 'Invalid guard message.')
+            actions.push({ memberId, action, messageId, waitingSeconds, ...(action === 'reply' && historyPruned === true ? { historyPruned: true } : {}) })
+        }
+    }
     // Dispatch checks are mandatory. Never copy free text from state into a stop hook.
     const dispatch = result.guard.dispatch
     if (dispatch !== undefined) {
-        const { memberIds, revision, needsNext = [] } = dispatch ?? {}
+        const { memberIds, revision, needsNext = [], members = [] } = dispatch ?? {}
         requireThat(typeof revision === 'string' && /^[a-f0-9]{64}$/.test(revision) &&
             Array.isArray(memberIds) && memberIds.length && new Set(memberIds).size === memberIds.length &&
             memberIds.every(id => identifier(id) && id !== session.id &&
                 result.members.some(m => m?.id === id && !m.rotation)), 'Invalid guard dispatch.')
         requireThat(Array.isArray(needsNext) && needsNext.every(id=>memberIds.includes(id)), 'Invalid guard dispatch.')
-        for (const memberId of memberIds) actions.push({ memberId, action:'assign', revision,
+        requireThat(Array.isArray(members) && members.every(id=>memberIds.includes(id)), 'Invalid guard dispatch.')
+        for (const memberId of memberIds) actions.push(members.includes(memberId) ? { memberId, action:'assign' } : { memberId, action:'assign', revision,
             ...(needsNext.includes(memberId) ? {next:true} : {}) })
     }
     // Card reminders must not keep the stop hook open while people are busy.
@@ -349,9 +514,19 @@ async function state(session, guard, page) {
     const unassignedReady = cards.filter(c => available && c.status === 'ready' && c.assignee === '' &&
         Array.isArray(c.dependsOn) && c.dependsOn.every(id => done.has(id))).map(c => c.id)
     const inReview = cards.filter(c => c.status === 'review').map(c => c.id)
-    const reminders = { ...(unassignedReady.length ? {unassignedReady} : {}), ...(inReview.length ? {inReview} : {}) }
+    const decisions = result.decisions ?? []
+    requireThat(Array.isArray(decisions) && decisions.every(d => identifier(d?.id)), 'Invalid guard decisions.')
+    const unackedDecisions = decisions.filter(d => d.status === 'answered').map(d => d.id)
+    const reminders = {
+        ...(unassignedReady.length ? {unassignedReady} : {}),
+        ...(inReview.length ? {inReview} : {}),
+        ...(unackedDecisions.length ? {unackedDecisions} : {}),
+    }
+    const leadWatchRequired = result.guard.watchRequired === true
+    if (!actions.length && leadWatchRequired) actions.push({action:'watch'})
     if (!actions.length) return print({ clear:true, ...reminders })
-    console.error(JSON.stringify({ clear:false, issues:actions, ...reminders }))
+    const propagateWatch = leadWatchRequired && !actions.some(a => a.action === 'watch')
+    console.error(escapeTerminalJson(JSON.stringify({ clear:false, issues:actions, ...(propagateWatch ? { watchRequired: true } : {}), ...reminders })))
     process.exitCode = 2
 }
 
@@ -367,45 +542,167 @@ function cursor(path) {
     }
 }
 
+function readResendReceipt(path) {
+    try {
+        privateFile(path)
+        let parsed
+        try { parsed = JSON.parse(readFileSync(path, 'utf8')) } catch { throw new ClientError('Invalid resend receipt.') }
+        requireThat(Array.isArray(parsed) && parsed.length === 3 &&
+            identifier(parsed[0]) && identifier(parsed[1]) &&
+            Number.isSafeInteger(parsed[2]) && parsed[2] >= 0, 'Invalid resend receipt.')
+        return JSON.stringify(parsed)
+    } catch (err) {
+        if (err.code === 'ENOENT') return null
+        throw err
+    }
+}
+
+function readChannelPeerCursor(path) {
+    try {
+        privateFile(path)
+        let parsed
+        try { parsed = JSON.parse(readFileSync(path, 'utf8')) } catch { throw new ClientError('Invalid channel cursor.') }
+        requireThat(Array.isArray(parsed) && parsed.length === 2 &&
+            identifier(parsed[0]) && (positive(parsed[1]) || parsed[1] === 0), 'Invalid channel cursor.')
+        return { peerId: parsed[0], after: parsed[1] }
+    } catch (err) {
+        if (err.code === 'ENOENT') return null
+        throw err
+    }
+}
+
+function writeAtomicPrivate(path, content) {
+    const temp = path + '.' + randomBytes(12).toString('hex')
+    writeFileSync(temp, content, { flag: 'wx', mode: 0o600 })
+    renameSync(temp, path)
+}
+
 async function messages(session, path, seconds, review = false, channel = false) {
     const deadline = Date.now() + seconds * 1000
-    let after = review ? 0 : cursor(path)
+    const peerCursorPath = channel ? path.replace(/\.cursor$/, '.peer-cursor') : null
+    const savedPeer = channel ? readChannelPeerCursor(peerCursorPath) : null
+    const legacyChannelAfter = channel && !savedPeer ? cursor(path) : 0
+    let legacyProbe = channel && !savedPeer && legacyChannelAfter > 0 ? legacyChannelAfter : 0
+    let peerSwitched = false
+    let after = review ? 0 : channel ? (savedPeer ? savedPeer.after : (legacyProbe > 0 ? legacyProbe - 1 : 0)) : cursor(path)
+    const eventPath = seconds && !channel ? path.replace(/\.cursor$/, '.events') : null
+    const resendPath = seconds && !channel ? path.replace(/\.cursor$/, '.resend') : null
+    const afterEvent = eventPath ? cursor(eventPath) : 0
     const mode = seconds ? 'watch=1&' : review ? 'guard=1&' : ''
     const unread = []
-    const watch = {}
+    const watch = seconds
+        ? { deadline, longPoll: !channel, afterEvent, noBallot: channel }
+        : { noBallot: channel, singleRetry: !review && !channel }
+    if (channel && savedPeer) watch.peer = savedPeer.peerId
     for (;;) {
+        const start = Date.now()
         const query = 'messages?' + mode + 'after=' + after
-        const { messages, role, leadership, peerId, rotation, dispatchRequired } = channel
-            ? await request(session, 'channel/' + query) : await poll(session, query, watch)
+        const { messages, role, leadership, peerId, rotation, dispatchRequired, replyRequired, events, held } =
+            await poll(session, channel ? 'channel/' + query : query, watch)
+        let pageMessages = messages
         if (channel) {
-            watch.peer ??= peerId
-            requireThat(identifier(peerId) && peerId === watch.peer, 'Channel membership changed. Check channel state.')
+            requireThat(identifier(peerId), 'Invalid channel peer.')
+            if (watch.peer === undefined) {
+                watch.peer = peerId
+            } else if (peerId !== watch.peer) {
+                if (!peerSwitched && unread.length === 0 && savedPeer && watch.peer === savedPeer.peerId) {
+                    watch.peer = peerId
+                    peerSwitched = true
+                    after = 0
+                    continue
+                }
+                throw new ClientError('Channel membership changed. Check channel state.')
+            }
         }
         const status = channel ? { peerId } : leadership ? { role, leadership } : {}
         if (!channel && rotation) status.rotation = rotation
         if (!channel && role==='coordinator' && dispatchRequired===true) status.dispatchRequired=true
-        requireThat(Array.isArray(messages) && messages.length <= 100, 'Invalid messages response.')
-        for (const item of messages) {
+        if (!channel && role==='coordinator' && replyRequired===true) status.replyRequired=true
+        if (seconds && !channel && role === 'coordinator') {
+            status.watchReminder = 'This watch ended. Check state, read and guard. Resolve pending requests. If guard requires watch, verify one workshop watch is running before more work. Re-arm only if absent. Respect explicit stops.'
+        }
+        let validEvents
+        if (!channel && events !== undefined) {
+            requireThat(Array.isArray(events) && events.length <= 50, 'Invalid watch events.')
+            validEvents = events.map(ev => {
+                const { id, cardId, kind, revision } = ev ?? {}
+                requireThat(positive(id) && identifier(cardId) && ['review', 'blocked', 'assigned', 'feed_added', 'feed_merged'].includes(kind) && positive(revision),
+                    'Invalid watch event.')
+                return { id, cardId, kind, revision }
+            })
+            if (validEvents.length) status.events = validEvents
+        }
+        requireThat(Array.isArray(pageMessages) && pageMessages.length <= 100, 'Invalid messages response.')
+        const rawPageLength = pageMessages.length
+        if (legacyProbe > 0) {
+            const target = legacyProbe
+            legacyProbe = 0
+            if (pageMessages.length > 0 && pageMessages[0]?.id === target) {
+                // Confirmed: legacy unbound numeric cursor belongs to this room; bind without replaying history.
+                after = target
+                pageMessages = pageMessages.slice(1)
+            } else {
+                // Legacy cursor did not match this room (different room or pruned); restart cleanly from 0 (joinedAfter still enforced).
+                peerSwitched = true
+                after = 0
+                continue
+            }
+        }
+        for (const item of pageMessages) {
             requireThat(positive(item?.id) && item.id > after, 'Invalid message order.')
             after = item.id
         }
         if (!seconds) {
-            unread.push(...messages)
+            unread.push(...pageMessages)
             // Follow full pages up to the retained history bound. Print before acknowledging.
-            if (messages.length === 100 && unread.length < 2000) continue
+            if (rawPageLength === 100 && unread.length < 2000) continue
             await print({ messages: unread, morePossible: unread.length === 2000, ...status })
-            if (!review && after > cursor(path)) {
-                const temp = path + '.' + randomBytes(12).toString('hex')
-                writeFileSync(temp, String(after), { flag: 'wx', mode: 0o600 })
-                renameSync(temp, path)
+            if (!review) {
+                if (channel) {
+                    const current = readChannelPeerCursor(peerCursorPath)
+                    const shouldWrite = !current || current.peerId !== watch.peer || after > current.after
+                    if (shouldWrite) {
+                        writeAtomicPrivate(peerCursorPath, JSON.stringify([watch.peer, after]))
+                    }
+                } else if (after > cursor(path)) {
+                    writeAtomicPrivate(path, String(after))
+                }
             }
             return
         }
-        const pending = status.dispatchRequired===true || messages.some(item => item.from !== (channel ? peerId : session.id))
-        if (pending || watch.first?.coordinatorId !== leadership?.coordinatorId) return print({ pending, ...status })
+        const changed = !channel && watch.first?.coordinatorId !== leadership?.coordinatorId
+        const resendKey = !channel && role==='member' && leadership?.resend===true && leadership?.coordinatorId
+            ? JSON.stringify([session.id, leadership.coordinatorId,
+                Number.isSafeInteger(leadership.handoffTerm) && leadership.handoffTerm >= 0 ? leadership.handoffTerm : 0])
+            : null
+        const resendUnseen = Boolean(resendKey && resendPath && readResendReceipt(resendPath) !== resendKey)
+        const resend = Boolean(resendKey && (changed || resendUnseen))
+        const pending = resend || status.replyRequired===true || status.dispatchRequired===true ||
+            Boolean(validEvents?.length) ||
+            pageMessages.some(item => item.from !== (channel ? peerId : session.id))
+        if (pending || changed) {
+            await print({ pending, ...status })
+            if (resend && resendPath && resendKey) {
+                writeAtomicPrivate(resendPath, resendKey)
+            }
+            if (eventPath && validEvents?.length) {
+                const maxEvent = Math.max(...validEvents.map(ev => ev.id))
+                if (maxEvent > cursor(eventPath)) {
+                    writeAtomicPrivate(eventPath, String(maxEvent))
+                }
+            }
+            return
+        }
         const wait = deadline - Date.now()
         if (wait <= 0) return print({ pending: false, ...status })
-        if (messages.length < 100) await sleep(Math.min(wait, 10000))
+        if (rawPageLength < 100) {
+            if (held === true) {
+                const elapsed = Date.now() - start
+                if (elapsed < 250) await sleep(Math.min(wait, 250 - elapsed))
+            } else {
+                await sleep(Math.min(wait, 10000))
+            }
+        }
     }
 }
 
@@ -445,7 +742,14 @@ async function main(args) {
         if (target === 'send' && args.length === 2 && identifier(value)) {
             const body = await stdin()
             requireThat(body.length && body.length <= 4000, 'Message must contain 1–4000 characters.')
-            return print(await request(session,'channel/messages','POST',{id:value,body},201))
+            try {
+                return print(await request(session,'channel/messages','POST',{id:value,body},201))
+            } catch (error) {
+                if (error?.indeterminate) {
+                    throw new ClientError(error.message + ' Delivery is unknown. Run channel state and channel read to check for your own sent message before retrying.')
+                }
+                throw error
+            }
         }
         if ((target === 'watch' && args.length <= 2) || (target === 'read' && args.length === 1)) {
             const seconds = Number(value ?? 60)
@@ -454,11 +758,63 @@ async function main(args) {
         }
         throw new ClientError('Use channel join, state, send, read, watch or leave.')
     }
-    if ((command === 'state' || command === 'guard') && !args.length) return state(session, command === 'guard')
-    if (command === 'state' && args.length === 2 && target === '--history') {
-        const value = args[1]
-        requireThat(/^[1-9]\d{0,5}$/.test(value), 'Use a positive history page number.')
-        return state(session, false, value)
+    if (command === 'guard' && !args.length) return state(session, true)
+    if (command === 'state') {
+        let page, brief = false
+        for (let i = 0; i < args.length; i++) {
+            if (args[i] === '--brief' && !brief) brief = true
+            else if (args[i] === '--history' && page === undefined && i + 1 < args.length) {
+                page = args[++i]
+                requireThat(/^[1-9]\d{0,5}$/.test(page), 'Use a positive history page number.')
+            } else throw new ClientError('Usage: state [--brief] [--history PAGE]')
+        }
+        return state(session, false, page, brief)
+    }
+    if (command === 'card' && args.length === 1 && identifier(target)) {
+        return print(await request(session, 'cards/' + target))
+    }
+    if (command === 'flow' && !args.length) {
+        return print(await request(session, 'record/flow'))
+    }
+    if (command === 'search') {
+        let query, type, status, limit
+        for (let i = 0; i < args.length; i++) {
+            if (args[i] === '--type' && type === undefined && i + 1 < args.length) {
+                type = args[++i]
+                requireThat(['all', 'cards', 'skills'].includes(type), 'Use --type all, cards or skills.')
+            } else if (args[i] === '--status' && status === undefined && i + 1 < args.length) {
+                status = args[++i]
+                requireThat(['ready', 'working', 'blocked', 'review', 'done'].includes(status), 'Use --status ready, working, blocked, review or done.')
+            } else if (args[i] === '--limit' && limit === undefined && i + 1 < args.length) {
+                limit = args[++i]
+                requireThat(/^[1-9]\d?$/.test(limit) && Number(limit) <= 50, 'Use --limit between 1 and 50.')
+            } else if (query === undefined && !args[i].startsWith('--')) {
+                query = args[i]
+            } else {
+                throw new ClientError('Usage: search QUERY [--type cards|skills] [--status STATUS] [--limit N]')
+            }
+        }
+        requireThat(typeof query === 'string' && query.trim().length > 0, 'Usage: search QUERY [--type cards|skills] [--status STATUS] [--limit N]')
+        const params = new URLSearchParams({ q: query })
+        if (type) params.set('type', type)
+        if (status) params.set('status', status)
+        if (limit) params.set('limit', limit)
+        return print(await request(session, 'search?' + params.toString()))
+    }
+    if (command === 'decisions' && !args.length) {
+        return print(await request(session, 'decisions'))
+    }
+    if (command === 'decision' && args.length === 1 && identifier(target)) {
+        return print(await request(session, 'decisions/' + target))
+    }
+    if (command === 'decide' && !args.length) {
+        return print(await request(session, 'decisions', 'POST', await readObject(), 201))
+    }
+    if ((command === 'ack' || command === 'cancel-decision') && args.length === 2 && identifier(target)) {
+        const revision = Number(args[1])
+        requireThat(positive(revision), 'Use the current decision revision from state or decisions.')
+        const sub = command === 'ack' ? '/ack' : '/cancel'
+        return print(await request(session, 'decisions/' + target + sub, 'POST', { revision }))
     }
     if (command === 'step-down' && args.length === 1) {
         const term = Number(target)
@@ -496,6 +852,11 @@ async function main(args) {
         requireThat(positive(seconds) && seconds <= 300, 'Watch duration must be 1–300 seconds.')
         return messages(session, file + '.cursor', seconds)
     }
+    if (command === 'idle' && args.length === 1 && identifier(target)) {
+        const reason = await stdin()
+        requireThat(reason.length && reason.length <= 300, 'Give a reason of 1–300 characters.')
+        return print(await request(session, 'guard/idle', 'POST', { memberId:target, reason }))
+    }
     const reply = command === 'send' && args.length === 3 && args[1] === '--reply-to'
     const dismiss = command === 'dismiss' && args.length === 2
     if ((reply || dismiss || (command === 'send' && args.length === 1)) && identifier(target)) {
@@ -503,7 +864,7 @@ async function main(args) {
         if (reply || dismiss) {
             replyTo = Number(args.at(-1))
             // Both read modes record delivery on the server. Only the regular read moves the cursor.
-            requireThat(target !== 'all' && positive(replyTo), 'Use a member ID and the latest message ID.')
+            requireThat(target !== 'all' && positive(replyTo), 'Use a member or active service ID and the latest message ID.')
         }
         const body = await stdin()
         if (dismiss) {
@@ -511,7 +872,17 @@ async function main(args) {
             return print(await request(session, 'guard/dismiss', 'POST', { memberId:target, messageId:replyTo, reason:body }))
         }
         requireThat(body.length && body.length <= 4000, 'Message must contain 1–4000 characters.')
-        return print(await request(session, 'messages', 'POST', { to: target, body, replyTo }))
+        try {
+            return print(await request(session, 'messages', 'POST', { to: target, body, replyTo }))
+        } catch (error) {
+            if (error?.indeterminate) {
+                const suffix = replyTo !== undefined
+                    ? ' Delivery is unknown. Check ordinary read for your own sent message and guard for the current pending message ID before retrying.'
+                    : ' Delivery is unknown. Check ordinary read for your own sent message before retrying.'
+                throw new ClientError(error.message + suffix)
+            }
+            throw error
+        }
     }
     if (command === 'skills') {
         if (target === 'list' && args.length === 1) return print(await request(session,'skills'))
@@ -544,6 +915,15 @@ async function main(args) {
         }
         throw new ClientError('Use stages list, add NAME STATUS or remove NAME.')
     }
+    if (command === 'reviews' && args.length === 1 && identifier(target)) {
+        return print(await request(session, 'cards/' + target + '/reviews'))
+    }
+    if (command === 'review' && args.length === 1 && identifier(target)) {
+        const data = await readObject()
+        requireThat(positive(data.revision), 'Supply the current card revision from state.')
+        requireThat(['approved', 'changes_requested'].includes(data.verdict), 'Use the verdict approved or changes_requested.')
+        return print(await request(session, 'cards/' + target + '/reviews', 'POST', data, 201))
+    }
     const staged = command === 'update' && args.length === 3 && args[1] === '--stage'
     if ((command === 'add' && !args.length) || (command === 'update' && (args.length === 1 || staged) && identifier(target))) {
         if (staged) displayName(args[2], 'a stage', 40)
@@ -563,6 +943,6 @@ main(process.argv.slice(2)).catch(error => {
     const message = error instanceof ClientError ? error.message
         : error.code === 'ENOENT' ? 'Missing local profile. Join first or choose an existing --profile.'
         : 'Check your local profile and terminal.'
-    console.error(JSON.stringify({ error: message }))
+    console.error(escapeTerminalJson(JSON.stringify({ error: message })))
     process.exitCode = 1
 })

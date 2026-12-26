@@ -1,10 +1,10 @@
 import { createHash, createHmac, randomBytes, randomInt, randomUUID } from 'node:crypto'
-import { openSync, closeSync } from 'node:fs'
+import { openSync, closeSync, statSync } from 'node:fs'
 import { isIP } from 'node:net'
 import { DatabaseSync } from 'node:sqlite'
 import { pipeline } from 'node:stream'
 import { crc32 } from 'node:zlib'
-import { coordinatorRoutine, wrapUp } from './guide.mjs'
+import { coordinatorRoutine, memberRoutine, wrapUp } from './guide.mjs'
 
 const minute = 60_000
 const hour = 60 * minute
@@ -18,7 +18,7 @@ const votingWindow = 30_000
 // Members can keep a board active while its owner is away. Keep the
 // existing browser credential lifetime independent of server-side expiry.
 const ownerLifetime = 365 * day
-const maxCohorts = 8
+const maxCohorts = 24
 const maxBrowsers = 16
 // Bound text by encoded size independently of character limits. Leave space for
 // identities, indexes, page splits and transient writes under the database cap.
@@ -32,11 +32,27 @@ const cardBudget = 32 * 1024 * 1024
 const maxActiveCards = 5000
 const historyBudget = 256 * 1024 * 1024
 const historySize = 50
+// Dated changes have a limit of their own. The oldest entries leave first, so a full record never stops work.
+const recordBudget = 32 * 1024 * 1024
+const changeOverhead = 160
 const cardOverhead = 224
 const storedCardBytes = `${cardOverhead} + octet_length(title) + octet_length(description) +
   octet_length(evidence) + octet_length("commit") + octet_length(dependsOn)`
+const storedChangeBytes = `${changeOverhead} + octet_length(coalesce(evidence,'')) + octet_length(coalesce("commit",'')) +
+  octet_length(coalesce(assignee,'')) + octet_length(coalesce(stage,'')) + octet_length(actor)`
 const messageBudget = 512 * 1024
 const skillBudget = 128 * 1024
+const reviewBudget = 8 * 1024 * 1024
+const reviewOverhead = 256
+const storedReviewBytes = `${reviewOverhead} + octet_length(reviewer) + octet_length(model) + octet_length(checks) + octet_length("commit")`
+const maxOpenDecisions = 32
+const maxDecisions = 128
+const decisionBudget = 2 * 1024 * 1024
+const decisionOverhead = 256
+const minDecisionExpiry = 5 * minute
+const maxDecisionExpiry = 7 * day
+const defaultDecisionExpiry = day
+const storedDecisionBytes = `${decisionOverhead} + octet_length(title) + octet_length(rationale) + octet_length(options) + octet_length(desktopFallback) + octet_length(author) + octet_length(coalesce(choiceLabel,'')) + octet_length(note) + octet_length(coalesce(seenByName,''))`
 const maxMessages = 2000
 const maxNotices = 3
 const messageOverhead = 224
@@ -49,7 +65,15 @@ function shortCode() {
   return code.slice(0, 4) + '-' + code.slice(4)
 }
 const statuses = new Set(['ready', 'working', 'blocked', 'review', 'done'])
+const reviewVerdicts = new Set(['approved', 'changes_requested'])
 const maxStages = 16
+const maxReviewsPerCard = 64
+const maxFeeds = 4
+// The assignee of a card that any cloud worker can take.
+const cloudGroup = 'cloud'
+// Cards of one key that wait for a start, and the names that a key can keep.
+const feedWaiting = 500
+const feedNames = 20_000
 const needsDependencies = status => ['working', 'review', 'done'].includes(status)
 
 class Problem extends Error {
@@ -193,7 +217,8 @@ const schema = `
   CREATE TABLE IF NOT EXISTS leadership (
     workspace TEXT PRIMARY KEY REFERENCES workspaces(id) ON DELETE CASCADE,
     term INTEGER NOT NULL, activeAt INTEGER NOT NULL, retired TEXT,
-    candidate TEXT, deadline INTEGER
+    candidate TEXT, deadline INTEGER,
+    handoffTerm INTEGER NOT NULL DEFAULT 0
   );
   INSERT OR IGNORE INTO leadership(workspace,term,activeAt)
     SELECT workspace,1,lastSeen FROM members WHERE role='coordinator';
@@ -209,10 +234,28 @@ const schema = `
   CREATE TABLE IF NOT EXISTS coordination (
     member TEXT PRIMARY KEY REFERENCES members(id) ON DELETE CASCADE,
     coordinator TEXT NOT NULL REFERENCES members(id) ON DELETE CASCADE,
-    contacted INTEGER, pending INTEGER, firstId INTEGER, opened INTEGER, seen INTEGER,
+    contacted INTEGER, pending INTEGER, firstId INTEGER, opened INTEGER, seen INTEGER, firstReadAt INTEGER,
     dismissed INTEGER, reason TEXT
   );
   CREATE INDEX IF NOT EXISTS coordination_by_leader ON coordination(coordinator);
+  CREATE TABLE IF NOT EXISTS service_coordination (
+    coordinator TEXT NOT NULL REFERENCES members(id) ON DELETE CASCADE,
+    service TEXT NOT NULL,
+    pending INTEGER, firstId INTEGER, opened INTEGER, seen INTEGER, firstReadAt INTEGER,
+    reminded INTEGER, dismissed INTEGER, reason TEXT,
+    PRIMARY KEY (coordinator, service)
+  );
+  -- Why a member has no card. The guard asks again when the time ends.
+  CREATE TABLE IF NOT EXISTS idle_reasons (
+    member TEXT PRIMARY KEY REFERENCES members(id) ON DELETE CASCADE,
+    coordinator TEXT NOT NULL REFERENCES members(id) ON DELETE CASCADE,
+    reason TEXT NOT NULL, work TEXT NOT NULL, until INTEGER NOT NULL
+  );
+  -- Track the highest message ID each member has fetched via read (never watch) for member guard unread checks.
+  CREATE TABLE IF NOT EXISTS member_reads (
+    member TEXT PRIMARY KEY REFERENCES members(id) ON DELETE CASCADE,
+    lastId INTEGER NOT NULL
+  );
   CREATE TABLE IF NOT EXISTS cards (
     id TEXT PRIMARY KEY, workspace TEXT NOT NULL REFERENCES workspaces(id),
     title TEXT NOT NULL, description TEXT NOT NULL, status TEXT NOT NULL, assignee TEXT NOT NULL,
@@ -234,9 +277,110 @@ const schema = `
     stage TEXT NOT NULL REFERENCES stages(id) ON DELETE CASCADE
   );
   CREATE INDEX IF NOT EXISTS cards_by_stage ON card_stages(stage);
+  -- Optional per-card independent review gate, immutable candidate-author IDs, and verdict history.
+  -- Separate tables keep the cards table columns and board export/import shape unchanged.
+  CREATE TABLE IF NOT EXISTS card_review_policy (
+    card TEXT PRIMARY KEY REFERENCES cards(id) ON DELETE CASCADE ON UPDATE CASCADE
+  );
+  CREATE TABLE IF NOT EXISTS card_authors (
+    card TEXT NOT NULL REFERENCES cards(id) ON DELETE CASCADE ON UPDATE CASCADE,
+    actor TEXT NOT NULL,
+    PRIMARY KEY (card, actor)
+  );
+  CREATE TABLE IF NOT EXISTS card_reviews (
+    id TEXT PRIMARY KEY,
+    workspace TEXT NOT NULL REFERENCES workspaces(id) ON DELETE CASCADE,
+    card TEXT NOT NULL REFERENCES cards(id) ON DELETE CASCADE ON UPDATE CASCADE,
+    reviewerId TEXT NOT NULL,
+    reviewer TEXT NOT NULL,
+    verdict TEXT NOT NULL CHECK (verdict IN ('approved', 'changes_requested')),
+    model TEXT NOT NULL DEFAULT '',
+    checks TEXT NOT NULL DEFAULT '',
+    "commit" TEXT NOT NULL,
+    criteriaHash TEXT NOT NULL,
+    evidenceHash TEXT NOT NULL,
+    cardRevision INTEGER NOT NULL,
+    createdAt INTEGER NOT NULL
+  );
+  CREATE INDEX IF NOT EXISTS reviews_by_card ON card_reviews(card, createdAt);
+  CREATE INDEX IF NOT EXISTS reviews_by_team ON card_reviews(workspace);
   -- A card that changes status leaves a stage of its earlier status, whatever changed it.
-  CREATE TRIGGER IF NOT EXISTS leave_stage AFTER UPDATE OF status ON cards WHEN NEW.status<>OLD.status BEGIN
-    DELETE FROM card_stages WHERE card=NEW.id AND NEW.status<>(SELECT status FROM stages WHERE id=card_stages.stage);
+  -- Each change of a card with its date. Triggers write it, so no writer can leave it out.
+  -- An empty actor is a change that the service made itself.
+  -- Revision 0 is the state in which this history found an older card.
+  CREATE TABLE IF NOT EXISTS card_changes (
+    id INTEGER PRIMARY KEY AUTOINCREMENT, workspace TEXT NOT NULL,
+    card TEXT NOT NULL REFERENCES cards(id) ON DELETE CASCADE ON UPDATE CASCADE,
+    at INTEGER NOT NULL, actor TEXT NOT NULL DEFAULT '', revision INTEGER NOT NULL,
+    status TEXT, stage TEXT, assignee TEXT, evidence TEXT, "commit" TEXT
+  );
+  CREATE INDEX IF NOT EXISTS changes_by_card ON card_changes(card,id);
+  CREATE INDEX IF NOT EXISTS changes_of_status ON card_changes(workspace,id,card,at,status) WHERE status IS NOT NULL;
+  CREATE INDEX IF NOT EXISTS changes_by_team ON card_changes(workspace,id,${storedChangeBytes});
+  -- A card key belongs to a program that can only add cards. The row of each name outlives its card,
+  -- so the program can ask how far the board has followed its source.
+  CREATE TABLE IF NOT EXISTS feeds (
+    id TEXT PRIMARY KEY, workspace TEXT NOT NULL REFERENCES workspaces(id) ON DELETE CASCADE,
+    name TEXT NOT NULL, digest TEXT NOT NULL UNIQUE, lastUsed INTEGER
+  );
+  CREATE INDEX IF NOT EXISTS feeds_by_team ON feeds(workspace);
+  CREATE TABLE IF NOT EXISTS feed_names (
+    feed TEXT NOT NULL REFERENCES feeds(id) ON DELETE CASCADE, name TEXT NOT NULL, last TEXT NOT NULL,
+    PRIMARY KEY (feed,name)
+  );
+  -- The text is a digest of what the program wrote, so an edit by a person is seen.
+  CREATE TABLE IF NOT EXISTS feed_cards (
+    card TEXT PRIMARY KEY REFERENCES cards(id) ON DELETE CASCADE ON UPDATE CASCADE,
+    feed TEXT NOT NULL REFERENCES feeds(id) ON DELETE CASCADE, name TEXT NOT NULL,
+    first TEXT NOT NULL, last TEXT NOT NULL, text TEXT NOT NULL, started INTEGER NOT NULL DEFAULT 0
+  );
+  CREATE TABLE IF NOT EXISTS card_programs (
+    card TEXT PRIMARY KEY REFERENCES cards(id) ON DELETE CASCADE ON UPDATE CASCADE,
+    name TEXT NOT NULL
+  );
+  CREATE INDEX IF NOT EXISTS feed_cards_by_name ON feed_cards(feed,name);
+  CREATE INDEX IF NOT EXISTS waiting_feed_cards ON feed_cards(feed) WHERE started=0;
+  -- A card that has left Ready once stays with the people who worked on it.
+  CREATE TRIGGER IF NOT EXISTS start_feed_card AFTER UPDATE OF status,evidence,"commit" ON cards
+    WHEN NEW.status<>'ready' OR NEW.evidence<>'' OR NEW."commit"<>'' BEGIN
+    UPDATE feed_cards SET started=1 WHERE card=NEW.id AND started=0;
+  END;
+  -- Coalesced board and feed transition wakes delivered to watching agents without altering private chat history.
+  -- recipient IS NULL holds coordinator-bound wakes during a coordinator vacancy until the next promotion.
+  CREATE TABLE IF NOT EXISTS watch_events (
+    id INTEGER NOT NULL,
+    workspace TEXT NOT NULL REFERENCES workspaces(id) ON DELETE CASCADE,
+    recipient TEXT REFERENCES members(id) ON DELETE CASCADE,
+    card TEXT NOT NULL REFERENCES cards(id) ON DELETE CASCADE ON UPDATE CASCADE,
+    revision INTEGER NOT NULL,
+    kind TEXT NOT NULL,
+    createdAt INTEGER NOT NULL,
+    PRIMARY KEY (workspace, id),
+    UNIQUE(workspace, recipient, card)
+  );
+  CREATE UNIQUE INDEX IF NOT EXISTS watch_events_vacancy_card ON watch_events(workspace, card) WHERE recipient IS NULL;
+  CREATE INDEX IF NOT EXISTS watch_events_by_recipient ON watch_events(workspace, recipient, id);
+  CREATE INDEX IF NOT EXISTS watch_events_by_card ON watch_events(card);
+  CREATE INDEX IF NOT EXISTS watch_events_by_member ON watch_events(recipient);
+  CREATE TABLE IF NOT EXISTS watch_event_cursors (
+    workspace TEXT PRIMARY KEY REFERENCES workspaces(id) ON DELETE CASCADE,
+    last INTEGER NOT NULL
+  );
+  -- Alert-once suppression for Working cards whose assigned member has been silent for 15 minutes.
+  CREATE TABLE IF NOT EXISTS card_silence (
+    card TEXT PRIMARY KEY REFERENCES cards(id) ON DELETE CASCADE ON UPDATE CASCADE,
+    member TEXT NOT NULL,
+    at INTEGER NOT NULL
+  );
+  CREATE TRIGGER IF NOT EXISTS clear_card_silence AFTER UPDATE OF status, assignee ON cards
+    WHEN OLD.status='working' AND (NEW.status<>'working' OR NEW.assignee<>OLD.assignee) BEGIN
+    DELETE FROM card_silence WHERE card=NEW.id;
+  END;
+  -- Without its last cloud worker, a workshop gets the cards of the group back.
+  CREATE TRIGGER IF NOT EXISTS empty_group AFTER DELETE ON members
+    WHEN OLD.role='cloud' AND NOT EXISTS (SELECT 1 FROM members WHERE workspace=OLD.workspace AND role='cloud')
+  BEGIN
+    UPDATE cards SET assignee='',revision=revision+1 WHERE workspace=OLD.workspace AND assignee='cloud' AND status<>'done';
   END;
   CREATE TABLE IF NOT EXISTS drain_all (
     workspace TEXT PRIMARY KEY REFERENCES workspaces(id) ON DELETE CASCADE
@@ -265,6 +409,37 @@ const schema = `
     revision INTEGER NOT NULL, authorId TEXT NOT NULL, author TEXT NOT NULL, updatedAt INTEGER NOT NULL,
     UNIQUE(workspace, name)
   );
+  -- Owner-pinned skills reject edits and deletion until unlocked in a separate owner save.
+  CREATE TABLE IF NOT EXISTS skill_locks (
+    skill TEXT PRIMARY KEY REFERENCES skills(id) ON DELETE CASCADE
+  );
+  -- Structured owner decisions with fixed tappable options, atomic CAS, idempotent requestId,
+  -- and explicit Recorded (answered) vs Seen (coordinator ack) delivery status.
+  CREATE TABLE IF NOT EXISTS decisions (
+    id TEXT PRIMARY KEY,
+    workspace TEXT NOT NULL REFERENCES workspaces(id) ON DELETE CASCADE,
+    card TEXT REFERENCES cards(id) ON UPDATE CASCADE ON DELETE SET NULL,
+    title TEXT NOT NULL,
+    rationale TEXT NOT NULL,
+    options TEXT NOT NULL,
+    desktopFallback TEXT NOT NULL DEFAULT '',
+    status TEXT NOT NULL DEFAULT 'open',
+    revision INTEGER NOT NULL DEFAULT 1,
+    authorId TEXT NOT NULL,
+    author TEXT NOT NULL,
+    createdAt INTEGER NOT NULL,
+    expiresAt INTEGER NOT NULL,
+    choice INTEGER,
+    choiceLabel TEXT,
+    note TEXT NOT NULL DEFAULT '',
+    requestId TEXT,
+    answeredAt INTEGER,
+    seenBy TEXT,
+    seenByName TEXT,
+    seenAt INTEGER
+  );
+  CREATE INDEX IF NOT EXISTS decisions_by_workspace ON decisions(workspace, createdAt DESC);
+  CREATE INDEX IF NOT EXISTS decisions_by_card ON decisions(card) WHERE card IS NOT NULL;
   CREATE TABLE IF NOT EXISTS messages (
     id INTEGER PRIMARY KEY AUTOINCREMENT, workspace TEXT NOT NULL REFERENCES workspaces(id),
     sender TEXT NOT NULL, recipient TEXT NOT NULL, body TEXT NOT NULL, createdAt INTEGER NOT NULL, expiresAt INTEGER
@@ -380,15 +555,120 @@ function openChannels(db) {
     COMMIT;`)
 }
 
-const cardSelect = `SELECT c.id, c.title, c.description, c.status, c.assignee, c.dependsOn, c.revision, c.evidence, c."commit", s.stage
-  FROM cards c LEFT JOIN card_stages s ON s.card=c.id`
-function readCard({ stage, ...card }) {
-  return { ...card, dependsOn: JSON.parse(card.dependsOn), ...(stage ? { stage } : {}) }
+const cardSelect = `SELECT c.id, c.title, c.description, c.status, c.assignee, c.dependsOn, c.revision, c.evidence, c."commit", c.finishedAt, s.stage,
+  (p.card IS NOT NULL) AS reviewRequired, cp.name AS program
+  FROM cards c LEFT JOIN card_stages s ON s.card=c.id LEFT JOIN card_review_policy p ON p.card=c.id LEFT JOIN card_programs cp ON cp.card=c.id`
+function readCard({ stage, finishedAt, reviewRequired, program, ...card }) {
+  return { ...card, dependsOn: JSON.parse(card.dependsOn), ...(stage ? { stage } : {}),
+    ...(finishedAt ? { finishedAt } : {}), ...(reviewRequired ? { reviewRequired: true } : {}),
+    ...(program ? { program } : {}) }
+}
+
+function reviewTarget(card) {
+  return { commit: card.commit, criteriaHash: hash(card.description), evidenceHash: card.commit ? '' : hash(card.evidence) }
+}
+
+function evaluateReviews(card, authors, rows) {
+  const target = reviewTarget(card)
+  const items = rows.map(row => {
+    const matchesTarget = row.commit === target.commit && row.criteriaHash === target.criteriaHash &&
+      row.evidenceHash === target.evidenceHash
+    const independent = !authors.has(row.reviewerId)
+    const current = matchesTarget && (row.verdict === 'changes_requested' || (independent && authors.size > 0))
+    return { ...row, independent, current }
+  })
+  const latestMatchingByReviewer = new Map()
+  for (const item of items) {
+    const matchesTarget = item.commit === target.commit && item.criteriaHash === target.criteriaHash &&
+      item.evidenceHash === target.evidenceHash
+    if (matchesTarget && !latestMatchingByReviewer.has(item.reviewerId)) {
+      latestMatchingByReviewer.set(item.reviewerId, item)
+    }
+  }
+  const active = [...latestMatchingByReviewer.values()]
+  const blocking = active.some(r => r.verdict === 'changes_requested')
+  const approving = authors.size > 0 && active.some(r => r.verdict === 'approved' && r.independent)
+  const state = blocking ? 'changes_requested'
+    : approving ? 'approved'
+    : items.length ? 'stale' : 'pending'
+  const latest = items[0] && {
+    id: items[0].id, reviewerId: items[0].reviewerId, reviewer: items[0].reviewer,
+    verdict: items[0].verdict, ...(items[0].model ? { model: items[0].model } : {}),
+    commit: items[0].commit, cardRevision: items[0].cardRevision, createdAt: items[0].createdAt, current: items[0].current,
+  }
+  const summary = (card.reviewRequired || items.length)
+    ? { state, count: items.length, ...(latest ? { latest } : {}) }
+    : undefined
+  return { state, items, summary }
+}
+
+function loadCardReviews(db, card, extraAuthors) {
+  const authors = new Set(db.prepare('SELECT actor FROM card_authors WHERE card=?').all(card.id).map(r => r.actor))
+  if (extraAuthors) for (const id of extraAuthors) authors.add(id)
+  const rows = db.prepare(`SELECT id, reviewerId, reviewer, verdict, model, checks, "commit", criteriaHash, evidenceHash, cardRevision, createdAt
+    FROM card_reviews WHERE card=? ORDER BY rowid DESC`).all(card.id)
+  return { authors, ...evaluateReviews(card, authors, rows) }
+}
+
+function attachReviews(db, workspace, cards) {
+  if (!cards.length) return cards
+  const hasGated = cards.some(c => c.reviewRequired)
+  const hasReviews = !!db.prepare('SELECT 1 FROM card_reviews WHERE workspace=? LIMIT 1').get(workspace)
+  if (!hasGated && !hasReviews) return cards
+  const ids = JSON.stringify(cards.map(c => c.id))
+  const authorsByCard = new Map()
+  for (const row of db.prepare('SELECT card, actor FROM card_authors WHERE card IN (SELECT value FROM json_each(?))').all(ids)) {
+    let set = authorsByCard.get(row.card)
+    if (!set) authorsByCard.set(row.card, set = new Set())
+    set.add(row.actor)
+  }
+  const reviewsByCard = new Map()
+  if (hasReviews) {
+    for (const row of db.prepare(`SELECT id, card, reviewerId, reviewer, verdict, model, "commit", criteriaHash, evidenceHash, cardRevision, createdAt
+      FROM card_reviews WHERE workspace=? AND card IN (SELECT value FROM json_each(?)) ORDER BY rowid DESC`).all(workspace, ids)) {
+      let list = reviewsByCard.get(row.card)
+      if (!list) reviewsByCard.set(row.card, list = [])
+      list.push(row)
+    }
+  }
+  for (const card of cards) {
+    const { summary } = evaluateReviews(card, authorsByCard.get(card.id) ?? new Set(), reviewsByCard.get(card.id) ?? [])
+    if (summary) card.review = summary
+  }
+  return cards
+}
+
+function collectAuthors(existing, card, actor) {
+  const ids = new Set()
+  const concrete = value => typeof value === 'string' && value !== '' && value !== cloudGroup
+  const actorId = actor.role === 'owner' ? 'owner' : (actor.role === 'feed' || actor.role === 'service') ? '' : actor.id
+  const commitChanged = card.commit !== '' && card.commit !== (existing?.commit ?? '')
+  const commitlessEvidenceChanged = card.commit === '' && card.evidence !== '' && card.evidence !== (existing?.evidence ?? '')
+  const enteredWorking = card.status === 'working'
+  const enteredReview = card.status === 'review' && existing?.status !== 'review'
+  if (existing?.status === 'working' && concrete(existing.assignee)) ids.add(existing.assignee)
+  if (commitChanged || commitlessEvidenceChanged) {
+    if (actorId) ids.add(actorId)
+    if (['working', 'review'].includes(card.status) && concrete(card.assignee)) ids.add(card.assignee)
+  }
+  if (enteredWorking || enteredReview) {
+    if (concrete(card.assignee)) ids.add(card.assignee)
+    else if (actorId) ids.add(actorId)
+  }
+  return ids
 }
 
 function cardUsage(db, workspace, completed) {
   return db.prepare(`SELECT count(*) AS count, coalesce(sum(${storedCardBytes}),0) AS used
     FROM cards WHERE workspace=? AND (status='done')=?`).get(workspace, Number(completed))
+}
+
+// A brief list leaves out the long texts. A client that edits a card must read the full state.
+function brief({ description, evidence, ...card }) {
+  return card
+}
+function briefDecision({ rationale, ...decision }) {
+  return decision
 }
 
 function boardPage(db, workspace, requested, owner) {
@@ -408,12 +688,12 @@ function boardPage(db, workspace, requested, owner) {
   }
   const pages = Math.max(1, Math.ceil(total / historySize))
   const page = Math.min(requested, pages)
-  // Page completed work by creation order. The board and guard always see every active card.
-  const cards = db.prepare(`${cardSelect} WHERE c.rowid IN (
+  // Page completed work from the latest finished. A card from before its date was kept comes last. The board and guard always see every active card.
+  const cards = attachReviews(db, workspace, db.prepare(`${cardSelect} WHERE c.rowid IN (
     SELECT rowid FROM cards WHERE workspace=? AND status<>'done'
     UNION ALL SELECT rid FROM (SELECT rowid AS rid FROM cards WHERE workspace=? AND status='done'
-      ORDER BY rowid DESC LIMIT ? OFFSET ?)
-    ) ORDER BY c.rowid`).all(workspace, workspace, historySize, (page - 1) * historySize).map(readCard)
+      ORDER BY finishedAt DESC, rowid DESC LIMIT ? OFFSET ?)
+    ) ORDER BY c.rowid`).all(workspace, workspace, historySize, (page - 1) * historySize).map(readCard))
   if (pages === 1) return { ...result, cards }
   const visible = new Set(cards.map(c => c.id))
   const missing = [...new Set(cards.flatMap(c => c.dependsOn))].filter(id => !visible.has(id))
@@ -454,17 +734,91 @@ function listStages(db, workspace) {
   return db.prepare('SELECT id,name,status FROM stages WHERE workspace=? ORDER BY rowid').all(workspace)
 }
 
+function readSkillRow({ locked, ...skill }) {
+  return { ...skill, ...(locked ? { locked: true } : {}) }
+}
+
 function listSkills(db, workspace) {
-  return db.prepare('SELECT id,name,description,revision,authorId,author,updatedAt FROM skills WHERE workspace=? ORDER BY name')
-    .all(workspace)
+  return db.prepare(`SELECT s.id,s.name,s.description,s.revision,s.authorId,s.author,s.updatedAt,(l.skill IS NOT NULL) AS locked
+    FROM skills s LEFT JOIN skill_locks l ON l.skill=s.id WHERE s.workspace=? ORDER BY s.name`)
+    .all(workspace).map(readSkillRow)
+}
+
+function readDecision(row, now) {
+  const status = row.status === 'open' && row.expiresAt <= now ? 'expired' : row.status
+  return {
+    id: row.id,
+    ...(row.card ? { card: row.card } : {}),
+    title: row.title,
+    rationale: row.rationale,
+    options: JSON.parse(row.options),
+    ...(row.desktopFallback ? { desktopFallback: row.desktopFallback } : {}),
+    status,
+    revision: row.revision,
+    authorId: row.authorId,
+    author: row.author,
+    createdAt: row.createdAt,
+    expiresAt: row.expiresAt,
+    ...(row.choice !== null ? {
+      choice: row.choice,
+      choiceLabel: row.choiceLabel,
+      answeredAt: row.answeredAt,
+      delivery: status === 'seen' ? 'seen' : 'recorded',
+    } : {}),
+    ...(row.note ? { note: row.note } : {}),
+    ...(row.seenBy ? { seenBy: row.seenBy, seenByName: row.seenByName, seenAt: row.seenAt } : {}),
+  }
+}
+
+function listDecisions(db, workspace, now, all = false) {
+  if (all) {
+    return db.prepare(`SELECT id,card,title,rationale,options,desktopFallback,status,revision,authorId,author,
+      createdAt,expiresAt,choice,choiceLabel,note,answeredAt,seenBy,seenByName,seenAt
+      FROM decisions WHERE workspace=? ORDER BY createdAt DESC, rowid DESC`).all(workspace).map(r => readDecision(r, now))
+  }
+  const open = db.prepare(`SELECT id,card,title,rationale,options,desktopFallback,status,revision,authorId,author,
+    createdAt,expiresAt,choice,choiceLabel,note,answeredAt,seenBy,seenByName,seenAt
+    FROM decisions WHERE workspace=? AND status='open' AND expiresAt>? ORDER BY expiresAt ASC, rowid ASC`).all(workspace, now)
+  const answered = db.prepare(`SELECT id,card,title,rationale,options,desktopFallback,status,revision,authorId,author,
+    createdAt,expiresAt,choice,choiceLabel,note,answeredAt,seenBy,seenByName,seenAt
+    FROM decisions WHERE workspace=? AND status='answered' ORDER BY answeredAt DESC, rowid DESC`).all(workspace)
+  const seen = db.prepare(`SELECT id,card,title,rationale,options,desktopFallback,status,revision,authorId,author,
+    createdAt,expiresAt,choice,choiceLabel,note,answeredAt,seenBy,seenByName,seenAt
+    FROM decisions WHERE workspace=? AND status='seen' AND seenAt>? ORDER BY seenAt DESC, rowid DESC LIMIT 5`).all(workspace, now - day)
+  return [...open, ...answered, ...seen].map(r => readDecision(r, now))
 }
 
 function saveSkill(db, workspace, actor, current, input, now, credentials) {
   const keys = ['name','description','body']
-  fields(input, current ? [...keys,'revision'] : keys)
+  fields(input, current ? [...keys,'revision','locked'] : [...keys,'locked'])
+  const hasLock = Object.hasOwn(input, 'locked')
+  if (hasLock) {
+    check(typeof input.locked === 'boolean', 400, 'Invalid lock setting')
+    check(actor.role === 'owner', 403, 'Only the owner can lock or unlock a skill')
+  }
   if (current) {
     check(input.revision === current.revision, 409, 'This skill changed. Reopen it before editing.')
-    check(keys.some(key => Object.hasOwn(input,key)), 400, 'Supply a change')
+    const hasContent = keys.some(key => Object.hasOwn(input,key))
+    check(hasContent || hasLock, 400, 'Supply a change')
+    if (current.locked) {
+      check(!hasContent, 423, 'This skill is locked. Unlock it before editing.')
+      check(input.locked === false, 409, 'This skill is already locked.')
+      const skill = { ...current, revision: current.revision + 1, authorId: actor.id, author: actor.name || 'Owner', updatedAt: now }
+      delete skill.locked
+      db.prepare('DELETE FROM skill_locks WHERE skill=?').run(current.id)
+      db.prepare('UPDATE skills SET revision=?,authorId=?,author=?,updatedAt=? WHERE workspace=? AND id=?')
+        .run(skill.revision, skill.authorId, skill.author, now, workspace, current.id)
+      return skill
+    }
+    if (hasLock) {
+      check(!hasContent, 400, 'Change the skill lock in a separate save.')
+      check(input.locked === true, 409, 'This skill is already unlocked.')
+      const skill = { ...current, locked: true, revision: current.revision + 1, authorId: actor.id, author: actor.name || 'Owner', updatedAt: now }
+      db.prepare('INSERT OR IGNORE INTO skill_locks(skill) VALUES(?)').run(current.id)
+      db.prepare('UPDATE skills SET revision=?,authorId=?,author=?,updatedAt=? WHERE workspace=? AND id=?')
+        .run(skill.revision, skill.authorId, skill.author, now, workspace, current.id)
+      return skill
+    }
   }
   const { name, description, body } = { ...current, ...input }
   const reserved = /^(?:con|prn|aux|nul|com[0-9]|lpt[0-9]|agents|claude|gemini|hermes|soul|rules|instructions|cursorrules|clinerules|windsurfrules)$/
@@ -488,7 +842,8 @@ function saveSkill(db, workspace, actor, current, input, now, credentials) {
     .get(workspace,id)
   check(used.n < 64 && used.bytes + bytes <= skillBudget, 413, 'The workshop can store up to 64 skills and 128 KiB of steps.')
   const skill = { id, name, description:description.trim(), body:body.replace(/\r\n?/g,'\n'),
-    revision:(current?.revision || 0) + 1, authorId:actor.id, author:actor.name || 'Owner', updatedAt:now }
+    revision:(current?.revision || 0) + 1, authorId:actor.id, author:actor.name || 'Owner', updatedAt:now,
+    ...(input.locked ? { locked: true } : {}) }
   const values = [name,skill.description,skill.body,skill.revision,skill.authorId,skill.author,now,workspace,id]
   if (current) {
     db.prepare('UPDATE skills SET name=?,description=?,body=?,revision=?,authorId=?,author=?,updatedAt=? WHERE workspace=? AND id=?')
@@ -496,58 +851,386 @@ function saveSkill(db, workspace, actor, current, input, now, credentials) {
   } else {
     db.prepare('INSERT INTO skills(name,description,body,revision,authorId,author,updatedAt,workspace,id) VALUES(?,?,?,?,?,?,?,?,?)')
       .run(...values)
+    if (input.locked) db.prepare('INSERT OR IGNORE INTO skill_locks(skill) VALUES(?)').run(id)
   }
   return skill
+}
+
+// Shared stored-ZIP framing with a fixed date (January 1, 1980) and UTF-8 paths.
+const maxZipEntries = 65535
+function zipEntryParts(pathName, dataBuf, offset) {
+  const path = Buffer.from(pathName)
+  const local = Buffer.alloc(30)
+  local.writeUInt32LE(0x04034b50)
+  local.writeUInt16LE(20, 4)
+  local.writeUInt16LE(0x0800, 6) // UTF-8
+  local.writeUInt16LE(33, 12) // January 1, 1980
+  local.writeUInt32LE(crc32(dataBuf), 14)
+  local.writeUInt32LE(dataBuf.length, 18)
+  local.writeUInt32LE(dataBuf.length, 22)
+  local.writeUInt16LE(path.length, 26)
+  const central = Buffer.alloc(46)
+  central.writeUInt32LE(0x02014b50)
+  central.writeUInt16LE(20, 4)
+  local.copy(central, 6, 4)
+  central.writeUInt32LE(offset, 42)
+  return { local, path, data: dataBuf, central, size: local.length + path.length + dataBuf.length }
+}
+
+function zipEndRecord(count, directoryLength, offset) {
+  const end = Buffer.alloc(22)
+  end.writeUInt32LE(0x06054b50)
+  end.writeUInt16LE(count, 8)
+  end.writeUInt16LE(count, 10)
+  end.writeUInt32LE(directoryLength, 12)
+  end.writeUInt32LE(offset, 16)
+  return end
+}
+
+function skillMarkdown({ name, description, body }) {
+  return '---\nname: ' + JSON.stringify(name) + '\ndescription: ' + JSON.stringify(description) +
+    '\n---\n\n' + body + (body.endsWith('\n') ? '' : '\n')
 }
 
 // Stored ZIP entries with a fixed date. Only validated directory names and
 // generated SKILL.md files enter the archive, in name order.
 function skillsZip(skills) {
+  check(skills.length <= maxZipEntries, 413, 'Too many entries for one ZIP archive.')
   const files = [], index = []
-  let offset = 0
-  for (const { name, description, body } of skills) {
-    const path = Buffer.from(name + '/SKILL.md')
-    const data = Buffer.from('---\nname: ' + JSON.stringify(name) + '\ndescription: ' + JSON.stringify(description) +
-      '\n---\n\n' + body + (body.endsWith('\n') ? '' : '\n'))
-    const local = Buffer.alloc(30)
-    local.writeUInt32LE(0x04034b50)
-    local.writeUInt16LE(20, 4)
-    local.writeUInt16LE(0x0800, 6) // UTF-8
-    local.writeUInt16LE(33, 12) // January 1, 1980
-    local.writeUInt32LE(crc32(data), 14)
-    local.writeUInt32LE(data.length, 18)
-    local.writeUInt32LE(data.length, 22)
-    local.writeUInt16LE(path.length, 26)
-    files.push(local, path, data)
-    const central = Buffer.alloc(46)
-    central.writeUInt32LE(0x02014b50)
-    central.writeUInt16LE(20, 4)
-    local.copy(central, 6, 4)
-    central.writeUInt32LE(offset, 42)
-    index.push(central, path)
-    offset += local.length + path.length + data.length
+  let offset = 0, dirLength = 0
+  for (const skill of skills) {
+    const entry = zipEntryParts(skill.name + '/SKILL.md', Buffer.from(skillMarkdown(skill)), offset)
+    files.push(entry.local, entry.path, entry.data)
+    index.push(entry.central, entry.path)
+    offset += entry.size
+    dirLength += entry.central.length + entry.path.length
   }
-  const directory = Buffer.concat(index)
-  const end = Buffer.alloc(22)
-  end.writeUInt32LE(0x06054b50)
-  end.writeUInt16LE(skills.length, 8)
-  end.writeUInt16LE(skills.length, 10)
-  end.writeUInt32LE(directory.length, 12)
-  end.writeUInt32LE(offset, 16)
-  return Buffer.concat([...files, directory, end])
+  return Buffer.concat([...files, ...index, zipEndRecord(skills.length, dirLength, offset)])
 }
 
-function coordinatorGuard(db, workspace, coordinator, now, root) {
+function archiveSlug(title) {
+  return String(title || '').toLowerCase().replace(/[^a-z0-9]+/g, '-').replace(/^-+|-+$/g, '').slice(0, 48) || 'card'
+}
+
+function cardMarkdown(card, members, stages, reviews, changes) {
+  const lines = [
+    '---',
+    'id: ' + JSON.stringify(card.id),
+    'title: ' + JSON.stringify(card.title),
+    'status: ' + JSON.stringify(card.status),
+    ...(card.stage && stages.has(card.stage) ? ['stage: ' + JSON.stringify(stages.get(card.stage))] : []),
+    ...(card.program ? ['program: ' + JSON.stringify(card.program)] : []),
+    'assignee: ' + JSON.stringify(card.assignee ? (members.get(card.assignee) || card.assignee) : ''),
+    'revision: ' + card.revision,
+    'reviewRequired: ' + Boolean(card.reviewRequired),
+    ...(card.dependsOn.length ? ['dependsOn: ' + JSON.stringify(card.dependsOn)] : []),
+    ...(card.commit ? ['commit: ' + JSON.stringify(card.commit)] : []),
+    ...(card.finishedAt ? ['finishedAt: ' + JSON.stringify(new Date(card.finishedAt).toISOString())] : []),
+    'reviews: ' + JSON.stringify(reviews.map(r => ({
+      reviewer: r.reviewer,
+      ...(r.model ? { model: r.model } : {}),
+      verdict: r.verdict,
+      revision: r.cardRevision,
+      ...(r.commit ? { commit: r.commit } : {}),
+      at: new Date(r.createdAt).toISOString(),
+    }))),
+    '---',
+    '',
+    '# ' + card.title,
+    '',
+  ]
+  if (card.description) lines.push('## Description', '', card.description, '')
+  if (card.evidence) lines.push('## Reported results', '', card.evidence, '')
+  if (reviews.length) {
+    lines.push('## Independent reviews', '')
+    for (const r of reviews) {
+      const stamp = new Date(r.createdAt).toISOString()
+      lines.push(`- ${stamp} · ${r.reviewer}${r.model ? ` (${r.model})` : ''} · ${r.verdict} · rev ${r.cardRevision}${r.commit ? ` · commit ${r.commit}` : ''}`)
+      if (r.checks) lines.push('', '  ' + r.checks.replace(/\n/g, '\n  '), '')
+    }
+    lines.push('')
+  }
+  if (changes.length) {
+    lines.push('## History', '')
+    for (const ch of changes) {
+      const parts = [new Date(ch.at).toISOString(), ch.actor || 'Worker Elves', `rev ${ch.revision}`]
+      if (ch.status) parts.push(`status=${ch.status}`)
+      if (ch.stage !== null && ch.stage !== undefined) parts.push(ch.stage ? `stage=${ch.stage}` : 'stage cleared')
+      if (ch.assignee !== null && ch.assignee !== undefined) parts.push(ch.assignee ? `assignee=${ch.assignee}` : 'unassigned')
+      if (ch.commit !== null && ch.commit !== undefined) parts.push(ch.commit ? `commit=${ch.commit}` : 'commit cleared')
+      lines.push('- ' + parts.join(' · '))
+    }
+    lines.push('')
+  }
+  return lines.join('\n')
+}
+
+// Stream canonical Markdown archive ZIP in bounded async batches so peak memory stays
+// proportional to the central directory and other requests are not blocked between batches.
+async function* streamRecordArchive(db, workspace, isClosing) {
+  const nextTurn = () => new Promise(resolve => setImmediate(resolve))
+  const checkOpen = () => {
+    if (isClosing()) throw new Error('Server closing')
+  }
+  checkOpen()
+  const wsRow = db.prepare('SELECT name FROM workspaces WHERE id=?').get(workspace)
+  if (!wsRow) throw new Error('Workspace unavailable')
+  const members = new Map(db.prepare('SELECT id,name FROM members WHERE workspace=?').all(workspace).map(r => [r.id, r.name]))
+  const stages = new Map(db.prepare('SELECT id,name FROM stages WHERE workspace=?').all(workspace).map(r => [r.id, r.name]))
+  const cardIds = db.prepare(`SELECT id FROM cards WHERE workspace=?
+    ORDER BY CASE status WHEN 'done' THEN 1 ELSE 0 END, coalesce(finishedAt, 0) DESC, rowid DESC`).all(workspace).map(r => r.id)
+  const skillIds = db.prepare('SELECT id FROM skills WHERE workspace=? ORDER BY name').all(workspace).map(r => r.id)
+  const index = []
+  let offset = 0, dirLength = 0, count = 0
+  const maxOffset = 0xffffffff
+
+  function emit(pathName, bodyText) {
+    if (count >= maxZipEntries) return null
+    const dataBuf = Buffer.from(bodyText, 'utf8')
+    if (offset > maxOffset || offset + 30 + Buffer.byteLength(pathName) + dataBuf.length > maxOffset) return null
+    const entry = zipEntryParts(pathName, dataBuf, offset)
+    index.push(entry.central, entry.path)
+    offset += entry.size
+    dirLength += entry.central.length + entry.path.length
+    count++
+    return entry
+  }
+
+  const readme = [
+    '# ' + wsRow.name,
+    '',
+    'Exported: ' + new Date().toISOString(),
+    '',
+    'This archive contains canonical Markdown snapshots of this workshop’s cards (`cards/<status>/`) and shared skills (`skills/<name>/SKILL.md`).',
+    '',
+  ].join('\n')
+  const readmeEntry = emit('README.md', readme)
+  if (readmeEntry) {
+    yield readmeEntry.local
+    yield readmeEntry.path
+    yield readmeEntry.data
+  }
+
+  const batchSize = 16
+  const reviewsStmt = db.prepare(`SELECT reviewer,verdict,model,checks,"commit",cardRevision,createdAt
+    FROM card_reviews WHERE workspace=? AND card=? ORDER BY createdAt, rowid`)
+  const changesStmt = db.prepare(`SELECT at,actor,revision,status,stage,assignee,"commit" FROM (
+    SELECT id,at,actor,revision,status,stage,assignee,"commit"
+    FROM card_changes WHERE card=? AND revision>0 ORDER BY id DESC LIMIT 200
+  ) ORDER BY id ASC`)
+
+  for (let i = 0; i < cardIds.length; i += batchSize) {
+    await nextTurn()
+    checkOpen()
+    const batch = cardIds.slice(i, i + batchSize)
+    const placeholders = batch.map(() => '?').join(',')
+    // Unary + suppresses the workspace index so SQLite looks up only the 16 batch IDs by primary key.
+    const rows = db.prepare(`${cardSelect} WHERE +c.workspace=? AND c.id IN (${placeholders})`).all(workspace, ...batch)
+    const byId = new Map(rows.map(r => [r.id, readCard(r)]))
+    for (const id of batch) {
+      checkOpen()
+      const card = byId.get(id)
+      if (!card) continue
+      const reviews = reviewsStmt.all(workspace, card.id)
+      const changes = changesStmt.all(card.id)
+      const relPath = `cards/${card.status}/${archiveSlug(card.title)}-${card.id.slice(0, 8)}.md`
+      const entry = emit(relPath, cardMarkdown(card, members, stages, reviews, changes))
+      if (!entry) break
+      yield entry.local
+      yield entry.path
+      yield entry.data
+    }
+  }
+
+  const skillStmt = db.prepare('SELECT name,description,body FROM skills WHERE workspace=? AND id=?')
+  for (let i = 0; i < skillIds.length; i++) {
+    if (i % batchSize === 0) await nextTurn()
+    checkOpen()
+    const skill = skillStmt.get(workspace, skillIds[i])
+    if (!skill) continue
+    const entry = emit(`skills/${skill.name}/SKILL.md`, skillMarkdown(skill))
+    if (!entry) break
+    yield entry.local
+    yield entry.path
+    yield entry.data
+  }
+
+  checkOpen()
+  for (let i = 0; i < index.length; i++) {
+    if (i > 0 && i % 256 === 0) {
+      await nextTurn()
+      checkOpen()
+    }
+    yield index[i]
+  }
+  checkOpen()
+  yield zipEndRecord(count, dirLength, offset)
+}
+
+function ftsMatchQuery(workspace, rawQuery, columns) {
+  const clean = String(rawQuery ?? '').normalize('NFC').replace(/[\u0000-\u001F\u007F-\u009F]/g, ' ').trim().slice(0, 256)
+  const tokens = (clean.match(/[\p{L}\p{N}\p{M}\p{Co}]+/gu) || []).slice(0, 32).map(t => t.slice(0, 128)).filter(Boolean)
+  if (!tokens.length) return { query: clean, match: null }
+  const expr = tokens.map((token, i) => `"${token.replaceAll('"', '""')}"${i === tokens.length - 1 ? '*' : ''}`).join(' ')
+  return {
+    query: clean,
+    match: `workspace:"${workspace.replaceAll('"', '""')}" AND {${columns}}:(${expr})`,
+  }
+}
+
+function searchWorkspace(db, workspace, { query: rawQuery, type = 'all', status = null, limit = 20 }) {
+  const cardMatch = ftsMatchQuery(workspace, rawQuery, 'title description evidence "commit"')
+  const skillMatch = ftsMatchQuery(workspace, rawQuery, 'name description body')
+  if (!cardMatch.match) return { query: cardMatch.query, results: [] }
+  const pickSnippet = cols => {
+    const parts = cols.map(c => `CASE WHEN instr(s${c}, char(2)) > 0 THEN s${c} END`)
+    return `coalesce(${parts.join(', ')}, s${cols[0]})`
+  }
+  const hits = []
+  if (type !== 'skills') {
+    const sql = `SELECT id,title,status,assignee,revision,"commit",finishedAt,program,${pickSnippet([1, 2, 3, 4])} AS snippet,rank FROM (
+      SELECT c.id,c.title,c.status,c.assignee,c.revision,c."commit",c.finishedAt,cp.name AS program,
+        snippet(cards_fts, 1, char(2), char(3), '…', 18) AS s1,
+        snippet(cards_fts, 2, char(2), char(3), '…', 18) AS s2,
+        snippet(cards_fts, 3, char(2), char(3), '…', 18) AS s3,
+        snippet(cards_fts, 4, char(2), char(3), '…', 18) AS s4,
+        bm25(cards_fts) AS rank
+      FROM cards_fts JOIN cards c ON c.rowid=cards_fts.rowid LEFT JOIN card_programs cp ON cp.card=c.id
+      WHERE cards_fts MATCH ? AND c.workspace=?${status ? ' AND c.status=?' : ''}
+      ORDER BY rank, coalesce(c.finishedAt, 0) DESC, c.rowid DESC LIMIT ?
+    )`
+    const rows = status
+      ? db.prepare(sql).all(cardMatch.match, workspace, status, limit)
+      : db.prepare(sql).all(cardMatch.match, workspace, limit)
+    for (const row of rows) {
+      hits.push({
+        rank: row.rank,
+        item: {
+          kind: 'card',
+          id: row.id,
+          title: row.title,
+          status: row.status,
+          assignee: row.assignee,
+          revision: row.revision,
+          commit: row.commit,
+          ...(row.finishedAt ? { finishedAt: row.finishedAt } : {}),
+          ...(row.program ? { program: row.program } : {}),
+          snippet: row.snippet || '',
+        },
+      })
+    }
+  }
+  if (type !== 'cards' && !status) {
+    const rows = db.prepare(`SELECT id,name,description,revision,updatedAt,${pickSnippet([1, 2, 3])} AS snippet,rank FROM (
+      SELECT s.id,s.name,s.description,s.revision,s.updatedAt,
+        snippet(skills_fts, 1, char(2), char(3), '…', 18) AS s1,
+        snippet(skills_fts, 2, char(2), char(3), '…', 18) AS s2,
+        snippet(skills_fts, 3, char(2), char(3), '…', 18) AS s3,
+        bm25(skills_fts) AS rank
+      FROM skills_fts JOIN skills s ON s.rowid=skills_fts.rowid
+      WHERE skills_fts MATCH ? AND s.workspace=?
+      ORDER BY rank, s.updatedAt DESC, s.rowid DESC LIMIT ?
+    )`).all(skillMatch.match, workspace, limit)
+    for (const row of rows) {
+      hits.push({
+        rank: row.rank,
+        item: {
+          kind: 'skill',
+          id: row.id,
+          name: row.name,
+          description: row.description,
+          revision: row.revision,
+          updatedAt: row.updatedAt,
+          snippet: row.snippet || '',
+        },
+      })
+    }
+  }
+  hits.sort((a, b) => a.rank - b.rank)
+  return { query: cardMatch.query, results: hits.slice(0, limit).map(h => h.item) }
+}
+
+const readyEligible = `NOT EXISTS (SELECT 1 FROM json_each(c.dependsOn) d
+  JOIN cards p ON p.workspace=c.workspace AND p.id=d.value WHERE p.status<>'done')`
+const maxIdleWorkBytes = 195001
+const legacyWorkDigest = /^[0-9a-f]{64}$/
+const idleWorkId = /^[A-Za-z0-9_-]{1,64}$/
+
+function localOpenWork(db, workspace) {
+  const readyIds = db.prepare(`SELECT c.id FROM cards c
+    WHERE c.workspace=? AND c.status='ready' AND c.assignee='' AND ${readyEligible}
+    ORDER BY c.rowid`).all(workspace).map(row => row.id)
+  const sortedIds = [...readyIds].sort()
+  const arrayJson = JSON.stringify(sortedIds)
+  const work = hash(arrayJson)
+  const storedWork = sortedIds.length <= maxActiveCards && Buffer.byteLength(arrayJson) <= maxIdleWorkBytes ? arrayJson : work
+  return {
+    candidate: readyIds[0] ?? null,
+    hasCandidate: readyIds.length > 0 ? 1 : 0,
+    sortedIds,
+    arrayJson,
+    work,
+    storedWork,
+  }
+}
+
+function idleWorkCovers(savedWork, current) {
+  if (typeof savedWork !== 'string') return false
+  if (savedWork === current.storedWork) return true
+  if (legacyWorkDigest.test(savedWork)) return savedWork === current.work
+  if (Buffer.byteLength(savedWork) > maxIdleWorkBytes) return false
+  let parsed
+  try { parsed = JSON.parse(savedWork) } catch { return false }
+  if (!Array.isArray(parsed) || parsed.length > maxActiveCards) return false
+  const seen = new Set()
+  for (const item of parsed) {
+    if (typeof item !== 'string' || !idleWorkId.test(item) || seen.has(item)) return false
+    seen.add(item)
+  }
+  for (const id of current.sortedIds) {
+    if (!seen.has(id)) return false
+  }
+  return true
+}
+
+// Available members without a card that they can work on now, while eligible free work
+// (or the member's own review) waits. A recorded reason holds while every currently eligible
+// free card was already in the excused snapshot (monotone subset) until expiry.
+function idleMembers(db, workspace, coordinator, now) {
+  const open = localOpenWork(db, workspace)
+  const rows = db.prepare(`SELECT m.id,
+      CASE WHEN i.work IS NOT NULL AND octet_length(i.work)<=?6 THEN i.work END AS savedWork
+    FROM current_members m
+    LEFT JOIN idle_reasons i ON i.member=m.id AND i.coordinator=?2 AND i.until>?4
+    WHERE m.workspace=?1 AND m.role='member' AND max(coalesce(m.lastWatch,0),coalesce(m.lastRead,0))>=?3
+      AND NOT EXISTS (SELECT 1 FROM drains d WHERE d.member=m.id)
+      AND (?5 = 1 OR EXISTS (SELECT 1 FROM cards c WHERE c.workspace=?1 AND c.assignee=m.id AND c.status='review'))
+      AND NOT EXISTS (SELECT 1 FROM cards c WHERE c.workspace=?1 AND c.assignee=m.id AND (c.status='working' OR
+        (c.status='ready' AND ${readyEligible})))
+    ORDER BY m.id`).iterate(workspace, coordinator, now - 15 * minute, now, open.hasCandidate, maxIdleWorkBytes)
+  const memberIds = []
+  for (const row of rows) {
+    if (row.savedWork !== null && idleWorkCovers(row.savedWork, open)) continue
+    memberIds.push(row.id)
+  }
+  return { memberIds, work: open.work, storedWork: open.storedWork }
+}
+
+function coordinatorGuard(db, workspace, coordinator, now, root, activeServiceId = null) {
   const issues = []
-  const members = db.prepare(`SELECT m.id,m.lastWatch,m.lastRead,c.contacted,c.pending,c.opened,
-      msg.id IS NULL AS expired, d.member AS draining
+  const members = db.prepare(`SELECT m.id,m.lastWatch,m.lastRead,c.contacted,c.pending,c.firstId,c.opened,
+      msg.id IS NULL AS expired,
+      (c.firstId IS NOT NULL AND firstMsg.id IS NULL) AS firstPruned,
+      d.member AS draining
     FROM current_members m LEFT JOIN coordination c ON c.member=m.id AND c.coordinator=?
     LEFT JOIN drains d ON d.member=m.id
     LEFT JOIN messages msg ON msg.id=c.pending
+    LEFT JOIN messages firstMsg ON firstMsg.id=c.firstId
     WHERE m.workspace=? AND m.role='member' ORDER BY m.id`).all(coordinator, workspace)
-  for (const {id, lastRead, lastWatch, contacted, pending, opened, expired, draining} of members) {
+  for (const {id, lastRead, lastWatch, contacted, pending, opened, expired, firstPruned, draining} of members) {
     if (pending) issues.push({ memberId:id, action:expired ? 'askToResend' : 'reply',
-      messageId:pending, waitingSeconds:Math.max(0, Math.floor((now - opened) / 1000)) })
+      messageId:pending, waitingSeconds:Math.max(0, Math.floor((now - opened) / 1000)),
+      ...(!expired && firstPruned ? { historyPruned: true } : {}) })
     if (draining) continue
     const watching = lastWatch !== null && now - lastWatch <= 30_000
     const reading = lastRead !== null && now - lastRead <= 15 * minute
@@ -556,9 +1239,83 @@ function coordinatorGuard(db, workspace, coordinator, now, root) {
       issues.push({ memberId:id, action:watching ? 'checkIn' : 'restartWatch' })
     }
   }
+  const serviceIssues = []
+  if (activeServiceId) {
+    const row = db.prepare(`SELECT s.service,s.pending,s.firstId,s.opened,
+        msg.id IS NULL AS expired,
+        (s.firstId IS NOT NULL AND firstMsg.id IS NULL) AS firstPruned
+      FROM service_coordination s
+      LEFT JOIN messages msg ON msg.id=s.pending
+      LEFT JOIN messages firstMsg ON firstMsg.id=s.firstId
+      WHERE s.coordinator=? AND s.service=? AND s.pending IS NOT NULL`).get(coordinator, activeServiceId)
+    if (row) {
+      serviceIssues.push({
+        memberId: row.service,
+        action: row.expired ? 'askToResend' : 'reply',
+        messageId: row.pending,
+        waitingSeconds: Math.max(0, Math.floor((now - row.opened) / 1000)),
+        ...(!row.expired && row.firstPruned ? { historyPruned: true } : {}),
+      })
+    }
+  }
   return {
     instruction: `${coordinatorRoutine} Before ending each turn, run node elf.mjs guard with your coordinator profile. See ${root}/start for the verified client and how to resolve issues.`,
     issues,
+    ...(serviceIssues.length ? { serviceIssues } : {}),
+  }
+}
+
+function memberGuard(db, workspace, memberId, now, own, root) {
+  const drained = own?.status === 'drained'
+  const issues = []
+  const member = db.prepare('SELECT lastRead, joinedAfter FROM current_members WHERE workspace=? AND id=?').get(workspace, memberId)
+  const coordinator = db.prepare("SELECT id FROM members WHERE workspace=? AND role='coordinator'").get(workspace)?.id ?? null
+  if (!drained && member) {
+    const readRow = db.prepare('SELECT lastId FROM member_reads WHERE member=?').get(memberId)
+    const unread = readRow
+      ? db.prepare(`SELECT 1 FROM messages WHERE workspace=? AND id>? AND sender<>?
+          AND (recipient=? OR recipient='all') AND (expiresAt IS NULL OR expiresAt>?) LIMIT 1`)
+          .get(workspace, Math.max(readRow.lastId, member.joinedAfter), memberId, memberId, now)
+      : db.prepare(`SELECT 1 FROM messages WHERE workspace=? AND id>? AND sender<>?
+          AND (recipient=? OR recipient='all') AND (expiresAt IS NULL OR expiresAt>?) AND createdAt>? LIMIT 1`)
+          .get(workspace, member.joinedAfter, memberId, memberId, now, member.lastRead ?? 0)
+    if (unread) issues.push({ action: 'read' })
+  }
+  if (!drained && coordinator && db.prepare('SELECT 1 FROM resend WHERE member=?').get(memberId)) {
+    issues.push({ action: 'resend', coordinatorId: coordinator })
+  }
+  const assigned = db.prepare(`SELECT c.id, c.status, ${readyEligible} AS ready FROM cards c
+    WHERE c.workspace=? AND c.assignee=? AND c.status IN ('working','ready')
+    ORDER BY CASE c.status WHEN 'working' THEN 0 ELSE 1 END, c.rowid`).all(workspace, memberId)
+  const drainCards = own?.status === 'draining' ? new Set(own.cards) : null
+  const activeCard = assigned.find(c =>
+    (c.status === 'working' && (!drainCards || drainCards.has(c.id))) ||
+    (c.status === 'ready' && c.ready && (!own || (drainCards && drainCards.has(c.id)))))
+  if (activeCard) {
+    issues.push({ action: 'workCard', cardId: activeCard.id })
+  } else if (!own && coordinator) {
+    // A member in rotation without an active card must request work immediately when eligible free work
+    // or the member's own review waits, unless a request is already pending or excused for a superset of free work.
+    const open = localOpenWork(db, workspace)
+    const ownsReview = open.hasCandidate ? 0 : db.prepare(
+      "SELECT 1 FROM cards WHERE workspace=? AND assignee=? AND status='review' LIMIT 1"
+    ).get(workspace, memberId)
+    if (open.hasCandidate || ownsReview) {
+      const pending = db.prepare('SELECT 1 FROM coordination WHERE member=? AND coordinator=? AND pending IS NOT NULL')
+        .get(memberId, coordinator)
+      const excuse = pending ? null : db.prepare(`SELECT CASE WHEN octet_length(work)<=? THEN work END AS savedWork
+        FROM idle_reasons WHERE member=? AND coordinator=? AND until>?`)
+        .get(maxIdleWorkBytes, memberId, coordinator, now)
+      const excused = Boolean(excuse && excuse.savedWork !== null && idleWorkCovers(excuse.savedWork, open))
+      if (!pending && !excused) {
+        issues.push({ action: 'requestCard', coordinatorId: coordinator, ...(open.candidate ? { cardId: open.candidate } : {}) })
+      }
+    }
+  }
+  return {
+    instruction: `${own ? wrapUp : memberRoutine} Before ending each turn, run node elf.mjs guard with your profile. See ${root}/start for the verified client and how to stay connected.`,
+    issues,
+    watchRequired: !drained,
   }
 }
 
@@ -574,27 +1331,43 @@ function changeCard(db, workspace, actor, method, id, input, url) {
   const dependents = () => db.prepare(`SELECT DISTINCT c.status FROM cards c, json_each(c.dependsOn) d
     WHERE c.workspace=? AND d.value=?`).all(workspace, id)
   const patch = method === 'PATCH'
+  let taken = false
   if (actor.role === 'member' || actor.role === 'cloud') {
-    check(patch && existing.assignee === actor.id, 403, 'Only update your own assignments')
+    // A cloud worker takes a Ready card of the group. One transaction gives it to one worker.
+    taken = actor.role === 'cloud' && patch && existing.assignee === cloudGroup && existing.status === 'ready' && input.status === 'working'
+    check(patch && (taken || existing.assignee === actor.id), 403, 'Only update your own assignments')
     fields(input, ['revision', 'status', 'evidence', 'commit', ...(actor.role === 'member' ? ['stage'] : [])])
     if (actor.role === 'cloud') check(['working','blocked','review'].includes(input.status), 403, 'The workshop reviews cloud assignments')
   }
+  if (actor.role === 'service') {
+    check(!Object.hasOwn(input, 'evidence') && !Object.hasOwn(input, 'commit'), 403, 'Only agents or the owner can edit commit or reported results')
+  }
   if (method === 'DELETE') {
+    check(actor.role !== 'service', 403, 'Only the owner or coordinator can delete cards')
     check(url.searchParams.get('revision') === String(existing.revision), 409, 'Reload this card before deleting')
     check(!dependents().length, 409, 'Another card depends on this one')
     db.prepare('DELETE FROM cards WHERE workspace=? AND id=?').run(workspace, id)
     return { ok: true }
   }
-  const allowed = ['title', 'description', 'assignee', 'dependsOn', 'status', 'commit', 'evidence', 'stage']
+  const allowed = ['title', 'description', 'assignee', 'dependsOn', 'status', 'commit', 'evidence', 'stage', 'reviewRequired']
   if (patch) {
     check(input.revision === existing.revision, 409, 'Reload this card before editing')
     allowed.push('revision')
   }
   fields(input, allowed)
+  const reviewRequired = Object.hasOwn(input, 'reviewRequired') ? input.reviewRequired : Boolean(existing?.reviewRequired)
+  check(typeof reviewRequired === 'boolean', 400, 'Invalid review policy')
+  if (existing?.reviewRequired && !reviewRequired) {
+    check(actor.role === 'owner', 403, 'Only the owner can remove a card review requirement')
+  }
   const card = {
     title: '', description: '', assignee: '', dependsOn: [], status: 'ready', commit: '', evidence: '',
     ...existing, ...input, id: id || randomUUID(), revision: (existing?.revision || 0) + 1
   }
+  delete card.reviewRequired
+  delete card.review
+  const program = existing?.program ?? (actor.role === 'feed' ? (actor.name || '') : '')
+  delete card.program
   // A stage alone moves the card to the status of that stage. A card keeps its stage while it
   // keeps its status, and leaves the stage when only its status changes.
   let stage = null
@@ -612,11 +1385,23 @@ function changeCard(db, workspace, actor, method, id, input, url) {
   card.description = text(card.description, 'description', 4000)
   card.evidence = text(card.evidence, 'evidence', 4000)
   check(typeof card.commit === 'string' && /^(?:[a-f0-9]{7,64})?$/i.test(card.commit), 400, 'Invalid commit')
-  if (existing && existing.commit !== card.commit && !Object.hasOwn(input, 'evidence')) card.evidence = ''
+  if (existing && existing.commit !== card.commit) {
+    if (!Object.hasOwn(input, 'evidence')) card.evidence = ''
+    else check(!card.evidence || card.evidence !== existing.evidence, 409, 'Clear or update the evidence for this commit.')
+  }
   check(statuses.has(card.status), 400, 'Invalid status')
   check(typeof card.assignee === 'string', 400, 'Invalid assignee')
-  const assignee = card.assignee && db.prepare('SELECT role FROM members WHERE workspace=? AND id=?').get(workspace, card.assignee)
-  check(!card.assignee || assignee, 400, 'Invalid assignee')
+  if (taken) card.assignee = actor.id
+  let assignee
+  if (card.assignee === cloudGroup) {
+    check(db.prepare("SELECT 1 FROM members WHERE workspace=? AND role='cloud'").get(workspace), 409, 'This workshop has no cloud workers')
+    // The group holds only cards that wait. Work belongs to one worker.
+    if (card.status === 'working') card.status = 'ready'
+    else if (card.status === 'review' || card.status === 'done') card.assignee = ''
+  } else if (card.assignee) {
+    assignee = db.prepare('SELECT role FROM members WHERE workspace=? AND id=?').get(workspace, card.assignee)
+    check(assignee, 400, 'Invalid assignee')
+  }
   // A Ready reservation is not active work. Keep it queued, but never
   // start it during a drain, even from a stale client or a direct API call.
   if (assignee && db.prepare('SELECT 1 FROM drains WHERE member=?').get(card.assignee)) {
@@ -669,21 +1454,360 @@ function changeCard(db, workspace, actor, method, id, input, url) {
       check(used + delta <= cardBudget, 409, 'Active card storage is full. Complete or shorten a card.')
     }
   }
+  const addedAuthors = collectAuthors(existing, card, actor)
+  if (reviewRequired && card.status === 'done') {
+    const { state } = loadCardReviews(db, { ...card, reviewRequired }, addedAuthors)
+    if (state !== 'approved') {
+      const reason = state === 'changes_requested'
+        ? 'Changes were requested for this card. Address them and obtain a fresh approval.'
+        : state === 'stale'
+          ? 'Independent review is stale after changes to the result or acceptance criteria.'
+          : 'Independent review approval is required before marking this card done.'
+      throw new Problem(409, reason)
+    }
+  }
   const data = [card.title, card.description, card.assignee, JSON.stringify(card.dependsOn),
     card.status, card.commit, card.evidence, card.revision, workspace, card.id]
   if (patch) {
     db.prepare('UPDATE cards SET title=?,description=?,assignee=?,dependsOn=?,status=?,"commit"=?,evidence=?,revision=? WHERE workspace=? AND id=?').run(...data)
   } else {
     db.prepare('INSERT INTO cards (title,description,assignee,dependsOn,status,"commit",evidence,revision,workspace,id) VALUES (?,?,?,?,?,?,?,?,?,?)').run(...data)
+    if (program) db.prepare('INSERT OR REPLACE INTO card_programs(card,name) VALUES(?,?)').run(card.id, program)
+  }
+  if (reviewRequired) db.prepare('INSERT OR IGNORE INTO card_review_policy(card) VALUES(?)').run(card.id)
+  else db.prepare('DELETE FROM card_review_policy WHERE card=?').run(card.id)
+  if (addedAuthors.size) {
+    const recordAuthor = db.prepare('INSERT OR IGNORE INTO card_authors(card,actor) VALUES(?,?)')
+    for (const authorId of addedAuthors) recordAuthor.run(card.id, authorId)
   }
   if (stage?.status === card.status) {
     db.prepare('INSERT OR REPLACE INTO card_stages(card,stage) VALUES(?,?)').run(card.id, stage.id)
     card.stage = stage.id
   } else db.prepare('DELETE FROM card_stages WHERE card=?').run(card.id)
+  if (existing?.stage !== card.stage) recordStage(db, workspace, card)
+  nameActor(db, workspace, actor, card.id, card.revision)
+  const { finishedAt } = db.prepare('SELECT finishedAt FROM cards WHERE id=?').get(card.id)
+  if (finishedAt) card.finishedAt = finishedAt
+  else delete card.finishedAt
+  if (reviewRequired) card.reviewRequired = true
+  if (program) card.program = program
+  const { summary } = loadCardReviews(db, card)
+  if (summary) card.review = summary
   return card
 }
 
-export function createApi({ dbPath, origin, basePath, trustProxy = false, clientHash, cloudFactory }) {
+// Changes since the last trim, for each workshop. The first change after a start trims too,
+// so rows from an import or from a service that writes cards directly are counted soon.
+const untrimmed = new Map()
+
+// The triggers record a change without its author. The name stays readable after an agent leaves.
+function nameActor(db, workspace, actor, card, revision) {
+  const name = actor.role === 'owner' ? 'Owner'
+    : (actor.role === 'feed' || actor.role === 'service') ? (actor.name || '')
+    : db.prepare('SELECT name FROM members WHERE id=?').get(actor.id)?.name ?? ''
+  const row = db.prepare("UPDATE card_changes SET actor=? WHERE card=? AND revision=? AND actor='' RETURNING id").get(name, card, revision)
+  if (!row) return
+  const count = untrimmed.get(workspace) ?? 64
+  if (count >= 64) trimRecord(db, workspace)
+  untrimmed.set(workspace, count >= 64 ? 1 : count + 1)
+}
+
+function recordStage(db, workspace, card) {
+  const name = card.stage ? db.prepare('SELECT name FROM stages WHERE id=?').get(card.stage).name : ''
+  const { changes } = db.prepare('UPDATE card_changes SET stage=? WHERE card=? AND revision=?').run(name, card.id, card.revision)
+  if (!changes) db.prepare('INSERT INTO card_changes(workspace,card,at,revision,stage) VALUES(?,?,?,?,?)')
+    .run(workspace, card.id, Date.now(), card.revision, name)
+}
+
+function trimRecord(db, workspace) {
+  // Add up from the newest change. Everything older than the limit leaves.
+  db.prepare(`DELETE FROM card_changes WHERE workspace=? AND id<=(SELECT id FROM (
+    SELECT id, sum(${storedChangeBytes}) OVER (ORDER BY id DESC) AS used FROM card_changes WHERE workspace=?)
+    WHERE used>? ORDER BY id DESC LIMIT 1)`).run(workspace, workspace, recordBudget)
+}
+
+// A program with a card key names each card and the range of its source, for example two commits.
+// The range goes on where the last one ended. Each answer holds that end, also after a refusal.
+function feedCard(db, feed, method, input, url) {
+  const { workspace } = feed
+  const named = value => {
+    check(typeof value === 'string' && /^[\x21-\x7e]{1,200}$/.test(value), 400, 'Invalid key')
+    return value
+  }
+  const known = name => db.prepare('SELECT last FROM feed_names WHERE feed=? AND name=?').get(feed.id, name)
+  // The newest card of a name. An earlier one can still be in progress.
+  const newest = (name, open = false) => db.prepare(`SELECT f.* FROM feed_cards f JOIN cards c ON c.id=f.card
+    WHERE f.feed=? AND f.name=?${open ? " AND c.status<>'done'" : ''} ORDER BY c.rowid DESC LIMIT 1`).get(feed.id, name)
+  const read = id => readCard(db.prepare(`${cardSelect} WHERE c.id=?`).get(id))
+  const digest = card => hash(JSON.stringify([card.title, card.description]))
+  // A waiting card takes the next range of its name. Work on it has not started, and a text that a person
+  // edited has room for one more source line, which has at most 212 characters.
+  const waits = (made, card = read(made.card)) => !made.started && (digest(card) === made.text || card.description.length <= 3788)
+  const answer = (result, name) => {
+    const made = newest(name)
+    const card = made && read(made.card)
+    return { result, last: known(name)?.last ?? null,
+      card: card ? { id: card.id, title: card.title, status: card.status, revision: card.revision, waiting: waits(made, card) } : null }
+  }
+  // Without a name, the program reads the newest open card of each of its own names.
+  const openCards = () => db.prepare(`SELECT f.name AS key,n.last,f.card,f.text,f.started,max(c.rowid) AS place
+      FROM feed_cards f JOIN cards c ON c.id=f.card JOIN feed_names n ON n.feed=f.feed AND n.name=f.name
+      WHERE f.feed=? AND c.status<>'done' GROUP BY f.name ORDER BY place`).all(feed.id)
+    .map(row => {
+      const card = read(row.card)
+      return { key: row.key, last: row.last,
+        card: { id: card.id, title: card.title, status: card.status, revision: card.revision, waiting: waits(row, card) } }
+    })
+  // The version changes when a card enters or leaves the list or stops waiting.
+  const version = () => hash(JSON.stringify(openCards().map(({ key, card }) => [key, card.id, card.waiting])))
+  if (method === 'GET' && !url.searchParams.has('key')) {
+    return { version: version(), open: openCards() }
+  }
+  if (method !== 'POST') {
+    const name = named(url.searchParams.get('key'))
+    if (method === 'GET') return answer(known(name) ? 'known' : 'unknown', name)
+    const made = newest(name)
+    check(made, 404, 'Card not found')
+    check(!made.started, 409, 'Work on this card has started')
+    check(digest(read(made.card)) === made.text, 409, 'Someone edited this card')
+    changeCard(db, workspace, feed, 'DELETE', made.card, {}, new URL('?revision=' + read(made.card).revision, url))
+    return answer('withdrawn', name)
+  }
+  fields(input, ['key', 'title', 'description', 'from', 'to', 'dependsOn', 'version', 'baseline'])
+  const name = named(input.key)
+  const point = (value, field) => {
+    check(typeof value === 'string' && /^[\x21-\x7e]{1,100}$/.test(value), 400, 'Invalid ' + field)
+    return value
+  }
+  const to = point(input.to, 'to')
+  const baseline = Object.hasOwn(input, 'baseline') ? input.baseline : false
+  check(typeof baseline === 'boolean', 400, 'Invalid baseline')
+  const row = known(name)
+  if (baseline) {
+    if (!row) {
+      check(db.prepare('SELECT count(*) AS n FROM feed_names WHERE feed=?').get(feed.id).n < feedNames,
+        409, 'This key has no room for another name')
+      db.prepare('INSERT INTO feed_names(feed,name,last) VALUES(?,?,?)').run(feed.id, name, to)
+    }
+    return answer('baseline', name)
+  }
+  const from = Object.hasOwn(input, 'from') ? point(input.from, 'from') : null
+  if (row?.last === to) return answer('repeat', name)
+  if (row && from !== null && from !== row.last) return answer('gap', name)
+  // The program chose the dependencies from a list. Another run can have added a card since then.
+  if (Object.hasOwn(input, 'version') && input.version !== version()) return { ...answer('changed', name), version: version() }
+  const dependsOn = input.dependsOn ?? []
+  check(Array.isArray(dependsOn) && dependsOn.length <= 31, 400, 'Invalid dependencies')
+  // A card can wait for the open card of another name of the same program.
+  const wanted = dependsOn.map(key => {
+    check(known(named(key)) && key !== name, 400, 'Invalid dependencies')
+    return newest(key, true)?.card
+  }).filter(Boolean)
+  const source = (first, last, via = '') => 'Source: ' + (first ? first + '..' : '') + (via ? via + '..' : '') + last
+  const isSourceLine = (line, first, last) =>
+    line === source(first, last) ||
+    (Boolean(first) && line.startsWith('Source: ' + first + '..') && line.endsWith('..' + last))
+  const body = text(input.description ?? '', 'description', 4000)
+  const waiting = newest(name)
+  const held = waiting && waits(waiting) ? read(waiting.card) : null
+  let change
+  if (held) {
+    const via = waiting.first && from !== null && to === waiting.first && waiting.last && waiting.last !== to
+      ? waiting.last : ''
+    let line = source(waiting.first, to, via)
+    // The last writer of a text that a person edited is that person. Then only the source line follows.
+    if (digest(held) === waiting.text) {
+      if ((body + '\n\n' + line).trim().length > 4000) line = source(waiting.first, to)
+      change = { title: input.title, description: (body + '\n\n' + line).trim() }
+    } else {
+      const kept = held.description.split('\n').filter(l => !isSourceLine(l, waiting.first, waiting.last))
+      if ([...kept, line].join('\n').trim().length > 4000) line = source(waiting.first, to)
+      change = { description: [...kept, line].join('\n').trim() }
+    }
+    change.dependsOn = [...new Set([...held.dependsOn, ...wanted])]
+    // Finished dependencies hold nothing back. They make room for new ones.
+    if (change.dependsOn.length > 32) change.dependsOn = change.dependsOn.filter(id => read(id).status !== 'done')
+  }
+  let card, first
+  if (change) {
+    first = waiting.first
+    card = changeCard(db, workspace, feed, 'PATCH', held.id, { revision: held.revision, ...change }, url)
+  } else {
+    check(db.prepare('SELECT count(*) AS n FROM feed_cards WHERE feed=? AND started=0').get(feed.id).n < feedWaiting,
+      409, 'Too many cards of this key wait for a start')
+    check(row || db.prepare('SELECT count(*) AS n FROM feed_names WHERE feed=?').get(feed.id).n < feedNames,
+      409, 'This key has no room for another name')
+    // The new card follows the open one of the same name.
+    const open = newest(name, true)
+    if (open) wanted.push(open.card)
+    first = from ?? ''
+    card = changeCard(db, workspace, feed, 'POST', null, {
+      title: input.title, description: (body + '\n\n' + source(first, to)).trim(), dependsOn: [...new Set(wanted)]
+    }, url)
+  }
+  db.prepare('INSERT OR REPLACE INTO feed_names(feed,name,last) VALUES(?,?,?)').run(feed.id, name, to)
+  db.prepare(`INSERT INTO feed_cards(card,feed,name,first,last,text) VALUES(?,?,?,?,?,?)
+    ON CONFLICT(card) DO UPDATE SET last=excluded.last,text=excluded.text`)
+    .run(card.id, feed.id, name, first, to, change && !change.title ? '' : digest(card))
+  return { ...answer(change ? 'merged' : 'added', name), ...(Object.hasOwn(input, 'version') ? { version: version() } : {}) }
+}
+
+// Finished cards by the date they were finished. A card from before the record has no date and comes last.
+function recordPage(db, workspace, requested) {
+  const { total } = db.prepare("SELECT count(*) AS total FROM cards WHERE workspace=? AND status='done'").get(workspace)
+  const pages = Math.max(1, Math.ceil(total / historySize))
+  const page = Math.min(requested, pages)
+  const cards = attachReviews(db, workspace, db.prepare(`${cardSelect} WHERE c.workspace=? AND c.status='done'
+    ORDER BY c.finishedAt DESC, c.rowid DESC LIMIT ? OFFSET ?`)
+    .all(workspace, historySize, (page - 1) * historySize).map(readCard))
+  return { cards, page, pages, total }
+}
+
+// The state of every card at the end of each of the last weeks, and the moves between two of them.
+// A finished card counts in the week in which it was finished. Then it leaves the chart.
+const week = 7 * 24 * 60 * minute
+function weeklyFlow(db, workspace, now, weeks = 12) {
+  const cards = new Map()
+  const at = index => now - (weeks - index) * week
+  const track = (id, status) => cards.get(id) ??
+    cards.set(id, { states: Array(weeks + 1).fill(''), finished: new Set(), next: 0, status, recorded: false }).get(id)
+  // The history has a limit. A card whose entries are gone had its state at least since the oldest one that is left.
+  const started = db.prepare('SELECT at FROM card_changes WHERE workspace=? ORDER BY id LIMIT 1').get(workspace)?.at ?? now
+  const keep = (seen, until) => {
+    for (; seen.next <= weeks && at(seen.next) < until; seen.next++) {
+      if (seen.recorded || at(seen.next) >= started) seen.states[seen.next] = seen.status
+    }
+  }
+  const weekChanges = Array.from({ length: weeks }, () => ({}))
+  for (const { card, at: time, status } of db.prepare(`SELECT card,at,status FROM card_changes
+    WHERE workspace=? AND status IS NOT NULL ORDER BY id`).iterate(workspace)) {
+    const seen = track(card, '')
+    keep(seen, time)
+    if (seen.status && seen.status !== status && statuses.has(seen.status) && statuses.has(status) && seen.next >= 1) {
+      const bucket = Math.min(seen.next, weeks) - 1
+      const key = `${seen.status}>${status}`
+      weekChanges[bucket][key] = (weekChanges[bucket][key] || 0) + 1
+    }
+    // A second entry for a finished card, such as one from an import, does not finish it again.
+    if (status === 'done' && seen.status !== 'done') seen.finished.add(Math.min(seen.next, weeks))
+    seen.status = status
+    seen.recorded = true
+  }
+  for (const { id, status, finishedAt } of db.prepare('SELECT id,status,finishedAt FROM cards WHERE workspace=?').iterate(workspace)) {
+    const seen = track(id, status)
+    keep(seen, Infinity)
+    if (status === 'done' && !seen.finished.size && finishedAt) {
+      for (let i = 0; i <= weeks; i++) if (at(i) >= finishedAt) seen.states[i] = 'done'
+      seen.finished.add(Math.max(0, Math.ceil(weeks - (now - finishedAt) / week)))
+    }
+    seen.states[weeks] = status
+  }
+  const result = Array.from({ length: weeks }, (_, i) => ({ until: at(i + 1), cards: {}, moves: [], changes: weekChanges[i] }))
+  for (const { states, finished } of cards.values()) {
+    const shown = states.map((state, i) => state === 'done' && !finished.has(i) ? '' : state)
+    for (let i = 1; i <= weeks; i++) {
+      if (!shown[i]) continue
+      const column = result[i - 1]
+      column.cards[shown[i]] = (column.cards[shown[i]] || 0) + 1
+      if (i === 1 || !shown[i - 1]) continue
+      const move = column.moves.find(m => m.from === shown[i - 1] && m.to === shown[i])
+      if (move) move.cards++
+      else column.moves.push({ from: shown[i - 1], to: shown[i], cards: 1 })
+    }
+  }
+  const first = result.findIndex(column => Object.keys(column.cards).length || Object.keys(column.changes).length)
+  return { weeks: first < 0 ? [] : result.slice(first), historyLimitBytes: recordBudget }
+}
+
+// These need the finishedAt column, which an older database gets after the schema.
+const recordSchema = `
+  CREATE INDEX IF NOT EXISTS finished_cards ON cards(workspace,finishedAt) WHERE status='done';
+  DROP TRIGGER IF EXISTS record_new_card;
+  DROP TRIGGER IF EXISTS record_card_change;
+  CREATE TRIGGER record_new_card AFTER INSERT ON cards BEGIN
+    INSERT INTO card_changes(workspace,card,at,revision,status,assignee,evidence,"commit")
+      VALUES(NEW.workspace,NEW.id,unixepoch('subsec')*1000,NEW.revision,NEW.status,
+        CASE NEW.assignee WHEN 'cloud' THEN 'Next free worker' ELSE (SELECT name FROM members WHERE id=NEW.assignee) END,nullif(NEW.evidence,''),nullif(NEW."commit",''));
+    UPDATE cards SET finishedAt=unixepoch('subsec')*1000 WHERE id=NEW.id AND status='done' AND finishedAt IS NULL;
+  END;
+  -- A null field did not change. An empty one was cleared. Names stay readable after a member leaves.
+  CREATE TRIGGER record_card_change AFTER UPDATE OF status,assignee,evidence,"commit" ON cards
+    WHEN NEW.status<>OLD.status OR NEW.assignee<>OLD.assignee OR NEW.evidence<>OLD.evidence OR NEW."commit"<>OLD."commit"
+  BEGIN
+    INSERT INTO card_changes(workspace,card,at,revision,status,stage,assignee,evidence,"commit")
+      VALUES(NEW.workspace,NEW.id,unixepoch('subsec')*1000,NEW.revision,
+        CASE WHEN NEW.status<>OLD.status THEN NEW.status END,
+        CASE WHEN EXISTS (SELECT 1 FROM card_stages c JOIN stages s ON s.id=c.stage WHERE c.card=NEW.id AND s.status<>NEW.status) THEN '' END,
+        CASE WHEN NEW.assignee<>OLD.assignee THEN CASE NEW.assignee WHEN 'cloud' THEN 'Next free worker'
+          ELSE coalesce((SELECT name FROM members WHERE id=NEW.assignee),'') END END,
+        CASE WHEN NEW.evidence<>OLD.evidence THEN NEW.evidence END,
+        CASE WHEN NEW."commit"<>OLD."commit" THEN NEW."commit" END);
+    -- A stage belongs to one status. A card that changes its status leaves the stage.
+    DELETE FROM card_stages WHERE card=NEW.id AND NEW.status<>(SELECT status FROM stages WHERE id=card_stages.stage);
+    UPDATE cards SET finishedAt=CASE WHEN NEW.status='done' THEN unixepoch('subsec')*1000 END
+      WHERE id=NEW.id AND NEW.status<>OLD.status;
+  END;
+  DROP TRIGGER IF EXISTS leave_stage;
+  INSERT INTO card_changes(workspace,card,at,revision,status)
+    SELECT workspace,id,unixepoch('subsec')*1000,0,status FROM cards WHERE status<>'done'
+      AND NOT EXISTS (SELECT 1 FROM card_changes WHERE workspace=cards.workspace);
+`
+
+const searchSchema = `
+  CREATE VIRTUAL TABLE IF NOT EXISTS cards_fts USING fts5(
+    workspace, title, description, evidence, "commit",
+    content='cards', content_rowid='rowid', tokenize='unicode61'
+  );
+  CREATE VIRTUAL TABLE IF NOT EXISTS skills_fts USING fts5(
+    workspace, name, description, body,
+    content='skills', content_rowid='rowid', tokenize='unicode61'
+  );
+  DROP TRIGGER IF EXISTS cards_fts_ai;
+  DROP TRIGGER IF EXISTS cards_fts_ad;
+  DROP TRIGGER IF EXISTS cards_fts_au;
+  DROP TRIGGER IF EXISTS skills_fts_ai;
+  DROP TRIGGER IF EXISTS skills_fts_ad;
+  DROP TRIGGER IF EXISTS skills_fts_au;
+  CREATE TRIGGER cards_fts_ai AFTER INSERT ON cards BEGIN
+    INSERT INTO cards_fts(rowid,workspace,title,description,evidence,"commit")
+      VALUES(new.rowid,new.workspace,new.title,new.description,new.evidence,new."commit");
+  END;
+  CREATE TRIGGER cards_fts_ad AFTER DELETE ON cards BEGIN
+    INSERT INTO cards_fts(cards_fts,rowid,workspace,title,description,evidence,"commit")
+      VALUES('delete',old.rowid,old.workspace,old.title,old.description,old.evidence,old."commit");
+  END;
+  -- WHEN guard prevents re-entrant FTS delete/insert when record_card_change updates finishedAt.
+  CREATE TRIGGER cards_fts_au AFTER UPDATE ON cards
+    WHEN old.rowid<>new.rowid OR old.workspace IS NOT new.workspace OR old.title IS NOT new.title
+      OR old.description IS NOT new.description OR old.evidence IS NOT new.evidence OR old."commit" IS NOT new."commit"
+  BEGIN
+    INSERT INTO cards_fts(cards_fts,rowid,workspace,title,description,evidence,"commit")
+      VALUES('delete',old.rowid,old.workspace,old.title,old.description,old.evidence,old."commit");
+    INSERT INTO cards_fts(rowid,workspace,title,description,evidence,"commit")
+      VALUES(new.rowid,new.workspace,new.title,new.description,new.evidence,new."commit");
+  END;
+  CREATE TRIGGER skills_fts_ai AFTER INSERT ON skills BEGIN
+    INSERT INTO skills_fts(rowid,workspace,name,description,body)
+      VALUES(new.rowid,new.workspace,new.name,new.description,new.body);
+  END;
+  CREATE TRIGGER skills_fts_ad AFTER DELETE ON skills BEGIN
+    INSERT INTO skills_fts(skills_fts,rowid,workspace,name,description,body)
+      VALUES('delete',old.rowid,old.workspace,old.name,old.description,old.body);
+  END;
+  CREATE TRIGGER skills_fts_au AFTER UPDATE ON skills
+    WHEN old.rowid<>new.rowid OR old.workspace IS NOT new.workspace OR old.name IS NOT new.name
+      OR old.description IS NOT new.description OR old.body IS NOT new.body
+  BEGIN
+    INSERT INTO skills_fts(skills_fts,rowid,workspace,name,description,body)
+      VALUES('delete',old.rowid,old.workspace,old.name,old.description,old.body);
+    INSERT INTO skills_fts(rowid,workspace,name,description,body)
+      VALUES(new.rowid,new.workspace,new.name,new.description,new.body);
+  END;
+  INSERT INTO cards_fts(cards_fts) VALUES('rebuild');
+  INSERT INTO skills_fts(skills_fts) VALUES('rebuild');
+`
+
+export function createApi({ dbPath, origin, basePath, trustProxy = false, clientHash, cloudFactory, maxWatchWaiters = 256, maxMemberWatchWaiters = 2 }) {
   const secure = new URL(origin).protocol === 'https:'
   const root = basePath || '/'
   const cookieName = (secure ? (root === '/' ? '__Host-' : '__Secure-') : '') + 'channel_owner'
@@ -700,6 +1824,10 @@ export function createApi({ dbPath, origin, basePath, trustProxy = false, client
   const joins = limiter(128, hour, workspaceKeys)
   const ownerWrites = limiter(90, minute, workspaceKeys)
   const actorWrites = limiter(90, minute, actorKeys)
+  const feedCalls = limiter(120, minute, actorKeys)
+  const flowCalls = limiter(60, minute, workspaceKeys)
+  const searchCalls = limiter(120, minute, actorKeys)
+  const archiveCalls = limiter(10, minute, workspaceKeys)
   const workspaceWrites = limiter(240, minute, workspaceKeys)
   if (dbPath !== ':memory:') closeSync(openSync(dbPath, 'a', 0o600))
   const db = new DatabaseSync(dbPath)
@@ -710,6 +1838,47 @@ export function createApi({ dbPath, origin, basePath, trustProxy = false, client
     WHERE NOT EXISTS (SELECT 1 FROM browsers WHERE workspace=workspaces.id)`)
   openChannels(db)
   const lacks = (table, column) => !db.prepare(`PRAGMA table_info(${table})`).all().some(col => col.name === column)
+  if (lacks('cards', 'finishedAt')) db.exec('ALTER TABLE cards ADD COLUMN finishedAt INTEGER')
+  db.exec(`INSERT OR IGNORE INTO card_programs(card,name)
+    SELECT fc.card, f.name FROM feed_cards fc JOIN feeds f ON f.id=fc.feed`)
+  if (lacks('leadership', 'handoffTerm')) db.exec('ALTER TABLE leadership ADD COLUMN handoffTerm INTEGER NOT NULL DEFAULT 0')
+  const watchRecipientCol = db.prepare('PRAGMA table_info(watch_events)').all().find(col => col.name === 'recipient')
+  if (watchRecipientCol?.notnull) {
+    db.exec(`BEGIN IMMEDIATE;
+      CREATE TABLE watch_events_next (
+        id INTEGER NOT NULL,
+        workspace TEXT NOT NULL REFERENCES workspaces(id) ON DELETE CASCADE,
+        recipient TEXT REFERENCES members(id) ON DELETE CASCADE,
+        card TEXT NOT NULL REFERENCES cards(id) ON DELETE CASCADE ON UPDATE CASCADE,
+        revision INTEGER NOT NULL,
+        kind TEXT NOT NULL,
+        createdAt INTEGER NOT NULL,
+        PRIMARY KEY (workspace, id),
+        UNIQUE(workspace, recipient, card)
+      );
+      INSERT INTO watch_events_next(id,workspace,recipient,card,revision,kind,createdAt)
+        SELECT id,workspace,recipient,card,revision,kind,createdAt FROM watch_events;
+      DROP TABLE watch_events;
+      ALTER TABLE watch_events_next RENAME TO watch_events;
+      CREATE UNIQUE INDEX IF NOT EXISTS watch_events_vacancy_card ON watch_events(workspace, card) WHERE recipient IS NULL;
+      CREATE INDEX IF NOT EXISTS watch_events_by_recipient ON watch_events(workspace, recipient, id);
+      CREATE INDEX IF NOT EXISTS watch_events_by_card ON watch_events(card);
+      CREATE INDEX IF NOT EXISTS watch_events_by_member ON watch_events(recipient);
+      COMMIT;`)
+  }
+  db.exec('CREATE UNIQUE INDEX IF NOT EXISTS watch_events_vacancy_card ON watch_events(workspace, card) WHERE recipient IS NULL')
+  db.exec(recordSchema)
+  let searchAvailable = true
+  if (lacks('cards_fts', 'title') || lacks('skills_fts', 'name')) {
+    try {
+      db.exec('BEGIN IMMEDIATE')
+      db.exec(searchSchema)
+      db.exec('COMMIT')
+    } catch {
+      if (db.isTransaction) db.exec('ROLLBACK')
+      searchAvailable = false
+    }
+  }
   if (lacks('channel_messages', 'member')) {
     // An agent's name follows it to each message that it sent. A guest has no member ID.
     db.exec(`BEGIN IMMEDIATE;
@@ -724,6 +1893,19 @@ export function createApi({ dbPath, origin, basePath, trustProxy = false, client
       CREATE TABLE archive_service (id INTEGER PRIMARY KEY CHECK (id=1));
       INSERT INTO archive_service SELECT 1 WHERE EXISTS (SELECT 1 FROM retired_browsers);
       COMMIT;`)
+  }
+  if (lacks('decision_expiry_alerts', 'decision')) {
+    // Alert-once suppression for expired unanswered decisions (status stays 'open' for 128-cap compatibility).
+    // Mark decisions that were already expired before this table existed so first upgrade never floods coordinators.
+    const upgradeNow = Date.now()
+    db.exec(`BEGIN IMMEDIATE;
+      CREATE TABLE decision_expiry_alerts (
+        decision TEXT PRIMARY KEY REFERENCES decisions(id) ON DELETE CASCADE,
+        at INTEGER NOT NULL
+      );`)
+    db.prepare("INSERT OR IGNORE INTO decision_expiry_alerts(decision,at) SELECT id,? FROM decisions WHERE status='open' AND expiresAt<=?")
+      .run(upgradeNow, upgradeNow)
+    db.exec('COMMIT')
   }
   for (const [table, column] of [['workspaces', 'recoveryBrowser'], ['invites', 'browser'],
     ['browser_codes', 'browser'], ['browser_requests', 'issuer']]) {
@@ -767,6 +1949,18 @@ export function createApi({ dbPath, origin, basePath, trustProxy = false, client
             AND sender=member AND recipient=coordinator AND id>coalesce(sent,0));
       COMMIT;`)
   }
+
+  // Older servers can write after the schema upgrade. Preserve valid delivery times.
+  db.exec('BEGIN IMMEDIATE')
+  if (lacks('coordination','firstReadAt')) db.exec('ALTER TABLE coordination ADD COLUMN firstReadAt INTEGER')
+  if (lacks('service_coordination','reminded')) db.exec('ALTER TABLE service_coordination ADD COLUMN reminded INTEGER')
+  db.exec('UPDATE coordination SET firstReadAt=NULL WHERE firstReadAt<opened')
+  db.prepare('UPDATE coordination SET firstReadAt=? WHERE seen=pending AND firstReadAt IS NULL').run(Date.now())
+  // A follow-up cleared seen. The last read bounds the lost delivery time.
+  db.exec(`UPDATE coordination SET firstReadAt=(
+    SELECT lastRead FROM members WHERE id=coordination.coordinator AND lastRead>=coordination.opened
+  ) WHERE firstId<>pending AND seen IS NULL AND firstReadAt IS NULL;
+  COMMIT;`)
 
   if (!db.prepare('PRAGMA table_info(workspaces)').all().some(col => col.name === 'pending')) {
     db.exec(`BEGIN IMMEDIATE;
@@ -815,6 +2009,7 @@ export function createApi({ dbPath, origin, basePath, trustProxy = false, client
           AND EXISTS (SELECT 1 FROM cards WHERE workspace=workspaces.id);
         DELETE FROM activity;`)
       db.prepare("DELETE FROM messages WHERE sender='system' AND expiresAt<=?").run(now)
+      const expiredIds = expired ? db.prepare('SELECT id FROM workspaces WHERE expires<=?').all(now).map(r => r.id) : []
       if (expired) db.prepare('DELETE FROM workspaces WHERE expires<=?').run(now)
       // Keep a closed cohort's browsers only while its archive can be recovered. Only the archive
       // service knows that. A start without it keeps each record, unless this database never had one.
@@ -826,6 +2021,7 @@ export function createApi({ dbPath, origin, basePath, trustProxy = false, client
         }
       }
       db.exec('COMMIT')
+      for (const id of expiredIds) { wakeWorkspace(id); watchEpochs.delete(id) }
       nextFlush = now + minute
     } catch (error) {
       if (db.isTransaction) db.exec('ROLLBACK')
@@ -843,6 +2039,75 @@ export function createApi({ dbPath, origin, basePath, trustProxy = false, client
     do { id = Math.max(Date.now() * 1000, last + 1) + randomInt(1000) } while (taken.get(id))
     return id
   }
+  // Number watch events per workshop by time with a random offset, always after that workshop's
+  // last issued ID (persisted separately because acknowledged rows are deleted).
+  function watchEventId(workspace) {
+    const persisted = db.prepare('SELECT last FROM watch_event_cursors WHERE workspace=?').get(workspace)?.last ?? 0
+    const active = db.prepare('SELECT coalesce(max(id),0) AS last FROM watch_events WHERE workspace=?').get(workspace).last
+    const last = Math.max(persisted, active)
+    const taken = db.prepare('SELECT 1 FROM watch_events WHERE workspace=? AND id=?')
+    let id
+    do { id = Math.max(Date.now() * 1000, last + 1) + randomInt(1000) } while (taken.get(workspace, id))
+    db.prepare('INSERT INTO watch_event_cursors(workspace,last) VALUES(?,?) ON CONFLICT(workspace) DO UPDATE SET last=excluded.last')
+      .run(workspace, id)
+    return id
+  }
+  const maxWatchWait = 10_000
+  const watchEpochs = new Map()
+  const watchWaiters = new Map()
+  const memberWatchWaiters = new Map()
+  let activeWatchWaiters = 0
+  let closingApi = false
+  let pendingWakes = null
+  const workspaceEpoch = workspace => watchEpochs.get(workspace) ?? 0
+  const canHoldWatch = memberId => activeWatchWaiters < maxWatchWaiters &&
+    (memberWatchWaiters.get(memberId) ?? 0) < maxMemberWatchWaiters
+  function wakeWorkspace(workspace) {
+    watchEpochs.set(workspace, (watchEpochs.get(workspace) ?? 0) + 1)
+    const set = watchWaiters.get(workspace)
+    if (!set) return
+    watchWaiters.delete(workspace)
+    for (const wake of set) wake()
+  }
+  function waitForWorkspace(workspace, memberId, ms, res) {
+    return new Promise(resolve => {
+      let finished = false
+      let set = watchWaiters.get(workspace)
+      if (!set) { set = new Set(); watchWaiters.set(workspace, set) }
+      const finish = () => {
+        if (finished) return
+        finished = true
+        clearTimeout(timer)
+        res.off('close', finish)
+        activeWatchWaiters--
+        const count = (memberWatchWaiters.get(memberId) ?? 1) - 1
+        if (count > 0) memberWatchWaiters.set(memberId, count)
+        else memberWatchWaiters.delete(memberId)
+        set.delete(finish)
+        if (!set.size && watchWaiters.get(workspace) === set) watchWaiters.delete(workspace)
+        resolve()
+      }
+      const timer = setTimeout(finish, ms)
+      set.add(finish)
+      activeWatchWaiters++
+      memberWatchWaiters.set(memberId, (memberWatchWaiters.get(memberId) ?? 0) + 1)
+      res.once('close', finish)
+    })
+  }
+  function markWake(workspace) {
+    if (!workspace) return
+    if (pendingWakes) pendingWakes.add(workspace)
+    else queueMicrotask(() => wakeWorkspace(workspace))
+  }
+  function recordWatchEvent(workspace, recipient, card, revision, kind, now) {
+    if (recipient === null) {
+      db.prepare('DELETE FROM watch_events WHERE workspace=? AND recipient IS NULL AND card=?').run(workspace, card)
+    } else {
+      db.prepare('DELETE FROM watch_events WHERE workspace=? AND recipient=? AND card=?').run(workspace, recipient, card)
+    }
+    db.prepare('INSERT INTO watch_events(id,workspace,recipient,card,revision,kind,createdAt) VALUES(?,?,?,?,?,?,?)')
+      .run(watchEventId(workspace), workspace, recipient, card, revision, kind, now)
+  }
   function notify(workspace, memberId, body) {
     check(db.prepare("SELECT 1 FROM members WHERE workspace=? AND id=? AND role='cloud'").get(workspace, memberId),
       403, 'Unknown cloud worker')
@@ -851,6 +2116,7 @@ export function createApi({ dbPath, origin, basePath, trustProxy = false, client
     db.prepare('INSERT INTO messages(id,workspace,sender,recipient,body,createdAt) VALUES(?,?,?,?,?,?)')
       .run(messageId('messages', workspace), workspace, memberId, coordinator.id, text(body, 'message', 4000, true), Date.now())
     prune('messages', workspace, messageOverhead)
+    markWake(workspace)
     return true
   }
   function announce(workspace, body, expiresAt) {
@@ -864,6 +2130,7 @@ export function createApi({ dbPath, origin, basePath, trustProxy = false, client
     db.prepare(`DELETE FROM messages WHERE workspace=? AND sender='system' AND id NOT IN (
       SELECT id FROM messages WHERE workspace=? AND sender='system' AND expiresAt>? ORDER BY id DESC LIMIT ?
     )`).run(workspace, workspace, now, maxNotices)
+    markWake(workspace)
     return id
   }
   const rotationQuery = db.prepare(`SELECT c.card FROM drains d LEFT JOIN drain_cards c ON c.member=d.member
@@ -874,7 +2141,125 @@ export function createApi({ dbPath, origin, basePath, trustProxy = false, client
     const cards = rows.map(row=>row.card).filter(Boolean)
     return { status:cards.length ? 'draining' : 'drained', cards }
   }
-  const cloud = cloudFactory?.({ db, root:origin + basePath, maintain, changeCard, notify, announce, rotation, Problem })
+  function syncCardWatchEvents(workspace, actor, method, prior, card, now = Date.now()) {
+    if (method === 'DELETE') return
+    if (card.status === 'done') {
+      db.prepare('DELETE FROM watch_events WHERE workspace=? AND card=?').run(workspace, card.id)
+      return
+    }
+    if (!['review', 'blocked'].includes(card.status)) {
+      db.prepare("DELETE FROM watch_events WHERE workspace=? AND card=? AND kind IN ('review','blocked')").run(workspace, card.id)
+    }
+    if (prior?.assignee && prior.assignee !== card.assignee) {
+      db.prepare("DELETE FROM watch_events WHERE workspace=? AND recipient=? AND card=? AND kind='assigned'").run(workspace, prior.assignee, card.id)
+    }
+    if (card.assignee && (!['ready', 'working'].includes(card.status) || actor.id === card.assignee)) {
+      db.prepare("DELETE FROM watch_events WHERE workspace=? AND recipient=? AND card=? AND kind='assigned'").run(workspace, card.assignee, card.id)
+    }
+    if (['review', 'blocked'].includes(card.status) && card.status !== prior?.status) {
+      const lead = db.prepare("SELECT id FROM members WHERE workspace=? AND role='coordinator'").get(workspace)
+      if (!lead || actor.id !== lead.id) {
+        recordWatchEvent(workspace, lead?.id ?? null, card.id, card.revision, card.status, now)
+      }
+    }
+    if (['ready', 'working'].includes(card.status) && card.assignee && card.assignee !== actor.id &&
+        (card.assignee !== prior?.assignee || card.status !== prior?.status)) {
+      const target = db.prepare("SELECT id FROM members WHERE workspace=? AND id=? AND role IN ('member','coordinator')").get(workspace, card.assignee)
+      if (target) {
+        recordWatchEvent(workspace, target.id, card.id, card.revision, 'assigned', now)
+      }
+    }
+  }
+  function cloudChangeCard(targetDb, workspace, actor, method, id, input, url) {
+    const prior = id ? targetDb.prepare('SELECT status,assignee FROM cards WHERE workspace=? AND id=?').get(workspace, id) : null
+    const card = changeCard(targetDb, workspace, actor, method, id, input, url)
+    if (targetDb === db) {
+      syncCardWatchEvents(workspace, actor, method, prior, card, Date.now())
+      markWake(workspace)
+    }
+    return card
+  }
+  function setRotation(workspace, memberId, draining, now = Date.now()) {
+    check(db.isTransaction, 500, 'A transaction is required')
+    check(typeof memberId === 'string' && typeof draining === 'boolean', 400, 'Choose an agent or all agents and a rotation setting')
+    const all = memberId === 'all'
+    const targets = db.prepare('SELECT id,role FROM members WHERE workspace=? AND (? OR id=?)').all(workspace, +all, memberId)
+    check(all || targets.length, 404, 'Member not found')
+    if (all) {
+      if (draining) db.prepare('INSERT OR IGNORE INTO drain_all VALUES(?)').run(workspace)
+      else db.prepare('DELETE FROM drain_all WHERE workspace=?').run(workspace)
+    }
+    const changed = []
+    for (const target of targets) {
+      if (draining) {
+        if (!db.prepare('INSERT OR IGNORE INTO drains VALUES(?)').run(target.id).changes) continue
+        // Snapshot the active assignments once. Review corrections and retries
+        // stay with the same worker until completion or an explicit handoff.
+        db.prepare(`INSERT INTO drain_cards(card,member) SELECT id,assignee FROM cards
+          WHERE workspace=? AND assignee=? AND status IN ('working','review')`).run(workspace, target.id)
+      } else if (!db.prepare('DELETE FROM drains WHERE member=?').run(target.id).changes) continue
+      changed.push(target)
+    }
+    if (changed.some(m => m.role === 'member')) nextTerm(workspace)
+    if (changed.length) {
+      // Wake existing clients without consuming maintenance notice slots or
+      // attributing a request to another agent. State wins over stale notices.
+      const wake = (to, body) => db.prepare(`INSERT INTO messages(id,workspace,sender,recipient,body,createdAt)
+        VALUES(?,?,'owner',?,?,?)`).run(messageId('messages', workspace), workspace, to, body, now)
+      const refresh = 'Work rotation changed. Check state before picking up or assigning work.'
+      if (all || changed[0].role !== 'cloud') {
+        wake(memberId, refresh + (draining ? ' For agents with a rotation field in the current state, follow this rule. ' + wrapUp : ''))
+      }
+      if (!all && changed[0].role !== 'coordinator') {
+        const lead = db.prepare("SELECT id FROM members WHERE workspace=? AND role='coordinator'").get(workspace)
+        if (lead) wake(lead.id, refresh + ' Assign new tasks only to agents without a rotation field. Finish reviews for work already underway.')
+      }
+      prune('messages', workspace, messageOverhead)
+      markWake(workspace)
+    }
+    return { ok: true }
+  }
+  function ownerActive(workspace, browserId, now = Date.now()) {
+    return Boolean(db.prepare(`SELECT 1 FROM browsers b JOIN workspaces w ON w.id=b.workspace
+      WHERE b.workspace=? AND b.id=? AND w.expires>?`).get(workspace, browserId, now))
+  }
+  function postServiceMessage(workspace, recipientId, body, now = Date.now()) {
+    check(db.isTransaction, 500, 'A transaction is required')
+    const participant = cloud?.serviceParticipant
+    check(participant?.id && participant.active?.(workspace), 403, 'Service messaging unavailable')
+    const target = typeof recipientId === 'string'
+      ? db.prepare("SELECT role FROM members WHERE workspace=? AND id=? AND role IN ('coordinator','member')").get(workspace, recipientId)
+      : null
+    check(target, 400, 'Unknown recipient')
+    const id = messageId('messages', workspace)
+    const cleanBody = text(body, 'message', 4000, true)
+    db.prepare('INSERT INTO messages(id,workspace,sender,recipient,body,createdAt) VALUES(?,?,?,?,?,?)')
+      .run(id, workspace, participant.id, recipientId, cleanBody, now)
+    if (target.role === 'coordinator') {
+      db.prepare(`INSERT INTO service_coordination(coordinator,service,pending,firstId,opened) VALUES(?,?,?,?,?)
+        ON CONFLICT(coordinator,service) DO UPDATE SET pending=excluded.pending,firstId=coalesce(firstId,excluded.firstId),
+          opened=coalesce(opened,excluded.opened),seen=NULL,
+          firstReadAt=CASE WHEN pending IS NOT NULL THEN firstReadAt END`)
+        .run(recipientId, participant.id, id, id, now)
+    }
+    prune('messages', workspace, messageOverhead)
+    markWake(workspace)
+    return { id, from: participant.id, to: recipientId, body: cleanBody, createdAt: now }
+  }
+  const cloud = cloudFactory?.({
+    db, root: origin + basePath, maintain, changeCard: cloudChangeCard, setRotation, notify, postServiceMessage,
+    workspaceLimits: { active: maxWorkspaces, pending: maxPending },
+    announce, rotation, ownerActive,
+    searchWorkspace: (workspace, opts) => searchAvailable ? searchWorkspace(db, workspace, opts) : { available: false, query: String(opts?.query ?? ''), results: [] },
+    Problem,
+  })
+  const serviceParticipantId = cloud?.serviceParticipant?.id ?? null
+  if (serviceParticipantId !== null) {
+    check(typeof serviceParticipantId === 'string' && /^[a-z][a-z0-9_-]{1,31}$/.test(serviceParticipantId) &&
+      !['all', 'system', 'owner'].includes(serviceParticipantId), 500, 'Invalid service participant')
+  }
+  const reservedBrowserNames = new Set((cloud?.reservedBrowserNames || []).map(n => String(n).normalize('NFKC').toLowerCase()))
+  const browserNameReserved = name => reservedBrowserNames.has(name.normalize('NFKC').toLowerCase())
   if (cloud?.retained) db.exec('INSERT OR IGNORE INTO archive_service VALUES(1)')
   maintain(opened)
 
@@ -910,6 +2295,12 @@ export function createApi({ dbPath, origin, basePath, trustProxy = false, client
       // Ask senders to resend outstanding requests. Never redirect private history.
       db.prepare('INSERT OR IGNORE INTO resend SELECT member FROM coordination WHERE coordinator=? AND pending IS NOT NULL').run(previous.id)
       db.prepare('DELETE FROM coordination WHERE coordinator=?').run(previous.id)
+      db.prepare('DELETE FROM service_coordination WHERE coordinator=?').run(previous.id)
+      const pendingEvents = db.prepare(`SELECT card,revision,kind,createdAt FROM watch_events
+        WHERE workspace=? AND recipient=? AND kind IN ('review','blocked','feed_added','feed_merged') ORDER BY id`).all(workspace, previous.id)
+      db.prepare(`DELETE FROM watch_events WHERE workspace=? AND recipient=? AND kind IN ('review','blocked','feed_added','feed_merged')`)
+        .run(workspace, previous.id)
+      for (const row of pendingEvents) recordWatchEvent(workspace, successor ?? null, row.card, row.revision, row.kind, row.createdAt)
       db.prepare("UPDATE members SET role='member' WHERE id=?").run(previous.id)
     }
     if (successor) {
@@ -917,11 +2308,32 @@ export function createApi({ dbPath, origin, basePath, trustProxy = false, client
       check(promoted.changes && previous?.id !== successor, 409, 'Choose a current member')
       db.prepare('DELETE FROM resend WHERE member=?').run(successor)
       db.prepare("DELETE FROM invites WHERE workspace=? AND role='coordinator'").run(workspace)
+      const vacantEvents = db.prepare(`SELECT e.card,e.revision,e.kind,e.createdAt,c.status
+        FROM watch_events e JOIN cards c ON c.id=e.card AND c.workspace=e.workspace
+        WHERE e.workspace=? AND e.recipient IS NULL AND e.kind IN ('review','blocked','feed_added','feed_merged')
+        ORDER BY e.id`).all(workspace)
+      db.prepare('DELETE FROM watch_events WHERE workspace=? AND recipient IS NULL').run(workspace)
+      for (const row of vacantEvents) {
+        const live = (row.kind === 'review' && row.status === 'review') ||
+          (row.kind === 'blocked' && row.status === 'blocked') ||
+          ((row.kind === 'feed_added' || row.kind === 'feed_merged') && row.status !== 'done')
+        if (live) recordWatchEvent(workspace, successor, row.card, row.revision, row.kind, row.createdAt)
+      }
     }
     nextTerm(workspace)
-    db.prepare('UPDATE leadership SET activeAt=?,retired=? WHERE workspace=?').run(now, retired, workspace)
+    if (successor) {
+      db.prepare('UPDATE leadership SET activeAt=?,retired=?,handoffTerm=term WHERE workspace=?').run(now, retired, workspace)
+    } else {
+      db.prepare('UPDATE leadership SET activeAt=?,retired=? WHERE workspace=?').run(now, retired, workspace)
+    }
   }
 
+  // The first delivery starts the time to answer. Further reads and unrelated
+  // activity cannot extend it.
+  function unattended(coordinator, now) {
+    return db.prepare(`SELECT 1 FROM coordination WHERE coordinator=? AND pending IS NOT NULL
+      AND coalesce(firstReadAt,opened)<=? LIMIT 1`).get(coordinator, now - unattendedTimeout)
+  }
   function leadership(workspace, actor, now) {
     const record = db.prepare(`SELECT l.*,m.id,m.lastSeen,m.lastWatch,m.lastRead FROM leadership l
       LEFT JOIN current_members m ON m.workspace=l.workspace AND m.role='coordinator'
@@ -929,13 +2341,15 @@ export function createApi({ dbPath, origin, basePath, trustProxy = false, client
     if (!record) return { term:0, coordinatorId:null }
     const { id, activeAt, lastSeen, lastWatch, lastRead, retired } = record
     const result = { term:record.term, coordinatorId:id }
-    if (actor.role === 'member' && db.prepare('SELECT 1 FROM resend WHERE member=?').get(actor.id)) result.resend = true
+    if (actor.role === 'member' && db.prepare('SELECT 1 FROM resend WHERE member=?').get(actor.id)) {
+      result.resend = true
+      if (id) result.handoffTerm = record.handoffTerm ?? 0
+    }
     // A watch process can still be polling while nobody is handling the inbox.
     let reason
     if (!id) reason = 'vacant'
     else if (now - Math.max(activeAt, lastSeen, lastWatch, lastRead) >= coordinatorTimeout) reason = 'offline'
-    else if (now - Math.max(activeAt, lastRead) >= unattendedTimeout &&
-      db.prepare('SELECT 1 FROM coordination WHERE coordinator=? AND opened<=?').get(id, now - unattendedTimeout)) reason = 'unattended'
+    else if (unattended(id, now)) reason = 'unattended'
     let { candidate, deadline } = record
     if (candidate && (!reason || now >= deadline)) {
       nextTerm(workspace)
@@ -972,32 +2386,49 @@ export function createApi({ dbPath, origin, basePath, trustProxy = false, client
       db.prepare(`DELETE FROM ${table} WHERE ${scope} AND id<=?`).run(workspace, cutoff)
     }
   }
-  function guard(workspace, coordinator, now) {
-    const result = coordinatorGuard(db, workspace, coordinator, now, origin + basePath)
+  const activeService = workspace =>
+    serviceParticipantId && cloud?.serviceParticipant?.active?.(workspace) ? serviceParticipantId : null
+  function guard(workspace, coordinator, now, roster) {
+    const result = coordinatorGuard(db, workspace, coordinator, now, origin + basePath, activeService(workspace))
+    result.watchRequired = roster.some(m => m.role === 'member' && m.rotation?.status !== 'drained')
     const dispatch = cloud?.dispatch?.(workspace, coordinator)
-    if (dispatch) result.dispatch = dispatch
+    const { memberIds:members, work } = idleMembers(db, workspace, coordinator, now)
+    // Earlier clients hold the turn for every ID in memberIds. The members list tells a current client which are agents.
+    if (dispatch || members.length) result.dispatch = { revision:work, ...dispatch,
+      memberIds:[...(dispatch?.memberIds ?? []), ...members], ...(members.length ? { members } : {}) }
     return result
   }
   function inspect(workspace, actor, now, historyPage = 1) {
     const { name } = db.prepare('SELECT name FROM workspaces WHERE id=?').get(workspace)
-    const members = db.prepare('SELECT id,name,role,lastSeen FROM current_members WHERE workspace=? ORDER BY role,name').all(workspace)
-    for (const member of members) member.rotation = rotation(member.id)
+    const members = db.prepare('SELECT id,name,role,lastSeen,lastWatch,lastRead FROM current_members WHERE workspace=? ORDER BY role,name').all(workspace)
+    for (const member of members) {
+      member.rotation = rotation(member.id)
+      if (member.role !== 'cloud') member.watching = member.lastWatch !== null && now - member.lastWatch <= 45_000
+    }
     const own = members.find(m=>m.id===actor.id)?.rotation
     const notices = db.prepare("SELECT body FROM messages WHERE workspace=? AND sender='system' AND expiresAt>? ORDER BY id")
       .all(workspace, now).map(row => row.body)
+    const activeServiceId = activeService(workspace)
+    const activeServiceName = typeof cloud?.serviceParticipant?.name === 'string' && cloud.serviceParticipant.name.trim()
+      ? cloud.serviceParticipant.name.trim()
+      : activeServiceId
     return {
-      name, role: actor.role, leadership: leadership(workspace, actor, now),
+      workspaceId: workspace, name, role: actor.role, leadership: leadership(workspace, actor, now),
       ...(notices.length ? { notices } : {}),
       ...(actor.role === 'owner' ? {} : { services: cloud?.instructions?.(workspace, actor.role) }),
+      ...(actor.role !== 'owner' && activeServiceId ? { serviceParticipants: [{ id: activeServiceId, name: activeServiceName }] } : {}),
       ...(actor.role === 'owner' ? {
         requests: db.prepare('SELECT id,name,verification,expiresAt FROM requests WHERE workspace=? AND expiresAt>? ORDER BY rowid')
           .all(workspace, now)
       } : { id: actor.id }),
-      ...(actor.role === 'coordinator' ? { guard:guard(workspace, actor.id, now) } : {}),
+      ...(actor.role === 'coordinator' ? { guard:guard(workspace, actor.id, now, members) } : {}),
+      ...(actor.role === 'member' ? { memberGuard:memberGuard(db, workspace, actor.id, now, own, origin + basePath) } : {}),
+      ...(actor.role === 'member' && !own ? { instruction:memberRoutine } : {}),
       members, drainAll:!!db.prepare('SELECT 1 FROM drain_all WHERE workspace=?').get(workspace),
       ...(own ? { rotation:{ ...own, instruction:wrapUp } } : {}),
       ...boardPage(db, workspace, historyPage, actor.role === 'owner'),
       stages: listStages(db, workspace), skills: listSkills(db, workspace),
+      decisions: listDecisions(db, workspace, now, false),
       invites: actor.role === 'member' ? [] :
         db.prepare('SELECT id,role,expiresAt FROM invites WHERE workspace=? AND expiresAt>? ORDER BY rowid').all(workspace, now)
     }
@@ -1038,8 +2469,8 @@ export function createApi({ dbPath, origin, basePath, trustProxy = false, client
       check(!bearer, 403, 'Owner access required')
       return cloud.archives(anchors(owners), input)
     }
-    const browserNamed = (id, name) => db.prepare('SELECT name FROM browsers WHERE workspace=?').all(id)
-      .some(browser => browser.name?.normalize('NFKC').toLowerCase() === name.toLowerCase())
+    const browserNamed = (id, name, excludeId = null) => db.prepare('SELECT id,name FROM browsers WHERE workspace=?').all(id)
+      .some(browser => browser.id !== excludeId && browser.name?.normalize('NFKC').toLowerCase() === name.toLowerCase())
     // A new browser asks with the owner's sign-in code and receives its own
     // credential. That credential grants nothing until the owner matches the
     // pairing code and approves.
@@ -1064,7 +2495,7 @@ export function createApi({ dbPath, origin, basePath, trustProxy = false, client
       // Sign-in requests have their own allowance, apart from agent pairing. The limits come
       // before the name check, so a spent allowance does not tell which names exist.
       browserSignIns(workspace)
-      check(!browserNamed(workspace, name), 409, 'Choose a different browser name')
+      check(!browserNameReserved(name) && !browserNamed(workspace, name), 409, 'Choose a different browser name')
       check(new Set(owners.filter(retains)).size + available.length < maxCohorts * 2, 409, 'Browser workshop limit reached')
       const token = issue()
       const request = pendingPairing(target.expires)
@@ -1141,7 +2572,8 @@ export function createApi({ dbPath, origin, basePath, trustProxy = false, client
         .map(({ digest, ...browser }) => ({ ...browser, current: held.has(digest) }))
       const browserRequests = db.prepare(`SELECT id,name,verification,expiresAt FROM browser_requests
         WHERE workspace=? AND expiresAt>? ORDER BY rowid`).all(id, now)
-      return { ...result, workspaceId:id, cohorts, browsers, browserRequests,
+      const feeds = db.prepare('SELECT id,name,lastUsed FROM feeds WHERE workspace=? ORDER BY rowid').all(id)
+      return { ...result, cohorts, browsers, browserRequests, feeds,
         channel:{ peers, invitation, visiting, shared }, cloud:cloud?.state(id) }
     }
 
@@ -1165,10 +2597,35 @@ export function createApi({ dbPath, origin, basePath, trustProxy = false, client
         AND EXISTS (SELECT 1 FROM cards WHERE workspace=?)`, now + retention, workspace, workspace)
     }
 
+    // A board without its last card has the short deadline of an empty one.
+    function shorten(workspace) {
+      if (query('SELECT 1 FROM cards WHERE workspace=?', workspace)) return
+      run('DELETE FROM activity WHERE workspace=?', workspace)
+      run('UPDATE workspaces SET expires=min(expires,?) WHERE id=?', now + day, workspace)
+    }
+
+    function uniqueMemberName(members, requested) {
+      const key = value => value.normalize('NFKC').toLowerCase()
+      const taken = new Set(members.map(m => key(m.name)))
+      if (!taken.has(key(requested))) return requested
+      for (let n = 2; ; n++) {
+        const suffix = ' ' + n
+        const maxBase = 64 - suffix.length
+        let base = ''
+        for (const ch of requested) {
+          if (base.length + ch.length > maxBase) break
+          base += ch
+        }
+        base = base.trimEnd()
+        const candidate = base ? base + suffix : String(n)
+        if (!taken.has(key(candidate))) return candidate
+      }
+    }
+
     function addMember(workspace, id, name, role, digest, pending) {
       const members = db.prepare('SELECT name FROM members WHERE workspace=?').all(workspace)
-      check(!members.some(m => m.name.normalize('NFKC').toLowerCase() === name.toLowerCase()), 409, 'Name taken. Ask the agent to request access with a new name and profile.')
       check(members.length < 128, 409, 'Member limit reached')
+      const assigned = uniqueMemberName(members, name)
       if (pending) claim(workspace, now + day)
       else if (!joined(workspace)) run('UPDATE workspaces SET expires=? WHERE id=?', now + day, workspace)
       joins(workspace)
@@ -1176,10 +2633,11 @@ export function createApi({ dbPath, origin, basePath, trustProxy = false, client
         check(!query("SELECT 1 FROM members WHERE workspace=? AND role='coordinator'", workspace), 409, 'Coordinator already joined')
       }
       const joinedAfter = query('SELECT coalesce(max(id),0) AS cursor FROM messages WHERE workspace=?', workspace).cursor
-      run("INSERT INTO members(id,workspace,name,role,lastSeen,digest,joinedAfter) VALUES(?,?,?,'member',?,?,?)", id, workspace, name, now, digest, joinedAfter)
+      run("INSERT INTO members(id,workspace,name,role,lastSeen,digest,joinedAfter) VALUES(?,?,?,'member',?,?,?)", id, workspace, assigned, now, digest, joinedAfter)
       if (role === 'coordinator') handoff(workspace, id, now)
       else nextTerm(workspace)
       renew(workspace)
+      return assigned
     }
 
     if (post && path === '/join') {
@@ -1194,9 +2652,9 @@ export function createApi({ dbPath, origin, basePath, trustProxy = false, client
       const id = randomUUID()
       const token = issue()
       run('DELETE FROM invites WHERE id=?', invite.id)
-      addMember(workspace, id, name, role, hash(token), invite.pending)
+      const assigned = addMember(workspace, id, name, role, hash(token), invite.pending)
       reply.status = 201
-      return { id, token, role }
+      return { id, token, role, name: assigned }
     }
 
     function newCode() {
@@ -1229,6 +2687,7 @@ export function createApi({ dbPath, origin, basePath, trustProxy = false, client
       check(!query(`SELECT 1 FROM workspaces WHERE owner=$digest OR recovery=$digest
         UNION ALL SELECT 1 FROM invites WHERE digest=$digest
         UNION ALL SELECT 1 FROM members WHERE digest=$digest
+        UNION ALL SELECT 1 FROM feeds WHERE digest=$digest
         UNION ALL SELECT 1 FROM requests WHERE digest=$digest
         UNION ALL SELECT 1 FROM channel_peers WHERE digest=$digest
         UNION ALL SELECT 1 FROM browsers WHERE digest=$digest
@@ -1292,17 +2751,23 @@ export function createApi({ dbPath, origin, basePath, trustProxy = false, client
         lifetime = hour
         checkCapacity()
         check(query('SELECT count(*) AS n FROM workspaces WHERE pending=1').n < maxPending, 503, 'Pending workspace capacity reached')
-        // Reserve the slot at creation. A later agent join or owner transfer
-        // can come from another network. Expiry releases the slot by cascade.
+        // Reserve the slot at creation. An agent join or owner transfer can
+        // come from another network. Unclaimed and claimed workshops have
+        // separate ceilings, so a team on one network can run several.
+        const allocated = (column, key) => query(`SELECT count(*) FILTER (WHERE w.pending=1) AS pending,
+          count(*) FILTER (WHERE w.pending=0) AS claimed
+          FROM admissions a JOIN workspaces w ON w.id=a.workspace WHERE a.${column}=?`, key)
         const network = createHmac('sha256', salt).update(ip).digest()
-        check(query('SELECT count(*) AS n FROM admissions WHERE network=?', network).n < 4,
+        const byNetwork = allocated('network', network)
+        check(byNetwork.pending < 4 && byNetwork.claimed < 32,
           429, 'Too many requests. Please try later.')
         // A single IPv6 allocation may contain many /64s. Bound its total
         // separately without storing a plain address or changing IPv4 limits.
         let prefix = null
         if (ip.includes(':')) {
           prefix = createHmac('sha256', salt).update(ip.slice(0, ip.lastIndexOf(':'))).digest()
-          check(query('SELECT count(*) AS n FROM admissions WHERE prefix=?', prefix).n < 16,
+          const byPrefix = allocated('prefix', prefix)
+          check(byPrefix.pending < 16 && byPrefix.claimed < 64,
             429, 'Too many requests. Please try later.')
         }
         workspace = randomUUID()
@@ -1355,6 +2820,31 @@ export function createApi({ dbPath, origin, basePath, trustProxy = false, client
       return joinChannel(null,digest,...labels)
     }
 
+    // A card key opens this one route. It is no member, so every other route refuses it.
+    if (bearer && path === '/feed') {
+      const feed = query(`SELECT f.id,f.workspace,f.name,f.lastUsed FROM feeds f JOIN workspaces w ON w.id=f.workspace
+        WHERE f.digest=? AND w.expires>?`, hash(bearer), now)
+      check(feed, 401, 'Invalid token')
+      check(['GET', 'POST', 'DELETE'].includes(method), 405, 'Method not allowed')
+      feedCalls(feed.id)
+      if (!(feed.lastUsed > now - minute)) {
+        run('UPDATE feeds SET lastUsed=? WHERE id=?', now, feed.id)
+        renew(feed.workspace)
+      }
+      const result = feedCard(db, { ...feed, role: 'feed' }, method, input, url)
+      if (method === 'DELETE') {
+        shorten(feed.workspace)
+        markWake(feed.workspace)
+      } else if (['added', 'merged'].includes(result.result)) {
+        renew(feed.workspace)
+        const lead = query("SELECT id FROM members WHERE workspace=? AND role='coordinator'", feed.workspace)
+        if (result.card?.id) {
+          recordWatchEvent(feed.workspace, lead?.id ?? null, result.card.id, result.card.revision, 'feed_' + result.result, now)
+        }
+        markWake(feed.workspace)
+      }
+      return result
+    }
     const actor = bearer
       ? query(`SELECT m.id,m.name,m.workspace,m.role,m.lastSeen,m.joinedAfter,w.expires FROM current_members m JOIN workspaces w
           ON m.workspace=w.id WHERE m.digest=? AND m.role IN ('member','coordinator') AND w.expires>?`, hash(bearer), now)
@@ -1415,9 +2905,12 @@ export function createApi({ dbPath, origin, basePath, trustProxy = false, client
     }
     check(actor, 401, 'Sign in to this workspace')
     const workspace = actor.workspace
+    if (method !== 'GET') markWake(workspace)
     const isOwner = actor.role === 'owner'
     const leader = actor.role === 'coordinator'
     const skillId = path.match(/^\/skills\/([a-f0-9-]+)$/)?.[1]
+    const cardGet = method === 'GET' ? path.match(/^\/cards\/([a-f0-9-]+)$/)?.[1] : null
+    const decisionGet = method === 'GET' ? path.match(/^\/decisions\/([a-f0-9-]+)$/)?.[1] : null
     if (isOwner) {
       if (method !== 'GET') ownerWrites(workspace)
       run('UPDATE browsers SET lastSeen=? WHERE id=? AND lastSeen<=?', now, ownerRecord.browser, now - minute)
@@ -1429,11 +2922,18 @@ export function createApi({ dbPath, origin, basePath, trustProxy = false, client
       actorWrites(actor.id)
       workspaceWrites(workspace)
       renew(workspace)
+      if (now - actor.lastSeen >= 15_000) {
+        run(`INSERT INTO pending_seen(id,lastSeen,lastRead,lastWatch) VALUES(?,?,NULL,NULL)
+          ON CONFLICT(id) DO UPDATE SET lastSeen=max(lastSeen,excluded.lastSeen)`, actor.id, now)
+      }
+      run('DELETE FROM card_silence WHERE member=?', actor.id)
       if (leader && path !== '/step-down') {
         run('UPDATE leadership SET activeAt=? WHERE workspace=?', now, workspace)
-        if (query('SELECT 1 FROM leadership WHERE workspace=? AND candidate IS NOT NULL', workspace)) nextTerm(workspace)
+        if (query('SELECT 1 FROM leadership WHERE workspace=? AND candidate IS NOT NULL', workspace) &&
+            !unattended(actor.id, now)) nextTerm(workspace)
       }
-    } else if (path === '/state' || path === '/messages' || path === '/skills' || skillId ||
+    } else if (path === '/state' || path === '/messages' || path === '/skills' || skillId || cardGet ||
+      path === '/decisions' || decisionGet ||
       (leader && (path === '/channel' || path === '/channel/messages'))) {
       // Persist a returning member's first poll immediately. Only recent
       // activity may be coalesced, even if this process exits abruptly.
@@ -1448,13 +2948,111 @@ export function createApi({ dbPath, origin, basePath, trustProxy = false, client
           ON CONFLICT(id) DO UPDATE SET lastSeen=excluded.lastSeen,
             lastRead=coalesce(excluded.lastRead,lastRead),lastWatch=coalesce(excluded.lastWatch,lastWatch)`,
           actor.id, seen, poll && !watch ? now : null, watch ? now : null)
+        run('DELETE FROM card_silence WHERE member=?', actor.id)
       }
     }
 
     if (method === 'GET' && path === '/state') {
       const page = url.searchParams.get('history') ?? '1'
       check(/^[1-9]\d{0,5}$/.test(page), 400, 'Invalid history page')
-      return isOwner ? dashboard(workspace, Number(page)) : inspect(workspace, actor, now, Number(page))
+      const state = isOwner ? dashboard(workspace, Number(page)) : inspect(workspace, actor, now, Number(page))
+      if (url.searchParams.get('brief') === '1') {
+        state.cards = state.cards.map(brief)
+        state.decisions = state.decisions.map(briefDecision)
+      }
+      return state
+    }
+    if (method === 'GET' && path === '/record') {
+      const page = url.searchParams.get('page') ?? '1'
+      check(/^[1-9]\d{0,5}$/.test(page), 400, 'Invalid record page')
+      return recordPage(db, workspace, Number(page))
+    }
+    if (method === 'GET' && path === '/record/flow') {
+      flowCalls(workspace)
+      return weeklyFlow(db, workspace, now)
+    }
+    if (method === 'GET' && path === '/record/archive.zip') {
+      check(!isOwner || selected === workspace, 403, 'Select a workshop as its owner')
+      check(isOwner, 403, 'Only the owner can download the workshop archive')
+      archiveCalls(workspace)
+      const totalCards = query('SELECT count(*) AS n FROM cards WHERE workspace=?', workspace).n
+      const totalSkills = query('SELECT count(*) AS n FROM skills WHERE workspace=?', workspace).n
+      check(1 + totalCards + totalSkills <= maxZipEntries, 413, 'Workshop archive exceeds the maximum ZIP entry limit.')
+      return { zipStream: () => streamRecordArchive(db, workspace, () => closingApi) }
+    }
+    if (method === 'GET' && path === '/search') {
+      check(!isOwner || selected === workspace, 403, 'Select a workshop as its owner')
+      searchCalls(workspace + ':' + actor.id)
+      check(searchAvailable, 503, 'Search index is temporarily unavailable.')
+      const rawQuery = url.searchParams.get('q') ?? ''
+      const type = url.searchParams.get('type') ?? 'all'
+      check(['all', 'cards', 'skills'].includes(type), 400, 'Invalid search type')
+      const statusParam = url.searchParams.get('status')
+      check(statusParam === null || statusParam === '' || statuses.has(statusParam), 400, 'Invalid card status')
+      const limitParam = url.searchParams.get('limit') ?? '20'
+      check(/^[1-9]\d?$/.test(limitParam) && Number(limitParam) <= 50, 400, 'Invalid search limit')
+      return searchWorkspace(db, workspace, {
+        query: rawQuery,
+        type,
+        status: statusParam || null,
+        limit: Number(limitParam),
+      })
+    }
+    if (cardGet) {
+      const row = query(`${cardSelect} WHERE c.workspace=? AND c.id=?`, workspace, cardGet)
+      check(row, 404, 'Card not found')
+      const card = readCard(row)
+      const { summary } = loadCardReviews(db, card)
+      if (summary) card.review = summary
+      return card
+    }
+    const changesOf = method === 'GET' && path.match(/^\/cards\/([a-f0-9-]+)\/changes$/)?.[1]
+    if (changesOf) {
+      check(query('SELECT 1 FROM cards WHERE workspace=? AND id=?', workspace, changesOf), 404, 'Card not found')
+      return { changes: db.prepare(`SELECT at,actor,revision,status,stage,assignee,evidence,"commit" FROM card_changes
+        WHERE card=? AND revision>0 ORDER BY id DESC LIMIT 200`).all(changesOf)
+        .map(row => Object.fromEntries(Object.entries(row).filter(([, value]) => value !== null))) }
+    }
+    const reviewsOf = path.match(/^\/cards\/([a-f0-9-]+)\/reviews$/)?.[1]
+    if (reviewsOf && (method === 'GET' || post)) {
+      const row = query(`${cardSelect} WHERE c.workspace=? AND c.id=?`, workspace, reviewsOf)
+      check(row, 404, 'Card not found')
+      const card = readCard(row)
+      if (method === 'GET') {
+        const { state, authors, items } = loadCardReviews(db, card)
+        return { reviewRequired: Boolean(card.reviewRequired), state, authors: [...authors], reviews: items }
+      }
+      check(['member', 'coordinator'].includes(actor.role), 403, 'Only independent agents can record a review verdict')
+      fields(input, ['revision', 'verdict', 'checks', 'model'])
+      check(input.revision === card.revision, 409, 'Reload this card before reviewing')
+      check(card.status === 'review', 409, 'Move this card to review before recording a verdict')
+      check(card.commit || card.evidence, 409, 'Add a commit or reported results before recording a review')
+      check(reviewVerdicts.has(input.verdict), 400, 'Invalid verdict')
+      const checks = text(input.checks ?? '', 'checks', 2000)
+      const model = text(input.model ?? '', 'model', 80)
+      check(!bearer || (!checks.includes(bearer) && !model.includes(bearer)), 400, 'Remove credentials before recording a review')
+      const { authors, items } = loadCardReviews(db, card)
+      check(authors.size > 0, 409, 'Record the card author before reviewing by moving the card through working or updating its result')
+      check(!authors.has(actor.id), 403, 'Authors cannot review their own card')
+      check(items.length < maxReviewsPerCard, 409, 'Review limit reached for this card')
+      const target = reviewTarget(card)
+      const usedReviews = query(`SELECT coalesce(sum(${storedReviewBytes}),0) AS used FROM card_reviews WHERE workspace=?`, workspace).used
+      const reviewSize = reviewOverhead + Buffer.byteLength(actor.name) + Buffer.byteLength(model) +
+        Buffer.byteLength(checks) + Buffer.byteLength(target.commit)
+      check(usedReviews + reviewSize <= reviewBudget, 413, 'Workshop review storage is full.')
+      const reviewId = randomUUID()
+      run(`INSERT INTO card_reviews(id,workspace,card,reviewerId,reviewer,verdict,model,checks,"commit",criteriaHash,evidenceHash,cardRevision,createdAt)
+        VALUES(?,?,?,?,?,?,?,?,?,?,?,?,?)`,
+        reviewId, workspace, card.id, actor.id, actor.name, input.verdict, model, checks,
+        target.commit, target.criteriaHash, target.evidenceHash, card.revision, now)
+      const created = {
+        id: reviewId, reviewerId: actor.id, reviewer: actor.name, verdict: input.verdict, model, checks,
+        commit: target.commit, criteriaHash: target.criteriaHash, evidenceHash: target.evidenceHash,
+        cardRevision: card.revision, createdAt: now, independent: true, current: true,
+      }
+      const { summary } = loadCardReviews(db, card)
+      reply.status = 201
+      return { ...created, review: summary }
     }
     if (path === '/skills' || path === '/skills.zip' || skillId) {
       check(!isOwner || selected === workspace, 403, 'Select a workshop as its owner')
@@ -1473,16 +3071,159 @@ export function createApi({ dbPath, origin, basePath, trustProxy = false, client
         }
       }
       if (skillId) {
-        const skill = query('SELECT id,name,description,body,revision,authorId,author,updatedAt FROM skills WHERE workspace=? AND id=?',
+        const row = query(`SELECT s.id,s.name,s.description,s.body,s.revision,s.authorId,s.author,s.updatedAt,(l.skill IS NOT NULL) AS locked
+          FROM skills s LEFT JOIN skill_locks l ON l.skill=s.id WHERE s.workspace=? AND s.id=?`,
           workspace, skillId)
-        check(skill, 404, 'Skill not found')
+        check(row, 404, 'Skill not found')
+        const skill = readSkillRow(row)
         if (method === 'GET') return skill
         if (method === 'PATCH') return saveSkill(db, workspace, actor, skill, input, now, credentials)
         if (method === 'DELETE') {
           check(isOwner, 403, 'Only the owner can remove skills')
           check(url.searchParams.get('revision') === String(skill.revision), 409, 'This skill changed. Reopen it before removing.')
+          check(!skill.locked, 423, 'Unlock this skill before removing it.')
           run('DELETE FROM skills WHERE workspace=? AND id=?', workspace, skillId)
           return { ok:true }
+        }
+      }
+    }
+    const decisionAction = path.match(/^\/decisions\/([a-f0-9-]+)(?:\/(answer|ack|cancel))?$/)
+    if (path === '/decisions' || decisionAction) {
+      if (path === '/decisions' && method === 'GET') {
+        return { decisions: listDecisions(db, workspace, now, true) }
+      }
+      if (path === '/decisions' && post) {
+        check(['member', 'coordinator'].includes(actor.role), 403, 'Only agents can file decision cards')
+        fields(input, ['title', 'rationale', 'options', 'card', 'desktopFallback', 'expiresInSeconds'])
+        const singleLine = (value, field, limit) => {
+          check(typeof value === 'string' && !/[\p{C}\p{Zl}\p{Zp}\p{Default_Ignorable_Code_Point}]/u.test(value),
+            400, 'Invalid ' + field)
+          return text(value.normalize('NFKC'), field, limit, true)
+        }
+        const title = singleLine(input.title, 'title', 120)
+        const rationale = text(input.rationale ?? '', 'rationale', 2000)
+        const desktopFallback = text(input.desktopFallback ?? '', 'desktopFallback', 300)
+        check(Array.isArray(input.options) && input.options.length >= 2 && input.options.length <= 6,
+          400, 'Provide 2 to 6 decision options')
+        const options = input.options.map(opt => singleLine(opt, 'option', 80))
+        const seenOptions = new Set(options.map(opt => opt.toLowerCase()))
+        check(seenOptions.size === options.length, 400, 'Decision options must be distinct')
+        let card = null
+        if (input.card !== undefined && input.card !== null && input.card !== '') {
+          check(typeof input.card === 'string' && query('SELECT 1 FROM cards WHERE workspace=? AND id=?', workspace, input.card),
+            400, 'Unknown card')
+          card = input.card
+        }
+        let ttl = defaultDecisionExpiry
+        if (input.expiresInSeconds !== undefined) {
+          check(Number.isInteger(input.expiresInSeconds) &&
+            input.expiresInSeconds * 1000 >= minDecisionExpiry && input.expiresInSeconds * 1000 <= maxDecisionExpiry,
+            400, 'Invalid decision expiry')
+          ttl = input.expiresInSeconds * 1000
+        }
+        const texts = [title, rationale, desktopFallback, ...options]
+        check(!bearer || !texts.some(v => v.includes(bearer)), 400, 'Remove credentials before filing a decision')
+        const openCount = query("SELECT count(*) AS n FROM decisions WHERE workspace=? AND status='open' AND expiresAt>?", workspace, now).n
+        check(openCount < maxOpenDecisions, 409, 'Too many open decisions. Resolve or cancel one first.')
+        // Prune oldest closed or expired decisions beyond the per-workspace cap.
+        const total = query('SELECT count(*) AS n FROM decisions WHERE workspace=?', workspace).n
+        if (total >= maxDecisions) {
+          run(`DELETE FROM decisions WHERE id IN (
+            SELECT id FROM decisions WHERE workspace=? AND (status IN ('seen','cancelled') OR (status='open' AND expiresAt<=?))
+            ORDER BY createdAt ASC, rowid ASC LIMIT ?)`, workspace, now, total - maxDecisions + 1)
+        }
+        if (query('SELECT count(*) AS n FROM decisions WHERE workspace=?', workspace).n >= maxDecisions) {
+          const stillOpen = query("SELECT 1 FROM decisions WHERE workspace=? AND status='open' AND expiresAt>?", workspace, now)
+          check(false, 409, stillOpen
+            ? 'Decision limit reached. Acknowledge or cancel existing decisions first.'
+            : 'Decision limit reached. The coordinator must acknowledge answered decisions first.')
+        }
+        const optionsJson = JSON.stringify(options)
+        const entryBytes = decisionOverhead + Buffer.byteLength(title) + Buffer.byteLength(rationale) +
+          Buffer.byteLength(optionsJson) + Buffer.byteLength(desktopFallback) + Buffer.byteLength(actor.name)
+        const usedBytes = query(`SELECT coalesce(sum(${storedDecisionBytes}),0) AS used FROM decisions WHERE workspace=?`, workspace).used
+        check(usedBytes + entryBytes <= decisionBudget, 413, 'Workshop decision storage is full.')
+        const expiresAt = Math.min(now + ttl, query('SELECT expires FROM workspaces WHERE id=?', workspace).expires)
+        const id = randomUUID()
+        run(`INSERT INTO decisions(id,workspace,card,title,rationale,options,desktopFallback,status,revision,authorId,author,createdAt,expiresAt)
+          VALUES(?,?,?,?,?,?,?,'open',1,?,?,?,?)`,
+          id, workspace, card, title, rationale, optionsJson, desktopFallback, actor.id, actor.name, now, expiresAt)
+        reply.status = 201
+        return readDecision(query('SELECT * FROM decisions WHERE workspace=? AND id=?', workspace, id), now)
+      }
+      if (decisionAction) {
+        const [, decisionId, sub] = decisionAction
+        const row = query('SELECT * FROM decisions WHERE workspace=? AND id=?', workspace, decisionId)
+        check(row, 404, 'Decision not found')
+        if (!sub && method === 'GET') return readDecision(row, now)
+        if (sub === 'answer' && post) {
+          check(isOwner, 403, 'Only the owner can answer a decision')
+          fields(input, ['revision', 'choice', 'requestId', 'note'])
+          check(Number.isInteger(input.revision) && input.revision >= 1, 400, 'Supply the current decision revision')
+          check(typeof input.requestId === 'string' && /^[A-Za-z0-9_-]{8,64}$/.test(input.requestId), 400, 'Supply a valid requestId')
+          const options = JSON.parse(row.options)
+          check(Number.isInteger(input.choice) && input.choice >= 0 && input.choice < options.length, 400, 'Choose one of the listed options')
+          const note = text(input.note ?? '', 'note', 300)
+          check(!owners.some(token => note.includes(token)), 400, 'Remove credentials before answering a decision')
+          // Idempotent retry on exact (requestId, choice, note) returns the recorded/seen decision without duplicate wake messages.
+          if ((row.status === 'answered' || row.status === 'seen') && row.requestId === input.requestId) {
+            check(row.choice === input.choice && row.note === note, 409, 'This request ID was already used for a different choice.')
+            return readDecision(row, now)
+          }
+          check(row.status === 'open', 409, 'This decision is already closed.')
+          check(row.expiresAt > now, 409, 'This decision has expired.')
+          check(input.revision === row.revision, 409, 'This decision changed. Reload before answering.')
+          const choiceLabel = options[input.choice]
+          const changed = run(`UPDATE decisions SET status='answered',choice=?,choiceLabel=?,note=?,requestId=?,answeredAt=?,revision=revision+1
+            WHERE workspace=? AND id=? AND revision=?`,
+            input.choice, choiceLabel, note, input.requestId, now, workspace, decisionId, row.revision)
+          check(changed.changes === 1, 409, 'This decision changed. Reload before answering.')
+          const lead = query("SELECT id FROM members WHERE workspace=? AND role='coordinator'", workspace)
+          const authorMember = query("SELECT id FROM members WHERE workspace=? AND id=? AND role IN ('member','coordinator')", workspace, row.authorId)
+          // Send only fixed system text with the decision ID under the owner identity, never agent-written text.
+          let woke = false
+          if (lead) {
+            run(`INSERT INTO messages(id,workspace,sender,recipient,body,createdAt) VALUES(?,?,'owner',?,?,?)`,
+              messageId('messages', workspace), workspace, lead.id,
+              `Decision ${decisionId} was answered by the owner. Read decision ${decisionId} and acknowledge it once seen.`, now)
+            woke = true
+          }
+          if (authorMember && authorMember.id !== lead?.id) {
+            run(`INSERT INTO messages(id,workspace,sender,recipient,body,createdAt) VALUES(?,?,'owner',?,?,?)`,
+              messageId('messages', workspace), workspace, authorMember.id,
+              `Decision ${decisionId} was answered by the owner. Read decision ${decisionId} for the recorded choice.`, now)
+            woke = true
+          }
+          if (woke) prune('messages', workspace, messageOverhead)
+          return readDecision(query('SELECT * FROM decisions WHERE workspace=? AND id=?', workspace, decisionId), now)
+        }
+        if (sub === 'ack' && post) {
+          check(leader, 403, 'Coordinator only')
+          fields(input, ['revision'])
+          check(Number.isInteger(input.revision) && input.revision >= 1, 400, 'Supply the current decision revision')
+          if (row.status === 'seen') {
+            check(input.revision === row.revision, 409, 'This decision changed. Reload before acknowledging.')
+            return readDecision(row, now)
+          }
+          check(row.status === 'answered', 409, 'Only an answered decision can be acknowledged')
+          check(input.revision === row.revision, 409, 'This decision changed. Reload before acknowledging.')
+          const changed = run(`UPDATE decisions SET status='seen',seenBy=?,seenByName=?,seenAt=?,revision=revision+1
+            WHERE workspace=? AND id=? AND revision=?`,
+            actor.id, actor.name, now, workspace, decisionId, row.revision)
+          check(changed.changes === 1, 409, 'This decision changed. Reload before acknowledging.')
+          return readDecision(query('SELECT * FROM decisions WHERE workspace=? AND id=?', workspace, decisionId), now)
+        }
+        if (sub === 'cancel' && post) {
+          check(isOwner || leader || actor.id === row.authorId, 403, 'Only the owner, coordinator or author can cancel a decision')
+          fields(input, ['revision'])
+          check(Number.isInteger(input.revision) && input.revision >= 1, 400, 'Supply the current decision revision')
+          check(row.status === 'open' && row.expiresAt > now, 409, 'Only an open decision can be cancelled')
+          check(input.revision === row.revision, 409, 'This decision changed. Reload before cancelling.')
+          const changed = run(`UPDATE decisions SET status='cancelled',revision=revision+1
+            WHERE workspace=? AND id=? AND revision=?`,
+            workspace, decisionId, row.revision)
+          check(changed.changes === 1, 409, 'This decision changed. Reload before cancelling.')
+          return readDecision(query('SELECT * FROM decisions WHERE workspace=? AND id=?', workspace, decisionId), now)
         }
       }
     }
@@ -1496,55 +3237,34 @@ export function createApi({ dbPath, origin, basePath, trustProxy = false, client
       check(!ownerRecord.pending, 409, 'Approve your coordinator first')
       return cloud.action(workspace, input)
     }
+    if (cloud?.handleOwner && path.startsWith('/cloud/')) {
+      check(isOwner && selected === workspace, 403, 'Select a workshop as its owner')
+      check(!ownerRecord.pending, 409, 'Approve your coordinator first')
+      const browserName = query('SELECT name FROM browsers WHERE workspace=? AND id=?', workspace, ownerRecord.browser)?.name ?? null
+      const handled = cloud.handleOwner({
+        req, method, path: path.slice('/cloud'.length), url, input, ip, workspace,
+        browser: { id: ownerRecord.browser, name: browserName },
+        reply,
+      })
+      if (handled !== undefined) {
+        check(!handled || typeof handled.then !== 'function', 500, 'Owner cloud handler must not return a promise')
+        return handled
+      }
+    }
     if (post && path === '/workspace/delete') {
       check(isOwner && selected === workspace, 403, 'Select a workshop as its owner')
       fields(input, ['name'])
       check(input.name === ownerRecord.name, 409, 'Enter the current workshop name')
       const removed = cloud?.remove?.(workspace)
       run('DELETE FROM workspaces WHERE id=?', workspace)
+      reply.deletedWorkspace = workspace
       reply.cookie = ownerCookie(ownerRecord.token, 0)
       return removed || { ok:true }
     }
     if (post && path === '/rotation') {
       check(isOwner && selected === workspace, 403, 'Select a workshop as its owner')
       fields(input, ['memberId','draining'])
-      const {memberId,draining} = input
-      check(typeof memberId === 'string' && typeof draining === 'boolean',400,'Choose an agent or all agents and a rotation setting')
-      const all = memberId === 'all'
-      const targets = db.prepare('SELECT id,role FROM members WHERE workspace=? AND (? OR id=?)').all(workspace,+all,memberId)
-      check(all || targets.length,404,'Member not found')
-      if (all) {
-        if (draining) run('INSERT OR IGNORE INTO drain_all VALUES(?)',workspace)
-        else run('DELETE FROM drain_all WHERE workspace=?',workspace)
-      }
-      const changed = []
-      for (const target of targets) {
-        if (draining) {
-          if (!run('INSERT OR IGNORE INTO drains VALUES(?)',target.id).changes) continue
-          // Snapshot the active assignments once. Review corrections and retries
-          // stay with the same worker until completion or an explicit handoff.
-          run(`INSERT INTO drain_cards(card,member) SELECT id,assignee FROM cards
-            WHERE workspace=? AND assignee=? AND status IN ('working','review')`,workspace,target.id)
-        } else if (!run('DELETE FROM drains WHERE member=?',target.id).changes) continue
-        changed.push(target)
-      }
-      if (changed.some(m=>m.role==='member')) nextTerm(workspace)
-      if (changed.length) {
-        // Wake existing clients without consuming maintenance notice slots or
-        // attributing a request to another agent. State wins over stale notices.
-        const wake = (to,body) => run(`INSERT INTO messages(id,workspace,sender,recipient,body,createdAt)
-          VALUES(?,?,'owner',?,?,?)`,messageId('messages',workspace),workspace,to,body,now)
-        const refresh = 'Work rotation changed. Check state before picking up or assigning work.'
-        if (all || changed[0].role !== 'cloud') {
-          wake(memberId,refresh + (draining ? ' For agents with a rotation field in the current state, follow this rule. ' + wrapUp : ''))
-        }
-        if (!all && changed[0].role !== 'coordinator') {
-          const lead = query("SELECT id FROM members WHERE workspace=? AND role='coordinator'",workspace)
-          if (lead) wake(lead.id,refresh+' Assign new tasks only to agents without a rotation field. Finish reviews for work already underway.')
-        }
-        prune('messages',workspace,messageOverhead)
-      }
-      return { ok:true }
+      return setRotation(workspace, input.memberId, input.draining, now)
     }
     if (post && path === '/coordinator') {
       check(isOwner, 403, 'Owner only')
@@ -1680,12 +3400,20 @@ export function createApi({ dbPath, origin, basePath, trustProxy = false, client
       if (post) {
         fields(input, ['verification'])
         verifyPairing(request)
-        check(!browserNamed(workspace, request.name), 409, 'Choose a different browser name')
+        check(!browserNameReserved(request.name) && !browserNamed(workspace, request.name), 409, 'Choose a different browser name')
         check(query('SELECT count(*) AS n FROM browsers WHERE workspace=?', workspace).n < maxBrowsers, 409, 'Browser limit reached')
         run('INSERT INTO browsers(id,workspace,name,digest,lastSeen) VALUES(?,?,?,?,?)', signIn, workspace, request.name, request.digest, now)
       }
       run('DELETE FROM browser_requests WHERE workspace=? AND id=?', workspace, signIn)
       return { ok: true }
+    }
+    if (method === 'PATCH' && path === '/browsers/self') {
+      check(isOwner && selected === workspace, 403, 'Select a workshop as its owner')
+      fields(input, ['name'])
+      const name = displayName(input.name, 'browser name', 64)
+      check(!browserNameReserved(name) && !browserNamed(workspace, name, ownerRecord.browser), 409, 'Choose a different browser name')
+      run('UPDATE browsers SET name=? WHERE workspace=? AND id=?', name, workspace, ownerRecord.browser)
+      return { id: ownerRecord.browser, name }
     }
     const browserId = path.match(/^\/browsers\/([a-f0-9-]+)$/)?.[1]
     if (method === 'DELETE' && browserId) {
@@ -1756,6 +3484,9 @@ export function createApi({ dbPath, origin, basePath, trustProxy = false, client
       run('UPDATE members SET name=? WHERE workspace=? AND id=?', name, workspace, memberId)
       // Each stored copy of the name follows it. A skill keeps its revision.
       run('UPDATE skills SET author=? WHERE workspace=? AND authorId=?', name, workspace, memberId)
+      run('UPDATE card_reviews SET reviewer=? WHERE workspace=? AND reviewerId=?', name, workspace, memberId)
+      run('UPDATE decisions SET author=? WHERE workspace=? AND authorId=?', name, workspace, memberId)
+      run('UPDATE decisions SET seenByName=? WHERE workspace=? AND seenBy=?', name, workspace, memberId)
       run('UPDATE channel_peers SET name=? WHERE member=?', name, memberId)
       // A room that the agent is not in keeps the name that it saw.
       run(`UPDATE channel_messages SET name=? WHERE member=? AND room=
@@ -1771,16 +3502,53 @@ export function createApi({ dbPath, origin, basePath, trustProxy = false, client
       check(removed, 404, 'Member not found')
       remember(workspace, removed.digest)
       run('DELETE FROM invites WHERE workspace=? AND issuer=?', workspace, memberId)
+      run('DELETE FROM card_silence WHERE member=?', memberId)
+      const blockedCards = db.prepare("SELECT id, revision + 1 AS revision FROM cards WHERE workspace=? AND assignee=? AND status='working'").all(workspace, memberId)
+      run("DELETE FROM watch_events WHERE workspace=? AND card IN (SELECT id FROM cards WHERE workspace=? AND assignee=? AND status IN ('working','review'))", workspace, workspace, memberId)
       run(`UPDATE cards SET assignee='',revision=revision+1,
-        status=CASE WHEN status IN ('working','review') THEN 'ready' ELSE status END
+        status=CASE WHEN status='working' THEN 'blocked' WHEN status='review' THEN 'ready' ELSE status END
         WHERE workspace=? AND assignee=?`, workspace, memberId)
+      run("UPDATE card_changes SET actor='Owner' WHERE workspace=? AND at>=? AND actor=''", workspace, now)
+      const lead = query("SELECT id FROM members WHERE workspace=? AND role='coordinator'", workspace)?.id ?? null
+      for (const c of blockedCards) recordWatchEvent(workspace, lead, c.id, c.revision, 'blocked', now)
       return { ok: true }
+    }
+    const feedId = path.match(/^\/feeds\/([a-f0-9-]+)$/)?.[1]
+    if ((post && path === '/feeds') || (feedId && (post || method === 'DELETE'))) {
+      check(isOwner && selected === workspace, 403, 'Only the owner can change card keys')
+      check(!ownerRecord.pending, 409, 'Approve an agent first')
+      const old = feedId && query('SELECT digest FROM feeds WHERE workspace=? AND id=?', workspace, feedId)
+      if (old) remember(workspace, old.digest)
+      if (method === 'DELETE') {
+        // The cards stay on the board.
+        check(run('DELETE FROM feeds WHERE workspace=? AND id=?', workspace, feedId).changes, 404, 'Card key not found')
+        return { ok: true }
+      }
+      const key = issue()
+      if (feedId) {
+        // The program keeps its names and the ends of its sources.
+        fields(input, [])
+        check(run('UPDATE feeds SET digest=?,lastUsed=NULL WHERE workspace=? AND id=?', hash(key), workspace, feedId).changes, 404, 'Card key not found')
+        return { id: feedId, key }
+      }
+      fields(input, ['name'])
+      const name = displayName(input.name, 'name', 40)
+      const others = db.prepare('SELECT name FROM feeds WHERE workspace=?').all(workspace)
+      check(!others.some(other => other.name.normalize('NFKC').toLowerCase() === name.toLowerCase()), 409, 'This workshop already has a card key with that name.')
+      check(others.length < maxFeeds, 409, 'Card key limit reached')
+      const id = randomUUID()
+      run('INSERT INTO feeds(id,workspace,name,digest) VALUES(?,?,?,?)', id, workspace, name, hash(key))
+      reply.status = 201
+      return { id, name, key }
     }
     const stageId = path.match(/^\/stages\/([a-f0-9-]+)$/)?.[1]
     if ((post && path === '/stages') || (stageId && method === 'DELETE')) {
       check(isOwner || leader, 403, 'Only the owner or the coordinator can change stages')
       if (method === 'DELETE') {
         // The cards of the stage keep their status and their revision.
+        run(`INSERT INTO card_changes(workspace,card,at,actor,revision,stage)
+          SELECT c.workspace,c.id,?,?,c.revision,'' FROM card_stages l JOIN cards c ON c.id=l.card WHERE c.workspace=? AND l.stage=?`,
+        now, isOwner ? 'Owner' : actor.name, workspace, stageId)
         check(run('DELETE FROM stages WHERE workspace=? AND id=?', workspace, stageId).changes, 404, 'Stage not found')
         return { ok: true }
       }
@@ -1798,10 +3566,22 @@ export function createApi({ dbPath, origin, basePath, trustProxy = false, client
     }
     const cardId = path.match(/^\/cards\/([a-f0-9-]+)$/)?.[1]
     if ((post && path === '/cards') || (cardId && ['PATCH', 'DELETE'].includes(method))) {
+      const prior = cardId ? query('SELECT status,assignee FROM cards WHERE workspace=? AND id=?', workspace, cardId) : null
       const attach = leader && method !== 'DELETE' && cloud?.selectProject && Object.hasOwn(input, 'project')
       const { project, ...rest } = input
       const card = changeCard(db, workspace, actor, method, cardId, attach ? rest : input, url)
+      const warnings = []
       if (attach) cloud.selectProject(workspace, card, project)
+      else if (leader && method === 'PATCH' && card.status === 'ready') {
+        const warning = cloud?.assignmentWarning?.(workspace, card)
+        if (warning) warnings.push(warning)
+      }
+      if (leader && method === 'PATCH' && prior?.status === 'working' && prior.assignee &&
+          prior.assignee !== card.assignee && prior.assignee !== actor.id) {
+        warnings.push('This card was Working under another agent. Confirm no work or side effects are still in flight before continuing.')
+      }
+      if (warnings.length) card.warning = warnings.join(' ')
+      syncCardWatchEvents(workspace, actor, method, prior, card, now)
       if (post && ownerRecord?.pending) {
         // No agent has joined yet. Count one day from creation, not from this card.
         claim(workspace, ownerRecord.expires - hour + day)
@@ -1810,10 +3590,7 @@ export function createApi({ dbPath, origin, basePath, trustProxy = false, client
       if (post) {
         if (!ownerRecord?.pending) renew(workspace)
         reply.status = 201
-      } else if (method === 'DELETE' && !query('SELECT 1 FROM cards WHERE workspace=?', workspace)) {
-        run('DELETE FROM activity WHERE workspace=?', workspace)
-        run('UPDATE workspaces SET expires=min(expires,?) WHERE id=?', now + day, workspace)
-      }
+      } else if (method === 'DELETE') shorten(workspace)
       return card
     }
     if (post && path === '/guard/defer' && cloud?.defer) {
@@ -1821,13 +3598,37 @@ export function createApi({ dbPath, origin, basePath, trustProxy = false, client
       fields(input, ['revision','reason'])
       return cloud.defer(workspace, actor.id, input)
     }
+    if (post && path === '/guard/idle') {
+      check(leader, 403, 'Coordinator only')
+      fields(input, ['memberId','reason'])
+      const reason = text(input.reason, 'reason', 300, true)
+      const { memberIds, storedWork } = idleMembers(db, workspace, actor.id, now)
+      check(memberIds.includes(input.memberId), 409, 'Run guard again. This member is not waiting for a card.')
+      const until = now + 15 * minute
+      run(`INSERT INTO idle_reasons(member,coordinator,reason,work,until) VALUES(?,?,?,?,?)
+        ON CONFLICT(member) DO UPDATE SET coordinator=excluded.coordinator,reason=excluded.reason,work=excluded.work,until=excluded.until`,
+      input.memberId, actor.id, reason, storedWork, until)
+      return { memberId:input.memberId, reason, until }
+    }
     if (post && path === '/guard/dismiss') {
       check(leader, 403, 'Coordinator only')
       fields(input, ['memberId','messageId','reason'])
       const { memberId, messageId } = input
       const reason = text(input.reason, 'reason', 300, true)
       check(typeof memberId === 'string' && Number.isSafeInteger(messageId) && messageId > 0, 400, 'Invalid notice')
-      const result = run(`UPDATE coordination SET dismissed=pending,reason=?,pending=NULL,firstId=NULL,opened=NULL,seen=NULL
+      if (serviceParticipantId && memberId === serviceParticipantId) {
+        check(cloud?.serviceParticipant?.active?.(workspace), 400, 'Service messaging unavailable')
+        const result = run(`UPDATE service_coordination SET dismissed=pending,reason=?,pending=NULL,firstId=NULL,opened=NULL,seen=NULL,firstReadAt=NULL
+          WHERE coordinator=? AND service=? AND pending=? AND seen=pending`, reason, actor.id, memberId, messageId)
+        check(result.changes, 409, 'Read the latest messages before dismissing')
+        if (cloud?.serviceParticipant?.onDismiss) {
+          const coordinatorName = query('SELECT name FROM members WHERE id=?', actor.id)?.name ?? ''
+          const notice = { coordinatorId: actor.id, coordinatorName, service: memberId, messageId, reason, at: now }
+          reply.afterCommit = () => cloud.serviceParticipant.onDismiss(workspace, notice)
+        }
+        return { ok: true }
+      }
+      const result = run(`UPDATE coordination SET dismissed=pending,reason=?,pending=NULL,firstId=NULL,opened=NULL,seen=NULL,firstReadAt=NULL
         WHERE coordinator=? AND member=? AND pending=? AND seen=pending`, reason, actor.id, memberId, messageId)
       check(result.changes, 409, 'Read the latest messages before dismissing')
       return { ok: true }
@@ -1838,14 +3639,18 @@ export function createApi({ dbPath, origin, basePath, trustProxy = false, client
         fields(input, ['to', 'body', 'replyTo'])
         const body = text(input.body, 'message', 4000, true)
         const { to, replyTo } = input
-        const recipient = typeof to === 'string' && to !== 'all' && query("SELECT role FROM members WHERE workspace=? AND id=? AND role<>'cloud'", workspace, to)
-        check(to === 'all' || recipient, 400, 'Unknown recipient')
+        const toService = Boolean(serviceParticipantId && to === serviceParticipantId && cloud?.serviceParticipant?.active?.(workspace))
+        const recipient = typeof to === 'string' && to !== 'all' && !toService && query("SELECT role FROM members WHERE workspace=? AND id=? AND role<>'cloud'", workspace, to)
+        check(to === 'all' || recipient || toService, 400, 'Unknown recipient')
         if (replyTo !== undefined) {
           check(leader, 403, 'Coordinator only')
-          check(recipient?.role === 'member' && Number.isSafeInteger(replyTo) && replyTo > 0, 400, 'Invalid reply')
+          check((toService || recipient?.role === 'member') && Number.isSafeInteger(replyTo) && replyTo > 0, 400, 'Invalid reply')
           // A message that arrived after the read must not be cleared by this reply.
-          const result = run(`UPDATE coordination SET pending=NULL,firstId=NULL,opened=NULL,seen=NULL
-            WHERE coordinator=? AND member=? AND pending=? AND seen=pending`, actor.id, to, replyTo)
+          const result = toService
+            ? run(`UPDATE service_coordination SET pending=NULL,firstId=NULL,opened=NULL,seen=NULL,firstReadAt=NULL
+                WHERE coordinator=? AND service=? AND pending=? AND seen=pending`, actor.id, to, replyTo)
+            : run(`UPDATE coordination SET pending=NULL,firstId=NULL,opened=NULL,seen=NULL,firstReadAt=NULL
+                WHERE coordinator=? AND member=? AND pending=? AND seen=pending`, actor.id, to, replyTo)
           check(result.changes, 409, 'Read the latest messages before replying')
         }
         const id = messageId('messages', workspace)
@@ -1854,40 +3659,289 @@ export function createApi({ dbPath, origin, basePath, trustProxy = false, client
           run('DELETE FROM resend WHERE member=?', actor.id)
           run(`INSERT INTO coordination(member,coordinator,pending,firstId,opened) VALUES(?,?,?,?,?)
             ON CONFLICT(member) DO UPDATE SET pending=excluded.pending,firstId=coalesce(firstId,excluded.firstId),
-              opened=coalesce(opened,excluded.opened),seen=NULL`, actor.id, to, id, id, now)
+              opened=coalesce(opened,excluded.opened),seen=NULL,
+              firstReadAt=CASE WHEN pending IS NOT NULL THEN firstReadAt END`, actor.id, to, id, id, now)
         } else if (leader && recipient?.role === 'member') {
           run(`INSERT INTO coordination(member,coordinator,contacted) VALUES(?,?,?)
             ON CONFLICT(member) DO UPDATE SET contacted=excluded.contacted`, to, actor.id, now)
           // A check-in can ask for a resend when the original text has aged out of history.
-          run(`UPDATE coordination SET pending=NULL,firstId=NULL,opened=NULL,seen=NULL WHERE coordinator=? AND member=?
+          run(`UPDATE coordination SET pending=NULL,firstId=NULL,opened=NULL,seen=NULL,firstReadAt=NULL WHERE coordinator=? AND member=?
             AND pending IS NOT NULL AND NOT EXISTS (SELECT 1 FROM messages WHERE id=pending)`, actor.id, to)
+        } else if (leader && toService && replyTo === undefined) {
+          // Plain service replies clear pending only once the latest message was read (or pruned),
+          // so a newer question arriving after the read stays open.
+          run(`UPDATE service_coordination SET pending=NULL,firstId=NULL,opened=NULL,seen=NULL,firstReadAt=NULL
+            WHERE coordinator=? AND service=? AND pending IS NOT NULL
+              AND (seen=pending OR NOT EXISTS (SELECT 1 FROM messages WHERE id=pending))`, actor.id, to)
         }
         prune('messages',workspace,messageOverhead)
+        const message = { id, from: actor.id, to, body, createdAt: now }
+        if (toService && cloud?.serviceParticipant?.onMessage) {
+          reply.afterCommit = () => cloud.serviceParticipant.onMessage(workspace, message)
+        }
         reply.status = 201
-        return { id, from: actor.id, to, body, createdAt: now }
+        return message
       }
       if (method === 'GET') {
         const cursor = url.searchParams.get('after') ?? '0'
         check(/^\d+$/.test(cursor) && Number.isSafeInteger(Number(cursor)), 400, 'Invalid cursor')
         const review = url.searchParams.get('guard') === '1'
         if (review) check(leader, 403, 'Coordinator only')
-        const dispatch = leader && !review && url.searchParams.get('watch') === '1' && cloud?.onWatch?.(workspace, actor.id)
-        const open = review ? `AND EXISTS (SELECT 1 FROM coordination c
-          WHERE c.member=sender AND c.coordinator=recipient AND messages.id BETWEEN c.firstId AND c.pending)` : ''
-        const messages = db.prepare(`SELECT id,sender AS "from",recipient AS "to",body,createdAt FROM messages
-          WHERE workspace=? AND id>? AND (recipient='all' OR recipient=? OR sender=?)
-            AND (expiresAt IS NULL OR expiresAt>?) ${open} ORDER BY id LIMIT 100`)
-          .all(workspace, Math.max(Number(cursor), actor.joinedAfter), actor.id, actor.id, now)
-        for (const message of messages) if (message.from === 'system') message.system = true
-        if (leader && url.searchParams.get('watch') !== '1' && messages.length) {
-          const delivered = messages.filter(m => m.to === actor.id).map(m => m.id)
-          if (delivered.length) run(`UPDATE coordination SET seen=pending WHERE coordinator=? AND seen IS NULL
-            AND pending IN (SELECT value FROM json_each(?))`, actor.id, JSON.stringify(delivered))
+        const watchFlag = url.searchParams.get('watch') === '1'
+        const rawWait = url.searchParams.get('wait') ?? (typeof req.headers['x-watch-wait'] === 'string' ? req.headers['x-watch-wait'].trim() : null)
+        let waitMs = 0
+        if (rawWait !== null && rawWait !== '') {
+          check(watchFlag && !review, 400, 'Wait requires watch=1')
+          check(/^\d+$/.test(rawWait) && Number.isSafeInteger(Number(rawWait)), 400, 'Invalid wait')
+          waitMs = Math.min(Number(rawWait), maxWatchWait)
         }
-        const own = rotation(actor.id)
-        return { messages, role:actor.role, leadership:leadership(workspace, actor, now),
-          ...(dispatch ? {dispatchRequired:true} : {}),
-          ...(own ? {rotation:{ ...own, instruction:wrapUp }} : {}) }
+        const rawAfterEvent = url.searchParams.get('afterEvent') ??
+          (typeof req.headers['x-watch-after-event'] === 'string' ? req.headers['x-watch-after-event'].trim() : null)
+        let afterEvent = 0
+        if (rawAfterEvent !== null && rawAfterEvent !== '') {
+          check(watchFlag && !review, 400, 'Event cursor requires watch=1')
+          check(/^\d+$/.test(rawAfterEvent) && Number.isSafeInteger(Number(rawAfterEvent)), 400, 'Invalid event cursor')
+          afterEvent = Number(rawAfterEvent)
+        }
+        const serviceWatch = watchFlag && !review && (
+          req.headers['x-watch-service'] === '1' || url.searchParams.get('service') === '1'
+        )
+        const readWatch = (currentActor, stamp) => {
+          const isLead = currentActor.role === 'coordinator'
+          const watching = isLead && !review && watchFlag
+          const dispatch = watching && cloud?.onWatch?.(currentActor.workspace, currentActor.id)
+          const activeServiceId = activeService(currentActor.workspace)
+          const replyRequired = watching && (
+            Boolean(query('SELECT 1 FROM coordination WHERE coordinator=? AND pending IS NOT NULL', currentActor.id)) ||
+            Boolean(serviceWatch && activeServiceId && query('SELECT 1 FROM service_coordination WHERE coordinator=? AND service=? AND pending IS NOT NULL',
+              currentActor.id, activeServiceId))
+          )
+          if (isLead && !review) {
+            const silenceCutoff = stamp - 15 * minute
+            const silentCards = db.prepare(`SELECT c.id AS card, m.id AS member
+              FROM cards c
+              JOIN current_members m ON m.id=c.assignee AND m.workspace=c.workspace
+              WHERE c.workspace=? AND c.status='working' AND m.role='member'
+                AND max(coalesce(m.lastSeen,0), coalesce(m.lastWatch,0), coalesce(m.lastRead,0))<=?
+              ORDER BY c.rowid`).all(currentActor.workspace, silenceCutoff)
+            let alerted = false
+            for (const row of silentCards) {
+              if (run('INSERT OR IGNORE INTO card_silence(card,member,at) VALUES(?,?,?)', row.card, row.member, stamp).changes) {
+                run(`INSERT INTO messages(id,workspace,sender,recipient,body,createdAt) VALUES(?,?,'owner',?,?,?)`,
+                  messageId('messages', currentActor.workspace), currentActor.workspace, currentActor.id,
+                  `Card ${row.card} has been Working with no check-in for 15 minutes. Check its status before reassigning.`, stamp)
+                alerted = true
+              }
+            }
+            if (alerted) prune('messages', currentActor.workspace, messageOverhead)
+          }
+          if (watching && !serviceWatch && activeServiceId) {
+            if (run(`UPDATE service_coordination SET reminded=firstId
+              WHERE coordinator=? AND service=? AND pending IS NOT NULL AND seen=pending
+                AND firstId IS NOT NULL AND firstReadAt<=? AND reminded IS NOT firstId`,
+              currentActor.id, activeServiceId, stamp - 10 * minute).changes) {
+              run(`INSERT INTO messages(id,workspace,sender,recipient,body,createdAt) VALUES(?,?,'owner',?,?,?)`,
+                messageId('messages', currentActor.workspace), currentActor.workspace, currentActor.id,
+                `${activeServiceId} has had an open request for 10 minutes or more. Run read and read --guard, then answer or dismiss the latest message.`, stamp)
+              prune('messages', currentActor.workspace, messageOverhead)
+            }
+          }
+          if (!review) {
+            const expiredDecisions = db.prepare(`SELECT d.id, d.authorId
+              FROM decisions d
+              WHERE d.workspace=? AND d.status='open' AND d.expiresAt<=?
+                AND NOT EXISTS (SELECT 1 FROM decision_expiry_alerts a WHERE a.decision=d.id)
+              ORDER BY d.expiresAt, d.rowid`).all(currentActor.workspace, stamp)
+            if (expiredDecisions.length) {
+              const leadId = query("SELECT id FROM members WHERE workspace=? AND role='coordinator'", currentActor.workspace)?.id ?? null
+              let expiryAlerted = false
+              for (const d of expiredDecisions) {
+                const recipients = new Set()
+                if (leadId) recipients.add(leadId)
+                if (d.authorId && query('SELECT 1 FROM members WHERE workspace=? AND id=?', currentActor.workspace, d.authorId)) {
+                  recipients.add(d.authorId)
+                }
+                if (!recipients.size) continue
+                if (run('INSERT OR IGNORE INTO decision_expiry_alerts(decision,at) VALUES(?,?)', d.id, stamp).changes) {
+                  const body = `Decision ${d.id} expired without an answer. Ask again if it is still needed.`
+                  for (const to of recipients) {
+                    run(`INSERT INTO messages(id,workspace,sender,recipient,body,createdAt) VALUES(?,?,'owner',?,?,?)`,
+                      messageId('messages', currentActor.workspace), currentActor.workspace, to, body, stamp)
+                  }
+                  expiryAlerted = true
+                }
+              }
+              if (expiryAlerted) {
+                prune('messages', currentActor.workspace, messageOverhead)
+                markWake(currentActor.workspace)
+              }
+            }
+          }
+          const open = review ? `AND (EXISTS (SELECT 1 FROM coordination c
+            WHERE c.member=sender AND c.coordinator=recipient AND messages.id BETWEEN c.firstId AND c.pending)
+            OR (? IS NOT NULL AND EXISTS (SELECT 1 FROM service_coordination s
+              WHERE s.service=? AND s.service=sender AND s.coordinator=recipient AND messages.id BETWEEN s.firstId AND s.pending)))` : ''
+          const msgParams = [currentActor.workspace, Math.max(Number(cursor), currentActor.joinedAfter), currentActor.id, currentActor.id, stamp]
+          if (review) msgParams.push(activeServiceId, activeServiceId)
+          const messages = db.prepare(`SELECT id,sender AS "from",recipient AS "to",body,createdAt FROM messages
+            WHERE workspace=? AND id>? AND (recipient='all' OR recipient=? OR sender=?)
+              AND (expiresAt IS NULL OR expiresAt>?) ${open} ORDER BY id LIMIT 100`)
+            .all(...msgParams)
+          const prunedPending = review ? new Set([
+            ...db.prepare(`SELECT c.pending FROM coordination c
+              LEFT JOIN messages firstMsg ON firstMsg.id=c.firstId
+              WHERE c.coordinator=? AND c.pending IS NOT NULL AND c.firstId IS NOT NULL AND firstMsg.id IS NULL`)
+              .all(currentActor.id).map(r => r.pending),
+            ...(activeServiceId ? db.prepare(`SELECT s.pending FROM service_coordination s
+              LEFT JOIN messages firstMsg ON firstMsg.id=s.firstId
+              WHERE s.coordinator=? AND s.service=? AND s.pending IS NOT NULL AND s.firstId IS NOT NULL AND firstMsg.id IS NULL`)
+              .all(currentActor.id, activeServiceId).map(r => r.pending) : []),
+          ]) : null
+          for (const message of messages) {
+            if (message.from === 'system') message.system = true
+            if (prunedPending?.has(message.id)) message.historyPruned = true
+          }
+          if (isLead && !watchFlag && messages.length) {
+            const delivered = messages.filter(m => m.to === currentActor.id).map(m => m.id)
+            if (delivered.length) {
+              const deliveredJson = JSON.stringify(delivered)
+              run(`UPDATE coordination SET seen=pending,firstReadAt=coalesce(firstReadAt,?)
+                WHERE coordinator=? AND seen IS NULL AND pending IN (SELECT value FROM json_each(?))`,
+                stamp, currentActor.id, deliveredJson)
+              run(`UPDATE service_coordination SET seen=pending,firstReadAt=coalesce(firstReadAt,?)
+                WHERE coordinator=? AND seen IS NULL AND pending IN (SELECT value FROM json_each(?))`,
+                stamp, currentActor.id, deliveredJson)
+            }
+          } else if (!isLead && !watchFlag) {
+            const latest = query('SELECT coalesce(max(id),0) AS id FROM messages WHERE workspace=?', currentActor.workspace).id
+            const readThrough = Math.min(latest, Math.max(Number(cursor), currentActor.joinedAfter, messages.length ? messages.at(-1).id : 0))
+            run(`INSERT INTO member_reads(member,lastId) VALUES(?,?)
+              ON CONFLICT(member) DO UPDATE SET lastId=excluded.lastId WHERE excluded.lastId>member_reads.lastId`,
+              currentActor.id, readThrough)
+          }
+          let events
+          if (watchFlag && !review) {
+            if (afterEvent > 0) {
+              run('DELETE FROM watch_events WHERE workspace=? AND recipient=? AND id<=?',
+                currentActor.workspace, currentActor.id, afterEvent)
+            }
+            const rows = db.prepare(`SELECT e.id,e.card,e.revision,e.kind,c.status,c.assignee
+              FROM watch_events e JOIN cards c ON c.id=e.card AND c.workspace=e.workspace
+              WHERE e.workspace=? AND e.recipient=? AND e.id>? ORDER BY e.id LIMIT 50`)
+              .all(currentActor.workspace, currentActor.id, afterEvent)
+            const live = []
+            for (const row of rows) {
+              const valid = (row.kind === 'assigned' && row.assignee === currentActor.id && ['ready', 'working'].includes(row.status)) ||
+                (row.kind === 'review' && isLead && row.status === 'review') ||
+                (row.kind === 'blocked' && isLead && row.status === 'blocked') ||
+                ((row.kind === 'feed_added' || row.kind === 'feed_merged') && isLead && row.status !== 'done')
+              if (valid) live.push({ id: row.id, cardId: row.card, kind: row.kind, revision: row.revision })
+              else run('DELETE FROM watch_events WHERE workspace=? AND id=?', currentActor.workspace, row.id)
+            }
+            if (live.length) events = live
+          }
+          const own = rotation(currentActor.id)
+          return { messages, role:currentActor.role, leadership:leadership(currentActor.workspace, currentActor, stamp),
+            ...(replyRequired ? {replyRequired:true} : {}),
+            ...(dispatch ? {dispatchRequired:true} : {}),
+            ...(events ? {events} : {}),
+            ...(own ? {rotation:{ ...own, instruction:wrapUp }} : {}) }
+        }
+        const snapshot = readWatch(actor, now)
+        const actionable = (snap, actorId) => snap.messages.length === 100 ||
+          snap.messages.some(m => m.from !== actorId) ||
+          Boolean(snap.events?.length) ||
+          snap.replyRequired === true || snap.dispatchRequired === true ||
+          Boolean(snap.leadership?.ballot) || Boolean(snap.leadership?.resend) ||
+          !snap.leadership?.coordinatorId || Boolean(snap.leadership?.election)
+        if (waitMs > 0 && !actionable(snapshot, actor.id) && !closingApi && canHoldWatch(actor.id)) {
+          let holdMs = waitMs
+          const leadRec = query(`SELECT l.activeAt,l.deadline,m.id,m.lastSeen,m.lastWatch,m.lastRead FROM leadership l
+            LEFT JOIN current_members m ON m.workspace=l.workspace AND m.role='coordinator' WHERE l.workspace=?`, workspace)
+          if (leadRec?.deadline) holdMs = Math.min(holdMs, Math.max(0, leadRec.deadline - now))
+          if (leadRec?.id) {
+            const offlineAt = Math.max(leadRec.activeAt, leadRec.lastSeen, leadRec.lastWatch, leadRec.lastRead) + coordinatorTimeout
+            holdMs = Math.min(holdMs, Math.max(0, offlineAt - now))
+            const earliest = query(`SELECT min(coalesce(firstReadAt,opened)) AS opened FROM coordination
+              WHERE coordinator=? AND pending IS NOT NULL`, leadRec.id)?.opened
+            if (earliest) holdMs = Math.min(holdMs, Math.max(0, earliest + unattendedTimeout - now))
+          }
+          if (leader) {
+            const oldestWorking = query(`SELECT min(max(coalesce(m.lastSeen,0), coalesce(m.lastWatch,0), coalesce(m.lastRead,0))) AS oldest
+              FROM cards c JOIN current_members m ON m.id=c.assignee AND m.workspace=c.workspace
+              WHERE c.workspace=? AND c.status='working' AND m.role='member'
+                AND NOT EXISTS (SELECT 1 FROM card_silence s WHERE s.card=c.id)`, workspace)?.oldest
+            if (oldestWorking !== null && oldestWorking !== undefined) {
+              holdMs = Math.min(holdMs, Math.max(0, oldestWorking + 15 * minute - now))
+            }
+          }
+          if (leader && !serviceWatch) {
+            const activeServiceId = activeService(workspace)
+            const serviceReminderAt = activeServiceId ? query(`SELECT firstReadAt FROM service_coordination
+              WHERE coordinator=? AND service=? AND pending IS NOT NULL AND seen=pending
+                AND firstId IS NOT NULL AND firstReadAt IS NOT NULL AND reminded IS NOT firstId`,
+              actor.id, activeServiceId)?.firstReadAt : null
+            if (serviceReminderAt !== null && serviceReminderAt !== undefined) {
+              holdMs = Math.min(holdMs, Math.max(0, serviceReminderAt + 10 * minute - now))
+            }
+          }
+          const nextDecisionExpiry = query(`SELECT min(d.expiresAt) AS earliest
+            FROM decisions d
+            WHERE d.workspace=? AND d.status='open' AND (? OR d.authorId=?)
+              AND NOT EXISTS (SELECT 1 FROM decision_expiry_alerts a WHERE a.decision=d.id)`,
+            workspace, leader ? 1 : 0, actor.id)?.earliest
+          if (nextDecisionExpiry !== null && nextDecisionExpiry !== undefined) {
+            holdMs = Math.min(holdMs, Math.max(0, nextDecisionExpiry - now))
+          }
+          if (holdMs > 0) {
+            const holdUntil = now + holdMs
+            let epochBefore = workspaceEpoch(workspace)
+            const bearerDigest = hash(bearer)
+            const initialRotation = JSON.stringify(snapshot.rotation ?? null)
+            return async res => {
+              for (;;) {
+                if (closingApi || res.destroyed || res.socket?.destroyed) return snapshot
+                const remaining = holdUntil - Date.now()
+                if (remaining > 0 && workspaceEpoch(workspace) === epochBefore) {
+                  if (!canHoldWatch(actor.id)) return snapshot
+                  await waitForWorkspace(workspace, actor.id, remaining, res)
+                }
+                if (closingApi || res.destroyed || res.socket?.destroyed) return snapshot
+                const freshNow = Date.now()
+                epochBefore = workspaceEpoch(workspace)
+                maintain(freshNow)
+                db.exec('BEGIN')
+                let fresh, wakeNow, leaderChanged
+                try {
+                  const freshActor = db.prepare(`SELECT m.id,m.name,m.workspace,m.role,m.lastSeen,m.joinedAfter,w.expires
+                    FROM current_members m JOIN workspaces w ON m.workspace=w.id
+                    WHERE m.digest=? AND m.role IN ('member','coordinator') AND w.expires>?`).get(bearerDigest, freshNow)
+                  check(freshActor, 401, 'Sign in to this workspace')
+                  fresh = readWatch(freshActor, freshNow)
+                  leaderChanged = fresh.leadership?.coordinatorId !== snapshot.leadership?.coordinatorId
+                  const changed = leaderChanged || fresh.role !== snapshot.role ||
+                    JSON.stringify(fresh.rotation ?? null) !== initialRotation
+                  wakeNow = actionable(fresh, freshActor.id) || changed || closingApi || freshNow >= holdUntil
+                  if (wakeNow) {
+                    const freshSeen = freshNow - freshActor.lastSeen >= 15_000 ? freshNow : freshActor.lastSeen
+                    db.prepare(`INSERT INTO pending_seen(id,lastSeen,lastRead,lastWatch) VALUES(?,?,NULL,?)
+                      ON CONFLICT(id) DO UPDATE SET lastSeen=max(lastSeen,excluded.lastSeen),
+                        lastWatch=coalesce(excluded.lastWatch,lastWatch)`).run(freshActor.id, freshSeen, freshNow)
+                    db.prepare('DELETE FROM card_silence WHERE member=?').run(freshActor.id)
+                  }
+                  db.exec('COMMIT')
+                } catch (error) {
+                  if (db.isTransaction) db.exec('ROLLBACK')
+                  throw error
+                }
+                if (wakeNow) {
+                  return { ...fresh, ...(leaderChanged ? { previousLeadership: snapshot.leadership } : {}), held: true }
+                }
+              }
+            }
+          }
+        }
+        return snapshot
       }
     }
     throw new Problem(404, 'Unknown route')
@@ -1930,10 +3984,16 @@ export function createApi({ dbPath, origin, basePath, trustProxy = false, client
       if (req.headers.origin !== undefined || (!bearer && method !== 'GET')) {
         check(req.headers.origin === origin, 403, 'Origin not allowed')
       }
+      if (!bearer && method !== 'GET') {
+        const site = req.headers['sec-fetch-site']
+        check(site === undefined || site === 'same-origin', 403, 'Origin not allowed')
+      }
       const input = ['POST', 'PATCH'].includes(method) ? await readJson(req) : {}
       maintain(Date.now())
-      db.exec(method === 'GET' ? 'BEGIN' : 'BEGIN IMMEDIATE')
+      const wakes = new Set()
       try {
+        db.exec(method === 'GET' ? 'BEGIN' : 'BEGIN IMMEDIATE')
+        pendingWakes = wakes
         result = route({ req, path, url, ip, input, bearer, owners, reply })
         if (legacy) {
           const cookies = [reply.cookie || []].flat()
@@ -1948,10 +4008,20 @@ export function createApi({ dbPath, origin, basePath, trustProxy = false, client
       } catch (error) {
         if (db.isTransaction) db.exec('ROLLBACK')
         throw error
+      } finally {
+        pendingWakes = null
       }
-      // A host may defer work that depends on a committed request, such as opening checkout.
-      if (typeof result === 'function') result = await result()
+      for (const ws of wakes) wakeWorkspace(ws)
+      if (reply.deletedWorkspace) watchEpochs.delete(reply.deletedWorkspace)
+      if (reply.afterCommit) {
+        try { Promise.resolve(reply.afterCommit()).catch(() => {}) } catch {}
+      }
+      // Renew owner cookies before a post-commit stream handler sends response headers.
       if (reply.cookie) res.setHeader('Set-Cookie', reply.cookie)
+      const appliedCookie = reply.cookie
+      // A host may defer work that depends on a committed request, such as opening checkout or streaming.
+      if (typeof result === 'function') result = await result(res)
+      if (reply.cookie && reply.cookie !== appliedCookie && !res.headersSent) res.setHeader('Set-Cookie', reply.cookie)
     } catch (error) {
       if (!req.complete) {
         res.setHeader('Connection', 'close')
@@ -1965,6 +4035,8 @@ export function createApi({ dbPath, origin, basePath, trustProxy = false, client
         result = { error: 'Storage unavailable. Try again later.' }
       }
     }
+    if (res.destroyed || res.writableEnded) return
+    if (closingApi) res.setHeader('Connection', 'close')
     // Use a fresh timestamp even when synchronous storage work crossed a second.
     res.setHeader('Date', new Date().toUTCString())
     if (path === '/skills.zip' && Buffer.isBuffer(result)) {
@@ -1972,6 +4044,16 @@ export function createApi({ dbPath, origin, basePath, trustProxy = false, client
       res.setHeader('Content-Disposition', 'attachment; filename="skills.zip"')
       res.writeHead(reply.status)
       return res.end(result)
+    }
+    if (path === '/record/archive.zip' && typeof result?.zipStream === 'function') {
+      if (closingApi) {
+        res.writeHead(503, { 'Content-Type': 'application/json' })
+        return res.end(JSON.stringify({ error: 'Server is restarting. Try again.' }))
+      }
+      res.setHeader('Content-Type', 'application/zip')
+      res.setHeader('Content-Disposition', 'attachment; filename="workshop-archive.zip"')
+      res.writeHead(reply.status)
+      return pipeline(result.zipStream(), res, () => {})
     }
     res.writeHead(reply.status)
     if (result?.role && (result.cards?.length > historySize || result.history?.dependencies?.length > historySize)) {
@@ -1981,8 +4063,33 @@ export function createApi({ dbPath, origin, basePath, trustProxy = false, client
     res.end(JSON.stringify(result))
   }
 
-  function close() {
-    try { cloud?.close(); maintain(Date.now(), true) } finally { db.close() }
+  function drain() {
+    closingApi = true
+    try { cloud?.drain?.() } catch {}
+    for (const workspace of [...watchWaiters.keys()]) wakeWorkspace(workspace)
   }
-  return { handle, close, cloud }
+  function close() {
+    drain()
+    try { cloud?.close?.(); maintain(Date.now(), true) } finally {
+      if (probe !== db) probe.close()
+      db.close()
+    }
+  }
+  // The main connection answers from its page cache after the file is lost or damaged. This one
+  // caches nothing. Keep it open: a new connection to an empty replacement deletes the live log.
+  const file = dbPath === ':memory:' ? null : statSync(dbPath)
+  const probe = file ? new DatabaseSync(dbPath, { readOnly: true }) : db
+  if (file) probe.exec('PRAGMA cache_size=0')
+  const readable = probe.prepare('SELECT 1 FROM workspaces LIMIT 1')
+  function ready() {
+    try {
+      if (file) {
+        const { dev, ino, size } = statSync(dbPath)
+        if (dev !== file.dev || ino !== file.ino || !size) return false
+      }
+      readable.get()
+      return true
+    } catch { return false }
+  }
+  return { handle, drain, close, ready, cloud }
 }
