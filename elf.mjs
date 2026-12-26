@@ -171,7 +171,7 @@ async function request({ root, token }, path, method = 'GET', data, expectedStat
     }
     if (data?.stage) errors[400] = 'Check the fields. The stage belongs to the status that stages list shows.'
     if (path === 'guard/idle') errors[409] = 'Run guard again. This member is not waiting for a card.'
-    if (path === 'guard/defer') errors[409] = 'Check the dispatch reason and run guard again for the current assignments.'
+    if (path === 'guard/defer') errors[409] = 'Check the dispatch reason (local-only is refused when connected repositories exist) and run guard again for the current assignments.'
     if (method === 'PATCH' && /^cards\/[^/]+$/.test(path) && data &&
         Object.hasOwn(data, 'commit') && Object.hasOwn(data, 'evidence')) {
         errors[409] = 'Reload the current card revision, clear or update unchanged evidence when changing commit, and check review approval, ownership and dependencies in the current state.'

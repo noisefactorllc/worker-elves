@@ -166,7 +166,9 @@ export function hasRunningWatch(payload, profile) {
     const execBase = tokens[0].split(/[\\/]/).pop()
     const scriptBase = tokens[1].split(/[\\/]/).pop()
     if (execBase !== 'node' && execBase !== 'node.exe') continue
-    if (scriptBase !== 'elf.mjs') continue
+    const isClientScript = scriptBase === 'elf.mjs' ||
+      (/^elf-[A-Za-z0-9][A-Za-z0-9_-]*\.mjs$/.test(scriptBase) && scriptBase !== 'elf-hooks.mjs')
+    if (!isClientScript) continue
     const rest = tokens.slice(2)
     const profileIndices = []
     let badProfileFlag = false

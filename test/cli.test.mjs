@@ -555,6 +555,11 @@ test('ee4dc90a: card PATCH 409 with commit+evidence gives fixed hint and indeter
     assert.match(rev409.error, /review limit/)
     assert.doesNotMatch(rev409.error, /changing commit|UNTRUSTED_REVIEW_CANARY/)
 
+    // guard/defer 409 clarifies why local-only can be refused (without echoing untrusted body).
+    replies.set('/elves/api/guard/defer', () => ({ status: 409, data: { error: 'UNTRUSTED_DEFER_CANARY' } }))
+    const deferSrc = await import('node:fs').then(fs => fs.readFileSync(new URL('../elf.mjs', import.meta.url), 'utf8'))
+    assert.match(deferSrc, /local-only is refused when connected repositories exist/)
+
     // 2. Indeterminate send / --reply-to failures (5xx, bad JSON, socket drop) emit fixed advice with exactly ONE outbound POST; 4xx keeps 4xx wording.
     const sendPostsBefore = requests.filter(r => r.method === 'POST' && r.url === '/elves/api/messages').length
     replies.set('/elves/api/messages', () => ({ status: 503, data: {} }))

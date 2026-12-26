@@ -613,6 +613,8 @@ test('f81a1e14: strict workshop-only watch argv matching and bounded Stop watch 
     { status: 'running', command: 'node /abs/elf.mjs channel watch --profile river' },
     { status: 'running', command: 'echo watch --profile river' },
     { status: 'running', command: 'node /abs/other.mjs watch 300 --profile river' },
+    { status: 'running', command: 'node /abs/elf-hooks.mjs watch 300 --profile river' },
+    { status: 'running', command: 'node /abs/elf-.mjs watch 300 --profile river' },
     { status: 'running', command: 'node elf.mjs watch 300 --profile river --profile river' },
     { status: 'running', command: 'node elf.mjs watch 300' },
     { status: 'running', command: 'node elf.mjs watch 300 --profile=river' },
@@ -637,6 +639,8 @@ test('f81a1e14: strict workshop-only watch argv matching and bounded Stop watch 
     { status: 'running', type: 'shell', command: '"C:\\Program Files\\nodejs\\node.exe" "C:\\Users\\me\\elf.mjs" --profile river watch 300' },
     { status: 'running', type: 'monitor', command: "node '/abs/path/elf.mjs' watch --profile river" },
     { status: 'running', command: 'node /abs/elf.mjs watch --profile river 60' },
+    { status: 'running', command: '/opt/homebrew/bin/node "$HOME/.worker-elves/elf-39471f3d.mjs" watch 300 --profile river' },
+    { status: 'running', command: 'node /Users/me/.worker-elves/elf-1ee3368d.mjs watch 300 --profile river' },
   ]
   for (const task of validTasks) {
     assert.equal(hasRunningWatch({ background_tasks: [task] }, 'river'), true, `must accept: ${JSON.stringify(task)}`)
