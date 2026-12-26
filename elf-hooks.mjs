@@ -263,7 +263,7 @@ export function formatReminder(profile, issues, compact = false, { watchReminder
       case 'resend': parts.push(`resend unanswered request to coordinator ${item.coordinatorId}`); break
       case 'workCard': parts.push(`continue assigned card ${item.cardId}`); break
       case 'requestCard': parts.push(item.cardId ? `request card ${item.cardId} from coordinator ${item.coordinatorId}` : `request an open card from coordinator ${item.coordinatorId}`); break
-      case 'watch': parts.push('keep watch 300 running'); hasWatchInParts = true; break
+      case 'watch': parts.push('keep watch 300 running (verify before more work after a wake or compaction, re-arm only if absent)'); hasWatchInParts = true; break
     }
   }
   const prefix = compact
@@ -271,11 +271,11 @@ export function formatReminder(profile, issues, compact = false, { watchReminder
     : `Worker Elves guard (${profile}) requires action:`
   const tail = omitted > 0 ? ` (+${omitted} more)` : ''
   const watchSuffix = watchReminder && !hasWatchInParts
-    ? ` Also verify a workshop watch is running for ${profile} before ending (re-arm "node elf.mjs watch 300 --profile ${profile}" only if absent).`
+    ? ` Also verify a workshop watch is running for ${profile} before more work after a wake or compaction (re-arm "node elf.mjs watch 300 --profile ${profile}" only if absent).`
     : ''
   return parts.length
     ? `${prefix} ${parts.join('; ')}${tail}. Run elf.mjs guard --profile ${profile} after resolving.${watchSuffix}`
-    : `${prefix} Keep watch running and verify your current card before continuing.`
+    : `${prefix} Verify your current role, active card, and guard before continuing.`
 }
 
 export function runGuard({ clientPath, profile, timeoutMs = DEFAULT_TIMEOUT_MS, env = process.env, nodePath = process.execPath } = {}) {

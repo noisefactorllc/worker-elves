@@ -596,6 +596,9 @@ async function messages(session, path, seconds, review = false, channel = false)
         if (!channel && rotation) status.rotation = rotation
         if (!channel && role==='coordinator' && dispatchRequired===true) status.dispatchRequired=true
         if (!channel && role==='coordinator' && replyRequired===true) status.replyRequired=true
+        if (seconds && !channel && role === 'coordinator') {
+            status.watchReminder = 'This watch ended. Check state, read and guard. Resolve pending requests. If guard requires watch, verify one workshop watch is running before more work. Re-arm only if absent. Respect explicit stops.'
+        }
         let validEvents
         if (!channel && events !== undefined) {
             requireThat(Array.isArray(events) && events.length <= 50, 'Invalid watch events.')

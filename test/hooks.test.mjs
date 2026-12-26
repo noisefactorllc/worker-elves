@@ -839,10 +839,88 @@ process.exit(2)
     assert.match(out.reason, /verify a workshop watch is running for river/)
   }
 
-  // guide.mjs wording alignment (41d256ae)
+  // guide.mjs wording alignment (41d256ae + 98ac0b9e)
   const { guide } = await import('../guide.mjs')
   const gText = guide('https://example.org/elves')
   assert.doesNotMatch(gText, /Then a turn cannot end/)
   assert.match(gText, /Raw CLI guard exits 2/)
   assert.match(gText, /Keep the role-appropriate guard running/)
+  assert.match(gText, /Every watch return ends that invocation, including review-only wakes and timeouts/)
+  assert.match(gText, /never infer watch liveness from Watching in state, a channel watch, or a prior task ID/i)
+})
+
+test('98ac0b9e: compact SessionStart guard handles watch-only, mixed, clear/drained neutral fallback, confirmed watch, unavailable, and Stop replay', t => {
+  const { home } = makeEnv(t)
+  const env = { WORKER_ELVES_HOME: home, WORKER_ELVES_PROFILE: 'river' }
+
+  // 1. Compact clear/drained guard -> neutral fallback (does NOT order drained agent to keep watch running!).
+  const clearCompact = JSON.parse(handleHook({
+    event: 'SessionStart',
+    harness: 'claude',
+    payload: { source: 'compact' },
+    env,
+    guardRunner: () => ({ ok: true, clear: true, issues: [] }),
+  }))
+  assert.match(clearCompact.hookSpecificOutput.additionalContext, /resumed after compaction/)
+  assert.match(clearCompact.hookSpecificOutput.additionalContext, /Verify your current role, active card, and guard/)
+  assert.doesNotMatch(clearCompact.hookSpecificOutput.additionalContext, /Keep watch running/i)
+
+  // 2. Compact watch-only guard -> prompts verify before more work after wake/compaction, re-arm only if absent.
+  const watchOnlyCompact = JSON.parse(handleHook({
+    event: 'SessionStart',
+    harness: 'codex',
+    payload: { source: 'compact' },
+    env,
+    guardRunner: () => ({ ok: true, clear: false, issues: [{ action: 'watch' }], watchRequired: true }),
+  }))
+  assert.match(watchOnlyCompact.hookSpecificOutput.additionalContext, /verify before more work after a wake or compaction, re-arm only if absent/)
+
+  // 3. Compact mixed guard (reply + watchRequired:true) -> includes reply AND verify-before-more-work suffix once.
+  const mixedCompact = JSON.parse(handleHook({
+    event: 'SessionStart',
+    harness: 'codex',
+    payload: { source: 'compact' },
+    env,
+    guardRunner: () => ({ ok: true, clear: false, issues: [{ action: 'reply', memberId: 'M1', messageId: 42 }], watchRequired: true }),
+  }))
+  assert.match(mixedCompact.hookSpecificOutput.additionalContext, /reply to M1 \(message 42\)/)
+  assert.match(mixedCompact.hookSpecificOutput.additionalContext, /before more work after a wake or compaction \(re-arm "node elf\.mjs watch 300 --profile river" only if absent\)/)
+
+  // 4. Compact with confirmed Claude workshop watch -> suppresses watch issue and falls back neutrally when clear.
+  const confirmedCompact = JSON.parse(handleHook({
+    event: 'SessionStart',
+    harness: 'claude',
+    payload: {
+      source: 'compact',
+      background_tasks: [{ status: 'running', command: 'node /abs/elf.mjs watch 300 --profile river' }],
+    },
+    env,
+    guardRunner: () => ({ ok: true, clear: false, issues: [{ action: 'watch' }], watchRequired: true }),
+  }))
+  assert.match(confirmedCompact.hookSpecificOutput.additionalContext, /Verify your current role, active card, and guard/)
+  assert.doesNotMatch(confirmedCompact.hookSpecificOutput.additionalContext, /keep watch 300 running/i)
+
+  // 5. Compact unavailable guard -> fail-open silent.
+  assert.equal(handleHook({
+    event: 'SessionStart',
+    harness: 'claude',
+    payload: { source: 'compact' },
+    env,
+    guardRunner: () => ({ ok: false, kind: 'unavailable' }),
+  }), '')
+
+  // 6. Stop replay (stop_hook_active: true) stays silent; PreCompact Codex stays silent.
+  assert.equal(handleHook({
+    event: 'Stop',
+    harness: 'claude',
+    payload: { stop_hook_active: true },
+    env,
+    guardRunner: () => ({ ok: true, clear: false, issues: [{ action: 'watch' }], watchRequired: true }),
+  }), '')
+  assert.equal(handleHook({
+    event: 'PreCompact',
+    harness: 'codex',
+    payload: {},
+    env,
+  }), '')
 })

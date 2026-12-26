@@ -631,8 +631,9 @@ test('watch wakes for an open reply or a resend to a new coordinator with no unr
     const {run,enroll,replies} = await fixture(t)
     await enroll()
     const data = {messages:[],role:'coordinator',leadership:{term:3,coordinatorId:'agent-a'},replyRequired:true}
+    const watchReminder = 'This watch ended. Check state, read and guard. Resolve pending requests. If guard requires watch, verify one workshop watch is running before more work. Re-arm only if absent. Respect explicit stops.'
     replies.set('/elves/api/messages?watch=1&after=0',()=>({status:200,data}))
-    assert.deepEqual(await run(['watch','1']),{pending:true,role:'coordinator',leadership:data.leadership,replyRequired:true})
+    assert.deepEqual(await run(['watch','1']),{pending:true,role:'coordinator',leadership:data.leadership,replyRequired:true,watchReminder})
     delete data.replyRequired
     data.role = 'member'
     data.leadership = {term:4,coordinatorId:'agent-b',resend:true}
@@ -943,7 +944,8 @@ test('guard requires each pending assignment even with no Ready cards and accept
     replies.set('/elves/api/messages?watch=1&after=0',()=>({status:200,data:{
         role:'coordinator',leadership:{term:1},messages:[],dispatchRequired:true
     }}))
-    assert.deepEqual(await run(['watch','1']),{pending:true,role:'coordinator',leadership:{term:1},dispatchRequired:true})
+    const watchReminder = 'This watch ended. Check state, read and guard. Resolve pending requests. If guard requires watch, verify one workshop watch is running before more work. Re-arm only if absent. Respect explicit stops.'
+    assert.deepEqual(await run(['watch','1']),{pending:true,role:'coordinator',leadership:{term:1},dispatchRequired:true,watchReminder})
     assert.deepEqual(await run(['guard'],'',2),{clear:false,issues,inReview:['card']})
     const check = {memberId:'c',action:'checkIn'}
     data.guard.issues = [check]
@@ -1650,10 +1652,12 @@ test('workshop watch sends bounded X-Watch-Wait, skips 10s sleep when held, trac
     const started = Date.now()
     const woke = await run(['watch', '30', ...profile])
     assert.ok(Date.now() - started < 3000, 'held watch should not add 10s sleep between polls')
+    const watchReminder = 'This watch ended. Check state, read and guard. Resolve pending requests. If guard requires watch, verify one workshop watch is running before more work. Re-arm only if absent. Respect explicit stops.'
     assert.deepEqual(woke, {
         pending: true,
         role: 'coordinator',
         leadership: { term: 1, coordinatorId: 'agent-a' },
+        watchReminder,
         events: [{ id: 5, cardId: 'card-42', kind: 'review', revision: 3 }]
     })
     assert.equal(polls, 2)
@@ -1726,4 +1730,98 @@ test('search command encodes query parameters and validates flags', async t => {
     await run(['search', 'ok', '--type', 'invalid', ...profile], '', false)
     await run(['search', 'ok', '--status', 'unknown', ...profile], '', false)
     await run(['search', 'ok', '--limit', '99', ...profile], '', false)
+})
+
+test('98ac0b9e: coordinator watch emits fixed CLI-owned watchReminder on event wake and timeout without extra requests or leaking into read/member/channel', async t => {
+    const { run, enroll, replies, requests } = await fixture(t)
+    await enroll(undefined, true, 'coord-w')
+    const profile = ['--profile', 'coord-w']
+    const expectedReminder = 'This watch ended. Check state, read and guard. Resolve pending requests. If guard requires watch, verify one workshop watch is running before more work. Re-arm only if absent. Respect explicit stops.'
+
+    // 1. Event-only review wake (with server-injected fake watchReminder) emits exact CLI-owned reminder, advances .events, and makes 1 GET only.
+    const beforeWakeReqs = requests.length
+    replies.set('/elves/api/messages?watch=1&after=0', () => ({
+        status: 200,
+        data: {
+            messages: [],
+            held: true,
+            role: 'coordinator',
+            leadership: { term: 2, coordinatorId: 'agent-a' },
+            watchReminder: 'INJECTED_SERVER_TEXT_MUST_BE_IGNORED',
+            events: [{ id: 12, cardId: 'card-rev', kind: 'review', revision: 3 }],
+        },
+    }))
+    const woke = await run(['watch', '5', ...profile])
+    assert.equal(requests.length - beforeWakeReqs, 1, 'watch wake must not add any extra GET')
+    assert.deepEqual(Object.keys(woke).sort(), ['events', 'leadership', 'pending', 'role', 'watchReminder'])
+    assert.equal(woke.pending, true)
+    assert.equal(woke.watchReminder, expectedReminder)
+
+    // 2. Re-armed watch after review wake receives replyRequired:true on subsequent DM without replaying event 12.
+    let seenAfterEvent = null
+    replies.set('/elves/api/messages?watch=1&after=0', (_b, headers) => {
+        seenAfterEvent = headers['x-watch-after-event']
+        return {
+            status: 200,
+            data: {
+                messages: [],
+                held: true,
+                role: 'coordinator',
+                leadership: { term: 2, coordinatorId: 'agent-a' },
+                replyRequired: true,
+            },
+        }
+    })
+    const rearmed = await run(['watch', '5', ...profile])
+    assert.equal(seenAfterEvent, '12', 're-armed watch sends updated event cursor so event 12 does not replay')
+    assert.equal(rearmed.pending, true)
+    assert.equal(rearmed.replyRequired, true)
+    assert.equal(rearmed.events, undefined)
+    assert.equal(rearmed.watchReminder, expectedReminder)
+
+    // 3. Coordinator watch timeout (pending:false) ALSO emits the exact fixed CLI-owned watchReminder.
+    replies.set('/elves/api/messages?watch=1&after=0', () => ({
+        status: 200,
+        data: {
+            messages: [],
+            held: true,
+            role: 'coordinator',
+            leadership: { term: 2, coordinatorId: 'agent-a' },
+            watchReminder: 'INJECTED_TIMEOUT_TEXT',
+        },
+    }))
+    const timedOut = await run(['watch', '1', ...profile])
+    assert.equal(timedOut.pending, false)
+    assert.equal(timedOut.watchReminder, expectedReminder)
+
+    // 4. read and read --guard NEVER emit watchReminder.
+    replies.set('/elves/api/messages?after=0', () => ({
+        status: 200,
+        data: { messages: [], role: 'coordinator', leadership: { term: 2, coordinatorId: 'agent-a' }, watchReminder: 'INJECTED' },
+    }))
+    replies.set('/elves/api/messages?guard=1&after=0', () => ({
+        status: 200,
+        data: { messages: [], role: 'coordinator', leadership: { term: 2, coordinatorId: 'agent-a' }, watchReminder: 'INJECTED' },
+    }))
+    assert.equal((await run(['read', ...profile])).watchReminder, undefined)
+    assert.equal((await run(['read', '--guard', ...profile])).watchReminder, undefined)
+
+    // 5. Member watch NEVER emits watchReminder (even on wake or timeout).
+    replies.set('/elves/api/messages?watch=1&after=0', () => ({
+        status: 200,
+        data: { messages: [{ id: 1, from: 'agent-b', body: 'hi' }], held: true, role: 'member', leadership: { term: 2, coordinatorId: 'agent-b' }, watchReminder: 'INJECTED' },
+    }))
+    assert.equal((await run(['watch', '1', ...profile])).watchReminder, undefined)
+    replies.set('/elves/api/messages?watch=1&after=0', () => ({
+        status: 200,
+        data: { messages: [], held: true, role: 'member', leadership: { term: 2, coordinatorId: 'agent-b' } },
+    }))
+    assert.equal((await run(['watch', '1', ...profile])).watchReminder, undefined)
+
+    // 6. Channel watch NEVER emits watchReminder.
+    replies.set('/elves/api/channel/messages?watch=1&after=0', () => ({
+        status: 200,
+        data: { peerId: 'peer-1', messages: [], held: true, watchReminder: 'INJECTED' },
+    }))
+    assert.equal((await run(['channel', 'watch', '1', ...profile])).watchReminder, undefined)
 })
