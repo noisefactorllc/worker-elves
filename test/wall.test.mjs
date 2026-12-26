@@ -790,3 +790,96 @@ test('Epic 1 Card 1: cross-workshop isolation wall blocks every GET route, searc
   const { query: _sq, ...sharedSearchRest } = sharedSearchA.json
   assertNoMarkers(Buffer.from(JSON.stringify(sharedSearchRest), 'utf8'), markersB, 'sharedOwner GET /search selected=A')
 })
+
+test('service_coordination: private service messages and dismissal reasons never leak across workshops or into board/record/search/archive', async t => {
+  let hostCtx = null
+  const active = new Set()
+  const dir = mkdtempSync(join(tmpdir(), 'elves-wall-svc-'))
+  let api
+  const server = createServer((req, res) => api.handle(req, res, new URL(req.url, 'http://127.0.0.1').pathname.slice('/elves/api'.length)))
+  server.listen(0, '127.0.0.1')
+  await once(server, 'listening')
+  const origin = `http://127.0.0.1:${server.address().port}`
+  api = createApi({
+    dbPath: join(dir, 'store.db'),
+    origin,
+    basePath: '/elves',
+    clientHash,
+    cloudFactory(ctx) {
+      hostCtx = ctx
+      return {
+        state: ws => ({ active: active.has(ws) }),
+        serviceParticipant: {
+          id: 'helper',
+          name: 'Helper',
+          active: ws => active.has(ws),
+          onMessage: () => {},
+        },
+      }
+    },
+  })
+  const base = `${origin}/elves/api`
+  t.after(async () => {
+    server.close()
+    server.closeAllConnections()
+    await once(server, 'close')
+    api.close()
+    rmSync(dir, { recursive: true })
+  })
+  const req = async (method, path, { body, cookie, token, cohort } = {}) => {
+    const headers = {}
+    if (token) headers.authorization = 'Bearer ' + token
+    if (cookie) headers.cookie = cookie
+    if (cohort) headers['x-cohort-id'] = cohort
+    if (body !== undefined) headers['content-type'] = 'application/json'
+    if (!token && method !== 'GET') headers.origin = origin
+    const res = await fetch(base + path, { method, headers, body: body !== undefined ? JSON.stringify(body) : undefined })
+    const buf = Buffer.from(await res.arrayBuffer())
+    let json = null
+    try { json = JSON.parse(buf.toString('utf8')) } catch {}
+    return { status: res.status, buf, json, cookie: res.headers.get('set-cookie')?.split(';')[0] ?? null }
+  }
+  const mkWs = async name => {
+    const w = await req('POST', '/workspace', { body: { name } })
+    const inv = await req('POST', '/invites', { cookie: w.cookie, cohort: w.json.workspaceId, body: { role: 'coordinator' } })
+    const c = await req('POST', '/join', { token: inv.json.token, body: { name: name + 'Lead' } })
+    return { id: w.json.workspaceId, cookie: w.cookie, lead: c.json }
+  }
+  const wsA = await mkWs('AlphaSvc')
+  const wsB = await mkWs('BetaSvc')
+  active.add(wsA.id)
+  active.add(wsB.id)
+
+  const secretBodyB = 'WSB_SVC_MSG_SECRET_901'
+  const secretReasonB = 'WSB_SVC_DISMISS_REASON_902'
+  hostCtx.db.exec('BEGIN IMMEDIATE')
+  const msgB = hostCtx.postServiceMessage(wsB.id, wsB.lead.id, secretBodyB)
+  hostCtx.db.exec('COMMIT')
+
+  // Workshop A sees zero markers or serviceIssues from Workshop B.
+  for (const [label, res] of [
+    ['leadA state', await req('GET', '/state', { token: wsA.lead.token })],
+    ['leadA guard read', await req('GET', '/messages?guard=1', { token: wsA.lead.token })],
+    ['leadA watch', await req('GET', '/messages?watch=1&after=0', { token: wsA.lead.token })],
+  ]) {
+    assert.equal(res.status, 200)
+    assertNoMarkers(res.buf, [secretBodyB, secretReasonB], label)
+    assert.equal(res.json.guard?.serviceIssues, undefined)
+    assert.equal(res.json.replyRequired, undefined)
+  }
+
+  // Workshop B reads and dismisses with a private reason -> reason & body never leak into B's state, record, flow, search, or archive.zip.
+  assert.equal((await req('GET', '/messages', { token: wsB.lead.token })).status, 200)
+  assert.equal((await req('POST', '/guard/dismiss', { token: wsB.lead.token, body: { memberId: 'helper', messageId: msgB.id, reason: secretReasonB } })).status, 200)
+  for (const [label, res] of [
+    ['leadB state', await req('GET', '/state', { token: wsB.lead.token })],
+    ['ownerB state', await req('GET', '/state', { cookie: wsB.cookie, cohort: wsB.id })],
+    ['leadB record', await req('GET', '/record', { token: wsB.lead.token })],
+    ['leadB flow', await req('GET', '/record/flow', { token: wsB.lead.token })],
+    ['leadB search', await req('GET', '/search?q=WSB_SVC&type=all', { token: wsB.lead.token })],
+    ['ownerB archive', await req('GET', '/record/archive.zip', { cookie: wsB.cookie, cohort: wsB.id })],
+  ]) {
+    assert.equal(res.status, 200, label)
+    assertNoMarkers(res.buf, [secretBodyB, secretReasonB], label)
+  }
+})

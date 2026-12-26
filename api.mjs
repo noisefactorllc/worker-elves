@@ -238,6 +238,13 @@ const schema = `
     dismissed INTEGER, reason TEXT
   );
   CREATE INDEX IF NOT EXISTS coordination_by_leader ON coordination(coordinator);
+  CREATE TABLE IF NOT EXISTS service_coordination (
+    coordinator TEXT NOT NULL REFERENCES members(id) ON DELETE CASCADE,
+    service TEXT NOT NULL,
+    pending INTEGER, firstId INTEGER, opened INTEGER, seen INTEGER, firstReadAt INTEGER,
+    dismissed INTEGER, reason TEXT,
+    PRIMARY KEY (coordinator, service)
+  );
   -- Why a member has no card. The guard asks again when the time ends.
   CREATE TABLE IF NOT EXISTS idle_reasons (
     member TEXT PRIMARY KEY REFERENCES members(id) ON DELETE CASCADE,
@@ -1214,7 +1221,7 @@ function idleMembers(db, workspace, coordinator, now) {
   return { memberIds, work: open.work, storedWork: open.storedWork }
 }
 
-function coordinatorGuard(db, workspace, coordinator, now, root) {
+function coordinatorGuard(db, workspace, coordinator, now, root, activeServiceId = null) {
   const issues = []
   const members = db.prepare(`SELECT m.id,m.lastWatch,m.lastRead,c.contacted,c.pending,c.firstId,c.opened,
       msg.id IS NULL AS expired,
@@ -1237,13 +1244,33 @@ function coordinatorGuard(db, workspace, coordinator, now, root) {
       issues.push({ memberId:id, action:watching ? 'checkIn' : 'restartWatch' })
     }
   }
+  const serviceIssues = []
+  if (activeServiceId) {
+    const row = db.prepare(`SELECT s.service,s.pending,s.firstId,s.opened,
+        msg.id IS NULL AS expired,
+        (s.firstId IS NOT NULL AND firstMsg.id IS NULL) AS firstPruned
+      FROM service_coordination s
+      LEFT JOIN messages msg ON msg.id=s.pending
+      LEFT JOIN messages firstMsg ON firstMsg.id=s.firstId
+      WHERE s.coordinator=? AND s.service=? AND s.pending IS NOT NULL`).get(coordinator, activeServiceId)
+    if (row) {
+      serviceIssues.push({
+        memberId: row.service,
+        action: row.expired ? 'askToResend' : 'reply',
+        messageId: row.pending,
+        waitingSeconds: Math.max(0, Math.floor((now - row.opened) / 1000)),
+        ...(!row.expired && row.firstPruned ? { historyPruned: true } : {}),
+      })
+    }
+  }
   return {
     instruction: `${coordinatorRoutine} Before ending each turn, run node elf.mjs guard with your coordinator profile. See ${root}/start for the verified client and how to resolve issues.`,
     issues,
+    ...(serviceIssues.length ? { serviceIssues } : {}),
   }
 }
 
-function memberGuard(db, workspace, memberId, now, own, root, serviceSender = null) {
+function memberGuard(db, workspace, memberId, now, own, root) {
   const drained = own?.status === 'drained'
   const issues = []
   const member = db.prepare('SELECT lastRead, joinedAfter FROM current_members WHERE workspace=? AND id=?').get(workspace, memberId)
@@ -1252,13 +1279,11 @@ function memberGuard(db, workspace, memberId, now, own, root, serviceSender = nu
     const readRow = db.prepare('SELECT lastId FROM member_reads WHERE member=?').get(memberId)
     const unread = readRow
       ? db.prepare(`SELECT 1 FROM messages WHERE workspace=? AND id>? AND sender<>?
-          AND (? IS NULL OR sender<>?)
           AND (recipient=? OR recipient='all') AND (expiresAt IS NULL OR expiresAt>?) LIMIT 1`)
-          .get(workspace, Math.max(readRow.lastId, member.joinedAfter), memberId, serviceSender, serviceSender, memberId, now)
+          .get(workspace, Math.max(readRow.lastId, member.joinedAfter), memberId, memberId, now)
       : db.prepare(`SELECT 1 FROM messages WHERE workspace=? AND id>? AND sender<>?
-          AND (? IS NULL OR sender<>?)
           AND (recipient=? OR recipient='all') AND (expiresAt IS NULL OR expiresAt>?) AND createdAt>? LIMIT 1`)
-          .get(workspace, member.joinedAfter, memberId, serviceSender, serviceSender, memberId, now, member.lastRead ?? 0)
+          .get(workspace, member.joinedAfter, memberId, memberId, now, member.lastRead ?? 0)
     if (unread) issues.push({ action: 'read' })
   }
   if (!drained && coordinator && db.prepare('SELECT 1 FROM resend WHERE member=?').get(memberId)) {
@@ -2193,12 +2218,21 @@ export function createApi({ dbPath, origin, basePath, trustProxy = false, client
     check(db.isTransaction, 500, 'A transaction is required')
     const participant = cloud?.serviceParticipant
     check(participant?.id && participant.active?.(workspace), 403, 'Service messaging unavailable')
-    check(typeof recipientId === 'string' && db.prepare("SELECT 1 FROM members WHERE workspace=? AND id=? AND role IN ('coordinator','member')").get(workspace, recipientId),
-      400, 'Unknown recipient')
+    const target = typeof recipientId === 'string'
+      ? db.prepare("SELECT role FROM members WHERE workspace=? AND id=? AND role IN ('coordinator','member')").get(workspace, recipientId)
+      : null
+    check(target, 400, 'Unknown recipient')
     const id = messageId('messages', workspace)
     const cleanBody = text(body, 'message', 4000, true)
     db.prepare('INSERT INTO messages(id,workspace,sender,recipient,body,createdAt) VALUES(?,?,?,?,?,?)')
       .run(id, workspace, participant.id, recipientId, cleanBody, now)
+    if (target.role === 'coordinator') {
+      db.prepare(`INSERT INTO service_coordination(coordinator,service,pending,firstId,opened) VALUES(?,?,?,?,?)
+        ON CONFLICT(coordinator,service) DO UPDATE SET pending=excluded.pending,firstId=coalesce(firstId,excluded.firstId),
+          opened=coalesce(opened,excluded.opened),seen=NULL,
+          firstReadAt=CASE WHEN pending IS NOT NULL THEN firstReadAt END`)
+        .run(recipientId, participant.id, id, id, now)
+    }
     prune('messages', workspace, messageOverhead)
     markWake(workspace)
     return { id, from: participant.id, to: recipientId, body: cleanBody, createdAt: now }
@@ -2251,6 +2285,7 @@ export function createApi({ dbPath, origin, basePath, trustProxy = false, client
       // Ask senders to resend outstanding requests. Never redirect private history.
       db.prepare('INSERT OR IGNORE INTO resend SELECT member FROM coordination WHERE coordinator=? AND pending IS NOT NULL').run(previous.id)
       db.prepare('DELETE FROM coordination WHERE coordinator=?').run(previous.id)
+      db.prepare('DELETE FROM service_coordination WHERE coordinator=?').run(previous.id)
       const pendingEvents = db.prepare(`SELECT card,revision,kind,createdAt FROM watch_events
         WHERE workspace=? AND recipient=? AND kind IN ('review','blocked','feed_added','feed_merged') ORDER BY id`).all(workspace, previous.id)
       db.prepare(`DELETE FROM watch_events WHERE workspace=? AND recipient=? AND kind IN ('review','blocked','feed_added','feed_merged')`)
@@ -2341,8 +2376,10 @@ export function createApi({ dbPath, origin, basePath, trustProxy = false, client
       db.prepare(`DELETE FROM ${table} WHERE ${scope} AND id<=?`).run(workspace, cutoff)
     }
   }
+  const activeService = workspace =>
+    serviceParticipantId && cloud?.serviceParticipant?.active?.(workspace) ? serviceParticipantId : null
   function guard(workspace, coordinator, now, roster) {
-    const result = coordinatorGuard(db, workspace, coordinator, now, origin + basePath)
+    const result = coordinatorGuard(db, workspace, coordinator, now, origin + basePath, activeService(workspace))
     result.watchRequired = roster.some(m => m.role === 'member' && m.rotation?.status !== 'drained')
     const dispatch = cloud?.dispatch?.(workspace, coordinator)
     const { memberIds:members, work } = idleMembers(db, workspace, coordinator, now)
@@ -2361,16 +2398,21 @@ export function createApi({ dbPath, origin, basePath, trustProxy = false, client
     const own = members.find(m=>m.id===actor.id)?.rotation
     const notices = db.prepare("SELECT body FROM messages WHERE workspace=? AND sender='system' AND expiresAt>? ORDER BY id")
       .all(workspace, now).map(row => row.body)
+    const activeServiceId = activeService(workspace)
+    const activeServiceName = typeof cloud?.serviceParticipant?.name === 'string' && cloud.serviceParticipant.name.trim()
+      ? cloud.serviceParticipant.name.trim()
+      : activeServiceId
     return {
       name, role: actor.role, leadership: leadership(workspace, actor, now),
       ...(notices.length ? { notices } : {}),
       ...(actor.role === 'owner' ? {} : { services: cloud?.instructions?.(workspace, actor.role) }),
+      ...(actor.role !== 'owner' && activeServiceId ? { serviceParticipants: [{ id: activeServiceId, name: activeServiceName }] } : {}),
       ...(actor.role === 'owner' ? {
         requests: db.prepare('SELECT id,name,verification,expiresAt FROM requests WHERE workspace=? AND expiresAt>? ORDER BY rowid')
           .all(workspace, now)
       } : { id: actor.id }),
       ...(actor.role === 'coordinator' ? { guard:guard(workspace, actor.id, now, members) } : {}),
-      ...(actor.role === 'member' ? { memberGuard:memberGuard(db, workspace, actor.id, now, own, origin + basePath, serviceParticipantId) } : {}),
+      ...(actor.role === 'member' ? { memberGuard:memberGuard(db, workspace, actor.id, now, own, origin + basePath) } : {}),
       ...(actor.role === 'member' && !own ? { instruction:memberRoutine } : {}),
       members, drainAll:!!db.prepare('SELECT 1 FROM drain_all WHERE workspace=?').get(workspace),
       ...(own ? { rotation:{ ...own, instruction:wrapUp } } : {}),
@@ -3561,8 +3603,18 @@ export function createApi({ dbPath, origin, basePath, trustProxy = false, client
       const { memberId, messageId } = input
       const reason = text(input.reason, 'reason', 300, true)
       check(typeof memberId === 'string' && Number.isSafeInteger(messageId) && messageId > 0, 400, 'Invalid notice')
-      check(!(serviceParticipantId && memberId === serviceParticipantId), 400,
-        'Only direct requests from workshop members can be dismissed or answered with --reply-to. To respond to an active service, use send ID without --reply-to.')
+      if (serviceParticipantId && memberId === serviceParticipantId) {
+        check(cloud?.serviceParticipant?.active?.(workspace), 400, 'Service messaging unavailable')
+        const result = run(`UPDATE service_coordination SET dismissed=pending,reason=?,pending=NULL,firstId=NULL,opened=NULL,seen=NULL,firstReadAt=NULL
+          WHERE coordinator=? AND service=? AND pending=? AND seen=pending`, reason, actor.id, memberId, messageId)
+        check(result.changes, 409, 'Read the latest messages before dismissing')
+        if (cloud?.serviceParticipant?.onDismiss) {
+          const coordinatorName = query('SELECT name FROM members WHERE id=?', actor.id)?.name ?? ''
+          const notice = { coordinatorId: actor.id, coordinatorName, service: memberId, messageId, reason, at: now }
+          reply.afterCommit = () => cloud.serviceParticipant.onDismiss(workspace, notice)
+        }
+        return { ok: true }
+      }
       const result = run(`UPDATE coordination SET dismissed=pending,reason=?,pending=NULL,firstId=NULL,opened=NULL,seen=NULL,firstReadAt=NULL
         WHERE coordinator=? AND member=? AND pending=? AND seen=pending`, reason, actor.id, memberId, messageId)
       check(result.changes, 409, 'Read the latest messages before dismissing')
@@ -3579,12 +3631,13 @@ export function createApi({ dbPath, origin, basePath, trustProxy = false, client
         check(to === 'all' || recipient || toService, 400, 'Unknown recipient')
         if (replyTo !== undefined) {
           check(leader, 403, 'Coordinator only')
-          check(!toService, 400,
-            'Only direct requests from workshop members can be dismissed or answered with --reply-to. To respond to an active service, use send ID without --reply-to.')
-          check(recipient?.role === 'member' && Number.isSafeInteger(replyTo) && replyTo > 0, 400, 'Invalid reply')
+          check((toService || recipient?.role === 'member') && Number.isSafeInteger(replyTo) && replyTo > 0, 400, 'Invalid reply')
           // A message that arrived after the read must not be cleared by this reply.
-          const result = run(`UPDATE coordination SET pending=NULL,firstId=NULL,opened=NULL,seen=NULL,firstReadAt=NULL
-            WHERE coordinator=? AND member=? AND pending=? AND seen=pending`, actor.id, to, replyTo)
+          const result = toService
+            ? run(`UPDATE service_coordination SET pending=NULL,firstId=NULL,opened=NULL,seen=NULL,firstReadAt=NULL
+                WHERE coordinator=? AND service=? AND pending=? AND seen=pending`, actor.id, to, replyTo)
+            : run(`UPDATE coordination SET pending=NULL,firstId=NULL,opened=NULL,seen=NULL,firstReadAt=NULL
+                WHERE coordinator=? AND member=? AND pending=? AND seen=pending`, actor.id, to, replyTo)
           check(result.changes, 409, 'Read the latest messages before replying')
         }
         const id = messageId('messages', workspace)
@@ -3601,6 +3654,12 @@ export function createApi({ dbPath, origin, basePath, trustProxy = false, client
           // A check-in can ask for a resend when the original text has aged out of history.
           run(`UPDATE coordination SET pending=NULL,firstId=NULL,opened=NULL,seen=NULL,firstReadAt=NULL WHERE coordinator=? AND member=?
             AND pending IS NOT NULL AND NOT EXISTS (SELECT 1 FROM messages WHERE id=pending)`, actor.id, to)
+        } else if (leader && toService && replyTo === undefined) {
+          // Plain service replies clear pending only once the latest message was read (or pruned),
+          // so a newer question arriving after the read stays open.
+          run(`UPDATE service_coordination SET pending=NULL,firstId=NULL,opened=NULL,seen=NULL,firstReadAt=NULL
+            WHERE coordinator=? AND service=? AND pending IS NOT NULL
+              AND (seen=pending OR NOT EXISTS (SELECT 1 FROM messages WHERE id=pending))`, actor.id, to)
         }
         prune('messages',workspace,messageOverhead)
         const message = { id, from: actor.id, to, body, createdAt: now }
@@ -3635,7 +3694,12 @@ export function createApi({ dbPath, origin, basePath, trustProxy = false, client
           const isLead = currentActor.role === 'coordinator'
           const watching = isLead && !review && watchFlag
           const dispatch = watching && cloud?.onWatch?.(currentActor.workspace, currentActor.id)
-          const replyRequired = watching && query('SELECT 1 FROM coordination WHERE coordinator=? AND pending IS NOT NULL', currentActor.id)
+          const activeServiceId = activeService(currentActor.workspace)
+          const replyRequired = watching && (
+            Boolean(query('SELECT 1 FROM coordination WHERE coordinator=? AND pending IS NOT NULL', currentActor.id)) ||
+            Boolean(activeServiceId && query('SELECT 1 FROM service_coordination WHERE coordinator=? AND service=? AND pending IS NOT NULL',
+              currentActor.id, activeServiceId))
+          )
           if (isLead && !review) {
             const silenceCutoff = stamp - 15 * minute
             const silentCards = db.prepare(`SELECT c.id AS card, m.id AS member
@@ -3686,25 +3750,41 @@ export function createApi({ dbPath, origin, basePath, trustProxy = false, client
               }
             }
           }
-          const open = review ? `AND EXISTS (SELECT 1 FROM coordination c
-            WHERE c.member=sender AND c.coordinator=recipient AND messages.id BETWEEN c.firstId AND c.pending)` : ''
+          const open = review ? `AND (EXISTS (SELECT 1 FROM coordination c
+            WHERE c.member=sender AND c.coordinator=recipient AND messages.id BETWEEN c.firstId AND c.pending)
+            OR (? IS NOT NULL AND EXISTS (SELECT 1 FROM service_coordination s
+              WHERE s.service=? AND s.service=sender AND s.coordinator=recipient AND messages.id BETWEEN s.firstId AND s.pending)))` : ''
+          const msgParams = [currentActor.workspace, Math.max(Number(cursor), currentActor.joinedAfter), currentActor.id, currentActor.id, stamp]
+          if (review) msgParams.push(activeServiceId, activeServiceId)
           const messages = db.prepare(`SELECT id,sender AS "from",recipient AS "to",body,createdAt FROM messages
             WHERE workspace=? AND id>? AND (recipient='all' OR recipient=? OR sender=?)
               AND (expiresAt IS NULL OR expiresAt>?) ${open} ORDER BY id LIMIT 100`)
-            .all(currentActor.workspace, Math.max(Number(cursor), currentActor.joinedAfter), currentActor.id, currentActor.id, stamp)
-          const prunedPending = review ? new Set(db.prepare(`SELECT c.pending FROM coordination c
-            LEFT JOIN messages firstMsg ON firstMsg.id=c.firstId
-            WHERE c.coordinator=? AND c.pending IS NOT NULL AND c.firstId IS NOT NULL AND firstMsg.id IS NULL`)
-            .all(currentActor.id).map(r => r.pending)) : null
+            .all(...msgParams)
+          const prunedPending = review ? new Set([
+            ...db.prepare(`SELECT c.pending FROM coordination c
+              LEFT JOIN messages firstMsg ON firstMsg.id=c.firstId
+              WHERE c.coordinator=? AND c.pending IS NOT NULL AND c.firstId IS NOT NULL AND firstMsg.id IS NULL`)
+              .all(currentActor.id).map(r => r.pending),
+            ...(activeServiceId ? db.prepare(`SELECT s.pending FROM service_coordination s
+              LEFT JOIN messages firstMsg ON firstMsg.id=s.firstId
+              WHERE s.coordinator=? AND s.service=? AND s.pending IS NOT NULL AND s.firstId IS NOT NULL AND firstMsg.id IS NULL`)
+              .all(currentActor.id, activeServiceId).map(r => r.pending) : []),
+          ]) : null
           for (const message of messages) {
             if (message.from === 'system') message.system = true
             if (prunedPending?.has(message.id)) message.historyPruned = true
           }
           if (isLead && !watchFlag && messages.length) {
             const delivered = messages.filter(m => m.to === currentActor.id).map(m => m.id)
-            if (delivered.length) run(`UPDATE coordination SET seen=pending,firstReadAt=coalesce(firstReadAt,?)
-              WHERE coordinator=? AND seen IS NULL AND pending IN (SELECT value FROM json_each(?))`,
-              stamp, currentActor.id, JSON.stringify(delivered))
+            if (delivered.length) {
+              const deliveredJson = JSON.stringify(delivered)
+              run(`UPDATE coordination SET seen=pending,firstReadAt=coalesce(firstReadAt,?)
+                WHERE coordinator=? AND seen IS NULL AND pending IN (SELECT value FROM json_each(?))`,
+                stamp, currentActor.id, deliveredJson)
+              run(`UPDATE service_coordination SET seen=pending,firstReadAt=coalesce(firstReadAt,?)
+                WHERE coordinator=? AND seen IS NULL AND pending IN (SELECT value FROM json_each(?))`,
+                stamp, currentActor.id, deliveredJson)
+            }
           } else if (!isLead && !watchFlag) {
             const latest = query('SELECT coalesce(max(id),0) AS id FROM messages WHERE workspace=?', currentActor.workspace).id
             const readThrough = Math.min(latest, Math.max(Number(cursor), currentActor.joinedAfter, messages.length ? messages.at(-1).id : 0))

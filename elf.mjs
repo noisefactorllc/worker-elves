@@ -19,9 +19,9 @@ const help = `Worker Elves — node elf.mjs COMMAND [--profile NAME]
   step-down TERM                             Relinquish coordination and remain a member
   guard                                      Check before ending a turn (0 clear, 2 action needed, 1 unavailable)
   join URL NAME --role coordinator|member     Read a legacy one-time invitation privately from stdin
-  send MEMBER_ID|all                         Read message text from stdin
-  send MEMBER_ID --reply-to MESSAGE_ID       Answer through the latest direct message after reading
-  dismiss MEMBER_ID MESSAGE_ID               Close read notices only, with a reason on stdin
+  send MEMBER_ID|SERVICE_ID|all              Read message text from stdin
+  send ID --reply-to MESSAGE_ID              Answer through the latest direct message after reading
+  dismiss ID MESSAGE_ID                      Close read notices only, with a reason on stdin
   idle MEMBER_ID                             Say why an available member has no card, with a reason on stdin
   read                                       Print new messages and save the cursor
   read --guard                               Reopen outstanding coordinator messages without moving the cursor
@@ -192,10 +192,10 @@ async function request({ root, token }, path, method = 'GET', data, expectedStat
         errors[409] = 'Reload the current card revision, clear or update unchanged evidence when changing commit, and check review approval, ownership and dependencies in the current state.'
     }
     if (method === 'POST' && (path === 'guard/dismiss' || (path === 'messages' && data?.replyTo !== undefined))) {
-        errors[400] = 'Only direct requests from workshop members can be dismissed or answered with --reply-to. To respond to an active service, use send ID without --reply-to. Check the target and message ID.'
+        errors[400] = 'Only direct requests from workshop members or an active service can be dismissed or answered with --reply-to. Check the target and message ID.'
     }
     if (response.status === 409 && (path === 'guard/dismiss' || data?.replyTo !== undefined)) {
-        throw new ClientError('Messages changed or were not read. For a member request, run read and guard again before replying or dismissing. Service messages need no dismissal.')
+        throw new ClientError('Messages changed or were not read. Run read and guard again before replying or dismissing.')
     }
     requireThat(response.ok, 'HTTP ' + response.status + '. ' + (errors[response.status] || 'Request failed.'))
     requireThat(!expectedStatus || response.status === expectedStatus, 'Unexpected response status.')
@@ -467,6 +467,27 @@ async function state(session, guard, page, brief = false) {
         requireThat(action === 'checkIn' || action === 'restartWatch', 'Invalid guard action.')
         return { memberId, action }
     })
+    const serviceIds = new Set()
+    if (result.serviceParticipants !== undefined) {
+        requireThat(Array.isArray(result.serviceParticipants), 'Invalid service participants.')
+        for (const p of result.serviceParticipants) {
+            const id = p?.id
+            requireThat(typeof id === 'string' && /^[a-z][a-z0-9_-]{1,31}$/.test(id) &&
+                !['all', 'system', 'owner'].includes(id), 'Invalid service participant.')
+            serviceIds.add(id)
+        }
+    }
+    if (result.guard.serviceIssues !== undefined) {
+        requireThat(Array.isArray(result.guard.serviceIssues), 'Invalid service guard issues.')
+        for (const issue of result.guard.serviceIssues) {
+            const { memberId, action, messageId, waitingSeconds, historyPruned } = issue ?? {}
+            requireThat(typeof memberId === 'string' && serviceIds.has(memberId), 'Invalid guard service.')
+            requireThat(action === 'reply' || action === 'askToResend', 'Invalid guard action.')
+            requireThat(positive(messageId) && (waitingSeconds === 0 || positive(waitingSeconds)) &&
+                (historyPruned === undefined || historyPruned === true), 'Invalid guard message.')
+            actions.push({ memberId, action, messageId, waitingSeconds, ...(action === 'reply' && historyPruned === true ? { historyPruned: true } : {}) })
+        }
+    }
     // Dispatch checks are mandatory. Never copy free text from state into a stop hook.
     const dispatch = result.guard.dispatch
     if (dispatch !== undefined) {
@@ -843,7 +864,7 @@ async function main(args) {
         if (reply || dismiss) {
             replyTo = Number(args.at(-1))
             // Both read modes record delivery on the server. Only the regular read moves the cursor.
-            requireThat(target !== 'all' && positive(replyTo), 'Use a member ID and the latest message ID.')
+            requireThat(target !== 'all' && positive(replyTo), 'Use a member or active service ID and the latest message ID.')
         }
         const body = await stdin()
         if (dismiss) {

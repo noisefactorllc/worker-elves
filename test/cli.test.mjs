@@ -834,7 +834,7 @@ test('ee4dc90a: card PATCH 409 with commit+evidence gives fixed hint and indeter
     assert.equal(seenPosts, 2)
 })
 
-test('e2db4d6a: dismiss and send --reply-to 400 map to fixed service guidance without leaking server error text; 409 keeps member reread hint', async t => {
+test('service guard & error copy: dismiss and send --reply-to 400/409 map to fixed copy without leaking server text; guard.serviceIssues validates authenticated participants', async t => {
     const { run, enroll, replies, requests, root } = await fixture(t)
     await enroll(undefined, true, 'river')
     const profile = ['--profile', 'river']
@@ -844,21 +844,83 @@ test('e2db4d6a: dismiss and send --reply-to 400 map to fixed service guidance wi
     const beforeDismiss = requests.length
     const badDismiss = await run(['dismiss', 'helper-svc', '42', ...profile], 'No action needed', false)
     assert.equal(requests.length - beforeDismiss, 1, 'exact single POST and zero extra probes')
-    assert.match(badDismiss.error, /Only direct requests from workshop members can be dismissed or answered with --reply-to\. To respond to an active service, use send ID without --reply-to\. Check the target and message ID\./)
+    assert.match(badDismiss.error, /Only direct requests from workshop members or an active service can be dismissed or answered with --reply-to\. Check the target and message ID\./)
     assert.doesNotMatch(badDismiss.error, /UNTRUSTED_SERVER_CANARY_999|Run read and guard again/)
 
     replies.set('/elves/api/messages', () => ({ status: 400, data: { error: canary } }))
     const beforeReply = requests.length
     const badReply = await run(['send', 'helper-svc', '--reply-to', '42', ...profile], 'Replying', false)
     assert.equal(requests.length - beforeReply, 1, 'exact single POST and zero extra probes')
-    assert.match(badReply.error, /Only direct requests from workshop members can be dismissed or answered with --reply-to\. To respond to an active service, use send ID without --reply-to\. Check the target and message ID\./)
+    assert.match(badReply.error, /Only direct requests from workshop members or an active service can be dismissed or answered with --reply-to\. Check the target and message ID\./)
     assert.doesNotMatch(badReply.error, /UNTRUSTED_SERVER_CANARY_999|Run read and guard again/)
 
-    // 409 for ordinary members still instructs read and guard, noting service messages need no dismissal.
+    // 409 instructs read and guard without leaking server text.
     replies.set('/elves/api/guard/dismiss', () => ({ status: 409, data: { error: canary } }))
     const staleMember = await run(['dismiss', 'agent-b', '42', ...profile], 'Stale', false)
-    assert.match(staleMember.error, /For a member request, run read and guard again before replying or dismissing\. Service messages need no dismissal\./)
+    assert.match(staleMember.error, /Messages changed or were not read\. Run read and guard again before replying or dismissing\./)
     assert.doesNotMatch(staleMember.error, /UNTRUSTED_SERVER_CANARY_999/)
+
+    // guard.serviceIssues: authenticated participant passes & exits 2 alongside real member issues; unlisted/bad action fails closed (exit 1).
+    const baseState = () => ({
+        name: 'Team', role: 'coordinator', id: 'agent-a', leadership: { term: 1, coordinatorId: 'agent-a' },
+        members: [{ id: 'agent-a', name: 'Morgan', role: 'coordinator' }, { id: 'peer-1', name: 'Oak', role: 'member' }],
+        cards: [], stages: [], skills: [], decisions: [], invites: [],
+    })
+    replies.set('/elves/api/state', () => ({
+        status: 200,
+        data: {
+            ...baseState(),
+            serviceParticipants: [{ id: 'helper', name: 'Helper' }],
+            guard: {
+                instruction: 'Check',
+                issues: [{ memberId: 'peer-1', action: 'reply', messageId: 10, waitingSeconds: 5 }],
+                serviceIssues: [{ memberId: 'helper', action: 'reply', messageId: 12, waitingSeconds: 30 }],
+            },
+        },
+    }))
+    const mixedGuard = await run(['guard', ...profile], '', 2)
+    assert.equal(mixedGuard.clear, false)
+    assert.deepEqual(mixedGuard.issues, [
+        { memberId: 'peer-1', action: 'reply', messageId: 10, waitingSeconds: 5 },
+        { memberId: 'helper', action: 'reply', messageId: 12, waitingSeconds: 30 },
+    ])
+
+    // Unlisted service ID in serviceIssues fails closed (exit 1).
+    replies.set('/elves/api/state', () => ({
+        status: 200,
+        data: {
+            ...baseState(),
+            serviceParticipants: [{ id: 'helper', name: 'Helper' }],
+            guard: { instruction: 'Check', issues: [], serviceIssues: [{ memberId: 'forged', action: 'reply', messageId: 12, waitingSeconds: 0 }] },
+        },
+    }))
+    const forgedGuard = await run(['guard', ...profile], '', false)
+    assert.match(forgedGuard.error, /Invalid guard service/)
+
+    // Non-reply/askToResend action in serviceIssues fails closed (exit 1).
+    replies.set('/elves/api/state', () => ({
+        status: 200,
+        data: {
+            ...baseState(),
+            serviceParticipants: [{ id: 'helper', name: 'Helper' }],
+            guard: { instruction: 'Check', issues: [], serviceIssues: [{ memberId: 'helper', action: 'checkIn' }] },
+        },
+    }))
+    const badActionGuard = await run(['guard', ...profile], '', false)
+    assert.match(badActionGuard.error, /Invalid guard action/)
+
+    // guard.issues STILL requires role='member' (service ID inside member issues fails closed).
+    replies.set('/elves/api/state', () => ({
+        status: 200,
+        data: {
+            ...baseState(),
+            serviceParticipants: [{ id: 'helper', name: 'Helper' }],
+            guard: { instruction: 'Check', issues: [{ memberId: 'helper', action: 'reply', messageId: 12, waitingSeconds: 0 }] },
+        },
+    }))
+    const memberOnlyGuard = await run(['guard', ...profile], '', false)
+    assert.match(memberOnlyGuard.error, /Invalid guard member/)
+    replies.delete('/elves/api/state')
 
     // 5796eb7f: step-down, channel/join, and channel/connect 409 return targeted recovery copy (not card-revision text).
     replies.set('/elves/api/step-down', () => ({ status: 409, data: { error: canary } }))

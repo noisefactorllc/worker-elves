@@ -924,3 +924,89 @@ test('98ac0b9e: compact SessionStart guard handles watch-only, mixed, clear/drai
     env,
   }), '')
 })
+
+test('Stop hook with real elf.mjs blocks turn-end while active service request is pending and clears after reply', async t => {
+  const { createServer } = await import('node:http')
+  const { spawn } = await import('node:child_process')
+  const { once } = await import('node:events')
+  const { mkdirSync } = await import('node:fs')
+  const { createApi } = await import('../api.mjs')
+  const { root, home } = makeEnv(t)
+  let hostCtx = null
+  const active = new Set()
+  let api
+  const server = createServer((req, res) => api.handle(req, res, new URL(req.url, 'http://127.0.0.1').pathname.slice('/elves/api'.length)))
+  server.listen(0, '127.0.0.1')
+  await once(server, 'listening')
+  const origin = `http://127.0.0.1:${server.address().port}`
+  api = createApi({
+    dbPath: join(root, 'store.db'),
+    origin,
+    basePath: '/elves',
+    clientHash: 'a'.repeat(64),
+    cloudFactory(ctx) {
+      hostCtx = ctx
+      return {
+        state: ws => ({ active: active.has(ws) }),
+        serviceParticipant: {
+          id: 'helper',
+          name: 'Helper',
+          active: ws => active.has(ws),
+          onMessage: () => {},
+        },
+      }
+    },
+  })
+  t.after(async () => {
+    server.close()
+    server.closeAllConnections()
+    await once(server, 'close')
+    api.close()
+  })
+  const baseUrl = `${origin}/elves`
+  const req = async (method, path, { body, cookie, token, cohort } = {}) => {
+    const headers = {}
+    if (token) headers.authorization = 'Bearer ' + token
+    if (cookie) headers.cookie = cookie
+    if (cohort) headers['x-cohort-id'] = cohort
+    if (body !== undefined) headers['content-type'] = 'application/json'
+    if (!token && method !== 'GET') headers.origin = origin
+    const res = await fetch(baseUrl + '/api' + path, { method, headers, body: body !== undefined ? JSON.stringify(body) : undefined })
+    return { status: res.status, data: await res.json(), cookie: res.headers.get('set-cookie')?.split(';')[0] ?? null }
+  }
+  const ws = await req('POST', '/workspace', { body: { name: 'HookSvc' } })
+  const wsId = ws.data.workspaceId
+  const inv = await req('POST', '/invites', { cookie: ws.cookie, cohort: wsId, body: { role: 'coordinator' } })
+  const lead = (await req('POST', '/join', { token: inv.data.token, body: { name: 'Lead' } })).data
+  active.add(wsId)
+  mkdirSync(home, { recursive: true, mode: 0o700 })
+  writeFileSync(join(home, 'lead.json'), JSON.stringify({ root: baseUrl, id: lead.id, token: lead.token, name: lead.name }), { mode: 0o600 })
+
+  hostCtx.db.exec('BEGIN IMMEDIATE')
+  const msg = hostCtx.postServiceMessage(wsId, lead.id, 'Are we ready to ship?')
+  hostCtx.db.exec('COMMIT')
+
+  const realClient = new URL('../elf.mjs', import.meta.url).pathname
+  const env = { ...process.env, WORKER_ELVES_HOME: home, WORKER_ELVES_PROFILE: 'lead' }
+  const runHookAsync = async (args, input) => {
+    const proc = spawn(process.execPath, [hooksBin, ...args], { env, stdio: ['pipe', 'pipe', 'pipe'] })
+    let stdout = '', stderr = ''
+    proc.stdout.on('data', c => { stdout += c })
+    proc.stderr.on('data', c => { stderr += c })
+    proc.stdin.end(input)
+    const [status] = await once(proc, 'close')
+    return { status, stdout, stderr }
+  }
+  const blocked = await runHookAsync(['hook', 'Stop', '--harness', 'claude', '--client', realClient], JSON.stringify({ stop_hook_active: false }))
+  assert.equal(blocked.status, 0)
+  const parsed = JSON.parse(blocked.stdout)
+  assert.equal(parsed.decision, 'block')
+  assert.match(parsed.reason, new RegExp(`reply to helper \\(message ${msg.id}\\)`))
+
+  // Read + reply clears Stop hook cleanly.
+  assert.equal((await req('GET', '/messages', { token: lead.token })).status, 200)
+  assert.equal((await req('POST', '/messages', { token: lead.token, body: { to: 'helper', body: 'Ready.', replyTo: msg.id } })).status, 201)
+  const cleared = await runHookAsync(['hook', 'Stop', '--harness', 'claude', '--client', realClient], JSON.stringify({ stop_hook_active: false }))
+  assert.equal(cleared.status, 0)
+  assert.equal(cleared.stdout.trim(), '')
+})

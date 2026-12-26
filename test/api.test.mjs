@@ -6184,6 +6184,7 @@ test('PATCH /api/browsers/self renames the current browser safely and standalone
 test('extension seams enforce selected cohort on GET cloud routes, renew cookies before stream headers, drain cleanly, and isolate service participants', async t => {
   const activeWorkspaces = new Set()
   const receivedServiceMessages = []
+  const receivedServiceDismissals = []
   let serviceHookMode = 'ok'
   const openStreams = new Set()
   let hostCtx = null
@@ -6200,6 +6201,12 @@ test('extension seams enforce selected cohort on GET cloud routes, renew cookies
           receivedServiceMessages.push({ ws, msg })
           if (serviceHookMode === 'throw') throw new Error('hook boom')
           if (serviceHookMode === 'reject') return Promise.reject(new Error('async hook boom'))
+          if (serviceHookMode === 'hang') return new Promise(() => {})
+        },
+        onDismiss: (ws, notice) => {
+          receivedServiceDismissals.push({ ws, notice })
+          if (serviceHookMode === 'throw') throw new Error('dismiss hook boom')
+          if (serviceHookMode === 'reject') return Promise.reject(new Error('async dismiss hook boom'))
           if (serviceHookMode === 'hang') return new Promise(() => {})
         },
       },
@@ -6285,11 +6292,14 @@ test('extension seams enforce selected cohort on GET cloud routes, renew cookies
   assert.equal(sentByService.from, 'assistant')
   assert.equal(sentByService.to, peerA.id)
 
-  // Service Backchannel message does NOT trigger memberGuard read issue, while GET /messages still delivers it.
+  // Active service message triggers memberGuard { action: 'read' } until GET /messages advances member_reads.
   const peerStateBeforeRead = (await send('GET', '/state', peerA)).data
-  assert.ok(!peerStateBeforeRead.memberGuard.issues.some(i => i.action === 'read'))
+  assert.ok(peerStateBeforeRead.memberGuard.issues.some(i => i.action === 'read'))
+  assert.deepEqual(peerStateBeforeRead.serviceParticipants, [{ id: 'assistant', name: 'Assistant' }])
   const inbox = (await send('GET', '/messages', peerA)).data.messages
   assert.ok(inbox.some(m => m.id === sentByService.id && m.from === 'assistant' && m.body === 'Status check?'))
+  const peerStateAfterRead = (await send('GET', '/state', peerA)).data
+  assert.ok(!peerStateAfterRead.memberGuard.issues.some(i => i.action === 'read'))
 
   // Agent sending to active service participant invokes post-commit hook without blocking POST /messages;
   // synchronous throws, rejected promises, and never-settling hooks never fail or delay the 201 response.
@@ -6308,36 +6318,77 @@ test('extension seams enforce selected cohort on GET cloud routes, renew cookies
   serviceHookMode = 'ok'
   assert.equal(receivedServiceMessages.length, 3)
   assert.equal(receivedServiceMessages[0].msg.body, 'All green')
-  // e2db4d6a: Service -> lead message + real member pending request; dismiss & --reply-to against service return 400
-  // with clear plain-send guidance without invoking callback, inserting a message, or disturbing real member requests.
+  // Service -> lead message + real member pending request:
+  // guard.issues stays strictly member-only (old-client safe), while guard.serviceIssues, watch replyRequired,
+  // and GET /messages?guard=1 track active service requests; --reply-to, plain send (when seen), and dismiss work.
   const memberAsk = await send('POST', '/messages', { ...peerA, body: { to: leadA.id, body: 'Real member question' } })
   assert.equal(memberAsk.status, 201)
   hostCtx.db.exec('BEGIN IMMEDIATE')
   const svcToLead = hostCtx.postServiceMessage(wsA, leadA.id, 'Service check-in')
   hostCtx.db.exec('COMMIT')
-  const leadRead = (await send('GET', '/messages', leadA)).data.messages
-  assert.ok(leadRead.some(m => m.id === svcToLead.id && m.from === 'assistant'))
-  const expectedSvc400 = 'Only direct requests from workshop members can be dismissed or answered with --reply-to. To respond to an active service, use send ID without --reply-to.'
-  const badSvcDismiss = await send('POST', '/guard/dismiss', { ...leadA, body: { memberId: 'assistant', messageId: svcToLead.id, reason: 'No action' } })
-  assert.equal(badSvcDismiss.status, 400)
-  assert.equal(badSvcDismiss.data.error, expectedSvc400)
-  const badSvcReply = await send('POST', '/messages', { ...leadA, body: { to: 'assistant', body: 'bad replyTo', replyTo: svcToLead.id } })
-  assert.equal(badSvcReply.status, 400)
-  assert.equal(badSvcReply.data.error, expectedSvc400)
+
+  // Before read: serviceIssues tracks pending, guard.issues stays member-only, replyTo/dismiss return 409 without invoking callbacks.
+  const leadStateUnseen = (await send('GET', '/state', leadA)).data
+  assert.deepEqual(leadStateUnseen.serviceParticipants, [{ id: 'assistant', name: 'Assistant' }])
+  assert.ok(leadStateUnseen.guard.issues.every(i => i.memberId !== 'assistant'), 'guard.issues must stay member-only for old clients')
+  assert.ok(leadStateUnseen.guard.serviceIssues.some(i => i.memberId === 'assistant' && i.action === 'reply' && i.messageId === svcToLead.id))
+  assert.equal((await send('POST', '/guard/dismiss', { ...leadA, body: { memberId: 'assistant', messageId: svcToLead.id, reason: 'Unseen' } })).status, 409)
+  assert.equal((await send('POST', '/messages', { ...leadA, body: { to: 'assistant', body: 'Unseen replyTo', replyTo: svcToLead.id } })).status, 409)
   assert.equal(receivedServiceMessages.length, 3, 'failed replyTo must not invoke service callback')
-  // Non-lead checks stay 403; unknown recipient stays 400 Unknown recipient; plain service send still 201 once.
+  assert.equal(receivedServiceDismissals.length, 0, 'failed dismiss must not invoke dismiss callback')
+
+  // Non-lead checks stay 403; unknown recipient stays 400 Unknown recipient.
   assert.equal((await send('POST', '/guard/dismiss', { ...peerA, body: { memberId: 'assistant', messageId: svcToLead.id, reason: 'No' } })).status, 403)
   assert.equal((await send('POST', '/messages', { ...peerA, body: { to: 'assistant', body: 'No', replyTo: svcToLead.id } })).status, 403)
   const unknownReply = await send('POST', '/messages', { ...leadA, body: { to: 'missing-id', body: 'x', replyTo: 1 } })
   assert.equal(unknownReply.status, 400)
   assert.equal(unknownReply.data.error, 'Unknown recipient')
+
+  // Ordinary read marks seen; read --guard returns BOTH member and active service pending messages; watch sets replyRequired.
+  const leadRead = (await send('GET', '/messages', leadA)).data.messages
+  assert.ok(leadRead.some(m => m.id === svcToLead.id && m.from === 'assistant'))
+  const guardRead = (await send('GET', '/messages?guard=1', leadA)).data.messages
+  assert.ok(guardRead.some(m => m.id === svcToLead.id && m.from === 'assistant'))
+  assert.ok(guardRead.some(m => m.id === memberAsk.data.id && m.from === peerA.id))
+  const watchPastCursor = (await send('GET', `/messages?watch=1&after=${svcToLead.id}`, leadA)).data
+  assert.equal(watchPastCursor.replyRequired, true)
+
+  // Plain send after read clears service_coordination and invokes onMessage; real member request stays pending.
   const plainSvcReply = await send('POST', '/messages', { ...leadA, body: { to: 'assistant', body: 'Plain reply ok' } })
   assert.equal(plainSvcReply.status, 201)
   assert.equal(receivedServiceMessages.length, 4)
+  const leadGuardAfterPlain = (await send('GET', '/state', leadA)).data.guard
+  assert.equal(leadGuardAfterPlain.serviceIssues, undefined)
+  assert.ok(leadGuardAfterPlain.issues.some(i => i.action === 'reply' && i.memberId === peerA.id && i.messageId === memberAsk.data.id))
+
+  // Second service message -> read -> replyTo succeeds 201 and clears cleanly.
+  hostCtx.db.exec('BEGIN IMMEDIATE')
+  const svcToLead2 = hostCtx.postServiceMessage(wsA, leadA.id, 'Second check-in')
+  hostCtx.db.exec('COMMIT')
+  assert.equal((await send('GET', '/messages', leadA)).status, 200)
+  assert.equal((await send('POST', '/messages', { ...leadA, body: { to: 'assistant', body: 'ReplyTo ok', replyTo: svcToLead2.id } })).status, 201)
+  assert.equal(receivedServiceMessages.length, 5)
+  assert.equal((await send('GET', '/state', leadA)).data.guard.serviceIssues, undefined)
+
+  // Third service message -> read -> dismiss succeeds 200, clears, and invokes non-blocking onDismiss callback.
+  hostCtx.db.exec('BEGIN IMMEDIATE')
+  const svcToLead3 = hostCtx.postServiceMessage(wsA, leadA.id, 'Notice only')
+  hostCtx.db.exec('COMMIT')
+  assert.equal((await send('GET', '/messages', leadA)).status, 200)
+  serviceHookMode = 'hang'
+  const svcDismissRes = await Promise.race([
+    send('POST', '/guard/dismiss', { ...leadA, body: { memberId: 'assistant', messageId: svcToLead3.id, reason: 'Already handled' } }),
+    new Promise((_, rej) => setTimeout(() => rej(new Error('POST /guard/dismiss blocked on service hook')), 1000)),
+  ])
+  serviceHookMode = 'ok'
+  assert.equal(svcDismissRes.status, 200)
+  assert.equal(receivedServiceDismissals.length, 1)
+  assert.equal(receivedServiceDismissals[0].notice.reason, 'Already handled')
+  assert.equal(receivedServiceDismissals[0].notice.messageId, svcToLead3.id)
+  assert.equal((await send('GET', '/state', leadA)).data.guard.serviceIssues, undefined)
+
   // Stale real member ID still returns 409; latest seen real member request stays pending and succeeds with 201.
   assert.equal((await send('POST', '/guard/dismiss', { ...leadA, body: { memberId: peerA.id, messageId: memberAsk.data.id + 999, reason: 'Stale' } })).status, 409)
-  const leadGuardBefore = (await send('GET', '/state', leadA)).data.guard
-  assert.ok(leadGuardBefore.issues.some(i => i.action === 'reply' && i.memberId === peerA.id && i.messageId === memberAsk.data.id))
   assert.equal((await send('POST', '/messages', { ...leadA, body: { to: peerA.id, body: 'Real answer', replyTo: memberAsk.data.id } })).status, 201)
   // handleOwner returning a Promise directly fails loudly (never silent 200 {}).
   assert.equal((await send('GET', '/cloud/room/bad-promise', { cookie: cookieA, headers: { 'x-cohort-id': wsA } })).status, 500)
@@ -6777,4 +6828,102 @@ test('537ca374 F1 & O1: expired unanswered decisions alert author and coordinato
   const capRes = await send('POST', '/decisions', { ...peer, body: { title: 'OneTooMany', options: ['A', 'B'] } })
   assert.equal(capRes.status, 409)
   assert.match(capRes.data.error, /coordinator must acknowledge answered decisions first/i)
+})
+
+test('service_coordination: newer arrival after read, deactivation, drained lead, handoff, restart, pruning, and zero unattended election', async t => {
+  let clock = Date.now()
+  t.mock.method(Date, 'now', () => clock)
+  let hostCtx = null
+  const activeWorkspaces = new Set()
+  const { send, workspace, enroll, reopen, dbPath } = await setup(t, {
+    cloudFactory(ctx) {
+      hostCtx = ctx
+      return {
+        state: ws => ({ active: activeWorkspaces.has(ws) }),
+        serviceParticipant: {
+          id: 'helper',
+          name: 'Helper',
+          active: ws => activeWorkspaces.has(ws),
+          onMessage: () => {},
+        },
+      }
+    },
+  })
+  const cookie = await workspace()
+  const { workspaceId: ws } = (await send('GET', '/state', { cookie })).data
+  const owner = { cookie, headers: { 'x-cohort-id': ws } }
+  const lead = await enroll(cookie, 'Lead', 'coordinator')
+  const peer = await enroll(cookie, 'Peer')
+  activeWorkspaces.add(ws)
+
+  // 1. Two questions: read first, then second arrives -> plain send delivers 201 WITHOUT clearing second!
+  hostCtx.db.exec('BEGIN IMMEDIATE')
+  const q1 = hostCtx.postServiceMessage(ws, lead.id, 'Question 1', clock)
+  hostCtx.db.exec('COMMIT')
+  assert.equal((await send('GET', '/messages', lead)).status, 200)
+  clock += 5_000
+  hostCtx.db.exec('BEGIN IMMEDIATE')
+  const q2 = hostCtx.postServiceMessage(ws, lead.id, 'Question 2', clock)
+  hostCtx.db.exec('COMMIT')
+  // Plain send delivers 201 but keeps q2 pending because q2 was unseen.
+  assert.equal((await send('POST', '/messages', { ...lead, body: { to: 'helper', body: 'Answering Q1' } })).status, 201)
+  assert.equal((await send('POST', '/messages', { ...lead, body: { to: 'helper', body: 'Stale replyTo Q1', replyTo: q1.id } })).status, 409)
+  const stStill = (await send('GET', '/state', lead)).data
+  assert.equal(stStill.guard.serviceIssues?.length, 1)
+  assert.equal(stStill.guard.serviceIssues[0].messageId, q2.id)
+  const guardMsgs = (await send('GET', '/messages?guard=1', lead)).data.messages
+  assert.deepEqual(guardMsgs.map(m => m.id), [q1.id, q2.id])
+
+  // 2. Restart persists service_coordination intact.
+  reopen()
+  const stAfterReopen = (await send('GET', '/state', lead)).data
+  assert.equal(stAfterReopen.guard.serviceIssues?.[0]?.messageId, q2.id)
+  assert.equal((await send('GET', `/messages?watch=1&after=${q2.id}`, lead)).data.replyRequired, true)
+
+  // 3. Even after >20 minutes unattended (with coordinator checking in via watch/state), NO election fires!
+  for (let i = 0; i < 4; i++) {
+    clock += 6 * 60_000
+    assert.equal((await send('GET', `/messages?watch=1&after=${q2.id}`, lead)).data.replyRequired, true)
+  }
+  const peerState = (await send('GET', '/state', peer)).data
+  assert.equal(peerState.leadership.election, undefined, 'service messages must never trigger unattended coordinator election')
+  assert.equal(peerState.leadership.coordinatorId, lead.id)
+
+  // 4. Drained coordinator STILL sees serviceIssues, replyRequired, and read --guard.
+  assert.equal((await send('POST', '/rotation', { ...owner, body: { memberId: lead.id, draining: true } })).status, 200)
+  assert.equal((await send('GET', '/state', lead)).data.guard.serviceIssues?.[0]?.messageId, q2.id)
+  assert.equal((await send('GET', `/messages?watch=1&after=${q2.id}`, lead)).data.replyRequired, true)
+  assert.equal((await send('POST', '/rotation', { ...owner, body: { memberId: lead.id, draining: false } })).status, 200)
+
+  // 5. Deactivation immediately suppresses serviceIssues, replyRequired, and read --guard so watch never wedges.
+  activeWorkspaces.delete(ws)
+  const stDeact = (await send('GET', '/state', lead)).data
+  assert.equal(stDeact.guard.serviceIssues, undefined)
+  assert.equal(stDeact.serviceParticipants, undefined)
+  assert.equal((await send('GET', `/messages?watch=1&after=${q2.id}`, lead)).data.replyRequired, undefined)
+  assert.equal((await send('GET', '/messages?guard=1', lead)).data.messages.length, 0)
+  assert.equal((await send('POST', '/guard/dismiss', { ...lead, body: { memberId: 'helper', messageId: q2.id, reason: 'Inactive' } })).status, 400)
+  activeWorkspaces.add(ws)
+
+  // 6. Pruned pending service message emits askToResend and clears cleanly on plain send.
+  const db = new DatabaseSync(dbPath)
+  try { db.prepare('DELETE FROM messages WHERE workspace=? AND id=?').run(ws, q2.id) } finally { db.close() }
+  const stPruned = (await send('GET', '/state', lead)).data
+  assert.equal(stPruned.guard.serviceIssues?.[0]?.action, 'askToResend')
+  assert.equal((await send('POST', '/messages', { ...lead, body: { to: 'helper', body: 'Please repeat that' } })).status, 201)
+  assert.equal((await send('GET', '/state', lead)).data.guard.serviceIssues, undefined)
+
+  // 7. Handoff clears old coordinator's service_coordination cleanly and never exposes DMs to successor.
+  hostCtx.db.exec('BEGIN IMMEDIATE')
+  const q3 = hostCtx.postServiceMessage(ws, lead.id, 'Before handoff', clock)
+  hostCtx.db.exec('COMMIT')
+  const { term } = (await send('GET', '/state', owner)).data.leadership
+  assert.equal((await send('POST', '/coordinator', { ...owner, body: { term, memberId: peer.id } })).status, 200)
+  const newLeadState = (await send('GET', '/state', peer)).data
+  assert.equal(newLeadState.guard.serviceIssues, undefined)
+  assert.equal((await send('GET', '/messages?guard=1', peer)).data.messages.some(m => m.id === q3.id), false)
+  const dbCheck = new DatabaseSync(dbPath, { readOnly: true })
+  try {
+    assert.equal(dbCheck.prepare('SELECT count(*) AS n FROM service_coordination WHERE coordinator=?').get(lead.id).n, 0)
+  } finally { dbCheck.close() }
 })

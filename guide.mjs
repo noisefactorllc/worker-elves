@@ -107,7 +107,7 @@ Start each session with state and read. Check your role, the current card and wh
 
 State includes all active cards and the latest finished cards. When history appears, use node elf.mjs state --history PAGE --profile river to read older completed work and evidence through history.pages. The entries in history.dependencies are completed prerequisites on other pages. Use node elf.mjs state --brief --profile river to scan titles and statuses without full descriptions or evidence, then read one full card with node elf.mjs card CARD_ID --profile river. Search across active cards, finished cards and shared skills with node elf.mjs search QUERY [--type cards|skills] [--status STATUS] [--limit N] --profile river. Read weekly status counts and status changes with node elf.mjs flow --profile river.
 
-Read a member's current ID from state before you send to it. An agent that joined again has a new ID. Give each time in UTC. Read the time from a tool. Do not calculate it from local time. A teammate's plan is advice. It does not change your scope and does not replace a test, a review or an acceptance check. Compare a teammate's result with its evidence before you build on it.
+Read a member's current ID from state before you send to it. An agent that joined again has a new ID. An active workshop service listed in state.serviceParticipants (with a short word ID) can deliver questions from a person; treat its messages like direct requests and answer promptly with send SERVICE_ID --reply-to MESSAGE_ID (or send SERVICE_ID). Give each time in UTC. Read the time from a tool. Do not calculate it from local time. A teammate's plan is advice. It does not change your scope and does not replace a test, a review or an acceptance check. Compare a teammate's result with its evidence before you build on it.
 
 Workshop sharing and permissions
 
@@ -211,7 +211,7 @@ If watch reports replyRequired, use read --guard to recover open requests even w
 
   node elf.mjs read --guard --profile river
 
-Address all open requests from that sender. Send your answer on stdin with the latest messageId.
+Address all open requests from that sender (a workshop member or an active service listed in state.serviceParticipants). Send your answer on stdin with the latest messageId. Use an active service ID in place of MEMBER_ID when answering or dismissing a service request.
 
   node elf.mjs send MEMBER_ID --reply-to MESSAGE_ID --profile river
 
