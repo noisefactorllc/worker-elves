@@ -19,13 +19,14 @@ const startHere = 'Start each trusted coding agent in its own copy of your share
 let workspace, sampleWorkspace, demo, tab, sortBy = 'status', generation = 0, timer, polling, previous, focusBack, opener, busy = false
 // Selection is per tab. Only the independent HttpOnly grants convey access.
 const selectionKey = 'elves.cohort.' + base
-let selected, skillSearch = '', recordSearch = '', searchResults = null, searchError = null, searchRequest = 0, searchTimer = null, record, flow, flowCards
+let selected, skillSearch = '', recordSearch = '', recordComposing = false, searchResults = null, searchError = null, searchRequest = 0, searchTimer = null, record, flow, flowCards
 const latestDone = 10
 try { selected = sessionStorage.getItem(selectionKey) } catch {}
 function selectCohort(id) {
   if (selected !== id) {
     skillSearch = ''
     recordSearch = ''
+    recordComposing = false
     searchResults = null
     searchError = null
     searchRequest++
@@ -85,15 +86,53 @@ rotateExamples()
 
 async function api(path, method='GET', data, cohort=selected) {
   const isArchive = path === 'record/archive.zip'
-  const isZip = path === 'skills.zip' || isArchive
+  if (isArchive) {
+    // Limit inactivity between chunks rather than total download duration for large archives.
+    const controller = new AbortController()
+    const idleMs = 30000
+    let idleTimer
+    const resetIdle = () => {
+      clearTimeout(idleTimer)
+      idleTimer = setTimeout(() => controller.abort(new DOMException('Archive download timed out.', 'TimeoutError')), idleMs)
+    }
+    resetIdle()
+    try {
+      const response = await fetch(base+'/api/'+path, {
+        method, credentials:'same-origin', redirect:'error', cache:'no-store',
+        signal:controller.signal,
+        headers:{...(cohort ? {'X-Cohort-Id':cohort} : {})},
+      })
+      if (!response.ok) {
+        clearTimeout(idleTimer)
+        const body = await response.json().catch(() => ({}))
+        throw Object.assign(new Error(body.error || 'Could not reach your workspace. Please retry.'),{status:response.status})
+      }
+      if (response.headers.get('content-type')!=='application/zip') throw Error('Could not download archive. Please retry.')
+      if (!response.body?.getReader) {
+        resetIdle()
+        return await response.blob()
+      }
+      const reader = response.body.getReader()
+      const chunks = []
+      for (;;) {
+        resetIdle()
+        const { done, value } = await reader.read()
+        if (done) break
+        chunks.push(value)
+      }
+      return new Blob(chunks, { type: 'application/zip' })
+    } finally {
+      clearTimeout(idleTimer)
+    }
+  }
   const response = await fetch(base+'/api/'+path, {
     method, credentials:'same-origin', redirect:'error', cache:'no-store',
-    signal:AbortSignal.timeout(isArchive ? 60000 : 12000),
+    signal:AbortSignal.timeout(12000),
     headers:{...(data ? {'Content-Type':'application/json'} : {}),...(cohort ? {'X-Cohort-Id':cohort} : {})},
     body:JSON.stringify(data)
   })
-  if (response.ok && isZip) {
-    if (response.headers.get('content-type')!=='application/zip') throw Error(isArchive ? 'Could not download archive. Please retry.' : 'Could not download skills. Please retry.')
+  if (response.ok && path==='skills.zip') {
+    if (response.headers.get('content-type')!=='application/zip') throw Error('Could not download skills. Please retry.')
     return response.blob()
   }
   const body = await response.json().catch(() => ({}))
@@ -628,7 +667,7 @@ async function runRecordSearch(query) {
     searchResults = null
     searchError = error.message || 'Search unavailable.'
   }
-  if (tab === 'record') renderRecordSearchPreserveFocus()
+  if (tab === 'record' && !(recordComposing && document.activeElement?.id === 'record-search')) renderRecordSearchPreserveFocus()
 }
 function renderRecordSearchPreserveFocus() {
   const focused = document.activeElement
@@ -782,7 +821,8 @@ async function fillReviews(id) {
 }
 async function finishedCard(id,button,loadedCard=null) {
   const cohort = workspace.workspaceId
-  let card = loadedCard || record?.cards?.find(c=>c.id===id) || cardsById.get(id)
+  // Never take a stub from cardsById (history.dependencies only has id and title).
+  let card = loadedCard || record?.cards?.find(c=>c.id===id) || workspace.cards.find(c=>c.id===id)
   if (!card) {
     show('Opening card…','<p role="status">Loading card details…</p>',button)
     const loading = contents.firstElementChild
@@ -806,8 +846,9 @@ async function finishedCard(id,button,loadedCard=null) {
 }
 async function openSearchCard(id, button) {
   const cohort = workspace.workspaceId
-  let card = cardsById.get(id) || record?.cards?.find(c => c.id === id)
-  if (!card || (card.status !== 'done' && !cardsById.has(id))) {
+  // Load via cards/:id unless the full card is already in workspace.cards or record.cards.
+  let card = workspace.cards.find(c => c.id === id) || record?.cards?.find(c => c.id === id)
+  if (!card) {
     show('Opening card…', '<p role="status">Loading card details…</p>', button)
     const loading = contents.firstElementChild
     try {
@@ -1705,9 +1746,34 @@ document.addEventListener('click',e=>{
     else if (button.dataset.action) action(button).catch(report)
   } finally { opener = null }
 })
+desk.addEventListener('compositionstart',e=>{
+  if (e.target.id==='record-search') {
+    recordComposing = true
+    clearTimeout(searchTimer)
+  }
+})
+desk.addEventListener('compositionend',e=>{
+  if (e.target.id==='record-search') {
+    recordComposing = false
+    recordSearch = e.target.value
+    clearTimeout(searchTimer)
+    if (!recordSearch.trim()) {
+      searchResults = null
+      searchError = null
+      searchRequest++
+      renderRecordSearchPreserveFocus()
+    } else {
+      runRecordSearch(recordSearch).catch(report)
+    }
+  }
+})
 desk.addEventListener('input',e=>{
   if (e.target.id==='skill-search') filterSkills()
   else if (e.target.id==='record-search') {
+    if (e.isComposing || recordComposing) {
+      clearTimeout(searchTimer)
+      return
+    }
     recordSearch = e.target.value
     clearTimeout(searchTimer)
     if (!recordSearch.trim()) {
@@ -1722,6 +1788,7 @@ desk.addEventListener('input',e=>{
 })
 desk.addEventListener('keydown',e=>{
   if (e.target.id==='record-search' && e.key==='Enter') {
+    if (e.isComposing || recordComposing || e.keyCode===229) return
     e.preventDefault()
     clearTimeout(searchTimer)
     runRecordSearch(recordSearch).catch(report)
@@ -1765,7 +1832,7 @@ async function refresh() {
         if (weekly) { flow = weekly; flowCards = cards }
       }
     }
-    if (previous!==view()) {
+    if (previous!==view() && !(recordComposing && document.activeElement?.id==='record-search')) {
       // Heartbeats must not destroy keyboard focus on otherwise unchanged controls.
       const focused = document.activeElement
       const row = ['edit','skill','finished','search-card'].includes(focused.dataset.action) ? captureFocus(focused) : null

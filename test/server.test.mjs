@@ -70,6 +70,7 @@ test('landing and guide bind the client and assets to this mount',async t=>{
     assert.ok(guide.includes(origin+base+'/elf-hooks.mjs'))
     assert.ok(guide.includes(sha(hooks)))
     assert.ok(guide.includes('node elf.mjs invite --profile river'))
+    assert.ok(guide.includes('node elf.mjs search QUERY'))
     for (const instruction of ['node elf.mjs guard --profile river', 'Without hooks',
         'send MEMBER_ID --reply-to MESSAGE_ID', 'dismiss MEMBER_ID MESSAGE_ID', 'exit 2']) {
       assert.ok(guide.includes(instruction), instruction)

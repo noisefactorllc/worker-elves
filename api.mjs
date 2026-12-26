@@ -900,6 +900,14 @@ function cardMarkdown(card, members, stages, reviews, changes) {
     ...(card.dependsOn.length ? ['dependsOn: ' + JSON.stringify(card.dependsOn)] : []),
     ...(card.commit ? ['commit: ' + JSON.stringify(card.commit)] : []),
     ...(card.finishedAt ? ['finishedAt: ' + JSON.stringify(new Date(card.finishedAt).toISOString())] : []),
+    'reviews: ' + JSON.stringify(reviews.map(r => ({
+      reviewer: r.reviewer,
+      ...(r.model ? { model: r.model } : {}),
+      verdict: r.verdict,
+      revision: r.cardRevision,
+      ...(r.commit ? { commit: r.commit } : {}),
+      at: new Date(r.createdAt).toISOString(),
+    }))),
     '---',
     '',
     '# ' + card.title,
@@ -931,11 +939,16 @@ function cardMarkdown(card, members, stages, reviews, changes) {
   return lines.join('\n')
 }
 
-// Stream canonical Markdown archive ZIP in bounded batches so peak memory stays
-// proportional to the central directory rather than the full archive payload.
-function* streamRecordArchive(db, workspace, isClosing) {
+// Stream canonical Markdown archive ZIP in bounded async batches so peak memory stays
+// proportional to the central directory and other requests are not blocked between batches.
+async function* streamRecordArchive(db, workspace, isClosing) {
+  const nextTurn = () => new Promise(resolve => setImmediate(resolve))
+  const checkOpen = () => {
+    if (isClosing()) throw new Error('Server closing')
+  }
+  checkOpen()
   const wsRow = db.prepare('SELECT name FROM workspaces WHERE id=?').get(workspace)
-  if (!wsRow || isClosing()) return
+  if (!wsRow) throw new Error('Workspace unavailable')
   const members = new Map(db.prepare('SELECT id,name FROM members WHERE workspace=?').all(workspace).map(r => [r.id, r.name]))
   const stages = new Map(db.prepare('SELECT id,name FROM stages WHERE workspace=?').all(workspace).map(r => [r.id, r.name]))
   const cardIds = db.prepare(`SELECT id FROM cards WHERE workspace=?
@@ -975,17 +988,21 @@ function* streamRecordArchive(db, workspace, isClosing) {
   const batchSize = 16
   const reviewsStmt = db.prepare(`SELECT reviewer,verdict,model,checks,"commit",cardRevision,createdAt
     FROM card_reviews WHERE workspace=? AND card=? ORDER BY createdAt, rowid`)
-  const changesStmt = db.prepare(`SELECT at,actor,revision,status,stage,assignee,"commit"
-    FROM card_changes WHERE card=? AND revision>0 ORDER BY id ASC LIMIT 200`)
+  const changesStmt = db.prepare(`SELECT at,actor,revision,status,stage,assignee,"commit" FROM (
+    SELECT id,at,actor,revision,status,stage,assignee,"commit"
+    FROM card_changes WHERE card=? AND revision>0 ORDER BY id DESC LIMIT 200
+  ) ORDER BY id ASC`)
 
   for (let i = 0; i < cardIds.length; i += batchSize) {
-    if (isClosing()) return
+    await nextTurn()
+    checkOpen()
     const batch = cardIds.slice(i, i + batchSize)
     const placeholders = batch.map(() => '?').join(',')
-    const rows = db.prepare(`${cardSelect} WHERE c.workspace=? AND c.id IN (${placeholders})`).all(workspace, ...batch)
+    // Unary + suppresses the workspace index so SQLite looks up only the 16 batch IDs by primary key.
+    const rows = db.prepare(`${cardSelect} WHERE +c.workspace=? AND c.id IN (${placeholders})`).all(workspace, ...batch)
     const byId = new Map(rows.map(r => [r.id, readCard(r)]))
     for (const id of batch) {
-      if (isClosing()) return
+      checkOpen()
       const card = byId.get(id)
       if (!card) continue
       const reviews = reviewsStmt.all(workspace, card.id)
@@ -1000,9 +1017,10 @@ function* streamRecordArchive(db, workspace, isClosing) {
   }
 
   const skillStmt = db.prepare('SELECT name,description,body FROM skills WHERE workspace=? AND id=?')
-  for (const id of skillIds) {
-    if (isClosing()) return
-    const skill = skillStmt.get(workspace, id)
+  for (let i = 0; i < skillIds.length; i++) {
+    if (i % batchSize === 0) await nextTurn()
+    checkOpen()
+    const skill = skillStmt.get(workspace, skillIds[i])
     if (!skill) continue
     const entry = emit(`skills/${skill.name}/SKILL.md`, skillMarkdown(skill))
     if (!entry) break
@@ -1011,8 +1029,15 @@ function* streamRecordArchive(db, workspace, isClosing) {
     yield entry.data
   }
 
-  if (isClosing()) return
-  for (const chunk of index) yield chunk
+  checkOpen()
+  for (let i = 0; i < index.length; i++) {
+    if (i > 0 && i % 256 === 0) {
+      await nextTurn()
+      checkOpen()
+    }
+    yield index[i]
+  }
+  checkOpen()
   yield zipEndRecord(count, dirLength, offset)
 }
 
@@ -3571,6 +3596,10 @@ export function createApi({ dbPath, origin, basePath, trustProxy = false, client
       return res.end(result)
     }
     if (path === '/record/archive.zip' && typeof result?.zipStream === 'function') {
+      if (closingApi) {
+        res.writeHead(503, { 'Content-Type': 'application/json' })
+        return res.end(JSON.stringify({ error: 'Server is restarting. Try again.' }))
+      }
       res.setHeader('Content-Type', 'application/zip')
       res.setHeader('Content-Disposition', 'attachment; filename="workshop-archive.zip"')
       res.writeHead(reply.status)

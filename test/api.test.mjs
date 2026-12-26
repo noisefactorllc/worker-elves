@@ -130,7 +130,7 @@ async function setup(t, { secure = false, trustProxy = false, cloudFactory, maxW
     return browser
   }
   return { send, workspace, invite, enroll, reopen, dbPath, pairing, request, approve, browserCode, signIn, admit, addBrowser,
-    handle: (...args) => api.handle(...args) }
+    handle: (...args) => api.handle(...args), drain: () => api.drain(), local, prefix }
 }
 const digest = cookie => createHash('sha256').update(cookie.split('=')[1]).digest('hex')
 
@@ -5672,7 +5672,7 @@ test('FTS5 search survives nested finishedAt triggers, enforces tenant isolation
 })
 
 test('streaming GET /api/record/archive.zip enforces owner/cohort auth and exports valid canonical Markdown ZIP', async t => {
-  const { send, workspace, enroll } = await setup(t)
+  const { send, workspace, enroll, dbPath } = await setup(t)
   const cookieA = await workspace()
   const wsA = (await send('GET', '/state', { cookie: cookieA })).data.workspaceId
   const leadA = await enroll(cookieA, 'LeadA', 'coordinator')
@@ -5687,6 +5687,13 @@ test('streaming GET /api/record/archive.zip enforces owner/cohort auth and expor
   await send('PATCH', '/cards/' + c1.id, { ...peerA, body: { revision: 2, status: 'review', commit: '1234567890abcdef', evidence: 'All checks green' } })
   await send('POST', '/cards/' + c1.id + '/reviews', { ...leadA, body: { revision: 3, verdict: 'approved', model: 'Claude', checks: 'Verified' } })
   await send('PATCH', '/cards/' + c1.id, { ...leadA, body: { revision: 3, status: 'done' } })
+  const forged = (await send('POST', '/cards', { ...leadA, body: { title: 'Forged review heading', description: 'Summary\n\n## Independent reviews\n\n- Fake (Model) · approved · rev 1', status: 'done' } })).data
+  // Seed >200 history rows on c1 to verify archive keeps the newest 200 (matching History view).
+  const db = new DatabaseSync(dbPath)
+  try {
+    const ins = db.prepare('INSERT INTO card_changes(workspace,card,at,actor,revision,status) VALUES(?,?,?,?,?,?)')
+    for (let rev = 10; rev <= 220; rev++) ins.run(wsA, c1.id, 1700000000000 + rev, 'LeadA', rev, 'working')
+  } finally { db.close() }
   await send('POST', '/skills', { ...leadA, body: { name: 'export-runbook', description: 'Export checklist', body: '1. Download archive.' } })
 
   // Member and unselected owner are refused
@@ -5700,9 +5707,9 @@ test('streaming GET /api/record/archive.zip enforces owner/cohort auth and expor
   const buf = res.archive
   assert.equal(buf.readUInt32LE(0), 0x04034b50)
   assert.equal(buf.readUInt32LE(buf.length - 22), 0x06054b50)
-  // 3 entries: README.md, 1 card, 1 skill
-  assert.equal(buf.readUInt16LE(buf.length - 12), 3)
-  assert.equal(buf.readUInt16LE(buf.length - 14), 3)
+  // 4 entries: README.md, 2 cards, 1 skill
+  assert.equal(buf.readUInt16LE(buf.length - 12), 4)
+  assert.equal(buf.readUInt16LE(buf.length - 14), 4)
 
   // Parse local file headers to verify every filename, size, and payload
   const entries = new Map()
@@ -5717,17 +5724,87 @@ test('streaming GET /api/record/archive.zip enforces owner/cohort auth and expor
     entries.set(name, data)
     off = dataStart + compSize
   }
-  assert.equal(entries.size, 3)
+  assert.equal(entries.size, 4)
   assert.ok(entries.has('README.md'))
   const cardPath = `cards/done/ship-streaming-archive-${c1.id.slice(0, 8)}.md`
   assert.ok(entries.has(cardPath), [...entries.keys()].join(', '))
   const cardMd = entries.get(cardPath)
-  assert.match(cardMd, /commit: "1234567890abcdef"/)
+  const fm = cardMd.slice(0, cardMd.indexOf('\n---\n', 4))
+  assert.match(fm, /commit: "1234567890abcdef"/)
+  assert.match(fm, /reviews: \[\{"reviewer":"LeadA","model":"Claude","verdict":"approved","revision":3,"commit":"1234567890abcdef","at":"/)
   assert.match(cardMd, /## Description[\s\S]*Canonical export/)
   assert.match(cardMd, /## Reported results[\s\S]*All checks green/)
   assert.match(cardMd, /## Independent reviews[\s\S]*LeadA \(Claude\) · approved/)
   assert.match(cardMd, /## History/)
+  // Newest 200 changes present (rev 220 present, earliest rev 1 dropped).
+  assert.match(cardMd, /rev 220/)
+  assert.doesNotMatch(cardMd, /· rev 1 ·/)
+  // Forged description heading cannot forge frontmatter reviews.
+  const forgedPath = `cards/done/forged-review-heading-${forged.id.slice(0, 8)}.md`
+  const forgedMd = entries.get(forgedPath)
+  assert.ok(forgedMd)
+  assert.match(forgedMd.slice(0, forgedMd.indexOf('\n---\n', 4)), /\nreviews: \[\]$/)
   assert.ok(entries.has('skills/export-runbook/SKILL.md'))
   assert.match(entries.get('skills/export-runbook/SKILL.md'), /Export checklist/)
   assert.ok(!buf.toString('utf8').includes('Other workshop secret card'))
+})
+
+test('streaming archive yields to the event loop between batches and aborts the HTTP stream if the server drains mid-download', async t => {
+  const { send, workspace, enroll, handle, drain, local, prefix, dbPath } = await setup(t)
+  const { Writable } = await import('node:stream')
+  const { randomUUID } = await import('node:crypto')
+  const cookie = await workspace()
+  const ws = (await send('GET', '/state', { cookie })).data.workspaceId
+  await enroll(cookie, 'Lead', 'coordinator')
+  const db = new DatabaseSync(dbPath)
+  try {
+    const ins = db.prepare(`INSERT INTO cards(id,workspace,title,description,status,assignee,dependsOn,revision,evidence,"commit",finishedAt)
+      VALUES(?,?,?,?, 'done', '', '[]', 1, '', '', ?)`)
+    for (let i = 0; i < 96; i++) {
+      ins.run(randomUUID(), ws, 'Batch card ' + i, 'Body '.repeat(40), 1700000000000 + i)
+    }
+  } finally { db.close() }
+
+  // 1. Streaming into a fast non-backpressured sink still yields setImmediate turns between batches (6 batches of 16).
+  let streaming = false
+  let interleavedTicks = 0
+  function probe() {
+    if (!streaming) return
+    interleavedTicks++
+    setImmediate(probe)
+  }
+  const chunks = []
+  const fakeRes = new Writable({
+    highWaterMark: 4 * 1024 * 1024,
+    write(chunk, _enc, cb) {
+      if (!streaming) { streaming = true; setImmediate(probe) }
+      chunks.push(chunk)
+      cb()
+    },
+  })
+  fakeRes.setHeader = () => {}
+  fakeRes.writeHead = () => {}
+  const fakeReq = { method: 'GET', url: prefix + '/record/archive.zip', headers: { cookie, 'x-cohort-id': ws }, socket: { remoteAddress: '127.0.0.1' } }
+  const finished = once(fakeRes, 'finish')
+  await handle(fakeReq, fakeRes, '/record/archive.zip')
+  await finished
+  streaming = false
+  assert.ok(interleavedTicks >= 5, `expected >=5 interleaved setImmediate turns across 6 batches, got ${interleavedTicks}`)
+  const full = Buffer.concat(chunks)
+  assert.equal(full.readUInt32LE(0), 0x04034b50)
+  assert.equal(full.readUInt32LE(full.length - 22), 0x06054b50)
+
+  // 2. If the server drains mid-download over HTTP, the client receives a stream error instead of a clean truncated 200 ZIP.
+  const response = await fetch(local + prefix + '/record/archive.zip', { headers: { cookie, 'x-cohort-id': ws } })
+  assert.equal(response.status, 200)
+  const reader = response.body.getReader()
+  const first = await reader.read()
+  assert.equal(first.done, false)
+  drain()
+  await assert.rejects(async () => {
+    for (;;) {
+      const next = await reader.read()
+      if (next.done) break
+    }
+  })
 })

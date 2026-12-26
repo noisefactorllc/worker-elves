@@ -1850,12 +1850,24 @@ test('dashboard views, focus restoration and small-screen dialog error visibilit
     }).then(r => r.json())
     await page.eval(`fetch('${root}/api/requests/${req.id}', { method: 'POST', headers: { 'Content-Type': 'application/json' }, body: JSON.stringify({ role: 'coordinator', verification: '${req.verification}' }) })`)
 
-    // Create 52 finished cards so the oldest target card sits on Record page 2 (off page 1).
+    // Create 52 finished cards so the oldest target card sits on Record page 2 (off page 1),
+    // plus an open dependent card so oldest appears as a stub in workspace.history.dependencies,
+    // plus a Japanese finished card for IME composition testing.
     const oldest = await fetch(root + '/api/cards', {
       method: 'POST',
       headers: { 'Content-Type': 'application/json', Authorization: 'Bearer ' + leadToken },
-      body: JSON.stringify({ title: 'Needle old page card', status: 'done', evidence: 'XSS probe <img src=x onerror=window.__xss=1> needlehit' }),
+      body: JSON.stringify({ title: 'Needle old page card', status: 'done', description: 'Old prerequisite description', evidence: 'XSS probe <img src=x onerror=window.__xss=1> needlehit' }),
     }).then(r => r.json())
+    await fetch(root + '/api/cards', {
+      method: 'POST',
+      headers: { 'Content-Type': 'application/json', Authorization: 'Bearer ' + leadToken },
+      body: JSON.stringify({ title: 'Open dependent card', status: 'ready', dependsOn: [oldest.id] }),
+    })
+    await fetch(root + '/api/cards', {
+      method: 'POST',
+      headers: { 'Content-Type': 'application/json', Authorization: 'Bearer ' + leadToken },
+      body: JSON.stringify({ title: '日本語検索タスク', status: 'done', evidence: '日本語の検証結果' }),
+    })
     for (let i = 0; i < 51; i++) {
       await fetch(root + '/api/cards', {
         method: 'POST',
@@ -1878,7 +1890,8 @@ test('dashboard views, focus restoration and small-screen dialog error visibilit
     })()`)
     assert.equal(archiveOk, true)
 
-    // Search for the off-page card, assert escaped HTML + <mark>, and verify focus/caret stay intact across a live refresh with new data.
+    // Search for the off-page card (which is also in history.dependencies as a stub), assert escaped HTML + <mark>,
+    // and verify focus/caret stay intact across a live refresh with new data.
     await page.eval(`(() => {
       const input = document.querySelector('#record-search')
       input.focus()
@@ -1904,10 +1917,50 @@ test('dashboard views, focus restoration and small-screen dialog error visibilit
     assert.equal(await page.eval('document.activeElement?.id'), 'record-search')
     assert.deepEqual(await page.eval('[document.activeElement.selectionStart, document.activeElement.selectionEnd]'), [3, 3])
 
-    // Click the off-page finished card result -> opens dialog via GET /api/cards/:id without throwing.
+    // Click the off-page finished dependency card -> must load full details via GET /api/cards/:id (not empty dependency stub).
     await page.focus('.search-results [data-action=search-card]')
     await page.press('Enter')
-    await page.waitFor('!document.querySelector("#shade").hidden && document.querySelector("#dialog-title").textContent === "Needle old page card"')
+    await page.waitFor('!document.querySelector("#shade").hidden && document.querySelector("#dialog-title").textContent === "Needle old page card" && document.querySelector("#contents").textContent.includes("Old prerequisite description")')
     assert.equal(await page.eval('document.querySelector("#dialog-title").textContent'), oldest.title)
+    assert.ok(await page.eval('document.querySelector("#contents").textContent.includes("Old prerequisite description")'))
+    assert.ok(await page.eval('document.querySelector("#contents").textContent.includes("needlehit")'))
+    await page.press('Escape')
+    await page.waitFor('document.querySelector("#shade").hidden')
+
+    // IME / CJK composition: input must NOT be replaced while composing (even past 180ms + live poll),
+    // and search fires cleanly on compositionend.
+    await page.eval(`(() => {
+      const input = document.querySelector('#record-search')
+      input.focus()
+      input.value = ''
+      input.dispatchEvent(new Event('input', { bubbles: true }))
+    })()`)
+    await page.waitFor('!document.querySelector(".search-results")')
+    await page.eval(`(() => {
+      const input = document.querySelector('#record-search')
+      input.focus()
+      input.__sameImeInput = true
+      input.dispatchEvent(new CompositionEvent('compositionstart', { bubbles: true }))
+      input.value = 'にほん'
+      input.dispatchEvent(new InputEvent('input', { bubbles: true, isComposing: true }))
+      input.dispatchEvent(new KeyboardEvent('keydown', { key: 'Enter', bubbles: true, isComposing: true }))
+    })()`)
+    await fetch(root + '/api/cards', {
+      method: 'POST',
+      headers: { 'Content-Type': 'application/json', Authorization: 'Bearer ' + leadToken },
+      body: JSON.stringify({ title: 'During IME poll change' }),
+    })
+    await page.eval('window.dispatchEvent(new Event("visibilitychange"))')
+    await new Promise(r => setTimeout(r, 260))
+    assert.equal(await page.eval('document.querySelector("#record-search")?.__sameImeInput'), true)
+    assert.equal(await page.eval('document.querySelector(".search-results")'), null)
+
+    await page.eval(`(() => {
+      const input = document.querySelector('#record-search')
+      input.value = '日本語検索'
+      input.dispatchEvent(new CompositionEvent('compositionend', { bubbles: true, data: '日本語検索' }))
+    })()`)
+    await page.waitFor('document.querySelector(".search-results [data-action=search-card]")?.textContent.includes("日本語検索タスク")')
+    assert.ok(await page.eval('document.querySelector(".search-results [data-action=search-card]").textContent.includes("日本語検索タスク")'))
   })
 })
