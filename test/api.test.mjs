@@ -5572,6 +5572,138 @@ test('unrelated member reviews, evidence edits, and blocked cards do not break i
   assert.deepEqual((await mg(c)).issues, [{ action: 'requestCard', coordinatorId: lead.id, cardId: blockedReady.id }])
 })
 
+test('local idle_reasons follow monotone subset rules, keep legacy 64-hex fallback, reject malformed rows, and hide raw IDs from dispatch revision', async t => {
+  let now = Date.now()
+  t.mock.method(Date, 'now', () => now)
+  const { send, workspace, enroll, reopen, dbPath } = await setup(t)
+  const cookie = await workspace()
+  const ws = (await send('GET', '/state', { cookie })).data.workspaceId
+  const lead = await enroll(cookie, 'Lead', 'coordinator')
+  const a = await enroll(cookie, 'Alpha')
+  const b = await enroll(cookie, 'Beta')
+  const state = async who => (await send('GET', '/state', who)).data
+  const dispatch = async () => (await state(lead)).guard.dispatch
+  const mg = async who => (await state(who)).memberGuard
+  const edit = async (who, id, body) => {
+    const { revision } = (await state(lead)).cards.find(x => x.id === id)
+    const r = await send('PATCH', '/cards/' + id, { ...who, body: { revision, ...body } })
+    assert.equal(r.status, 200)
+    return r.data
+  }
+  await send('GET', '/messages', a)
+  await send('GET', '/messages', b)
+
+  // Two eligible free cards X and Y plus an in-review card owned by B.
+  const cardX = (await send('POST', '/cards', { ...lead, body: { title: 'Free X' } })).data
+  const cardY = (await send('POST', '/cards', { ...lead, body: { title: 'Free Y' } })).data
+  const cardBRev = (await send('POST', '/cards', { ...lead, body: { title: 'B review', assignee: b.id, status: 'working' } })).data
+  await edit(b, cardBRev.id, { status: 'review', evidence: 'ready' })
+  const prereq = (await send('POST', '/cards', { ...lead, body: { title: 'Prereq', assignee: a.id, status: 'working' } })).data
+  const blockedW = (await send('POST', '/cards', { ...lead, body: { title: 'Blocked W', dependsOn: [prereq.id] } })).data
+
+  // Public dispatch.revision stays a 64-hex digest and never exposes raw card IDs.
+  const d0 = await dispatch()
+  assert.match(d0.revision, /^[0-9a-f]{64}$/)
+  assert.ok(!d0.revision.includes(cardX.id) && !d0.revision.includes(cardY.id))
+  assert.deepEqual(d0.members, [b.id])
+
+  // Excuse B while [X, Y] are free.
+  assert.equal((await send('POST', '/guard/idle', { ...lead, body: { memberId: b.id, reason: 'Out of scope' } })).status, 200)
+  assert.equal(await dispatch(), undefined)
+  assert.deepEqual((await mg(b)).issues, [])
+
+  // A claims X -> free set shrinks from [X, Y] to [Y]. B stays excused on both guards before and after reopen.
+  await edit(lead, cardX.id, { assignee: a.id, status: 'working' })
+  assert.equal(await dispatch(), undefined)
+  assert.deepEqual((await mg(b)).issues, [])
+  reopen()
+  assert.equal(await dispatch(), undefined)
+  assert.deepEqual((await mg(b)).issues, [])
+
+  // X returns to free ([X, Y] again): original snapshot was not narrowed on read, so B stays excused.
+  await edit(lead, cardX.id, { assignee: '', status: 'ready' })
+  assert.equal(await dispatch(), undefined)
+  assert.deepEqual((await mg(b)).issues, [])
+
+  // Both X and Y are removed while B still owns a review ([] is subset of [X, Y]): B stays excused.
+  await edit(lead, cardX.id, { assignee: a.id, status: 'working' })
+  await edit(lead, cardY.id, { assignee: a.id, status: 'ready' })
+  assert.equal(await dispatch(), undefined)
+  assert.deepEqual((await mg(b)).issues, [])
+
+  // Releasing blocked prerequisite W introduces a brand-new eligible free ID -> wakes B immediately with cardId=W.
+  await edit(lead, prereq.id, { status: 'done' })
+  assert.deepEqual((await dispatch())?.members, [b.id])
+  assert.deepEqual((await mg(b)).issues, [{ action: 'requestCard', coordinatorId: lead.id, cardId: blockedW.id }])
+
+  // Re-excuse B on [W], then add brand-new free Z -> wakes B with oldest eligible candidate W.
+  assert.equal((await send('POST', '/guard/idle', { ...lead, body: { memberId: b.id, reason: 'Still out of scope' } })).status, 200)
+  assert.equal(await dispatch(), undefined)
+  const cardZ = (await send('POST', '/cards', { ...lead, body: { title: 'Free Z' } })).data
+  assert.ok(cardZ.id)
+  assert.deepEqual((await dispatch())?.members, [b.id])
+  assert.deepEqual((await mg(b)).issues, [{ action: 'requestCard', coordinatorId: lead.id, cardId: blockedW.id }])
+
+  // Legacy 64-hex digest row: matches exact current digest, but shrinking [W, Z] -> [Z] invalidates legacy hash.
+  const exactDigest = (await dispatch()).revision
+  const setRawWork = value => {
+    const db = new DatabaseSync(dbPath)
+    try {
+      db.prepare('UPDATE idle_reasons SET work=?, until=? WHERE member=?').run(value, now + 15 * 60_000, b.id)
+    } finally { db.close() }
+  }
+  setRawWork(exactDigest)
+  assert.equal(await dispatch(), undefined)
+  assert.deepEqual((await mg(b)).issues, [])
+  await edit(lead, blockedW.id, { assignee: a.id, status: 'working' })
+  assert.deepEqual((await dispatch())?.members, [b.id])
+  assert.deepEqual((await mg(b)).issues, [{ action: 'requestCard', coordinatorId: lead.id, cardId: cardZ.id }])
+
+  // Malformed or oversized idle_reasons.work rows give no excuse.
+  for (const bad of [
+    '{not-json',
+    '{}',
+    JSON.stringify([cardZ.id, cardZ.id]),
+    JSON.stringify([123]),
+    JSON.stringify(['bad id with spaces']),
+    '[' + Array.from({ length: 5001 }, (_, i) => JSON.stringify('c' + i)).join(',') + ']',
+    JSON.stringify([cardZ.id]) + ' '.repeat(195002),
+  ]) {
+    setRawWork(bad)
+    assert.deepEqual((await dispatch())?.members, [b.id], `malformed row should not excuse: ${bad.slice(0, 40)}`)
+    assert.deepEqual((await mg(b)).issues, [{ action: 'requestCard', coordinatorId: lead.id, cardId: cardZ.id }])
+  }
+
+  // Exact 15m expiry and coordinator change still hold strictly.
+  assert.equal((await send('POST', '/guard/idle', { ...lead, body: { memberId: b.id, reason: 'Timed' } })).status, 200)
+  now += 15 * 60_000 - 1
+  await send('GET', '/messages', b)
+  assert.equal(await dispatch(), undefined)
+  assert.deepEqual((await mg(b)).issues, [])
+  now += 1
+  assert.deepEqual((await dispatch())?.members, [b.id])
+  assert.deepEqual((await mg(b)).issues, [{ action: 'requestCard', coordinatorId: lead.id, cardId: cardZ.id }])
+
+  // Over-limit legacy board (> maxActiveCards ready cards) writes exact digest fallback without truncation.
+  assert.equal(ws.length > 0, true)
+  const db = new DatabaseSync(dbPath)
+  try {
+    db.exec('BEGIN')
+    const ins = db.prepare(`INSERT INTO cards(id,workspace,title,description,status,assignee,dependsOn,revision,evidence,"commit")
+      VALUES(?,?,?,?, 'ready', '', '[]', 1, '', '')`)
+    for (let i = 0; i < 5001; i++) ins.run('ov' + i, ws, 'O', '')
+    db.exec('COMMIT')
+  } finally { db.close() }
+  assert.equal((await send('POST', '/guard/idle', { ...lead, body: { memberId: b.id, reason: 'Over-limit board' } })).status, 200)
+  const storedOverLimit = (() => {
+    const d = new DatabaseSync(dbPath)
+    try { return d.prepare('SELECT work FROM idle_reasons WHERE member=?').get(b.id).work } finally { d.close() }
+  })()
+  assert.match(storedOverLimit, /^[0-9a-f]{64}$/)
+  assert.equal(await dispatch(), undefined)
+  assert.deepEqual((await mg(b)).issues, [])
+})
+
 test('FTS5 search survives nested finishedAt triggers, enforces tenant isolation, sanitizes hostile/Unicode queries, and degrades cleanly on startup failure', async t => {
   const { send, workspace, enroll, reopen, dbPath } = await setup(t)
   const checkFts = () => {

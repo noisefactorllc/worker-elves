@@ -1125,31 +1125,68 @@ function searchWorkspace(db, workspace, { query: rawQuery, type = 'all', status 
 
 const readyEligible = `NOT EXISTS (SELECT 1 FROM json_each(c.dependsOn) d
   JOIN cards p ON p.workspace=c.workspace AND p.id=d.value WHERE p.status<>'done')`
+const maxIdleWorkBytes = 195001
+const legacyWorkDigest = /^[0-9a-f]{64}$/
+const idleWorkId = /^[A-Za-z0-9_-]{1,64}$/
 
 function localOpenWork(db, workspace) {
   const readyIds = db.prepare(`SELECT c.id FROM cards c
     WHERE c.workspace=? AND c.status='ready' AND c.assignee='' AND ${readyEligible}
     ORDER BY c.rowid`).all(workspace).map(row => row.id)
+  const sortedIds = [...readyIds].sort()
+  const arrayJson = JSON.stringify(sortedIds)
+  const work = hash(arrayJson)
+  const storedWork = sortedIds.length <= maxActiveCards && Buffer.byteLength(arrayJson) <= maxIdleWorkBytes ? arrayJson : work
   return {
     candidate: readyIds[0] ?? null,
     hasCandidate: readyIds.length > 0 ? 1 : 0,
-    work: hash(JSON.stringify([...readyIds].sort())),
+    sortedIds,
+    arrayJson,
+    work,
+    storedWork,
   }
 }
 
+function idleWorkCovers(savedWork, current) {
+  if (typeof savedWork !== 'string') return false
+  if (savedWork === current.arrayJson) return true
+  if (legacyWorkDigest.test(savedWork)) return savedWork === current.work
+  if (Buffer.byteLength(savedWork) > maxIdleWorkBytes) return false
+  let parsed
+  try { parsed = JSON.parse(savedWork) } catch { return false }
+  if (!Array.isArray(parsed) || parsed.length > maxActiveCards) return false
+  const seen = new Set()
+  for (const item of parsed) {
+    if (typeof item !== 'string' || !idleWorkId.test(item) || seen.has(item)) return false
+    seen.add(item)
+  }
+  for (const id of current.sortedIds) {
+    if (!seen.has(id)) return false
+  }
+  return true
+}
+
 // Available members without a card that they can work on now, while eligible free work
-// (or the member's own review) waits. A recorded reason holds for the free work set that waited when given.
+// (or the member's own review) waits. A recorded reason holds while every currently eligible
+// free card was already in the excused snapshot (monotone subset) until expiry.
 function idleMembers(db, workspace, coordinator, now) {
-  const { hasCandidate, work } = localOpenWork(db, workspace)
-  const memberIds = db.prepare(`SELECT m.id FROM current_members m
+  const open = localOpenWork(db, workspace)
+  const rows = db.prepare(`SELECT m.id,
+      CASE WHEN i.work IS NOT NULL AND octet_length(i.work)<=?6 THEN i.work END AS savedWork
+    FROM current_members m
+    LEFT JOIN idle_reasons i ON i.member=m.id AND i.coordinator=?2 AND i.until>?4
     WHERE m.workspace=?1 AND m.role='member' AND max(coalesce(m.lastWatch,0),coalesce(m.lastRead,0))>=?3
       AND NOT EXISTS (SELECT 1 FROM drains d WHERE d.member=m.id)
-      AND NOT EXISTS (SELECT 1 FROM idle_reasons i WHERE i.member=m.id AND i.coordinator=?2 AND i.until>?4 AND i.work=?5)
-      AND (?6 = 1 OR EXISTS (SELECT 1 FROM cards c WHERE c.workspace=?1 AND c.assignee=m.id AND c.status='review'))
+      AND (?5 = 1 OR EXISTS (SELECT 1 FROM cards c WHERE c.workspace=?1 AND c.assignee=m.id AND c.status='review'))
       AND NOT EXISTS (SELECT 1 FROM cards c WHERE c.workspace=?1 AND c.assignee=m.id AND (c.status='working' OR
         (c.status='ready' AND ${readyEligible})))
-    ORDER BY m.id`).all(workspace, coordinator, now - 15 * minute, now, work, hasCandidate).map(row => row.id)
-  return { memberIds, work }
+    ORDER BY m.id`).iterate(workspace, coordinator, now - 15 * minute, now, open.hasCandidate, maxIdleWorkBytes)
+  const memberIds = []
+  for (const row of rows) {
+    if (row.savedWork !== null && idleWorkCovers(row.savedWork, open)) continue
+    memberIds.push(row.id)
+  }
+  return { memberIds, work: open.work, storedWork: open.storedWork }
 }
 
 function coordinatorGuard(db, workspace, coordinator, now, root) {
@@ -1207,18 +1244,20 @@ function memberGuard(db, workspace, memberId, now, own, root) {
     issues.push({ action: 'workCard', cardId: activeCard.id })
   } else if (!own && coordinator) {
     // A member in rotation without an active card must request work immediately when eligible free work
-    // or the member's own review waits, unless a request is already pending or excused for this free work set.
-    const { candidate, hasCandidate, work } = localOpenWork(db, workspace)
-    const ownsReview = hasCandidate ? 0 : db.prepare(
+    // or the member's own review waits, unless a request is already pending or excused for a superset of free work.
+    const open = localOpenWork(db, workspace)
+    const ownsReview = open.hasCandidate ? 0 : db.prepare(
       "SELECT 1 FROM cards WHERE workspace=? AND assignee=? AND status='review' LIMIT 1"
     ).get(workspace, memberId)
-    if (hasCandidate || ownsReview) {
+    if (open.hasCandidate || ownsReview) {
       const pending = db.prepare('SELECT 1 FROM coordination WHERE member=? AND coordinator=? AND pending IS NOT NULL')
         .get(memberId, coordinator)
-      const excused = db.prepare('SELECT 1 FROM idle_reasons WHERE member=? AND coordinator=? AND until>? AND work=?')
-        .get(memberId, coordinator, now, work)
+      const excuse = pending ? null : db.prepare(`SELECT CASE WHEN octet_length(work)<=? THEN work END AS savedWork
+        FROM idle_reasons WHERE member=? AND coordinator=? AND until>?`)
+        .get(maxIdleWorkBytes, memberId, coordinator, now)
+      const excused = Boolean(excuse && excuse.savedWork !== null && idleWorkCovers(excuse.savedWork, open))
       if (!pending && !excused) {
-        issues.push({ action: 'requestCard', coordinatorId: coordinator, ...(candidate ? { cardId: candidate } : {}) })
+        issues.push({ action: 'requestCard', coordinatorId: coordinator, ...(open.candidate ? { cardId: open.candidate } : {}) })
       }
     }
   }
@@ -3304,12 +3343,12 @@ export function createApi({ dbPath, origin, basePath, trustProxy = false, client
       check(leader, 403, 'Coordinator only')
       fields(input, ['memberId','reason'])
       const reason = text(input.reason, 'reason', 300, true)
-      const { memberIds, work } = idleMembers(db, workspace, actor.id, now)
+      const { memberIds, storedWork } = idleMembers(db, workspace, actor.id, now)
       check(memberIds.includes(input.memberId), 409, 'Run guard again. This member is not waiting for a card.')
       const until = now + 15 * minute
       run(`INSERT INTO idle_reasons(member,coordinator,reason,work,until) VALUES(?,?,?,?,?)
         ON CONFLICT(member) DO UPDATE SET coordinator=excluded.coordinator,reason=excluded.reason,work=excluded.work,until=excluded.until`,
-      input.memberId, actor.id, reason, work, until)
+      input.memberId, actor.id, reason, storedWork, until)
       return { memberId:input.memberId, reason, until }
     }
     if (post && path === '/guard/dismiss') {
