@@ -3926,6 +3926,163 @@ test('optional services receive authenticated roles and only owner hashes for re
     [createHash('sha256').update(cookie.split('=')[1]).digest('hex')])
 })
 
+test('links include old results, stay scoped, stay out of /state, and deduplicate by most recent source', async t=>{
+  const {send,workspace,enroll,reopen,dbPath}=await setup(t)
+  const cookie=await workspace()
+  const agent=await enroll(cookie,'Ivy')
+  const other=await workspace()
+  const wsId=(await send('GET','/state',{cookie})).data.workspaceId
+  const otherId=(await send('GET','/state',{cookie:other})).data.workspaceId
+  const ownerOf=(c,id)=>({cookie:c,headers:{'x-cohort-id':id}})
+  const getLinks=(owner=ownerOf(cookie,wsId),page=1)=>send('GET','/links?page='+page,owner)
+  const links=async (owner=ownerOf(cookie,wsId))=>(await getLinks(owner)).data.links||[]
+  const add=async body=>(await send('POST','/cards',{cookie,body:{title:'Link',status:'done',...body}})).data.id
+  const first=await add({evidence:'[file](https://EXAMPLE.org:443/report). https://user:password@example.org/secret\n`https://example.org/md-backtick` **https://example.org/md-bold** https://example.org/md-slash\\nNext https://example.org/md-pipe|tail https://example.org/overlong/' + ')'.repeat(3000)})
+  for(let i=0;i<50;i++) await add({})
+  const last=await add({assignee:agent.id,description:'See http://example.org/other.'})
+  // /state stays lean and never embeds links or resources.
+  const stateData=(await send('GET','/state',{cookie})).data
+  for (const field of ['links','resources','linkPage','moreLinks']) assert.equal(Object.hasOwn(stateData,field),false)
+  // GET /links requires selected owner; agents and unselected owners are refused.
+  assert.equal((await send('GET','/links',{cookie})).status,403)
+  assert.equal((await send('GET','/links',{token:agent.token})).status,403)
+  assert.equal((await send('GET','/links?page=0',ownerOf(cookie,wsId))).status,400)
+  assert.deepEqual((await links()).map(l=>l.url),[
+    'http://example.org/other',
+    'https://example.org/md-pipe',
+    'https://example.org/md-slash',
+    'https://example.org/md-bold',
+    'https://example.org/md-backtick',
+    'https://example.org/report',
+  ])
+  const share=url=>send('POST','/links',{token:agent.token,body:{card:last,url}})
+  assert.equal((await send('POST','/links',{cookie,headers:{'x-cohort-id':wsId},body:{card:last,url:'https://example.org/owner'}})).status,403)
+  for(const url of ['https://name@example.org','file:///Users','javascript:alert(1)','//host','https://example.org/\nhi']) {
+    assert.equal((await share(url)).status,400)
+  }
+  assert.equal((await share('https://example.org/report')).status,201)
+  await send('POST','/messages',{token:agent.token,body:{to:'all',body:'https://example.org/private'}})
+  reopen()
+  assert.deepEqual((await links()).slice(0,2).map(l=>[l.card,l.url]),[[last,'https://example.org/report'],[last,'http://example.org/other']])
+  assert.deepEqual(await links(ownerOf(other,otherId)),[])
+  assert.equal((await send('DELETE','/cards/'+last+'?revision=1',{cookie})).status,200)
+  assert.equal((await links())[0].card,first)
+  // Foreign keys cascade on delete and update cleanly.
+  const db=new DatabaseSync(dbPath)
+  try {
+    const fks=db.prepare('PRAGMA foreign_key_list(card_links)').all()
+    const cardFk=fks.find(r=>r.table==='cards')
+    assert.equal(cardFk?.on_delete,'CASCADE')
+    assert.equal(cardFk?.on_update,'CASCADE')
+    assert.deepEqual(db.prepare('PRAGMA foreign_key_check').all(),[])
+  } finally { db.close() }
+})
+
+test('existing links backfill once across pages, enforce per-card and per-workshop budgets without refusing card writes, and disappear when cleared',async t=>{
+  const {workspace,send,enroll,reopen,dbPath}=await setup(t)
+  const cookie=await workspace()
+  const lead=await enroll(cookie,'Lead','coordinator')
+  const wsId=(await send('GET','/state',{cookie})).data.workspaceId
+  const owner={cookie,headers:{'x-cohort-id':wsId}}
+  // Single card with 60 URLs caps indexed card links at 32.
+  const sixty=Array.from({length:60},(_,i)=>'https://example.org/a/'+i).join(' ')
+  const cardA=(await send('POST','/cards',{cookie,body:{title:'Reports A',evidence:sixty}})).data
+  const thirty=Array.from({length:30},(_,i)=>'https://example.org/b/'+i).join(' ')
+  const cardB=(await send('POST','/cards',{cookie,body:{title:'Reports B',evidence:thirty}})).data
+  reopen(()=>{
+    const db=new DatabaseSync(dbPath)
+    db.exec('DROP TABLE card_links')
+    db.close()
+  })
+  const first=(await send('GET','/links?page=1',owner)).data
+  assert.equal(first.links.length,50)
+  assert.equal(first.moreLinks,true)
+  assert.equal(first.links[0].createdAt,null)
+  const second=(await send('GET','/links?page=2',owner)).data
+  assert.equal(second.links.length,12)
+  assert.equal(second.moreLinks,false)
+  assert.equal((await send('PATCH','/cards/'+cardA.id,{cookie,body:{revision:1,evidence:''}})).status,200)
+  assert.equal((await send('PATCH','/cards/'+cardB.id,{cookie,body:{revision:1,evidence:''}})).status,200)
+  assert.deepEqual((await send('GET','/links?page=1',owner)).data.links,[])
+
+  // Fill the per-workshop link byte budget (~512 KiB) with card links:
+  // a new card evicts oldest source='card' links and appears FIRST, explicit POST /links succeeds (201),
+  // and first-start backfill keeps newest cards first while preserving id order.
+  const pad='x'.repeat(1850)
+  for (let c=0; c<70; c++) {
+    const res=await send('POST','/cards',{cookie,body:{
+      title:'Budget '+c,
+      description:`https://example.org/p/${c}/1/${pad} https://example.org/p/${c}/2/${pad}`,
+      evidence:`https://example.org/p/${c}/3/${pad} https://example.org/p/${c}/4/${pad}`,
+    }})
+    assert.equal(res.status,201)
+  }
+  const newestUrl='https://example.org/newest-card/'+pad
+  const newestCard=await send('POST','/cards',{cookie,body:{title:'Newest after full budget',evidence:newestUrl}})
+  assert.equal(newestCard.status,201)
+  assert.equal((await send('GET','/links?page=1',owner)).data.links[0].url,newestUrl)
+  const shareInFull=await send('POST','/links',{...lead,body:{card:newestCard.data.id,url:'https://example.org/share-in-full/'+pad}})
+  assert.equal(shareInFull.status,201)
+  assert.equal((await send('GET','/links?page=1',owner)).data.links[0].url,'https://example.org/share-in-full/'+pad)
+
+  // First-start backfill above budget keeps the newest cards first (createdAt null).
+  reopen(()=>{
+    const db=new DatabaseSync(dbPath)
+    db.exec('DROP TABLE card_links')
+    db.close()
+  })
+  const backfilled=(await send('GET','/links?page=1',owner)).data
+  assert.equal(backfilled.links[0].url,newestUrl)
+  assert.equal(backfilled.links[0].createdAt,null)
+
+  // When explicit shares nearly fill the budget plus a small card link: a huge card link or share
+  // that cannot fit even after evicting that card link leaves both shares and the small card link intact,
+  // and POST /links returns 413.
+  const db=new DatabaseSync(dbPath)
+  let shareCountBefore=0
+  try {
+    db.exec("DELETE FROM card_links")
+    const ins=db.prepare("INSERT INTO card_links(workspace,card,url,source,createdAt) VALUES(?,?,?,'share',?)")
+    for (let i=0; i<269; i++) {
+      ins.run(wsId,newestCard.data.id,`https://example.org/held-share/${i}/${pad}`,Date.now())
+    }
+    db.prepare("INSERT INTO card_links(workspace,card,url,source,createdAt) VALUES(?,?,?,'card',?)")
+      .run(wsId,newestCard.data.id,'https://example.org/kept-small-card',Date.now())
+    shareCountBefore=db.prepare("SELECT count(*) AS n FROM card_links WHERE workspace=? AND source='share'").get(wsId).n
+  } finally { db.close() }
+  const cardWhileSharesFull=await send('POST','/cards',{cookie,body:{title:'Card while shares full',evidence:'https://example.org/after-shares/'+pad}})
+  assert.equal(cardWhileSharesFull.status,201)
+  assert.equal((await send('POST','/links',{...lead,body:{card:cardWhileSharesFull.data.id,url:'https://example.org/share-over-limit/'+pad}})).status,413)
+  const dbCheck=new DatabaseSync(dbPath)
+  try {
+    assert.equal(dbCheck.prepare("SELECT count(*) AS n FROM card_links WHERE workspace=? AND source='share'").get(wsId).n,shareCountBefore)
+    assert.equal(dbCheck.prepare("SELECT count(*) AS n FROM card_links WHERE workspace=? AND url='https://example.org/kept-small-card'").get(wsId).n,1)
+  } finally { dbCheck.close() }
+})
+
+test('workshop resource pins preserve order, filter unsafe links and stay separate from results',async t=>{
+  const {workspace,send,enroll,reopen}=await setup(t)
+  const cookie=await workspace()
+  const other=await workspace()
+  const wsId=(await send('GET','/state',{cookie})).data.workspaceId
+  const otherId=(await send('GET','/state',{cookie:other})).data.workspaceId
+  const agent=await enroll(cookie,'Pine','coordinator')
+  const readLinks=async (c,id)=>(await send('GET','/links',{cookie:c,headers:{'x-cohort-id':id}})).data
+  const card=(await send('POST','/cards',{cookie,body:{title:'Guide',evidence:'https://example.org/start'}})).data
+  assert.ok(card.id)
+  const body=['# Resources','- [Guide](https://example.org/start)','- [Duplicate](https://EXAMPLE.org/start)',
+    '- [Bad](javascript:alert(1))','* [Other](http://example.org/other)','- [Private](https://u:p@example.org/)'].join('\n')
+  const skill=await send('POST','/skills',{...agent,body:{name:'workshop-resources',description:'References',body}})
+  assert.equal(skill.status,201)
+  reopen()
+  const snapshot=await readLinks(cookie,wsId)
+  assert.deepEqual(snapshot.resources,[{title:'Guide',url:'https://example.org/start'},{title:'Other',url:'http://example.org/other'}])
+  assert.deepEqual(snapshot.links,[])
+  assert.deepEqual((await readLinks(other,otherId)).resources,[])
+  await send('PATCH','/skills/'+skill.data.id,{...agent,body:{revision:1,body:'No links'}})
+  assert.equal((await readLinks(cookie,wsId)).links[0].card,card.id)
+})
+
 async function recordSetup(t, options) {
   const context = await setup(t, options)
   const db = new DatabaseSync(context.dbPath)

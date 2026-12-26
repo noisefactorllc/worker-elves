@@ -6,6 +6,85 @@ import { startApp, launchBrowser, createLiveWorkspace, submitJoinRequest } from 
 test('dashboard views, focus restoration and small-screen dialog error visibility', async t => {
   const browser = await launchBrowser(t)
 
+  await t.test('shared links load lazily on Links tab and fit 6-tab mobile viewports without extra polls',async t=>{
+    const {root} = await startApp(t)
+    const page = await browser.newPage(t)
+    const code = await createLiveWorkspace(page,root)
+    const token = randomBytes(32).toString('base64url')
+    const {id,verification} = await submitJoinRequest(root,code,'Rowan',token)
+    const init = JSON.stringify({method:'POST',headers:{'Content-Type':'application/json'},body:JSON.stringify({role:'coordinator',verification})})
+    assert.equal(await page.eval(`fetch('${root}/api/requests/${id}',${init}).then(r=>r.status)`),200)
+    async function post(path,body) {
+      const response = await fetch(root+'/api/'+path,{method:'POST',headers:{Authorization:'Bearer '+token,
+        'Content-Type':'application/json'},body:JSON.stringify(body)})
+      assert.equal(response.status,201)
+      return response.json()
+    }
+    const card = (await post('cards',{title:'Choose a cover',status:'working',assignee:id,
+      evidence:'https://example.org/report?x=1&y=2'})).id
+    await post('skills',{name:'workshop-resources',description:'Pinned workshop guides',
+      body:'- [Design guide](https://example.org/guide)'})
+    await page.goto(root+'#home')
+    await page.goto(root+'#dashboard')
+    await page.waitFor('document.querySelector("[data-action=links]")')
+    const click = selector=>page.eval(`document.querySelector('${selector}').click()`)
+    const fits = async selector=>assert.equal(await page.eval(`document.querySelector('${selector}').scrollWidth <= document.querySelector('${selector}').clientWidth`),true,selector)
+    // Visiting Board/List/Workshop never fetches /api/links.
+    assert.equal(await page.eval('performance.getEntriesByType("resource").some(r=>r.name.includes("/api/links"))'),false)
+    await page.eval('window.initialCount=performance.getEntriesByType("resource").filter(r=>r.name.includes("/api/state")).length')
+    for (const [width,height] of [[1440,900],[382,580],[594,368],[669,867],[951,585],[390,844],[320,568]]) {
+      await page.cdp('Emulation.setDeviceMetricsOverride',{width,height,deviceScaleFactor:1,mobile:width<1000})
+      await click('[data-action=board]')
+      await fits('html')
+      await fits('.tabs')
+      if (width <= 690) {
+        const tabCheck = await page.eval(`(() => {
+          const tabs = document.querySelector('.tabs').getBoundingClientRect()
+          return [...document.querySelectorAll('.tabs button')].every(b => {
+            const r = b.getBoundingClientRect()
+            return r.height >= 44 && r.right <= tabs.right + 1 && b.scrollWidth <= b.clientWidth + 1
+          })
+        })()`)
+        assert.equal(tabCheck, true, `6-tab mobile fit failed at ${width}px`)
+      }
+      await click('[data-action=links]')
+      await page.waitFor('document.querySelector(".pinned-links strong")')
+      await fits('html')
+      await fits('.shared-links')
+      await fits('.pinned-links')
+      assert.equal(await page.eval('document.querySelector(".pinned-links strong").textContent'),'Design guide')
+      assert.deepEqual(await page.eval('[...document.querySelectorAll(".shared-links a")].map(a=>[a.href,a.rel])'),
+        [['https://example.org/guide','noopener noreferrer'],['https://example.org/report?x=1&y=2','noopener noreferrer']])
+      await click('[data-action=list]')
+    }
+    assert.equal(await page.eval('performance.getEntriesByType("resource").filter(r=>r.name.includes("/api/state")).length-initialCount'),0)
+    // Client attentionLinks/resultsPreview and server GET /links extract identical addresses from Markdown-delimited text.
+    const parityText = [
+      '`https://example.org/p/1`',
+      '**https://example.org/p/2**',
+      'https://example.org/p/3\\nNext',
+      'https://example.org/p/4|tail',
+      '(https://example.org/p/wiki_(ok)).',
+      'https://example.org/p/long/' + ')'.repeat(3000)
+    ].join('\n')
+    const parityCard = await post('cards',{title:'Parity card',status:'blocked',assignee:id,evidence:parityText})
+    await page.eval('window.dispatchEvent(new Event("visibilitychange"))')
+    await page.waitFor(`document.querySelector('[data-action=edit][data-id="${parityCard.id}"]')`)
+    const boardHrefs = await page.eval(`[...document.querySelector('[data-action=edit][data-id="${parityCard.id}"]').parentElement.querySelectorAll('.attention-links a')].map(a=>a.href)`)
+    const expectedHrefs = [
+      'https://example.org/p/1',
+      'https://example.org/p/2',
+      'https://example.org/p/3',
+      'https://example.org/p/4',
+      'https://example.org/p/wiki_(ok)'
+    ]
+    assert.deepEqual(boardHrefs, expectedHrefs)
+    await click('[data-action=links]')
+    await page.waitFor('document.querySelector(".shared-links a[href=\\"https://example.org/p/1\\"]")')
+    const tabHrefs = await page.eval('[...document.querySelectorAll(".shared-links > ul a")].map(a=>a.href).filter(h=>h.startsWith("https://example.org/p/"))')
+    assert.deepEqual([...tabHrefs].sort(), [...expectedHrefs].sort())
+  })
+
   await t.test('blocked cards link to evidence while preserving editable source',async t=>{
     const {root} = await startApp(t)
     const page = await browser.newPage(t)
@@ -2222,9 +2301,24 @@ test('dashboard views, focus restoration and small-screen dialog error visibilit
     await extPage.waitFor('document.querySelector(".tabs [data-action=ext-tab][data-id=room]")')
     assert.deepEqual(
       await extPage.eval('[...document.querySelectorAll(".tabs button")].map(b => b.dataset.id || b.dataset.action)'),
-      ['board', 'list', 'room', 'team', 'record', 'skills'],
+      ['board', 'list', 'room', 'team', 'record', 'skills', 'links'],
       'extension tab with after:"list" renders right after List',
     )
+    // Verify 7-tab mobile fit at 320px and 390px: no sideways scroll, >=44px touch targets, no cut labels.
+    for (const [width, height] of [[320, 568], [390, 844]]) {
+      await extPage.cdp('Emulation.setDeviceMetricsOverride', { width, height, deviceScaleFactor: 1, mobile: true })
+      assert.equal(await extPage.eval('document.documentElement.scrollWidth <= document.documentElement.clientWidth'), true, `7-tab page width ${width}`)
+      assert.equal(await extPage.eval('document.querySelector(".tabs").scrollWidth <= document.querySelector(".tabs").clientWidth'), true, `7-tab bar width ${width}`)
+      const ok = await extPage.eval(`(() => {
+        const tabs = document.querySelector('.tabs').getBoundingClientRect()
+        return [...document.querySelectorAll('.tabs button')].every(b => {
+          const r = b.getBoundingClientRect()
+          return r.height >= 44 && r.right <= tabs.right + 1 && b.scrollWidth <= b.clientWidth + 1
+        })
+      })()`)
+      assert.equal(ok, true, `7-tab touch targets/labels at ${width}px`)
+    }
+    await extPage.cdp('Emulation.setDeviceMetricsOverride', { width: 1280, height: 800, deviceScaleFactor: 1, mobile: false })
     await extPage.focus('.tabs [data-action=ext-tab][data-id=room]')
     await extPage.press('Enter')
     await extPage.waitFor('document.querySelector("#ext-draft")')

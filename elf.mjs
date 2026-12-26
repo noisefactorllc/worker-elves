@@ -40,6 +40,7 @@ const help = `Worker Elves — node elf.mjs COMMAND [--profile NAME]
   add                                        Read a card JSON object from stdin
   update CARD_ID                             Read changed fields and current revision as JSON from stdin
   update CARD_ID --stage NAME                Also put the card in a stage
+  share CARD_ID                              Read one shared HTTP(S) URL from stdin
   review CARD_ID                             Record an independent review verdict from stdin
   reviews CARD_ID                            List review policy, authors and verdicts for a card
   decisions                                  List the workshop’s owner decision cards
@@ -171,6 +172,11 @@ async function request({ root, token }, path, method = 'GET', data, expectedStat
     if (path === 'stages' || path.startsWith('stages/')) {
         errors[403] = 'Only the owner or the coordinator changes stages.'
         errors[409] = 'This workshop already has a stage with that name, or it has the limit of up to 16 stages. Run stages list.'
+    }
+    if (path === 'links') {
+        errors[400] = 'Use an HTTP(S) link without credentials.'
+        errors[409] = 'This card already has 32 shared links.'
+        errors[413] = 'Workshop link storage is full.'
     }
     if (data?.stage) errors[400] = 'Check the fields. The stage belongs to the status that stages list shows.'
     if (path === 'guard/idle') errors[409] = 'Run guard again. This member is not waiting for a card.'
@@ -883,6 +889,11 @@ async function main(args) {
             }
             throw error
         }
+    }
+    if (command === 'share') {
+        requireThat(args.length === 1 && identifier(target), 'Provide one card ID.')
+        const data = { url:await stdin(false,2048) }
+        return print(await request(session,'links','POST',{card:target,...data},201))
     }
     if (command === 'skills') {
         if (target === 'list' && args.length === 1) return print(await request(session,'skills'))

@@ -19,7 +19,7 @@ const startHere = 'Start each trusted coding agent in its own copy of your share
 let workspace, sampleWorkspace, demo, tab, sortBy = 'status', generation = 0, timer, polling, previous, focusBack, opener, busy = false
 // Selection is per tab. Only the independent HttpOnly grants convey access.
 const selectionKey = 'elves.cohort.' + base
-let selected, skillSearch = '', recordSearch = '', recordComposing = false, searchResults = null, searchError = null, searchRequest = 0, searchTimer = null, record, flow, flowCards
+let selected, skillSearch = '', recordSearch = '', recordComposing = false, searchResults = null, searchError = null, searchRequest = 0, searchTimer = null, record, flow, flowCards, linksData = null
 const latestDone = 10
 try { selected = sessionStorage.getItem(selectionKey) } catch {}
 function selectCohort(id) {
@@ -33,7 +33,7 @@ function selectCohort(id) {
     searchRequest++
     clearTimeout(searchTimer)
     searchTimer = null
-    record = flow = null
+    record = flow = linksData = null
   }
   selected = id
   try {
@@ -654,7 +654,7 @@ function trimUrlCandidate(raw) {
 function cleanLinkText(value) {
   return String(value ?? '').replace(/\p{Cf}+/gu, '').replace(/\p{Cc}+/gu, ' ').replace(/\s+/g, ' ').trim()
 }
-function webAnchor(url, label = '', { showUrl = false } = {}) {
+function webAnchor(url, label = '', { showUrl = false, className = '' } = {}) {
   const host = `<bdi dir="ltr">${escape(url.host)}</bdi>`
   let text
   if (showUrl) {
@@ -665,7 +665,7 @@ function webAnchor(url, label = '', { showUrl = false } = {}) {
       ? `<bdi>${escape(caption)}</bdi> · ${host}`
       : host
   }
-  return `<a href="${escape(url.href)}" target="_blank" rel="noopener noreferrer">${text}</a>`
+  return `<a${className ? ` class="${escape(className)}"` : ''} href="${escape(url.href)}" target="_blank" rel="noopener noreferrer">${text}</a>`
 }
 const maxAttentionLinks = 5
 function attentionLinks(card) {
@@ -1023,12 +1023,54 @@ function capacityWarning(capacity) {
   return `<div class="ribbon capacity" role="status"><strong>Workshop capacity warning</strong>
     ${messages.map(message=>`<span>${escape(message)}</span>`).join('')}</div>`
 }
+// Reuse the shared URL validator and anchor helper; never replace a link's URL with agent-supplied label text.
+function sharedAnchor(value) {
+  const url = safeWebUrl(value)
+  return url ? webAnchor(url, '', { showUrl: true, className: 'under shared-url' }) : ''
+}
+function sharedTime(time) {
+  if (!time) return 'Earlier card'
+  const date = new Date(time)
+  return `<time datetime="${date.toISOString()}">${escape(date.toLocaleString([], {dateStyle:'medium',timeStyle:'short'}))}</time>`
+}
+let linksRequest = 0, linksWaiting = 0
+async function loadLinks(page = 1) {
+  const cohort = workspace.workspaceId
+  const request = ++linksRequest
+  linksWaiting++
+  try {
+    const next = await api('links?page=' + page, 'GET', undefined, cohort)
+    if (cohort === selected && request === linksRequest) linksData = next
+  } finally { linksWaiting-- }
+}
+function sharedLinks() {
+  if (!linksData) return '<section class="sheet shared-links" aria-labelledby="links-title"><h2 id="links-title">Workshop links</h2><p role="status">Loading links…</p></section>'
+  const {resources=[],links=[],linkPage=1,moreLinks} = linksData
+  return `<section class="sheet shared-links" aria-labelledby="links-title">
+    <h2 id="links-title">Workshop links</h2>
+    ${resources.length?`<section class="pinned-links" aria-labelledby="resources-title">
+      <h3 id="resources-title">Resources</h3>
+      <ul>${resources.map(item=>`<li><strong><bdi>${escape(item.title)}</bdi></strong>${sharedAnchor(item.url)}</li>`).join('')}</ul>
+    </section>`:''}
+    <h3>Recent links</h3>
+    <p class="meta">Newest first · Includes completed cards. Private messages stay private.</p>
+    <ul>${links.map(item=>`<li>${sharedAnchor(item.url)}
+      <div><bdi>${escape(item.title)}</bdi> · ${escape(states[item.status])}</div>
+      <div class="meta">${item.source==='share'?'Shared by an agent':'From card'} · ${sharedTime(item.createdAt)}</div>
+    </li>`).join('')}</ul>
+    ${!links.length?'<p>No shared links here yet.</p>':''}
+    ${linkPage>1 || moreLinks?`<nav class="history flex" aria-label="Shared links">
+      <button class="link" data-action="links-newer" ${linkPage===1?'disabled':''}>Newer</button>
+      Page ${linkPage}
+      <button class="link" data-action="links-older" ${moreLinks?'':'disabled'}>Older</button></nav>`:''}
+  </section>`
+}
 let drawnFlow
 function render() {
   if (!workspace) return
   const extTabs = extensionTabs()
   const activeExt = !demo && extTabs.some(t => t.id === tab)
-  if (!activeExt && !['board','list','team','record','skills'].includes(tab)) tab = 'board'
+  if (!activeExt && !['board','list','team','record','skills','links'].includes(tab)) tab = 'board'
   const showingCards = tab==='board' || tab==='list'
   const scrollLeft = previous && desk.querySelector('.lanes')?.scrollLeft
   const flowLeft = desk.querySelector('.flow-scroll')?.scrollLeft
@@ -1037,7 +1079,7 @@ function render() {
   membersById = new Map(workspace.members.map(m=>[m.id,m]))
   cardsById = new Map(workspace.cards.map(c=>[c.id,c]))
   for (const c of workspace.history?.dependencies || []) cardsById.set(c.id,{...c,status:'done'})
-  const tabSlots = new Set(['board','list','team','record','skills'])
+  const tabSlots = new Set(['board','list','team','record','skills','links'])
   const renderExtTabs = slot => extTabs
     .filter(t => slot ? t.after === slot : !tabSlots.has(t.after))
     .map(t=>`<button data-action="ext-tab" data-id="${escape(t.id)}" aria-pressed="${tab===t.id}"><bdi>${escape(t.label)}</bdi>${t.badge?` <span class="tab-badge" aria-label="${escape(t.badgeLabel||'Unread')}">${escape(String(t.badge))}</span>`:''}</button>`)
@@ -1054,6 +1096,7 @@ function render() {
       <button data-action="team" aria-pressed="${tab==='team'}">Workshop</button>${renderExtTabs('team')}
       ${demo?'':`<button data-action="record" aria-pressed="${tab==='record'}">Record</button>${renderExtTabs('record')}`}
       ${demo?'':`<button data-action="skills" aria-pressed="${tab==='skills'}">Skills</button>${renderExtTabs('skills')}`}
+      ${demo?'':`<button data-action="links" aria-pressed="${tab==='links'}">Links</button>${renderExtTabs('links')}`}
       ${renderExtTabs(null)}
     </div>
     <div class="cohort-tools flex">
@@ -1091,7 +1134,7 @@ function render() {
   } else {
     notifyExtensionTab(null)
     desk.innerHTML = `${beforeMarkup}
-      ${showingCards?board():tab==='record'?recordView():tab==='skills'?skillLibrary():roster()}
+      ${showingCards?board():tab==='record'?recordView():tab==='skills'?skillLibrary():tab==='links'?sharedLinks():roster()}
       ${extraLink}`
   }
   const lanes = desk.querySelector('.lanes')
@@ -1671,6 +1714,26 @@ async function action(button) {
       break
     }
     case 'cancel': close();break
+    case 'links-older': case 'links-newer': {
+      await loadLinks((linksData?.linkPage || 1)+(action==='links-older'?1:-1))
+      if (tab!=='links') break
+      render()
+      const focus = desk.querySelector('.history button[data-action="'+action+'"]:enabled') || desk.querySelector('.history button:enabled')
+      focus?.focus()
+      break
+    }
+    case 'links': {
+      tab = 'links'
+      render()
+      desk.querySelector('.tabs [data-action="links"]')?.focus()
+      await loadLinks(1)
+      if (tab==='links') {
+        const keepTab = !document.activeElement || document.activeElement === document.body || document.activeElement.dataset?.action === 'links'
+        render()
+        if (keepTab) desk.querySelector('.tabs [data-action="links"]')?.focus()
+      }
+      break
+    }
     case 'board': case 'list': case 'team': case 'skills': tab=action;render();desk.querySelector(`.tabs [data-action="${action}"]`)?.focus();break
     case 'ext-tab':
       if (!demo && isExtensionTab(id)) {
@@ -1974,7 +2037,7 @@ const memberView = m => {
   const read = m.lastRead ? (readAge<1 ? 'now' : readAge<60 ? readAge : new Date(m.lastRead).toLocaleDateString()) : 'never'
   return { ...m, lastSeen:seen, lastWatch:Boolean(m.lastWatch), lastRead:read }
 }
-const view = () => JSON.stringify([workspace && { ...workspace, members:(workspace.members || []).map(memberView) }, tab==='record' ? [record,flow,recordSearch,searchResults,searchError] : null])
+const view = () => JSON.stringify([workspace && { ...workspace, members:(workspace.members || []).map(memberView) }, tab==='record' ? [record,flow,recordSearch,searchResults,searchError] : tab==='links' ? linksData : null])
 let requestId=0
 async function refresh() {
   if (demo || desk.hidden) return
@@ -1999,6 +2062,13 @@ async function refresh() {
         record = fresh
         if (weekly) { flow = weekly; flowCards = cards }
       }
+    }
+    if (tab==='links' && !linksWaiting) {
+      const request = linksRequest
+      const page = linksData?.linkPage || 1
+      const fresh = await api('links?page='+page,'GET',undefined,next.workspaceId)
+      if (id!==requestId) return
+      if (request===linksRequest && tab==='links') linksData = fresh
     }
     if (previous!==view() && !(recordComposing && document.activeElement?.id==='record-search')) {
       // Heartbeats must not destroy keyboard focus on otherwise unchanged controls.

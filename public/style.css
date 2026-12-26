@@ -326,6 +326,14 @@ ul{padding:0;margin:0;list-style:none}
   .lane{scroll-snap-align:start}
   .lane h2.status{position:static}
 }
+.shared-links h3{margin-top:var(--hf-space-5)}
+.pinned-links{background:var(--hf-selected);border-radius:var(--hf-radius-xl);padding:var(--hf-space-4)}
+.pinned-links h3{margin:0 0 var(--hf-space-2)}
+.pinned-links li:last-child{padding-bottom:0}
+.shared-links li{padding-block:var(--hf-space-4);border-top:var(--hf-border-width) solid var(--hf-border-subtle)}
+.shared-links li{min-width:0;overflow-wrap:anywhere;display:grid;gap:var(--hf-space-1)}
+.shared-url{display:block;overflow-wrap:anywhere;width:fit-content;max-width:100%;padding-block:var(--hf-space-1)}
+
 #shade{position:fixed;inset:0;z-index:5;background:var(--hf-backdrop);display:grid;place-items:center;padding:var(--hf-space-4)}
 .modal{overflow:hidden}
 #shade{grid-template-columns:minmax(0,1fr)}
@@ -394,7 +402,8 @@ input[type=checkbox]{width:18px;height:18px;margin:var(--hf-space-1) 0 0;flex:no
 #notice{position:fixed;z-index:7;bottom:18px;background:var(--hf-text-normal);color:var(--hf-bg-surface);padding:var(--hf-space-3) var(--hf-space-5);border-radius:var(--hf-radius-xl);left:50%;transform:translateX(-50%);width:max-content;max-width:95vw}
 @media(max-width:690px){
   #desk{padding-inline:var(--hf-space-3)}
-  .tabs button{font-size:var(--hf-size-base);padding:var(--hf-space-1-half) var(--hf-space-2-half)}
+  .tabs{flex-wrap:wrap;width:100%;border-radius:var(--hf-radius-xl);gap:var(--hf-space-1)}
+  .tabs button{font-size:var(--hf-size-base);padding:var(--hf-space-2) var(--hf-space-3);min-height:44px;white-space:nowrap}
   .tools .primary{padding:var(--hf-space-2) var(--hf-space-3);font-size:var(--hf-size-base)}
   .cohort-tools{gap:var(--hf-space-3-half)}
   .tools .cohort-tools:has([data-action=new],[data-action=new-skill]){width:100%;justify-content:space-between}
@@ -429,8 +438,8 @@ input[type=checkbox]{width:18px;height:18px;margin:var(--hf-space-1) 0 0;flex:no
 }
 @media(max-width:380px){
   .tools{gap:var(--hf-space-1-half)}
-  .tabs{gap:0;width:100%;justify-content:space-between;padding-inline:var(--hf-space-half)}
-  .tabs button{padding-inline:var(--hf-space-1-half)}
+  .tabs{gap:var(--hf-space-1);padding:var(--hf-space-1)}
+  .tabs button{padding-inline:var(--hf-space-2-half)}
   .tools .primary{padding-inline:var(--hf-space-2-half)}
 }
 @media(prefers-reduced-motion:reduce){*{transition:none!important}}
