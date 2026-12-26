@@ -242,7 +242,7 @@ const schema = `
     coordinator TEXT NOT NULL REFERENCES members(id) ON DELETE CASCADE,
     service TEXT NOT NULL,
     pending INTEGER, firstId INTEGER, opened INTEGER, seen INTEGER, firstReadAt INTEGER,
-    dismissed INTEGER, reason TEXT,
+    reminded INTEGER, dismissed INTEGER, reason TEXT,
     PRIMARY KEY (coordinator, service)
   );
   -- Why a member has no card. The guard asks again when the time ends.
@@ -1953,6 +1953,7 @@ export function createApi({ dbPath, origin, basePath, trustProxy = false, client
   // Older servers can write after the schema upgrade. Preserve valid delivery times.
   db.exec('BEGIN IMMEDIATE')
   if (lacks('coordination','firstReadAt')) db.exec('ALTER TABLE coordination ADD COLUMN firstReadAt INTEGER')
+  if (lacks('service_coordination','reminded')) db.exec('ALTER TABLE service_coordination ADD COLUMN reminded INTEGER')
   db.exec('UPDATE coordination SET firstReadAt=NULL WHERE firstReadAt<opened')
   db.prepare('UPDATE coordination SET firstReadAt=? WHERE seen=pending AND firstReadAt IS NULL').run(Date.now())
   // A follow-up cleared seen. The last read bounds the lost delivery time.
@@ -3730,6 +3731,18 @@ export function createApi({ dbPath, origin, basePath, trustProxy = false, client
             }
             if (alerted) prune('messages', currentActor.workspace, messageOverhead)
           }
+          if (watching && !serviceWatch && activeServiceId) {
+            const reminded = db.prepare(`UPDATE service_coordination SET reminded=firstId
+              WHERE coordinator=? AND service=? AND pending IS NOT NULL AND seen=pending
+                AND firstId IS NOT NULL AND firstReadAt<=? AND reminded IS NOT firstId
+              RETURNING pending`).get(currentActor.id, activeServiceId, stamp - 10 * minute)
+            if (reminded) {
+              run(`INSERT INTO messages(id,workspace,sender,recipient,body,createdAt) VALUES(?,?,'owner',?,?,?)`,
+                messageId('messages', currentActor.workspace), currentActor.workspace, currentActor.id,
+                `Message ${reminded.pending} from ${activeServiceId} has no answer for 10 minutes. Run read --guard, then send ${activeServiceId} --reply-to ${reminded.pending}.`, stamp)
+              prune('messages', currentActor.workspace, messageOverhead)
+            }
+          }
           if (!review) {
             const expiredDecisions = db.prepare(`SELECT d.id, d.authorId
               FROM decisions d
@@ -3857,6 +3870,16 @@ export function createApi({ dbPath, origin, basePath, trustProxy = false, client
                 AND NOT EXISTS (SELECT 1 FROM card_silence s WHERE s.card=c.id)`, workspace)?.oldest
             if (oldestWorking !== null && oldestWorking !== undefined) {
               holdMs = Math.min(holdMs, Math.max(0, oldestWorking + 15 * minute - now))
+            }
+          }
+          if (leader && !serviceWatch) {
+            const activeServiceId = activeService(workspace)
+            const serviceReminderAt = activeServiceId ? query(`SELECT firstReadAt FROM service_coordination
+              WHERE coordinator=? AND service=? AND pending IS NOT NULL AND seen=pending
+                AND firstId IS NOT NULL AND firstReadAt IS NOT NULL AND reminded IS NOT firstId`,
+              actor.id, activeServiceId)?.firstReadAt : null
+            if (serviceReminderAt !== null && serviceReminderAt !== undefined) {
+              holdMs = Math.min(holdMs, Math.max(0, serviceReminderAt + 10 * minute - now))
             }
           }
           const nextDecisionExpiry = query(`SELECT min(d.expiresAt) AS earliest

@@ -6953,3 +6953,153 @@ test('service_coordination: newer arrival after read, deactivation, drained lead
     assert.equal(dbCheck.prepare('SELECT count(*) AS n FROM service_coordination WHERE coordinator=?').get(lead.id).n, 0)
   } finally { dbCheck.close() }
 })
+
+test('service_coordination: legacy coordinator gets one 10m owner reminder without looping or affecting upgraded clients', async t => {
+  let clock = Date.now()
+  t.mock.method(Date, 'now', () => clock)
+  let hostCtx = null
+  const activeWorkspaces = new Set()
+  const { send, workspace, enroll, reopen, dbPath } = await setup(t, {
+    cloudFactory(ctx) {
+      hostCtx = ctx
+      return {
+        state: ws => ({ active: activeWorkspaces.has(ws) }),
+        serviceParticipant: {
+          id: 'helper',
+          name: 'Helper',
+          active: ws => activeWorkspaces.has(ws),
+          onMessage: () => {},
+        },
+      }
+    },
+  })
+  const cookie = await workspace()
+  const { workspaceId: ws } = (await send('GET', '/state', { cookie })).data
+  const owner = { cookie, headers: { 'x-cohort-id': ws } }
+  const lead = await enroll(cookie, 'Lead', 'coordinator')
+  const peer = await enroll(cookie, 'Peer')
+  activeWorkspaces.add(ws)
+  const svcWatchHeaders = { headers: { 'x-watch-service': '1' } }
+
+  // 1. Unread service question wakes legacy watch directly without inserting an owner notice, even after >10m.
+  hostCtx.db.exec('BEGIN IMMEDIATE')
+  const q1 = hostCtx.postServiceMessage(ws, lead.id, 'Secret person question text', clock)
+  hostCtx.db.exec('COMMIT')
+  clock += 11 * 60_000
+  const unreadWatch = (await send('GET', '/messages?watch=1&after=0', lead)).data
+  assert.equal(unreadWatch.messages.some(m => m.id === q1.id), true)
+  assert.equal(unreadWatch.messages.some(m => m.from === 'owner'), false, 'unread question needs no owner notice')
+
+  // Coordinator reads q1 -> sets seen=pending and firstReadAt=clock. Quiet before 10m.
+  const firstRead = (await send('GET', '/messages', lead)).data
+  assert.equal(firstRead.messages.some(m => m.id === q1.id), true)
+  const cursorAfterQ1 = firstRead.messages.at(-1).id
+  assert.deepEqual((await send('GET', `/messages?watch=1&after=${cursorAfterQ1}`, lead)).data.messages, [])
+  assert.equal((await send('GET', `/messages?watch=1&after=${cursorAfterQ1}`, lead)).data.replyRequired, undefined)
+
+  // 2. Upgraded client (X-Watch-Service: 1) after 11m NEVER gets the owner notice; it gets replyRequired: true.
+  clock += 11 * 60_000
+  const upgradedWatch = (await send('GET', `/messages?watch=1&after=${cursorAfterQ1}`, { ...lead, ...svcWatchHeaders })).data
+  assert.equal(upgradedWatch.replyRequired, true)
+  assert.equal(upgradedWatch.messages.some(m => m.from === 'owner'), false, 'X-Watch-Service: 1 must never trigger legacy owner notice')
+
+  // 3. Service off suppresses the legacy reminder.
+  activeWorkspaces.delete(ws)
+  assert.deepEqual((await send('GET', `/messages?watch=1&after=${cursorAfterQ1}`, lead)).data.messages, [])
+  activeWorkspaces.add(ws)
+
+  // 4. Parallel legacy watch polls after 11m produce EXACTLY ONE owner notice, invisible to peer, preserving pending/seen/firstReadAt.
+  const dbBefore = new DatabaseSync(dbPath, { readOnly: true })
+  const rowBefore = dbBefore.prepare('SELECT pending, firstId, seen, firstReadAt, reminded FROM service_coordination WHERE coordinator=? AND service=?').get(lead.id, 'helper')
+  dbBefore.close()
+  assert.equal(rowBefore.reminded, null)
+
+  const parallel = await Promise.all(
+    Array.from({ length: 12 }, () => send('GET', `/messages?watch=1&after=${cursorAfterQ1}`, lead))
+  )
+  const ownerNotices = []
+  for (const res of parallel) {
+    assert.equal(res.status, 200)
+    assert.equal(res.data.replyRequired, undefined)
+    for (const m of res.data.messages) {
+      if (m.from === 'owner') ownerNotices.push(m)
+    }
+  }
+  const uniqueNoticeIds = new Set(ownerNotices.map(m => m.id))
+  assert.equal(uniqueNoticeIds.size, 1, '12 parallel polls must create exactly one owner notice')
+  const [notice] = ownerNotices
+  assert.equal(notice.body, `Message ${q1.id} from helper has no answer for 10 minutes. Run read --guard, then send helper --reply-to ${q1.id}.`)
+  assert.equal(notice.body.includes('Secret person question text'), false)
+
+  // Peer cannot see coordinator's private owner notice.
+  const peerMsgs = (await send('GET', '/messages', peer)).data.messages
+  assert.equal(peerMsgs.some(m => m.id === notice.id), false)
+
+  // pending, seen, firstReadAt unchanged; reminded=firstId set.
+  const dbAfter = new DatabaseSync(dbPath, { readOnly: true })
+  const rowAfter = dbAfter.prepare('SELECT pending, firstId, seen, firstReadAt, reminded FROM service_coordination WHERE coordinator=? AND service=?').get(lead.id, 'helper')
+  dbAfter.close()
+  assert.deepEqual(
+    { pending: rowAfter.pending, firstId: rowAfter.firstId, seen: rowAfter.seen, firstReadAt: rowAfter.firstReadAt },
+    { pending: rowBefore.pending, firstId: rowBefore.firstId, seen: rowBefore.seen, firstReadAt: rowBefore.firstReadAt },
+  )
+  assert.equal(rowAfter.reminded, q1.id)
+
+  // Coordinator reads the notice -> subsequent legacy watches are quiet, even after another 12m and after restart!
+  const readNotice = (await send('GET', `/messages?after=${cursorAfterQ1}`, lead)).data
+  assert.deepEqual(readNotice.messages.map(m => m.id), [notice.id])
+  const cursorAfterNotice = notice.id
+  assert.deepEqual((await send('GET', `/messages?watch=1&after=${cursorAfterNotice}`, lead)).data.messages, [])
+  assert.deepEqual((await send('GET', `/messages?watch=1&after=${cursorAfterNotice}`, lead)).data.messages, [])
+  clock += 12 * 60_000
+  assert.deepEqual((await send('GET', `/messages?watch=1&after=${cursorAfterNotice}`, lead)).data.messages, [])
+  reopen()
+  assert.deepEqual((await send('GET', `/messages?watch=1&after=${cursorAfterNotice}`, lead)).data.messages, [])
+
+  // Follow-up in same open thread gets no second reminder after read.
+  hostCtx.db.exec('BEGIN IMMEDIATE')
+  const q1b = hostCtx.postServiceMessage(ws, lead.id, 'Follow-up in thread 1', clock)
+  hostCtx.db.exec('COMMIT')
+  await send('GET', `/messages?after=${cursorAfterNotice}`, lead)
+  clock += 15 * 60_000
+  assert.deepEqual((await send('GET', `/messages?watch=1&after=${q1b.id}`, lead)).data.messages, [])
+
+  // Command in the notice clears the question cleanly.
+  assert.equal((await send('POST', '/messages', { ...lead, body: { to: 'helper', body: 'Answering thread 1', replyTo: q1b.id } })).status, 201)
+  assert.equal((await send('GET', '/state', lead)).data.guard.serviceIssues, undefined)
+
+  // 5. Answered, dismissed, and handoff threads produce NO reminder; a brand-new thread gets its own single reminder.
+  hostCtx.db.exec('BEGIN IMMEDIATE')
+  const qDismiss = hostCtx.postServiceMessage(ws, lead.id, 'Dismissed question', clock)
+  hostCtx.db.exec('COMMIT')
+  await send('GET', `/messages?after=${q1b.id}`, lead)
+  assert.equal((await send('POST', '/guard/dismiss', { ...lead, body: { memberId: 'helper', messageId: qDismiss.id, reason: 'Closed' } })).status, 200)
+  clock += 15 * 60_000
+  assert.deepEqual((await send('GET', `/messages?watch=1&after=${qDismiss.id}`, lead)).data.messages, [])
+
+  // Brand-new thread after close gets one new reminder (reminded old firstId !== new firstId).
+  hostCtx.db.exec('BEGIN IMMEDIATE')
+  const q2 = hostCtx.postServiceMessage(ws, lead.id, 'Thread 2 question', clock)
+  hostCtx.db.exec('COMMIT')
+  await send('GET', `/messages?after=${qDismiss.id}`, lead)
+  clock += 10 * 60_000
+  const thread2Watch = (await send('GET', `/messages?watch=1&after=${q2.id}`, lead)).data
+  const t2Owners = thread2Watch.messages.filter(m => m.from === 'owner')
+  assert.equal(t2Owners.length, 1)
+  assert.equal(t2Owners[0].body, `Message ${q2.id} from helper has no answer for 10 minutes. Run read --guard, then send helper --reply-to ${q2.id}.`)
+
+  // Answer q2 using the exact command from the notice.
+  assert.equal((await send('POST', '/messages', { ...lead, body: { to: 'helper', body: 'Answering thread 2', replyTo: q2.id } })).status, 201)
+  assert.equal((await send('GET', '/state', lead)).data.guard.serviceIssues, undefined)
+
+  // Handoff: old coordinator never receives a reminder after stepping down.
+  hostCtx.db.exec('BEGIN IMMEDIATE')
+  const q3 = hostCtx.postServiceMessage(ws, lead.id, 'Before handoff', clock)
+  hostCtx.db.exec('COMMIT')
+  await send('GET', `/messages?after=${t2Owners[0].id}`, lead)
+  const { term } = (await send('GET', '/state', owner)).data.leadership
+  assert.equal((await send('POST', '/coordinator', { ...owner, body: { term, memberId: peer.id } })).status, 200)
+  clock += 15 * 60_000
+  const oldLeadWatch = (await send('GET', `/messages?watch=1&after=${q3.id}`, lead)).data
+  assert.equal(oldLeadWatch.messages.some(m => m.from === 'owner'), false)
+})
