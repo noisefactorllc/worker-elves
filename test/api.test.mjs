@@ -6705,3 +6705,76 @@ test('042adfcb: partial-history pruning sets historyPruned:true on reply issue a
   const stAfter = (await send('GET', '/state', lead)).data
   assert.equal(stAfter.guard.issues.some(i => i.memberId === peer.id && i.action === 'reply'), false)
 })
+
+test('537ca374 F1 & O1: expired unanswered decisions alert author and coordinator once with fixed text (no title) and 128-cap distinguishes answered-unacked', async t => {
+  let clock = Date.now()
+  t.mock.method(Date, 'now', () => clock)
+  const { send, workspace, enroll, reopen, dbPath } = await setup(t)
+  const sql = (q, ...args) => {
+    const d = new DatabaseSync(dbPath, { readOnly: true })
+    try { return d.prepare(q).get(...args) } finally { d.close() }
+  }
+  const cookie = await workspace()
+  const { workspaceId } = (await send('GET', '/state', { cookie })).data
+  const owner = { cookie, headers: { 'x-cohort-id': workspaceId } }
+  const lead = await enroll(cookie, 'Lead', 'coordinator')
+  const peer = await enroll(cookie, 'Peer')
+  const gone = await enroll(cookie, 'Gone')
+
+  // 1. Member files a decision; Coordinator files a decision; Gone files a decision; Answered & Cancelled decisions must never alert.
+  const dPeer = (await send('POST', '/decisions', { ...peer, body: { title: 'SECRET_PEER_DECISION_TITLE', options: ['Yes', 'No'], expiresInSeconds: 300 } })).data
+  const dLead = (await send('POST', '/decisions', { ...lead, body: { title: 'SECRET_LEAD_DECISION_TITLE', options: ['A', 'B'], expiresInSeconds: 300 } })).data
+  const dGone = (await send('POST', '/decisions', { ...gone, body: { title: 'SECRET_GONE_DECISION_TITLE', options: ['Go', 'Stop'], expiresInSeconds: 300 } })).data
+  const dAns = (await send('POST', '/decisions', { ...peer, body: { title: 'AnsweredOne', options: ['Yes', 'No'], expiresInSeconds: 300 } })).data
+  const dCan = (await send('POST', '/decisions', { ...peer, body: { title: 'CancelledOne', options: ['Yes', 'No'], expiresInSeconds: 300 } })).data
+
+  assert.equal((await send('POST', `/decisions/${dAns.id}/answer`, { ...owner, body: { revision: 1, choice: 0, requestId: 'answer-req-1' } })).status, 200)
+  assert.equal((await send('POST', `/decisions/${dCan.id}/cancel`, { ...lead, body: { revision: 1 } })).status, 200)
+  assert.equal((await send('DELETE', `/members/${gone.id}`, owner)).status, 200)
+
+  // Clear earlier answer notices before expiry.
+  await send('GET', '/messages?after=0', lead)
+  await send('GET', '/messages?after=0', peer)
+  const beforeMax = sql('SELECT coalesce(max(id),0) AS m FROM messages WHERE workspace=?', workspaceId).m
+
+  // Advance past 300s expiry and read/watch:
+  clock += 301_000
+  const leadMsgs = (await send('GET', `/messages?after=${beforeMax}`, lead)).data.messages
+  const peerMsgs = (await send('GET', `/messages?after=${beforeMax}`, peer)).data.messages
+
+  // Coordinator receives 3 alerts (dPeer, dLead once, dGone), zero for answered/cancelled, zero decision titles!
+  const leadExpiry = leadMsgs.filter(m => m.body.includes('expired without an answer'))
+  const peerExpiry = peerMsgs.filter(m => m.body.includes('expired without an answer'))
+  assert.equal(leadExpiry.length, 3)
+  assert.equal(peerExpiry.length, 1)
+  assert.equal(peerExpiry[0].body, `Decision ${dPeer.id} expired without an answer. Ask again if it is still needed.`)
+  assert.deepEqual(
+    leadExpiry.map(m => m.body).sort(),
+    [dPeer.id, dLead.id, dGone.id].map(id => `Decision ${id} expired without an answer. Ask again if it is still needed.`).sort(),
+  )
+  for (const m of [...leadExpiry, ...peerExpiry]) {
+    assert.equal(m.body.includes('SECRET_'), false, 'expiry alert must never include decision title')
+  }
+  // DB status remains 'open' for 128-cap compatibility!
+  assert.equal(sql('SELECT status FROM decisions WHERE id=?', dPeer.id).status, 'open')
+
+  // No duplicate alert after reopen/restart OR after coordinator handoff!
+  reopen()
+  const nextMax = sql('SELECT coalesce(max(id),0) AS m FROM messages WHERE workspace=?', workspaceId).m
+  assert.equal((await send('GET', `/messages?after=${nextMax}`, lead)).data.messages.length, 0)
+  const { term } = (await send('GET', '/state', owner)).data.leadership
+  assert.equal((await send('POST', '/coordinator', { ...owner, body: { term, memberId: peer.id } })).status, 200)
+  assert.equal((await send('GET', `/messages?after=${nextMax}`, peer)).data.messages.length, 0)
+
+  // O1: When all 128 remaining decisions are answered-unacked, 129th decision returns coordinator-ack message!
+  const db = new DatabaseSync(dbPath)
+  try {
+    db.prepare('DELETE FROM decisions WHERE workspace=?').run(workspaceId)
+    const ins = db.prepare(`INSERT INTO decisions(id,workspace,title,rationale,options,status,revision,authorId,author,createdAt,expiresAt,choice,choiceLabel,answeredAt)
+      VALUES(?,?,'T','','["A","B"]','answered',2,?,'Peer',?,?,0,'A',?)`)
+    for (let i = 0; i < 128; i++) ins.run(`dec-${i}`, workspaceId, peer.id, clock, clock + 86400000, clock)
+  } finally { db.close() }
+  const capRes = await send('POST', '/decisions', { ...peer, body: { title: 'OneTooMany', options: ['A', 'B'] } })
+  assert.equal(capRes.status, 409)
+  assert.match(capRes.data.error, /coordinator must acknowledge answered decisions first/i)
+})

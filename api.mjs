@@ -433,6 +433,11 @@ const schema = `
   );
   CREATE INDEX IF NOT EXISTS decisions_by_workspace ON decisions(workspace, createdAt DESC);
   CREATE INDEX IF NOT EXISTS decisions_by_card ON decisions(card) WHERE card IS NOT NULL;
+  -- Alert-once suppression for expired unanswered decisions (status stays 'open' for 128-cap compatibility).
+  CREATE TABLE IF NOT EXISTS decision_expiry_alerts (
+    decision TEXT PRIMARY KEY REFERENCES decisions(id) ON DELETE CASCADE,
+    at INTEGER NOT NULL
+  );
   CREATE TABLE IF NOT EXISTS messages (
     id INTEGER PRIMARY KEY AUTOINCREMENT, workspace TEXT NOT NULL REFERENCES workspaces(id),
     sender TEXT NOT NULL, recipient TEXT NOT NULL, body TEXT NOT NULL, createdAt INTEGER NOT NULL, expiresAt INTEGER
@@ -3072,8 +3077,12 @@ export function createApi({ dbPath, origin, basePath, trustProxy = false, client
             SELECT id FROM decisions WHERE workspace=? AND (status IN ('seen','cancelled') OR (status='open' AND expiresAt<=?))
             ORDER BY createdAt ASC, rowid ASC LIMIT ?)`, workspace, now, total - maxDecisions + 1)
         }
-        check(query('SELECT count(*) AS n FROM decisions WHERE workspace=?', workspace).n < maxDecisions,
-          409, 'Decision limit reached. Acknowledge or cancel existing decisions first.')
+        if (query('SELECT count(*) AS n FROM decisions WHERE workspace=?', workspace).n >= maxDecisions) {
+          const stillOpen = query("SELECT 1 FROM decisions WHERE workspace=? AND status='open' AND expiresAt>?", workspace, now)
+          check(false, 409, stillOpen
+            ? 'Decision limit reached. Acknowledge or cancel existing decisions first.'
+            : 'Decision limit reached. The coordinator must acknowledge answered decisions first.')
+        }
         const optionsJson = JSON.stringify(options)
         const entryBytes = decisionOverhead + Buffer.byteLength(title) + Buffer.byteLength(rationale) +
           Buffer.byteLength(optionsJson) + Buffer.byteLength(desktopFallback) + Buffer.byteLength(actor.name)
@@ -3646,6 +3655,37 @@ export function createApi({ dbPath, origin, basePath, trustProxy = false, client
             }
             if (alerted) prune('messages', currentActor.workspace, messageOverhead)
           }
+          if (!review) {
+            const expiredDecisions = db.prepare(`SELECT d.id, d.authorId
+              FROM decisions d
+              WHERE d.workspace=? AND d.status='open' AND d.expiresAt<=?
+                AND NOT EXISTS (SELECT 1 FROM decision_expiry_alerts a WHERE a.decision=d.id)
+              ORDER BY d.expiresAt, d.rowid`).all(currentActor.workspace, stamp)
+            if (expiredDecisions.length) {
+              const leadId = query("SELECT id FROM members WHERE workspace=? AND role='coordinator'", currentActor.workspace)?.id ?? null
+              let expiryAlerted = false
+              for (const d of expiredDecisions) {
+                const recipients = new Set()
+                if (leadId) recipients.add(leadId)
+                if (d.authorId && query('SELECT 1 FROM members WHERE workspace=? AND id=?', currentActor.workspace, d.authorId)) {
+                  recipients.add(d.authorId)
+                }
+                if (!recipients.size) continue
+                if (run('INSERT OR IGNORE INTO decision_expiry_alerts(decision,at) VALUES(?,?)', d.id, stamp).changes) {
+                  const body = `Decision ${d.id} expired without an answer. Ask again if it is still needed.`
+                  for (const to of recipients) {
+                    run(`INSERT INTO messages(id,workspace,sender,recipient,body,createdAt) VALUES(?,?,'owner',?,?,?)`,
+                      messageId('messages', currentActor.workspace), currentActor.workspace, to, body, stamp)
+                  }
+                  expiryAlerted = true
+                }
+              }
+              if (expiryAlerted) {
+                prune('messages', currentActor.workspace, messageOverhead)
+                markWake(currentActor.workspace)
+              }
+            }
+          }
           const open = review ? `AND EXISTS (SELECT 1 FROM coordination c
             WHERE c.member=sender AND c.coordinator=recipient AND messages.id BETWEEN c.firstId AND c.pending)` : ''
           const messages = db.prepare(`SELECT id,sender AS "from",recipient AS "to",body,createdAt FROM messages
@@ -3727,6 +3767,14 @@ export function createApi({ dbPath, origin, basePath, trustProxy = false, client
             if (oldestWorking !== null && oldestWorking !== undefined) {
               holdMs = Math.min(holdMs, Math.max(0, oldestWorking + 15 * minute - now))
             }
+          }
+          const nextDecisionExpiry = query(`SELECT min(d.expiresAt) AS earliest
+            FROM decisions d
+            WHERE d.workspace=? AND d.status='open' AND (? OR d.authorId=?)
+              AND NOT EXISTS (SELECT 1 FROM decision_expiry_alerts a WHERE a.decision=d.id)`,
+            workspace, leader ? 1 : 0, actor.id)?.earliest
+          if (nextDecisionExpiry !== null && nextDecisionExpiry !== undefined) {
+            holdMs = Math.min(holdMs, Math.max(0, nextDecisionExpiry - now))
           }
           if (holdMs > 0) {
             const holdUntil = now + holdMs
