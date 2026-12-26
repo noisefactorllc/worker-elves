@@ -1963,4 +1963,108 @@ test('dashboard views, focus restoration and small-screen dialog error visibilit
     await page.waitFor('document.querySelector(".search-results [data-action=search-card]")?.textContent.includes("日本語検索タスク")')
     assert.ok(await page.eval('document.querySelector(".search-results [data-action=search-card]").textContent.includes("日本語検索タスク")'))
   })
+
+  await t.test('standalone browser rename UI and same-context second tab work cleanly, and extension tabs preserve live DOM across refreshes', async st => {
+    // 1. Standalone browser self-rename UI + same-context second tab (no cloud module).
+    const { root } = await startApp(st, '/elves')
+    const page = await browser.newPage(st)
+    await createLiveWorkspace(page, root)
+    await page.focus('.tabs [data-action=team]')
+    await page.press('Enter')
+    await page.waitFor('document.querySelector(".browsers [data-action=rename-browser]")')
+    await page.focus('.browsers [data-action=rename-browser]')
+    await page.press('Enter')
+    await page.waitFor('!document.querySelector("#shade").hidden && document.querySelector("#dialog-title").textContent === "Rename this browser"')
+    await page.eval(`(() => {
+      const form = document.querySelector('#contents form')
+      form.querySelector('input[name=name]').value = 'Desk Laptop'
+      form.requestSubmit()
+    })()`)
+    await page.waitFor('document.querySelector("#shade").hidden && document.querySelector(".browsers h3")?.textContent === "Desk Laptop"')
+    assert.equal(await page.eval('document.querySelector(".browsers h3").textContent'), 'Desk Laptop')
+
+    // Second tab in the same browser context shares owner cookies and sees the renamed browser.
+    const tab2 = await browser.newPage(st, { browserContextId: page.browserContextId })
+    await tab2.goto(root + '#dashboard')
+    await tab2.waitFor('document.querySelector(".tabs [data-action=team]")')
+    await tab2.focus('.tabs [data-action=team]')
+    await tab2.press('Enter')
+    await tab2.waitFor('document.querySelector(".browsers h3")?.textContent === "Desk Laptop"')
+    assert.equal(await tab2.eval('document.querySelector(".browsers h3").textContent'), 'Desk Laptop')
+
+    // 2. Native extension tab seam preserves live DOM/focus across state refreshes and detaches on route/cohort/demo exits.
+    const extScript = `export default function(ctx) {
+      window.__extLog = []
+      return {
+        panel: () => '',
+        action: () => {},
+        tabs: () => [{ id: 'room', label: 'Room', badge: ctx.workspace?.cards?.length || 0 }],
+        renderTab: (id, host) => {
+          if (!host.querySelector('#ext-draft')) {
+            const box = document.createElement('section')
+            box.className = 'sheet'
+            const input = document.createElement('input')
+            input.id = 'ext-draft'
+            input.setAttribute('aria-label', 'Draft')
+            box.append(input)
+            host.append(box)
+          }
+        },
+        onTabChange: (next, prev) => {
+          window.__extLog.push(['tab', next, prev, ctx.selected])
+        },
+        onWorkspaceChange: ws => {
+          window.__extLog.push(['ws', ws?.workspaceId, ws?.cards?.length])
+        },
+      }
+    }`
+    const extCloudFactory = () => ({ state: () => ({}), close: () => {} })
+    extCloudFactory.enabled = true
+    extCloudFactory.presentation = ({ add }) => {
+      add('/extension.js', 'text/javascript; charset=utf-8', extScript)
+      return { link: '<a class="link" data-extension href="#dashboard">Ext</a>' }
+    }
+    const extApp = await startApp(st, '/elves', extCloudFactory)
+    const extPage = await browser.newPage(st)
+    const extCode = await createLiveWorkspace(extPage, extApp.root)
+    const leadToken = randomBytes(32).toString('base64url')
+    const req = await fetch(extApp.root + '/api/requests', {
+      method: 'POST',
+      headers: { 'Content-Type': 'application/json', Authorization: 'Bearer ' + leadToken },
+      body: JSON.stringify({ name: 'Lead', code: extCode }),
+    }).then(r => r.json())
+    await extPage.eval(`fetch('${extApp.root}/api/requests/${req.id}', { method: 'POST', headers: { 'Content-Type': 'application/json' }, body: JSON.stringify({ role: 'coordinator', verification: '${req.verification}' }) })`)
+
+    await extPage.waitFor('document.querySelector(".tabs [data-action=ext-tab][data-id=room]")')
+    await extPage.focus('.tabs [data-action=ext-tab][data-id=room]')
+    await extPage.press('Enter')
+    await extPage.waitFor('document.querySelector("#ext-draft")')
+
+    await extPage.eval(`(() => {
+      const input = document.querySelector('#ext-draft')
+      input.__kept = true
+      input.value = 'unsent draft'
+      input.focus()
+    })()`)
+
+    // Trigger a live refresh with a brand-new card (changes badge & workspace state): host DOM & focus survive untouched.
+    await fetch(extApp.root + '/api/cards', {
+      method: 'POST',
+      headers: { 'Content-Type': 'application/json', Authorization: 'Bearer ' + leadToken },
+      body: JSON.stringify({ title: 'Live refresh card' }),
+    })
+    await extPage.eval('window.dispatchEvent(new Event("visibilitychange"))')
+    await extPage.waitFor('document.querySelector(".tabs .tab-badge")?.textContent === "1"')
+    assert.equal(await extPage.eval('document.querySelector("#ext-draft")?.__kept'), true)
+    assert.equal(await extPage.eval('document.querySelector("#ext-draft")?.value'), 'unsent draft')
+    assert.equal(await extPage.eval('document.activeElement?.id'), 'ext-draft')
+
+    // Switching to #demo hides the extension tab and triggers onTabChange(null, 'room').
+    await extPage.goto(extApp.root + '#demo')
+    await extPage.waitFor('document.querySelector(".lanes .card")')
+    assert.equal(await extPage.eval('document.querySelector(".tabs [data-action=ext-tab]")'), null)
+    const log = await extPage.eval('window.__extLog')
+    assert.ok(log.some(e => e[0] === 'tab' && e[1] === 'room' && e[2] === null), JSON.stringify(log))
+    assert.ok(log.some(e => e[0] === 'tab' && e[1] === null && e[2] === 'room'), JSON.stringify(log))
+  })
 })

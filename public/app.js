@@ -24,6 +24,7 @@ const latestDone = 10
 try { selected = sessionStorage.getItem(selectionKey) } catch {}
 function selectCohort(id) {
   if (selected !== id) {
+    notifyExtensionTab(null, true)
     skillSearch = ''
     recordSearch = ''
     recordComposing = false
@@ -377,7 +378,9 @@ function sample() {
   return {name:'Reporting tools',members,cards,invites:[]}
 }
 
-let membersById, cardsById
+let membersById, cardsById, activeExtensionTab = null
+const extensionHost = document.createElement('div')
+extensionHost.className = 'extension-tab-host'
 const extension = extraLink ? (await import('./extension.js')).default({
   base, escape, show, form, avatar, renderPeople, api, refresh, profile, nextRole, notice, options, expiry,
   rotationControl, rotationLabel, renameControl, workStatus,
@@ -385,10 +388,33 @@ const extension = extraLink ? (await import('./extension.js')).default({
   get current() { return !desk.hidden && !demo && workspace },
   get generation() { return generation },
   get selected() { return selected },
+  get tab() { return tab },
   get busy() { return busy },
   set busy(value) { busy=value },
   card: id => cardsById.get(id)
 }) : null
+function extensionTabs() {
+  if (demo || !extension) return []
+  const raw = typeof extension.tabs === 'function' ? extension.tabs() : extension.tabs
+  return Array.isArray(raw) ? raw.filter(t => t && typeof t.id === 'string' && typeof t.label === 'string') : []
+}
+function isExtensionTab(id) {
+  return Boolean(id) && extensionTabs().some(t => t.id === id)
+}
+function notifyExtensionTab(nextTab, resetDom = false) {
+  const next = nextTab && isExtensionTab(nextTab) ? nextTab : null
+  if (next === activeExtensionTab) {
+    if (resetDom && !next) extensionHost.textContent = ''
+    return
+  }
+  const prev = activeExtensionTab
+  activeExtensionTab = next
+  if (!next) {
+    if (extensionHost.parentNode) extensionHost.remove()
+    if (resetDom) extensionHost.textContent = ''
+  }
+  try { extension?.onTabChange?.(next, prev) } catch {}
+}
 function isMember(m) {
   return m.role==='member' || m.role==='coordinator'
 }
@@ -543,7 +569,7 @@ function browserList() {
     const when = b.current ? 'This browser' : age<1 ? 'Seen just now' : age<60 ? 'Seen '+age+' min ago' : 'Seen '+new Date(b.lastSeen).toLocaleDateString()
     return `<li class="person browser"><div><h3><bdi>${escape(browserName(b))}</bdi></h3>
       <span class="meta">${when}</span></div>
-      <div class="agent-actions">${several?`<button class="link danger" data-action="remove-browser" data-id="${escape(b.id)}">Remove</button>`:''}</div></li>`
+      <div class="agent-actions">${b.current?'<button class="link" data-action="rename-browser">Rename</button>':''}${several?`<button class="link danger" data-action="remove-browser" data-id="${escape(b.id)}">Remove</button>`:''}</div></li>`
   }).join('')
   return `<section class="sheet browsers"><h2>Browsers</h2>
     <p class="meta">Each browser here has owner access to this workshop.</p>
@@ -932,6 +958,9 @@ function capacityWarning(capacity) {
 let drawnFlow
 function render() {
   if (!workspace) return
+  const extTabs = extensionTabs()
+  const activeExt = !demo && extTabs.some(t => t.id === tab)
+  if (!activeExt && !['board','list','team','record','skills'].includes(tab)) tab = 'board'
   const showingCards = tab==='board' || tab==='list'
   const scrollLeft = previous && desk.querySelector('.lanes')?.scrollLeft
   const flowLeft = desk.querySelector('.flow-scroll')?.scrollLeft
@@ -940,7 +969,7 @@ function render() {
   membersById = new Map(workspace.members.map(m=>[m.id,m]))
   cardsById = new Map(workspace.cards.map(c=>[c.id,c]))
   for (const c of workspace.history?.dependencies || []) cardsById.set(c.id,{...c,status:'done'})
-  desk.innerHTML = `
+  const beforeMarkup = `
     ${demo?`<div class="ribbon">Interactive demo · Changes stay in this tab. <a class="under" href="#home">Start your own workshop →</a></div>`:''}
     <div class="heading flex"><h1>${demo?escape(workspace.name):`<button class="switch" data-action="cohorts" aria-label="Switch workshop, current workshop ${escape(workspace.name)}" aria-haspopup="dialog"><bdi>${escape(workspace.name)}</bdi><svg width="22" height="22" viewBox="0 0 24 24" aria-hidden="true"><path d="m5 9 7 7 7-7"/></svg></button>`}</h1>
     ${demo ? '' : '<div class="cohort-tools flex"><button class="link" data-action="create">+ New workshop</button><button class="link" data-action="settings">Settings</button></div>'}</div>
@@ -952,6 +981,7 @@ function render() {
       <button data-action="team" aria-pressed="${tab==='team'}">Workshop</button>
       ${demo?'':`<button data-action="record" aria-pressed="${tab==='record'}">Record</button>`}
       ${demo?'':`<button data-action="skills" aria-pressed="${tab==='skills'}">Skills</button>`}
+      ${extTabs.map(t=>`<button data-action="ext-tab" data-id="${escape(t.id)}" aria-pressed="${tab===t.id}"><bdi>${escape(t.label)}</bdi>${t.badge?` <span class="tab-badge" aria-label="${escape(t.badgeLabel||'Unread')}">${escape(String(t.badge))}</span>`:''}</button>`).join('')}
     </div>
     <div class="cohort-tools flex">
       ${tab==='skills'?`<button class="link" data-action="skills-zip">Download ZIP</button>
@@ -965,9 +995,32 @@ function render() {
     ${joinRequests()}
     ${browserRequests()}
     ${decisionCards()}
-    ${!demo && showingCards && !workspace.members.length && !workspace.requests.length ? '<div class="nudge"><span>'+startHere+' Select Copy join prompt and paste it into each agent. Join requests will appear here.</span></div>':''}
-    ${showingCards?board():tab==='record'?recordView():tab==='skills'?skillLibrary():roster()}
-    ${extraLink}`
+    ${!demo && showingCards && !workspace.members.length && !workspace.requests.length ? '<div class="nudge"><span>'+startHere+' Select Copy join prompt and paste it into each agent. Join requests will appear here.</span></div>':''}`
+  if (activeExt) {
+    // Keep one persistent host element so state refreshes never destroy live extension tab DOM or focus.
+    if (extensionHost.parentNode !== desk) {
+      desk.textContent = ''
+      const head = document.createElement('div')
+      head.className = 'desk-head'
+      head.innerHTML = beforeMarkup
+      const foot = document.createElement('div')
+      foot.className = 'desk-foot'
+      foot.innerHTML = extraLink
+      desk.append(head, extensionHost, foot)
+    } else {
+      const head = desk.querySelector(':scope > .desk-head')
+      const foot = desk.querySelector(':scope > .desk-foot')
+      if (head) head.innerHTML = beforeMarkup
+      if (foot) foot.innerHTML = extraLink
+    }
+    notifyExtensionTab(tab)
+    extension?.renderTab?.(tab, extensionHost)
+  } else {
+    notifyExtensionTab(null)
+    desk.innerHTML = `${beforeMarkup}
+      ${showingCards?board():tab==='record'?recordView():tab==='skills'?skillLibrary():roster()}
+      ${extraLink}`
+  }
   const lanes = desk.querySelector('.lanes')
   if (tab==='skills') filterSkills()
   if (lanes && scrollLeft) lanes.scrollLeft = scrollLeft
@@ -1528,6 +1581,24 @@ async function action(button) {
     }
     case 'cancel': close();break
     case 'board': case 'list': case 'team': case 'skills': tab=action;render();desk.querySelector(`.tabs [data-action="${action}"]`)?.focus();break
+    case 'ext-tab':
+      if (!demo && isExtensionTab(id)) {
+        tab = id
+        render()
+        desk.querySelector(`.tabs [data-action="ext-tab"][data-id="${CSS.escape(id)}"]`)?.focus()
+      }
+      break
+    case 'rename-browser': {
+      const selectedId = workspace.workspaceId
+      const own = workspace.browsers?.find(b => b.current)
+      form('Rename this browser',`<label>Browser name<input name="name" required maxlength="64" value="${escape(own?.name || '')}" placeholder="Work laptop"></label>`,
+        'Save name',async data=>{
+          await api('browsers/self','PATCH',{name:data.get('name')},selectedId)
+          if (selected===selectedId) await refresh()
+        })
+      $('#contents input')?.select()
+      break
+    }
     case 'new-skill': editSkill();break
     case 'skill': await readSkill(button);break
     case 'skills-zip': await downloadSkills();break
@@ -1817,6 +1888,7 @@ async function refresh() {
     if (id!==requestId) return
     selectCohort(next.workspaceId)
     workspace=next
+    try { extension?.onWorkspaceChange?.(workspace) } catch {}
     if (tab==='record' && !recordWaiting) {
       // An open page of the record shows its own changes. The state holds only the latest cards.
       const request = recordRequest
@@ -1835,10 +1907,13 @@ async function refresh() {
     if (previous!==view() && !(recordComposing && document.activeElement?.id==='record-search')) {
       // Heartbeats must not destroy keyboard focus on otherwise unchanged controls.
       const focused = document.activeElement
-      const row = ['edit','skill','finished','search-card'].includes(focused.dataset.action) ? captureFocus(focused) : null
-      const at = row ? -1 : [...desk.querySelectorAll('button,a,select,summary')].indexOf(focused)
+      const inExtHost = extensionHost.contains(focused)
+      const row = inExtHost ? null : ['edit','skill','finished','search-card'].includes(focused.dataset.action) ? captureFocus(focused) : null
+      const at = (inExtHost || row) ? -1 : [...desk.querySelectorAll('button,a,select,summary')].indexOf(focused)
       render()
-      if (row) {
+      if (inExtHost) {
+        // Extension tab host DOM is preserved across render(); keep its focus untouched.
+      } else if (row) {
         findOpener(row)?.focus({preventScroll:true})
       } else if (focused.id==='skill-search' || focused.id==='record-search') {
         const input = $('#'+focused.id)
@@ -1867,6 +1942,7 @@ async function refresh() {
       desk.innerHTML='<p>Opening your dashboard…</p>'
       return refresh()
     }
+    notifyExtensionTab(null, true)
     clearInterval(polling)
     previous=null
     workspace=null
@@ -1891,6 +1967,7 @@ async function route() {
   const version=++generation
   requestId++
   clearInterval(polling)
+  notifyExtensionTab(null)
   close(false)
   window.scrollTo(0,0)
   demo=location.hash==='#demo'
@@ -1915,6 +1992,7 @@ async function route() {
     if (version===generation) desk.innerHTML='<p>Couldn’t reach your dashboard. <button data-action="retry" class="under">Try again</button></p>'
   }
 }
+window.addEventListener('pagehide',()=>notifyExtensionTab(null))
 window.addEventListener('hashchange',route)
 window.addEventListener('visibilitychange',()=>{if(document.visibilityState==='visible' && shade.hidden && workspace) refresh().catch(report)})
 route()

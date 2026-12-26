@@ -5940,3 +5940,198 @@ test('streaming archive yields to the event loop between batches and aborts the 
     }
   })
 })
+
+test('PATCH /api/browsers/self renames the current browser safely and standalone mode refuses cloud/service routes', async t => {
+  const { send, workspace, enroll, addBrowser } = await setup(t)
+  const cookieA = await workspace()
+  const wsA = (await send('GET', '/state', { cookie: cookieA })).data.workspaceId
+  const leadA = await enroll(cookieA, 'LeadA', 'coordinator')
+  const cookieB = await workspace()
+  const combined = cookieA + '; ' + cookieB
+
+  // Standalone neutrality when no cloud module is configured.
+  assert.equal((await send('GET', '/cloud/chat/stream', { cookie: cookieA, headers: { 'x-cohort-id': wsA } })).status, 404)
+  assert.equal((await send('POST', '/cloud/chat/messages', { cookie: cookieA, headers: { 'x-cohort-id': wsA }, body: { body: 'hi' } })).status, 404)
+  assert.equal((await send('POST', '/messages', { ...leadA, body: { to: 'assistant', body: 'hi' } })).status, 400)
+
+  // Agent and unselected owner are refused on PATCH /browsers/self.
+  assert.equal((await send('PATCH', '/browsers/self', { ...leadA, body: { name: 'Nope' } })).status, 403)
+  assert.equal((await send('PATCH', '/browsers/self', { cookie: cookieA, body: { name: 'NoHeader' } })).status, 403)
+  assert.equal((await send('PATCH', '/browsers/self', { cookie: combined, body: { name: 'MultiNoHeader' } })).status, 409)
+
+  // Selected owner names the initial null browser and can adjust its own casing.
+  const named = await send('PATCH', '/browsers/self', { cookie: combined, headers: { 'x-cohort-id': wsA }, body: { name: 'Work Mac' } })
+  assert.equal(named.status, 200)
+  assert.equal(named.data.name, 'Work Mac')
+  assert.equal((await send('GET', '/state', { cookie: cookieA })).data.browsers.find(b => b.current).name, 'Work Mac')
+  const recased = await send('PATCH', '/browsers/self', { cookie: cookieA, headers: { 'x-cohort-id': wsA }, body: { name: 'work mac' } })
+  assert.equal(recased.status, 200)
+  assert.equal(recased.data.name, 'work mac')
+
+  // Case-insensitive and NFKC collisions with another browser return 409; invalid names return 400.
+  const phone = await addBrowser(cookieA, 'Phone')
+  assert.equal((await send('PATCH', '/browsers/self', { cookie: phone.cookie, headers: { 'x-cohort-id': wsA }, body: { name: 'WORK MAC' } })).status, 409)
+  assert.equal((await send('PATCH', '/browsers/self', { cookie: phone.cookie, headers: { 'x-cohort-id': wsA }, body: { name: 'Ｗｏｒｋ　Ｍａｃ'.replace('\u3000', ' ') } })).status, 409)
+  assert.equal((await send('PATCH', '/browsers/self', { cookie: cookieA, headers: { 'x-cohort-id': wsA }, body: { name: '   ' } })).status, 400)
+  assert.equal((await send('PATCH', '/browsers/self', { cookie: cookieA, headers: { 'x-cohort-id': wsA }, body: { name: 'x'.repeat(65) } })).status, 400)
+})
+
+test('extension seams enforce selected cohort on GET cloud routes, renew cookies before stream headers, drain cleanly, and isolate service participants', async t => {
+  const activeWorkspaces = new Set()
+  const receivedServiceMessages = []
+  let throwOnServiceHook = false
+  const openStreams = new Set()
+  let hostCtx = null
+  const cloudFactory = ctx => {
+    hostCtx = ctx
+    return {
+      reservedBrowserNames: ['assistant', 'coordinator'],
+      state: ws => ({ active: activeWorkspaces.has(ws) }),
+      serviceParticipant: {
+        id: 'assistant',
+        name: 'Assistant',
+        active: ws => activeWorkspaces.has(ws),
+        onMessage: (ws, msg) => {
+          receivedServiceMessages.push({ ws, msg })
+          if (throwOnServiceHook) throw new Error('hook boom')
+        },
+      },
+      handleOwner: ({ method, path, workspace, browser }) => {
+        if (method === 'GET' && path === '/room/stream') {
+          return async res => {
+            res.setHeader('Content-Type', 'text/event-stream')
+            res.setHeader('Cache-Control', 'no-store, no-transform')
+            res.writeHead(200)
+            res.write(`event: ready\ndata: ${JSON.stringify({ workspace, browser, active: ctx.ownerActive(workspace, browser.id) })}\n\n`)
+            await new Promise(resolve => {
+              const close = () => {
+                openStreams.delete(close)
+                if (!res.writableEnded) res.end()
+                resolve()
+              }
+              openStreams.add(close)
+              res.once('close', close)
+            })
+          }
+        }
+        if (method === 'POST' && path === '/room/ping') {
+          return { ok: true, browser }
+        }
+        return undefined
+      },
+      drain: () => {
+        for (const close of [...openStreams]) close()
+      },
+      close: () => {
+        for (const close of [...openStreams]) close()
+      },
+    }
+  }
+
+  const { send, workspace, enroll, addBrowser, browserCode, signIn, drain, local, prefix } = await setup(t, { cloudFactory })
+  const cookieA = await workspace()
+  const wsA = (await send('GET', '/state', { cookie: cookieA })).data.workspaceId
+  // Pending workshop (no coordinator yet) is refused on /cloud/* with 409.
+  assert.equal((await send('GET', '/cloud/room/stream', { cookie: cookieA, headers: { 'x-cohort-id': wsA } })).status, 409)
+
+  const leadA = await enroll(cookieA, 'LeadA', 'coordinator')
+  const peerA = await enroll(cookieA, 'PeerA')
+  const cookieB = await workspace()
+  await enroll(cookieB, 'LeadB', 'coordinator')
+  const combined = cookieA + '; ' + cookieB
+
+  // Cloud-supplied reserved browser names are blocked on self-rename and sign-in requests.
+  assert.equal((await send('PATCH', '/browsers/self', { cookie: cookieA, headers: { 'x-cohort-id': wsA }, body: { name: 'Assistant' } })).status, 409)
+  assert.equal((await send('PATCH', '/browsers/self', { cookie: cookieA, headers: { 'x-cohort-id': wsA }, body: { name: 'COORDINATOR' } })).status, 409)
+  const { code } = await browserCode(cookieA)
+  assert.equal((await send('POST', '/browsers/requests', { body: { code, name: 'assistant' } })).status, 409)
+  const laptop = await addBrowser(cookieA, 'Laptop')
+  assert.equal(hostCtx.ownerActive(wsA, laptop.row.id), true)
+
+  // Owner cloud sub-routes require selected===workspace on GET too; unclaimed sub-routes 404.
+  assert.equal((await send('GET', '/cloud/room/stream', { cookie: combined })).status, 403)
+  assert.equal((await send('GET', '/cloud/room/stream', { cookie: cookieA })).status, 403)
+  assert.equal((await send('GET', '/cloud/room/stream', leadA)).status, 403)
+  assert.equal((await send('GET', '/cloud/unknown', { cookie: cookieA, headers: { 'x-cohort-id': wsA } })).status, 404)
+  const ping = await send('POST', '/cloud/room/ping', { cookie: laptop.cookie, headers: { 'x-cohort-id': wsA }, body: {} })
+  assert.equal(ping.status, 200)
+  assert.deepEqual(ping.data, { ok: true, browser: { id: laptop.row.id, name: 'Laptop' } })
+
+  // Removing a browser makes ownerActive return false immediately.
+  assert.equal((await send('DELETE', '/browsers/' + laptop.row.id, { cookie: cookieA })).status, 200)
+  assert.equal(hostCtx.ownerActive(wsA, laptop.row.id), false)
+
+  // Service Backchannel participant is rejected while inactive and active once enabled.
+  assert.equal((await send('POST', '/messages', { ...peerA, body: { to: 'assistant', body: 'early' } })).status, 400)
+  assert.throws(() => {
+    hostCtx.db.exec('BEGIN IMMEDIATE')
+    try { hostCtx.postServiceMessage(wsA, peerA.id, 'early') } finally { hostCtx.db.exec('ROLLBACK') }
+  })
+  activeWorkspaces.add(wsA)
+  await send('GET', '/messages', peerA)
+  hostCtx.db.exec('BEGIN IMMEDIATE')
+  const sentByService = hostCtx.postServiceMessage(wsA, peerA.id, 'Status check?')
+  hostCtx.db.exec('COMMIT')
+  assert.equal(sentByService.from, 'assistant')
+  assert.equal(sentByService.to, peerA.id)
+
+  // Service Backchannel message does NOT trigger memberGuard read issue, while GET /messages still delivers it.
+  const peerStateBeforeRead = (await send('GET', '/state', peerA)).data
+  assert.ok(!peerStateBeforeRead.memberGuard.issues.some(i => i.action === 'read'))
+  const inbox = (await send('GET', '/messages', peerA)).data.messages
+  assert.ok(inbox.some(m => m.id === sentByService.id && m.from === 'assistant' && m.body === 'Status check?'))
+
+  // Agent sending to active service participant invokes post-commit hook; hook errors never fail POST /messages.
+  throwOnServiceHook = true
+  const replyMsg = await send('POST', '/messages', { ...peerA, body: { to: 'assistant', body: 'All green' } })
+  assert.equal(replyMsg.status, 201)
+  assert.equal(receivedServiceMessages.length, 1)
+  assert.equal(receivedServiceMessages[0].msg.body, 'All green')
+  assert.equal((await send('POST', '/messages', { ...leadA, body: { to: 'assistant', body: 'bad replyTo', replyTo: 1 } })).status, 400)
+
+  // Limited 'service' actor role: creates/updates cards with its own actor name (not Owner), emits watch events,
+  // cannot remove reviewRequired or delete cards; shared setRotation and searchWorkspace work cleanly.
+  const serviceActor = { id: 'assistant', role: 'service', name: 'Assistant' }
+  hostCtx.db.exec('BEGIN IMMEDIATE')
+  const created = hostCtx.changeCard(hostCtx.db, wsA, serviceActor, 'POST', null, {
+    title: 'Service follow up card', assignee: peerA.id, status: 'ready', reviewRequired: true,
+  })
+  hostCtx.db.exec('COMMIT')
+  const changes = (await send('GET', '/cards/' + created.id + '/changes', leadA)).data.changes
+  assert.equal(changes[0].actor, 'Assistant')
+  assert.notEqual(changes[0].actor, 'Owner')
+  const peerWatch = (await send('GET', '/messages?watch=1', peerA)).data
+  assert.ok(peerWatch.events?.some(e => e.cardId === created.id && e.kind === 'assigned'))
+  assert.equal(hostCtx.searchWorkspace(wsA, { query: 'Service follow' }).results[0]?.id, created.id)
+  assert.throws(() => {
+    hostCtx.db.exec('BEGIN IMMEDIATE')
+    try { hostCtx.changeCard(hostCtx.db, wsA, serviceActor, 'PATCH', created.id, { revision: created.revision, reviewRequired: false }) }
+    finally { hostCtx.db.exec('ROLLBACK') }
+  }, /Only the owner can remove a card review requirement/)
+  assert.throws(() => {
+    hostCtx.db.exec('BEGIN IMMEDIATE')
+    try { hostCtx.changeCard(hostCtx.db, wsA, serviceActor, 'DELETE', created.id, {}, new URL('http://localhost/?revision=' + created.revision)) }
+    finally { hostCtx.db.exec('ROLLBACK') }
+  }, /Only the owner or coordinator can delete cards/)
+
+  hostCtx.db.exec('BEGIN IMMEDIATE')
+  hostCtx.setRotation(wsA, peerA.id, true)
+  hostCtx.db.exec('COMMIT')
+  assert.equal((await send('GET', '/state', peerA)).data.rotation?.status, 'drained')
+
+  // Stream endpoint sends renewed Set-Cookie BEFORE stream headers and closes immediately on drain().
+  const streamRes = await fetch(local + prefix + '/cloud/room/stream', {
+    headers: { cookie: cookieA, 'x-cohort-id': wsA },
+  })
+  assert.equal(streamRes.status, 200)
+  assert.equal(streamRes.headers.get('content-type'), 'text/event-stream')
+  assert.equal(streamRes.headers.get('cache-control'), 'no-store, no-transform')
+  assert.match(streamRes.headers.get('set-cookie') || '', /Max-Age=31536000/)
+  const reader = streamRes.body.getReader()
+  const firstChunk = await reader.read()
+  assert.equal(firstChunk.done, false)
+  assert.match(Buffer.from(firstChunk.value).toString('utf8'), /event: ready/)
+  drain()
+  const endChunk = await reader.read()
+  assert.equal(endChunk.done, true)
+})

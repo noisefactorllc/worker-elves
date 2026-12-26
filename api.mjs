@@ -616,7 +616,7 @@ function attachReviews(db, workspace, cards) {
 function collectAuthors(existing, card, actor) {
   const ids = new Set()
   const concrete = value => typeof value === 'string' && value !== '' && value !== cloudGroup
-  const actorId = actor.role === 'owner' ? 'owner' : actor.role === 'feed' ? '' : actor.id
+  const actorId = actor.role === 'owner' ? 'owner' : (actor.role === 'feed' || actor.role === 'service') ? '' : actor.id
   const commitChanged = card.commit !== '' && card.commit !== (existing?.commit ?? '')
   const commitlessEvidenceChanged = card.commit === '' && card.evidence !== '' && card.evidence !== (existing?.evidence ?? '')
   const enteredWorking = card.status === 'working'
@@ -1214,7 +1214,7 @@ function coordinatorGuard(db, workspace, coordinator, now, root) {
   }
 }
 
-function memberGuard(db, workspace, memberId, now, own, root) {
+function memberGuard(db, workspace, memberId, now, own, root, serviceSender = null) {
   const drained = own?.status === 'drained'
   const issues = []
   const member = db.prepare('SELECT lastRead, joinedAfter FROM current_members WHERE workspace=? AND id=?').get(workspace, memberId)
@@ -1223,11 +1223,13 @@ function memberGuard(db, workspace, memberId, now, own, root) {
     const readRow = db.prepare('SELECT lastId FROM member_reads WHERE member=?').get(memberId)
     const unread = readRow
       ? db.prepare(`SELECT 1 FROM messages WHERE workspace=? AND id>? AND sender<>?
+          AND (? IS NULL OR sender<>?)
           AND (recipient=? OR recipient='all') AND (expiresAt IS NULL OR expiresAt>?) LIMIT 1`)
-          .get(workspace, Math.max(readRow.lastId, member.joinedAfter), memberId, memberId, now)
+          .get(workspace, Math.max(readRow.lastId, member.joinedAfter), memberId, serviceSender, serviceSender, memberId, now)
       : db.prepare(`SELECT 1 FROM messages WHERE workspace=? AND id>? AND sender<>?
+          AND (? IS NULL OR sender<>?)
           AND (recipient=? OR recipient='all') AND (expiresAt IS NULL OR expiresAt>?) AND createdAt>? LIMIT 1`)
-          .get(workspace, member.joinedAfter, memberId, memberId, now, member.lastRead ?? 0)
+          .get(workspace, member.joinedAfter, memberId, serviceSender, serviceSender, memberId, now, member.lastRead ?? 0)
     if (unread) issues.push({ action: 'read' })
   }
   if (!drained && coordinator && db.prepare('SELECT 1 FROM resend WHERE member=?').get(memberId)) {
@@ -1289,6 +1291,7 @@ function changeCard(db, workspace, actor, method, id, input, url) {
     if (actor.role === 'cloud') check(['working','blocked','review'].includes(input.status), 403, 'The workshop reviews cloud assignments')
   }
   if (method === 'DELETE') {
+    check(actor.role !== 'service', 403, 'Only the owner or coordinator can delete cards')
     check(url.searchParams.get('revision') === String(existing.revision), 409, 'Reload this card before deleting')
     check(!dependents().length, 409, 'Another card depends on this one')
     db.prepare('DELETE FROM cards WHERE workspace=? AND id=?').run(workspace, id)
@@ -1443,7 +1446,9 @@ const untrimmed = new Map()
 
 // The triggers record a change without its author. The name stays readable after an agent leaves.
 function nameActor(db, workspace, actor, card, revision) {
-  const name = actor.role === 'owner' ? 'Owner' : actor.role === 'feed' ? actor.name : db.prepare('SELECT name FROM members WHERE id=?').get(actor.id)?.name ?? ''
+  const name = actor.role === 'owner' ? 'Owner'
+    : (actor.role === 'feed' || actor.role === 'service') ? (actor.name || '')
+    : db.prepare('SELECT name FROM members WHERE id=?').get(actor.id)?.name ?? ''
   const row = db.prepare("UPDATE card_changes SET actor=? WHERE card=? AND revision=? AND actor='' RETURNING id").get(name, card, revision)
   if (!row) return
   const count = untrimmed.get(workspace) ?? 64
@@ -2007,7 +2012,115 @@ export function createApi({ dbPath, origin, basePath, trustProxy = false, client
     const cards = rows.map(row=>row.card).filter(Boolean)
     return { status:cards.length ? 'draining' : 'drained', cards }
   }
-  const cloud = cloudFactory?.({ db, root:origin + basePath, maintain, changeCard, notify, announce, rotation, Problem })
+  function syncCardWatchEvents(workspace, actor, method, prior, card, now = Date.now()) {
+    if (method === 'DELETE') return
+    if (card.status === 'done') {
+      db.prepare('DELETE FROM watch_events WHERE workspace=? AND card=?').run(workspace, card.id)
+      return
+    }
+    if (!['review', 'blocked'].includes(card.status)) {
+      db.prepare("DELETE FROM watch_events WHERE workspace=? AND card=? AND kind IN ('review','blocked')").run(workspace, card.id)
+    }
+    if (prior?.assignee && prior.assignee !== card.assignee) {
+      db.prepare("DELETE FROM watch_events WHERE workspace=? AND recipient=? AND card=? AND kind='assigned'").run(workspace, prior.assignee, card.id)
+    }
+    if (card.assignee && (!['ready', 'working'].includes(card.status) || actor.id === card.assignee)) {
+      db.prepare("DELETE FROM watch_events WHERE workspace=? AND recipient=? AND card=? AND kind='assigned'").run(workspace, card.assignee, card.id)
+    }
+    if (['review', 'blocked'].includes(card.status) && card.status !== prior?.status) {
+      const lead = db.prepare("SELECT id FROM members WHERE workspace=? AND role='coordinator'").get(workspace)
+      if (lead && actor.id !== lead.id) {
+        recordWatchEvent(workspace, lead.id, card.id, card.revision, card.status, now)
+      }
+    }
+    if (['ready', 'working'].includes(card.status) && card.assignee && card.assignee !== actor.id &&
+        (card.assignee !== prior?.assignee || card.status !== prior?.status)) {
+      const target = db.prepare("SELECT id FROM members WHERE workspace=? AND id=? AND role IN ('member','coordinator')").get(workspace, card.assignee)
+      if (target) {
+        recordWatchEvent(workspace, target.id, card.id, card.revision, 'assigned', now)
+      }
+    }
+  }
+  function cloudChangeCard(targetDb, workspace, actor, method, id, input, url) {
+    const prior = id ? targetDb.prepare('SELECT status,assignee FROM cards WHERE workspace=? AND id=?').get(workspace, id) : null
+    const card = changeCard(targetDb, workspace, actor, method, id, input, url)
+    if (targetDb === db) {
+      syncCardWatchEvents(workspace, actor, method, prior, card, Date.now())
+      markWake(workspace)
+    }
+    return card
+  }
+  function setRotation(workspace, memberId, draining, now = Date.now()) {
+    check(db.isTransaction, 500, 'A transaction is required')
+    check(typeof memberId === 'string' && typeof draining === 'boolean', 400, 'Choose an agent or all agents and a rotation setting')
+    const all = memberId === 'all'
+    const targets = db.prepare('SELECT id,role FROM members WHERE workspace=? AND (? OR id=?)').all(workspace, +all, memberId)
+    check(all || targets.length, 404, 'Member not found')
+    if (all) {
+      if (draining) db.prepare('INSERT OR IGNORE INTO drain_all VALUES(?)').run(workspace)
+      else db.prepare('DELETE FROM drain_all WHERE workspace=?').run(workspace)
+    }
+    const changed = []
+    for (const target of targets) {
+      if (draining) {
+        if (!db.prepare('INSERT OR IGNORE INTO drains VALUES(?)').run(target.id).changes) continue
+        // Snapshot the active assignments once. Review corrections and retries
+        // stay with the same worker until completion or an explicit handoff.
+        db.prepare(`INSERT INTO drain_cards(card,member) SELECT id,assignee FROM cards
+          WHERE workspace=? AND assignee=? AND status IN ('working','review')`).run(workspace, target.id)
+      } else if (!db.prepare('DELETE FROM drains WHERE member=?').run(target.id).changes) continue
+      changed.push(target)
+    }
+    if (changed.some(m => m.role === 'member')) nextTerm(workspace)
+    if (changed.length) {
+      // Wake existing clients without consuming maintenance notice slots or
+      // attributing a request to another agent. State wins over stale notices.
+      const wake = (to, body) => db.prepare(`INSERT INTO messages(id,workspace,sender,recipient,body,createdAt)
+        VALUES(?,?,'owner',?,?,?)`).run(messageId('messages', workspace), workspace, to, body, now)
+      const refresh = 'Work rotation changed. Check state before picking up or assigning work.'
+      if (all || changed[0].role !== 'cloud') {
+        wake(memberId, refresh + (draining ? ' For agents with a rotation field in the current state, follow this rule. ' + wrapUp : ''))
+      }
+      if (!all && changed[0].role !== 'coordinator') {
+        const lead = db.prepare("SELECT id FROM members WHERE workspace=? AND role='coordinator'").get(workspace)
+        if (lead) wake(lead.id, refresh + ' Assign new tasks only to agents without a rotation field. Finish reviews for work already underway.')
+      }
+      prune('messages', workspace, messageOverhead)
+      markWake(workspace)
+    }
+    return { ok: true }
+  }
+  function ownerActive(workspace, browserId, now = Date.now()) {
+    return Boolean(db.prepare(`SELECT 1 FROM browsers b JOIN workspaces w ON w.id=b.workspace
+      WHERE b.workspace=? AND b.id=? AND w.expires>?`).get(workspace, browserId, now))
+  }
+  function postServiceMessage(workspace, recipientId, body, now = Date.now()) {
+    check(db.isTransaction, 500, 'A transaction is required')
+    const participant = cloud?.serviceParticipant
+    check(participant?.id && participant.active?.(workspace), 403, 'Service messaging unavailable')
+    check(typeof recipientId === 'string' && db.prepare("SELECT 1 FROM members WHERE workspace=? AND id=? AND role IN ('coordinator','member')").get(workspace, recipientId),
+      400, 'Unknown recipient')
+    const id = messageId('messages', workspace)
+    const cleanBody = text(body, 'message', 4000, true)
+    db.prepare('INSERT INTO messages(id,workspace,sender,recipient,body,createdAt) VALUES(?,?,?,?,?,?)')
+      .run(id, workspace, participant.id, recipientId, cleanBody, now)
+    prune('messages', workspace, messageOverhead)
+    markWake(workspace)
+    return { id, from: participant.id, to: recipientId, body: cleanBody, createdAt: now }
+  }
+  const cloud = cloudFactory?.({
+    db, root: origin + basePath, maintain, changeCard: cloudChangeCard, setRotation, notify, postServiceMessage,
+    announce, rotation, ownerActive,
+    searchWorkspace: (workspace, opts) => searchAvailable ? searchWorkspace(db, workspace, opts) : { available: false, query: String(opts?.query ?? ''), results: [] },
+    Problem,
+  })
+  const serviceParticipantId = cloud?.serviceParticipant?.id ?? null
+  if (serviceParticipantId !== null) {
+    check(typeof serviceParticipantId === 'string' && /^[a-z][a-z0-9_-]{1,31}$/.test(serviceParticipantId) &&
+      !['all', 'system', 'owner'].includes(serviceParticipantId), 500, 'Invalid service participant')
+  }
+  const reservedBrowserNames = new Set((cloud?.reservedBrowserNames || []).map(n => String(n).normalize('NFKC').toLowerCase()))
+  const browserNameReserved = name => reservedBrowserNames.has(name.normalize('NFKC').toLowerCase())
   if (cloud?.retained) db.exec('INSERT OR IGNORE INTO archive_service VALUES(1)')
   maintain(opened)
 
@@ -2146,7 +2259,7 @@ export function createApi({ dbPath, origin, basePath, trustProxy = false, client
           .all(workspace, now)
       } : { id: actor.id }),
       ...(actor.role === 'coordinator' ? { guard:guard(workspace, actor.id, now, members) } : {}),
-      ...(actor.role === 'member' ? { memberGuard:memberGuard(db, workspace, actor.id, now, own, origin + basePath) } : {}),
+      ...(actor.role === 'member' ? { memberGuard:memberGuard(db, workspace, actor.id, now, own, origin + basePath, serviceParticipantId) } : {}),
       ...(actor.role === 'member' && !own ? { instruction:memberRoutine } : {}),
       members, drainAll:!!db.prepare('SELECT 1 FROM drain_all WHERE workspace=?').get(workspace),
       ...(own ? { rotation:{ ...own, instruction:wrapUp } } : {}),
@@ -2193,8 +2306,8 @@ export function createApi({ dbPath, origin, basePath, trustProxy = false, client
       check(!bearer, 403, 'Owner access required')
       return cloud.archives(anchors(owners), input)
     }
-    const browserNamed = (id, name) => db.prepare('SELECT name FROM browsers WHERE workspace=?').all(id)
-      .some(browser => browser.name?.normalize('NFKC').toLowerCase() === name.toLowerCase())
+    const browserNamed = (id, name, excludeId = null) => db.prepare('SELECT id,name FROM browsers WHERE workspace=?').all(id)
+      .some(browser => browser.id !== excludeId && browser.name?.normalize('NFKC').toLowerCase() === name.toLowerCase())
     // A new browser asks with the owner's sign-in code and receives its own
     // credential. That credential grants nothing until the owner matches the
     // pairing code and approves.
@@ -2219,7 +2332,7 @@ export function createApi({ dbPath, origin, basePath, trustProxy = false, client
       // Sign-in requests have their own allowance, apart from agent pairing. The limits come
       // before the name check, so a spent allowance does not tell which names exist.
       browserSignIns(workspace)
-      check(!browserNamed(workspace, name), 409, 'Choose a different browser name')
+      check(!browserNameReserved(name) && !browserNamed(workspace, name), 409, 'Choose a different browser name')
       check(new Set(owners.filter(retains)).size + available.length < maxCohorts * 2, 409, 'Browser workshop limit reached')
       const token = issue()
       const request = pendingPairing(target.expires)
@@ -2948,6 +3061,17 @@ export function createApi({ dbPath, origin, basePath, trustProxy = false, client
       check(!ownerRecord.pending, 409, 'Approve your coordinator first')
       return cloud.action(workspace, input)
     }
+    if (cloud?.handleOwner && path.startsWith('/cloud/')) {
+      check(isOwner && selected === workspace, 403, 'Select a workshop as its owner')
+      check(!ownerRecord.pending, 409, 'Approve your coordinator first')
+      const browserName = query('SELECT name FROM browsers WHERE workspace=? AND id=?', workspace, ownerRecord.browser)?.name ?? null
+      const handled = cloud.handleOwner({
+        req, method, path: path.slice('/cloud'.length), url, input, ip, workspace,
+        browser: { id: ownerRecord.browser, name: browserName },
+        reply,
+      })
+      if (handled !== undefined) return handled
+    }
     if (post && path === '/workspace/delete') {
       check(isOwner && selected === workspace, 403, 'Select a workshop as its owner')
       fields(input, ['name'])
@@ -2961,43 +3085,7 @@ export function createApi({ dbPath, origin, basePath, trustProxy = false, client
     if (post && path === '/rotation') {
       check(isOwner && selected === workspace, 403, 'Select a workshop as its owner')
       fields(input, ['memberId','draining'])
-      const {memberId,draining} = input
-      check(typeof memberId === 'string' && typeof draining === 'boolean',400,'Choose an agent or all agents and a rotation setting')
-      const all = memberId === 'all'
-      const targets = db.prepare('SELECT id,role FROM members WHERE workspace=? AND (? OR id=?)').all(workspace,+all,memberId)
-      check(all || targets.length,404,'Member not found')
-      if (all) {
-        if (draining) run('INSERT OR IGNORE INTO drain_all VALUES(?)',workspace)
-        else run('DELETE FROM drain_all WHERE workspace=?',workspace)
-      }
-      const changed = []
-      for (const target of targets) {
-        if (draining) {
-          if (!run('INSERT OR IGNORE INTO drains VALUES(?)',target.id).changes) continue
-          // Snapshot the active assignments once. Review corrections and retries
-          // stay with the same worker until completion or an explicit handoff.
-          run(`INSERT INTO drain_cards(card,member) SELECT id,assignee FROM cards
-            WHERE workspace=? AND assignee=? AND status IN ('working','review')`,workspace,target.id)
-        } else if (!run('DELETE FROM drains WHERE member=?',target.id).changes) continue
-        changed.push(target)
-      }
-      if (changed.some(m=>m.role==='member')) nextTerm(workspace)
-      if (changed.length) {
-        // Wake existing clients without consuming maintenance notice slots or
-        // attributing a request to another agent. State wins over stale notices.
-        const wake = (to,body) => run(`INSERT INTO messages(id,workspace,sender,recipient,body,createdAt)
-          VALUES(?,?,'owner',?,?,?)`,messageId('messages',workspace),workspace,to,body,now)
-        const refresh = 'Work rotation changed. Check state before picking up or assigning work.'
-        if (all || changed[0].role !== 'cloud') {
-          wake(memberId,refresh + (draining ? ' For agents with a rotation field in the current state, follow this rule. ' + wrapUp : ''))
-        }
-        if (!all && changed[0].role !== 'coordinator') {
-          const lead = query("SELECT id FROM members WHERE workspace=? AND role='coordinator'",workspace)
-          if (lead) wake(lead.id,refresh+' Assign new tasks only to agents without a rotation field. Finish reviews for work already underway.')
-        }
-        prune('messages',workspace,messageOverhead)
-      }
-      return { ok:true }
+      return setRotation(workspace, input.memberId, input.draining, now)
     }
     if (post && path === '/coordinator') {
       check(isOwner, 403, 'Owner only')
@@ -3133,12 +3221,20 @@ export function createApi({ dbPath, origin, basePath, trustProxy = false, client
       if (post) {
         fields(input, ['verification'])
         verifyPairing(request)
-        check(!browserNamed(workspace, request.name), 409, 'Choose a different browser name')
+        check(!browserNameReserved(request.name) && !browserNamed(workspace, request.name), 409, 'Choose a different browser name')
         check(query('SELECT count(*) AS n FROM browsers WHERE workspace=?', workspace).n < maxBrowsers, 409, 'Browser limit reached')
         run('INSERT INTO browsers(id,workspace,name,digest,lastSeen) VALUES(?,?,?,?,?)', signIn, workspace, request.name, request.digest, now)
       }
       run('DELETE FROM browser_requests WHERE workspace=? AND id=?', workspace, signIn)
       return { ok: true }
+    }
+    if (method === 'PATCH' && path === '/browsers/self') {
+      check(isOwner && selected === workspace, 403, 'Select a workshop as its owner')
+      fields(input, ['name'])
+      const name = displayName(input.name, 'browser name', 64)
+      check(!browserNameReserved(name) && !browserNamed(workspace, name, ownerRecord.browser), 409, 'Choose a different browser name')
+      run('UPDATE browsers SET name=? WHERE workspace=? AND id=?', name, workspace, ownerRecord.browser)
+      return { id: ownerRecord.browser, name }
     }
     const browserId = path.match(/^\/browsers\/([a-f0-9-]+)$/)?.[1]
     if (method === 'DELETE' && browserId) {
@@ -3295,34 +3391,7 @@ export function createApi({ dbPath, origin, basePath, trustProxy = false, client
         const warning = cloud?.assignmentWarning?.(workspace, card)
         if (warning) card.warning = warning
       }
-      if (method !== 'DELETE') {
-        if (card.status === 'done') {
-          run('DELETE FROM watch_events WHERE workspace=? AND card=?', workspace, card.id)
-        } else {
-          if (!['review', 'blocked'].includes(card.status)) {
-            run("DELETE FROM watch_events WHERE workspace=? AND card=? AND kind IN ('review','blocked')", workspace, card.id)
-          }
-          if (prior?.assignee && prior.assignee !== card.assignee) {
-            run("DELETE FROM watch_events WHERE workspace=? AND recipient=? AND card=? AND kind='assigned'", workspace, prior.assignee, card.id)
-          }
-          if (card.assignee && (!['ready', 'working'].includes(card.status) || actor.id === card.assignee)) {
-            run("DELETE FROM watch_events WHERE workspace=? AND recipient=? AND card=? AND kind='assigned'", workspace, card.assignee, card.id)
-          }
-          if (['review', 'blocked'].includes(card.status) && card.status !== prior?.status) {
-            const lead = query("SELECT id FROM members WHERE workspace=? AND role='coordinator'", workspace)
-            if (lead && actor.id !== lead.id) {
-              recordWatchEvent(workspace, lead.id, card.id, card.revision, card.status, now)
-            }
-          }
-          if (['ready', 'working'].includes(card.status) && card.assignee && card.assignee !== actor.id &&
-              (card.assignee !== prior?.assignee || card.status !== prior?.status)) {
-            const target = query("SELECT id FROM members WHERE workspace=? AND id=? AND role IN ('member','coordinator')", workspace, card.assignee)
-            if (target) {
-              recordWatchEvent(workspace, target.id, card.id, card.revision, 'assigned', now)
-            }
-          }
-        }
-      }
+      syncCardWatchEvents(workspace, actor, method, prior, card, now)
       if (post && ownerRecord?.pending) {
         // No agent has joined yet. Count one day from creation, not from this card.
         claim(workspace, ownerRecord.expires - hour + day)
@@ -3368,8 +3437,9 @@ export function createApi({ dbPath, origin, basePath, trustProxy = false, client
         fields(input, ['to', 'body', 'replyTo'])
         const body = text(input.body, 'message', 4000, true)
         const { to, replyTo } = input
-        const recipient = typeof to === 'string' && to !== 'all' && query("SELECT role FROM members WHERE workspace=? AND id=? AND role<>'cloud'", workspace, to)
-        check(to === 'all' || recipient, 400, 'Unknown recipient')
+        const toService = Boolean(serviceParticipantId && to === serviceParticipantId && cloud?.serviceParticipant?.active?.(workspace))
+        const recipient = typeof to === 'string' && to !== 'all' && !toService && query("SELECT role FROM members WHERE workspace=? AND id=? AND role<>'cloud'", workspace, to)
+        check(to === 'all' || recipient || toService, 400, 'Unknown recipient')
         if (replyTo !== undefined) {
           check(leader, 403, 'Coordinator only')
           check(recipient?.role === 'member' && Number.isSafeInteger(replyTo) && replyTo > 0, 400, 'Invalid reply')
@@ -3394,8 +3464,12 @@ export function createApi({ dbPath, origin, basePath, trustProxy = false, client
             AND pending IS NOT NULL AND NOT EXISTS (SELECT 1 FROM messages WHERE id=pending)`, actor.id, to)
         }
         prune('messages',workspace,messageOverhead)
+        const message = { id, from: actor.id, to, body, createdAt: now }
+        if (toService && cloud?.serviceParticipant?.onMessage) {
+          reply.afterCommit = () => cloud.serviceParticipant.onMessage(workspace, message)
+        }
         reply.status = 201
-        return { id, from: actor.id, to, body, createdAt: now }
+        return message
       }
       if (method === 'GET') {
         const cursor = url.searchParams.get('after') ?? '0'
@@ -3608,9 +3682,15 @@ export function createApi({ dbPath, origin, basePath, trustProxy = false, client
       }
       for (const ws of wakes) wakeWorkspace(ws)
       if (reply.deletedWorkspace) watchEpochs.delete(reply.deletedWorkspace)
-      // A host may defer work that depends on a committed request, such as opening checkout.
-      if (typeof result === 'function') result = await result(res)
+      if (reply.afterCommit) {
+        try { await reply.afterCommit() } catch {}
+      }
+      // Renew owner cookies before a post-commit stream handler sends response headers.
       if (reply.cookie) res.setHeader('Set-Cookie', reply.cookie)
+      const appliedCookie = reply.cookie
+      // A host may defer work that depends on a committed request, such as opening checkout or streaming.
+      if (typeof result === 'function') result = await result(res)
+      if (reply.cookie && reply.cookie !== appliedCookie && !res.headersSent) res.setHeader('Set-Cookie', reply.cookie)
     } catch (error) {
       if (!req.complete) {
         res.setHeader('Connection', 'close')
@@ -3654,11 +3734,12 @@ export function createApi({ dbPath, origin, basePath, trustProxy = false, client
 
   function drain() {
     closingApi = true
+    try { cloud?.drain?.() } catch {}
     for (const workspace of [...watchWaiters.keys()]) wakeWorkspace(workspace)
   }
   function close() {
     drain()
-    try { cloud?.close(); maintain(Date.now(), true) } finally {
+    try { cloud?.close?.(); maintain(Date.now(), true) } finally {
       if (probe !== db) probe.close()
       db.close()
     }
