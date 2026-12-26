@@ -2412,7 +2412,7 @@ export function createApi({ dbPath, origin, basePath, trustProxy = false, client
       ? cloud.serviceParticipant.name.trim()
       : activeServiceId
     return {
-      name, role: actor.role, leadership: leadership(workspace, actor, now),
+      workspaceId: workspace, name, role: actor.role, leadership: leadership(workspace, actor, now),
       ...(notices.length ? { notices } : {}),
       ...(actor.role === 'owner' ? {} : { services: cloud?.instructions?.(workspace, actor.role) }),
       ...(actor.role !== 'owner' && activeServiceId ? { serviceParticipants: [{ id: activeServiceId, name: activeServiceName }] } : {}),
@@ -2572,7 +2572,7 @@ export function createApi({ dbPath, origin, basePath, trustProxy = false, client
       const browserRequests = db.prepare(`SELECT id,name,verification,expiresAt FROM browser_requests
         WHERE workspace=? AND expiresAt>? ORDER BY rowid`).all(id, now)
       const feeds = db.prepare('SELECT id,name,lastUsed FROM feeds WHERE workspace=? ORDER BY rowid').all(id)
-      return { ...result, workspaceId:id, cohorts, browsers, browserRequests, feeds,
+      return { ...result, cohorts, browsers, browserRequests, feeds,
         channel:{ peers, invitation, visiting, shared }, cloud:cloud?.state(id) }
     }
 
@@ -3735,14 +3735,13 @@ export function createApi({ dbPath, origin, basePath, trustProxy = false, client
             if (alerted) prune('messages', currentActor.workspace, messageOverhead)
           }
           if (watching && !serviceWatch && activeServiceId) {
-            const reminded = db.prepare(`UPDATE service_coordination SET reminded=firstId
+            if (run(`UPDATE service_coordination SET reminded=firstId
               WHERE coordinator=? AND service=? AND pending IS NOT NULL AND seen=pending
-                AND firstId IS NOT NULL AND firstReadAt<=? AND reminded IS NOT firstId
-              RETURNING pending`).get(currentActor.id, activeServiceId, stamp - 10 * minute)
-            if (reminded) {
+                AND firstId IS NOT NULL AND firstReadAt<=? AND reminded IS NOT firstId`,
+              currentActor.id, activeServiceId, stamp - 10 * minute).changes) {
               run(`INSERT INTO messages(id,workspace,sender,recipient,body,createdAt) VALUES(?,?,'owner',?,?,?)`,
                 messageId('messages', currentActor.workspace), currentActor.workspace, currentActor.id,
-                `Message ${reminded.pending} from ${activeServiceId} has no answer for 10 minutes. Run read --guard, then send ${activeServiceId} --reply-to ${reminded.pending}.`, stamp)
+                `${activeServiceId} has had an open request for 10 minutes or more. Run read and read --guard, then answer or dismiss the latest message.`, stamp)
               prune('messages', currentActor.workspace, messageOverhead)
             }
           }

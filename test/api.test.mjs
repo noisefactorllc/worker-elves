@@ -7028,7 +7028,7 @@ test('service_coordination: legacy coordinator gets one 10m owner reminder witho
   const uniqueNoticeIds = new Set(ownerNotices.map(m => m.id))
   assert.equal(uniqueNoticeIds.size, 1, '12 parallel polls must create exactly one owner notice')
   const [notice] = ownerNotices
-  assert.equal(notice.body, `Message ${q1.id} from helper has no answer for 10 minutes. Run read --guard, then send helper --reply-to ${q1.id}.`)
+  assert.equal(notice.body, 'helper has had an open request for 10 minutes or more. Run read and read --guard, then answer or dismiss the latest message.')
   assert.equal(notice.body.includes('Secret person question text'), false)
 
   // Peer cannot see coordinator's private owner notice.
@@ -7077,19 +7077,35 @@ test('service_coordination: legacy coordinator gets one 10m owner reminder witho
   clock += 15 * 60_000
   assert.deepEqual((await send('GET', `/messages?watch=1&after=${qDismiss.id}`, lead)).data.messages, [])
 
-  // Brand-new thread after close gets one new reminder (reminded old firstId !== new firstId).
+  // Brand-new thread after close: if a newer unread follow-up arrives after firstReadAt>=10m,
+  // seen!==pending suppresses the owner reminder until the coordinator reads the follow-up.
   hostCtx.db.exec('BEGIN IMMEDIATE')
   const q2 = hostCtx.postServiceMessage(ws, lead.id, 'Thread 2 question', clock)
   hostCtx.db.exec('COMMIT')
   await send('GET', `/messages?after=${qDismiss.id}`, lead)
   clock += 10 * 60_000
-  const thread2Watch = (await send('GET', `/messages?watch=1&after=${q2.id}`, lead)).data
+  hostCtx.db.exec('BEGIN IMMEDIATE')
+  const q2b = hostCtx.postServiceMessage(ws, lead.id, 'Thread 2 follow-up', clock)
+  hostCtx.db.exec('COMMIT')
+  const unreadFollowWatch = (await send('GET', `/messages?watch=1&after=${q2.id}`, lead)).data
+  assert.equal(unreadFollowWatch.messages.some(m => m.id === q2b.id), true, 'watch delivers unread follow-up')
+  assert.equal(unreadFollowWatch.messages.some(m => m.from === 'owner'), false, 'seen!==pending must suppress owner reminder while follow-up is unread')
+  const dbBeforeReadFollow = new DatabaseSync(dbPath, { readOnly: true })
+  const rowBeforeFollow = dbBeforeReadFollow.prepare('SELECT reminded FROM service_coordination WHERE coordinator=? AND service=?').get(lead.id, 'helper')
+  dbBeforeReadFollow.close()
+  assert.equal(rowBeforeFollow.reminded, q1.id, 'reminded must stay at previous thread firstId while follow-up is unread')
+
+  // Reading the fresh follow-up sets seen=pending while preserving firstReadAt from q2;
+  // legacy watch emits one thread-level reminder without misattributing 10m age to q2b.
+  clock += 1003
+  await send('GET', `/messages?after=${q2.id}`, lead)
+  const thread2Watch = (await send('GET', `/messages?watch=1&after=${q2b.id}`, lead)).data
   const t2Owners = thread2Watch.messages.filter(m => m.from === 'owner')
   assert.equal(t2Owners.length, 1)
-  assert.equal(t2Owners[0].body, `Message ${q2.id} from helper has no answer for 10 minutes. Run read --guard, then send helper --reply-to ${q2.id}.`)
+  assert.equal(t2Owners[0].body, 'helper has had an open request for 10 minutes or more. Run read and read --guard, then answer or dismiss the latest message.')
 
-  // Answer q2 using the exact command from the notice.
-  assert.equal((await send('POST', '/messages', { ...lead, body: { to: 'helper', body: 'Answering thread 2', replyTo: q2.id } })).status, 201)
+  // Answer q2b cleanly.
+  assert.equal((await send('POST', '/messages', { ...lead, body: { to: 'helper', body: 'Answering thread 2', replyTo: q2b.id } })).status, 201)
   assert.equal((await send('GET', '/state', lead)).data.guard.serviceIssues, undefined)
 
   // Handoff: old coordinator never receives a reminder after stepping down.
@@ -7102,6 +7118,50 @@ test('service_coordination: legacy coordinator gets one 10m owner reminder witho
   clock += 15 * 60_000
   const oldLeadWatch = (await send('GET', `/messages?watch=1&after=${q3.id}`, lead)).data
   assert.equal(oldLeadWatch.messages.some(m => m.from === 'owner'), false)
+})
+
+test('service_coordination: legacy watch shortens holdMs to wake at the 10-minute reminder boundary', async t => {
+  let hostCtx = null
+  const activeWorkspaces = new Set()
+  const { send, workspace, enroll } = await setup(t, {
+    cloudFactory(ctx) {
+      hostCtx = ctx
+      return {
+        state: ws => ({ active: activeWorkspaces.has(ws) }),
+        serviceParticipant: {
+          id: 'helper',
+          name: 'Helper',
+          active: ws => activeWorkspaces.has(ws),
+          onMessage: () => {},
+        },
+      }
+    },
+  })
+  const cookie = await workspace()
+  const { workspaceId: ws } = (await send('GET', '/state', { cookie })).data
+  const lead = await enroll(cookie, 'Lead', 'coordinator')
+  activeWorkspaces.add(ws)
+
+  hostCtx.db.exec('BEGIN IMMEDIATE')
+  const q1 = hostCtx.postServiceMessage(ws, lead.id, 'Question before boundary')
+  hostCtx.db.exec('COMMIT')
+  const readRes = (await send('GET', '/messages', lead)).data
+  const cursor = readRes.messages.at(-1).id
+
+  // Backdate firstReadAt so the 10-minute reminder threshold lands shortly after the long-poll starts.
+  hostCtx.db.prepare('UPDATE service_coordination SET firstReadAt=? WHERE coordinator=? AND service=?')
+    .run(Date.now() - 10 * 60_000 + 150, lead.id, 'helper')
+
+  const startedAt = Date.now()
+  const woken = await send('GET', `/messages?watch=1&wait=5000&after=${cursor}`, lead)
+  const elapsed = Date.now() - startedAt
+  assert.equal(woken.status, 200)
+  assert.equal(woken.data.held, true)
+  assert.equal(woken.data.replyRequired, undefined)
+  assert.ok(elapsed < 2000, `Expected holdMs to wake near 150ms instead of wait=5000ms (elapsed=${elapsed}ms)`)
+  const owners = woken.data.messages.filter(m => m.from === 'owner')
+  assert.equal(owners.length, 1)
+  assert.equal(owners[0].body, 'helper has had an open request for 10 minutes or more. Run read and read --guard, then answer or dismiss the latest message.')
 })
 
 test('537ca374 F2: quiet card key activity renews a non-empty workshop at most once per minute', async t => {

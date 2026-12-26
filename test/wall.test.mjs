@@ -674,6 +674,9 @@ test('Epic 1 Card 1: cross-workshop isolation wall blocks every GET route, searc
       } else {
         assertNoMarkers(r.buf, markersB, `${actor.name} GET ${probe.path}`)
       }
+      if (probe.route === '/state' && r.status === 200) {
+        assert.equal(r.json.workspaceId, wsA.id, `${actor.name} GET ${probe.path} workspaceId must match own workshop`)
+      }
       // 7112dd8c O1: exact Workshop A counts must never include Workshop B's cards/done/flow!
       if (probe.path === '/state' && r.status === 200) {
         assert.equal(r.json.cards.length, 1, `${actor.name} GET /state cards count must be strictly Workshop A (1)`)
@@ -710,6 +713,29 @@ test('Epic 1 Card 1: cross-workshop isolation wall blocks every GET route, searc
     const spoofed = await req('GET', spoofPath, { cookie: wsA.cookie, cohort: wsB.id })
     assert.ok([401, 403, 404].includes(spoofed.status), `Spoofed GET ${spoofPath} returned ${spoofed.status}`)
     assertNoMarkers(spoofed.buf, markersB, `ownerA spoofed cohort B GET ${spoofPath}`)
+  }
+
+  // Bearer-authenticated agents always receive their own server-authenticated workspaceId,
+  // and fail closed (401) with zero cross-workshop markers if X-Cohort-Id is spoofed.
+  for (const [label, opts, expectedId, forbiddenMarkers] of [
+    ['coordA state', { token: wsA.coord.token }, wsA.id, markersB],
+    ['memberA state', { token: wsA.member.token }, wsA.id, markersB],
+    ['coordB state', { token: wsB.coord.token }, wsB.id, [wsA.id]],
+    ['memberB state', { token: wsB.member.token }, wsB.id, [wsA.id]],
+  ]) {
+    for (const p of ['/state', '/state?brief=1']) {
+      const r = await req('GET', p, opts)
+      assert.equal(r.status, 200, `${label} GET ${p}`)
+      assert.equal(r.json.workspaceId, expectedId, `${label} GET ${p} workspaceId`)
+      assertNoMarkers(r.buf, forbiddenMarkers, `${label} GET ${p}`)
+    }
+  }
+  for (const [label, token] of [['coordA', wsA.coord.token], ['memberA', wsA.member.token]]) {
+    for (const p of ['/state', '/state?brief=1']) {
+      const spoofed = await req('GET', p, { token, cohort: wsB.id })
+      assert.equal(spoofed.status, 401, `${label} spoofed cohort B GET ${p} must fail closed`)
+      assertNoMarkers(spoofed.buf, markersB, `${label} spoofed cohort B GET ${p}`)
+    }
   }
 
   // 4. Cross-workshop write / dependency / assignment / decision-answer attempts fail closed.
