@@ -395,8 +395,10 @@ const extension = extraLink ? (await import('./extension.js')).default({
 }) : null
 function extensionTabs() {
   if (demo || !extension) return []
-  const raw = typeof extension.tabs === 'function' ? extension.tabs() : extension.tabs
-  return Array.isArray(raw) ? raw.filter(t => t && typeof t.id === 'string' && typeof t.label === 'string') : []
+  try {
+    const raw = typeof extension.tabs === 'function' ? extension.tabs() : extension.tabs
+    return Array.isArray(raw) ? raw.filter(t => t && typeof t.id === 'string' && typeof t.label === 'string') : []
+  } catch { return [] }
 }
 function isExtensionTab(id) {
   return Boolean(id) && extensionTabs().some(t => t.id === id)
@@ -1014,7 +1016,7 @@ function render() {
       if (foot) foot.innerHTML = extraLink
     }
     notifyExtensionTab(tab)
-    extension?.renderTab?.(tab, extensionHost)
+    try { extension?.renderTab?.(tab, extensionHost) } catch {}
   } else {
     notifyExtensionTab(null)
     desk.innerHTML = `${beforeMarkup}
@@ -1993,6 +1995,9 @@ async function route() {
   }
 }
 window.addEventListener('pagehide',()=>notifyExtensionTab(null))
+window.addEventListener('pageshow',event=>{
+  if (event.persisted && !demo && !desk.hidden && workspace) render()
+})
 window.addEventListener('hashchange',route)
 window.addEventListener('visibilitychange',()=>{if(document.visibilityState==='visible' && shade.hidden && workspace) refresh().catch(report)})
 route()

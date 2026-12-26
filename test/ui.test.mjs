@@ -2059,12 +2059,21 @@ test('dashboard views, focus restoration and small-screen dialog error visibilit
     assert.equal(await extPage.eval('document.querySelector("#ext-draft")?.value'), 'unsent draft')
     assert.equal(await extPage.eval('document.activeElement?.id'), 'ext-draft')
 
+    // bfcache round-trip (pagehide persisted -> quiet board -> pageshow persisted): host remounts and onTabChange('room', null) fires again.
+    await extPage.eval('window.dispatchEvent(new PageTransitionEvent("pagehide", { persisted: true }))')
+    await extPage.waitFor('!document.querySelector("#ext-draft")')
+    await extPage.eval('window.dispatchEvent(new Event("visibilitychange"))')
+    await new Promise(r => setTimeout(r, 100))
+    await extPage.eval('window.dispatchEvent(new PageTransitionEvent("pageshow", { persisted: true }))')
+    await extPage.waitFor('document.querySelector("#ext-draft")')
+    assert.equal(await extPage.eval('Boolean(document.querySelector("#ext-draft"))'), true)
+
     // Switching to #demo hides the extension tab and triggers onTabChange(null, 'room').
     await extPage.goto(extApp.root + '#demo')
     await extPage.waitFor('document.querySelector(".lanes .card")')
     assert.equal(await extPage.eval('document.querySelector(".tabs [data-action=ext-tab]")'), null)
     const log = await extPage.eval('window.__extLog')
-    assert.ok(log.some(e => e[0] === 'tab' && e[1] === 'room' && e[2] === null), JSON.stringify(log))
-    assert.ok(log.some(e => e[0] === 'tab' && e[1] === null && e[2] === 'room'), JSON.stringify(log))
+    assert.equal(log.filter(e => e[0] === 'tab' && e[1] === 'room' && e[2] === null).length, 2, JSON.stringify(log))
+    assert.equal(log.filter(e => e[0] === 'tab' && e[1] === null && e[2] === 'room').length, 2, JSON.stringify(log))
   })
 })

@@ -1290,6 +1290,9 @@ function changeCard(db, workspace, actor, method, id, input, url) {
     fields(input, ['revision', 'status', 'evidence', 'commit', ...(actor.role === 'member' ? ['stage'] : [])])
     if (actor.role === 'cloud') check(['working','blocked','review'].includes(input.status), 403, 'The workshop reviews cloud assignments')
   }
+  if (actor.role === 'service') {
+    check(!Object.hasOwn(input, 'evidence') && !Object.hasOwn(input, 'commit'), 403, 'Only agents or the owner can edit commit or reported results')
+  }
   if (method === 'DELETE') {
     check(actor.role !== 'service', 403, 'Only the owner or coordinator can delete cards')
     check(url.searchParams.get('revision') === String(existing.revision), 409, 'Reload this card before deleting')
@@ -3070,7 +3073,10 @@ export function createApi({ dbPath, origin, basePath, trustProxy = false, client
         browser: { id: ownerRecord.browser, name: browserName },
         reply,
       })
-      if (handled !== undefined) return handled
+      if (handled !== undefined) {
+        check(!handled || typeof handled.then !== 'function', 500, 'Owner cloud handler must not return a promise')
+        return handled
+      }
     }
     if (post && path === '/workspace/delete') {
       check(isOwner && selected === workspace, 403, 'Select a workshop as its owner')
@@ -3683,7 +3689,7 @@ export function createApi({ dbPath, origin, basePath, trustProxy = false, client
       for (const ws of wakes) wakeWorkspace(ws)
       if (reply.deletedWorkspace) watchEpochs.delete(reply.deletedWorkspace)
       if (reply.afterCommit) {
-        try { await reply.afterCommit() } catch {}
+        try { Promise.resolve(reply.afterCommit()).catch(() => {}) } catch {}
       }
       // Renew owner cookies before a post-commit stream handler sends response headers.
       if (reply.cookie) res.setHeader('Set-Cookie', reply.cookie)

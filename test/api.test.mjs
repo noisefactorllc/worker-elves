@@ -5979,7 +5979,7 @@ test('PATCH /api/browsers/self renames the current browser safely and standalone
 test('extension seams enforce selected cohort on GET cloud routes, renew cookies before stream headers, drain cleanly, and isolate service participants', async t => {
   const activeWorkspaces = new Set()
   const receivedServiceMessages = []
-  let throwOnServiceHook = false
+  let serviceHookMode = 'ok'
   const openStreams = new Set()
   let hostCtx = null
   const cloudFactory = ctx => {
@@ -5993,7 +5993,9 @@ test('extension seams enforce selected cohort on GET cloud routes, renew cookies
         active: ws => activeWorkspaces.has(ws),
         onMessage: (ws, msg) => {
           receivedServiceMessages.push({ ws, msg })
-          if (throwOnServiceHook) throw new Error('hook boom')
+          if (serviceHookMode === 'throw') throw new Error('hook boom')
+          if (serviceHookMode === 'reject') return Promise.reject(new Error('async hook boom'))
+          if (serviceHookMode === 'hang') return new Promise(() => {})
         },
       },
       handleOwner: ({ method, path, workspace, browser }) => {
@@ -6016,6 +6018,9 @@ test('extension seams enforce selected cohort on GET cloud routes, renew cookies
         }
         if (method === 'POST' && path === '/room/ping') {
           return { ok: true, browser }
+        }
+        if (method === 'GET' && path === '/room/bad-promise') {
+          return Promise.resolve({ leaked: true })
         }
         return undefined
       },
@@ -6081,16 +6086,29 @@ test('extension seams enforce selected cohort on GET cloud routes, renew cookies
   const inbox = (await send('GET', '/messages', peerA)).data.messages
   assert.ok(inbox.some(m => m.id === sentByService.id && m.from === 'assistant' && m.body === 'Status check?'))
 
-  // Agent sending to active service participant invokes post-commit hook; hook errors never fail POST /messages.
-  throwOnServiceHook = true
+  // Agent sending to active service participant invokes post-commit hook without blocking POST /messages;
+  // synchronous throws, rejected promises, and never-settling hooks never fail or delay the 201 response.
+  serviceHookMode = 'throw'
   const replyMsg = await send('POST', '/messages', { ...peerA, body: { to: 'assistant', body: 'All green' } })
   assert.equal(replyMsg.status, 201)
-  assert.equal(receivedServiceMessages.length, 1)
+  serviceHookMode = 'reject'
+  const rejectMsg = await send('POST', '/messages', { ...peerA, body: { to: 'assistant', body: 'Async reject' } })
+  assert.equal(rejectMsg.status, 201)
+  serviceHookMode = 'hang'
+  const hangReply = await Promise.race([
+    send('POST', '/messages', { ...peerA, body: { to: 'assistant', body: 'Never blocks' } }),
+    new Promise((_, rej) => setTimeout(() => rej(new Error('POST /messages blocked on service hook')), 1000)),
+  ])
+  assert.equal(hangReply.status, 201)
+  serviceHookMode = 'ok'
+  assert.equal(receivedServiceMessages.length, 3)
   assert.equal(receivedServiceMessages[0].msg.body, 'All green')
   assert.equal((await send('POST', '/messages', { ...leadA, body: { to: 'assistant', body: 'bad replyTo', replyTo: 1 } })).status, 400)
+  // handleOwner returning a Promise directly fails loudly (never silent 200 {}).
+  assert.equal((await send('GET', '/cloud/room/bad-promise', { cookie: cookieA, headers: { 'x-cohort-id': wsA } })).status, 500)
 
   // Limited 'service' actor role: creates/updates cards with its own actor name (not Owner), emits watch events,
-  // cannot remove reviewRequired or delete cards; shared setRotation and searchWorkspace work cleanly.
+  // cannot remove reviewRequired, delete cards, or edit evidence/commit; shared setRotation and searchWorkspace work cleanly.
   const serviceActor = { id: 'assistant', role: 'service', name: 'Assistant' }
   hostCtx.db.exec('BEGIN IMMEDIATE')
   const created = hostCtx.changeCard(hostCtx.db, wsA, serviceActor, 'POST', null, {
@@ -6103,6 +6121,16 @@ test('extension seams enforce selected cohort on GET cloud routes, renew cookies
   const peerWatch = (await send('GET', '/messages?watch=1', peerA)).data
   assert.ok(peerWatch.events?.some(e => e.cardId === created.id && e.kind === 'assigned'))
   assert.equal(hostCtx.searchWorkspace(wsA, { query: 'Service follow' }).results[0]?.id, created.id)
+  assert.throws(() => {
+    hostCtx.db.exec('BEGIN IMMEDIATE')
+    try { hostCtx.changeCard(hostCtx.db, wsA, serviceActor, 'PATCH', created.id, { revision: created.revision, evidence: 'Forged' }) }
+    finally { hostCtx.db.exec('ROLLBACK') }
+  }, /Only agents or the owner can edit commit or reported results/)
+  assert.throws(() => {
+    hostCtx.db.exec('BEGIN IMMEDIATE')
+    try { hostCtx.changeCard(hostCtx.db, wsA, serviceActor, 'PATCH', created.id, { revision: created.revision, commit: 'abcdef1' }) }
+    finally { hostCtx.db.exec('ROLLBACK') }
+  }, /Only agents or the owner can edit commit or reported results/)
   assert.throws(() => {
     hostCtx.db.exec('BEGIN IMMEDIATE')
     try { hostCtx.changeCard(hostCtx.db, wsA, serviceActor, 'PATCH', created.id, { revision: created.revision, reviewRequired: false }) }
