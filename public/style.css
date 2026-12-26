@@ -311,6 +311,10 @@ ul{padding:0;margin:0;list-style:none}
 .sheet.decisions .decision-options button{min-height:44px;white-space:normal;width:auto;max-width:100%;text-align:left;overflow-wrap:anywhere}
 .sheet.decisions strong{font-family:inherit;font-size:inherit;letter-spacing:normal;color:inherit}
 .sheet.decisions .decision-recorded .meta strong{color:var(--hf-text-normal)}
+.decision-recorded{gap:var(--hf-space-1-half)}
+.decision-answer{margin:0;color:var(--hf-text-dim);font-size:var(--hf-size-base);font-weight:var(--hf-weight-semibold);line-height:var(--hf-leading-compact);white-space:pre-wrap;overflow-wrap:anywhere;display:-webkit-box;-webkit-box-orient:vertical;-webkit-line-clamp:3;overflow:hidden}
+.decision-more{display:inline;font-size:inherit;padding:0;vertical-align:baseline}
+.decision-full-answer{margin:var(--hf-space-3-half) 0 0}
 .row{display:grid;align-items:center;grid-template-columns:152px 1fr 24% 18px;gap:var(--hf-space-3)}
 .board li{content-visibility:auto;contain-intrinsic-block-size:auto 71px}
 .row:hover{background:var(--hf-bg-muted)}

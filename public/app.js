@@ -646,14 +646,17 @@ function decisionCards() {
       const delivery = d.status === 'seen'
         ? `Seen by <bdi>${escape(d.seenByName || 'coordinator')}</bdi>`
         : 'Recorded · waiting for coordinator'
-      const reply = d.choiceLabel
-        ? `Choice: <strong><bdi>${escape(d.choiceLabel)}</bdi></strong>${d.note ? ` · <bdi>${escape(d.note)}</bdi>` : ''}`
-        : `Answer: <bdi>${escape(d.note)}</bdi>`
+      const choice = d.choiceLabel ? `Choice: <strong><bdi>${escape(d.choiceLabel)}</bdi></strong> · ` : ''
+      const more = d.note
+        ? ` · <button type="button" class="link decision-more" data-action="view-decision" data-id="${escape(d.id)}">Read full answer</button>`
+        : ''
       return `<li class="decision-card decision-recorded" data-decision-id="${escape(d.id)}">
         <div class="decision-head">
           <h3><bdi>${escape(d.title)}</bdi></h3>
-          <span class="meta">${linked ? `Card: <bdi>${escape(linked)}</bdi> · ` : ''}${reply} · ${delivery}</span>
-        </div></li>`
+          <span class="meta">${linked ? `Card: <bdi>${escape(linked)}</bdi> · ` : ''}${choice}${delivery}${more}</span>
+        </div>
+        ${d.note ? `<p class="decision-answer">${d.choiceLabel ? '' : 'Answer: '}<bdi>${escape(d.note)}</bdi></p>` : ''}
+      </li>`
     }
     const links = (d.links || []).map(sharedAnchor).filter(Boolean).join('')
     const hasOptions = Array.isArray(d.options) && d.options.length > 0
@@ -1710,6 +1713,26 @@ function writeDecision(id) {
       notice('Decision recorded.')
       await refresh()
     }, '<button type="button" class="link" data-action="cancel">Cancel</button>')
+  if (!hasOptions) contents.querySelector('textarea[name="note"]')?.focus()
+}
+function viewDecision(id) {
+  const d = (workspace?.decisions || []).find(item => item.id === id && item.status !== 'open')
+  if (!d || demo) return
+  const linked = d.card && cardsById.get(d.card)?.title
+  const delivery = d.status === 'seen'
+    ? `Seen by <bdi>${escape(d.seenByName || 'coordinator')}</bdi>`
+    : 'Recorded · waiting for coordinator'
+  const links = (d.links || []).map(sharedAnchor).filter(Boolean).join('')
+  show('Recorded answer',`
+    <div class="decision-head">
+      <h3><bdi>${escape(d.title)}</bdi></h3>
+      <span class="meta">${linked ? `Card: <bdi>${escape(linked)}</bdi> · ` : ''}${d.choiceLabel ? `Choice: <strong><bdi>${escape(d.choiceLabel)}</bdi></strong> · ` : ''}${delivery}</span>
+    </div>
+    ${d.rationale ? `<p class="decision-rationale"><bdi>${escape(d.rationale)}</bdi></p>` : ''}
+    ${links ? `<div class="decision-links">${links}</div>` : ''}
+    ${d.note ? '<pre class="skill-body decision-full-answer"></pre>' : ''}
+    <div class="form-end"><button type="button" class="primary" data-action="cancel">Done</button></div>`)
+  if (d.note) $('.decision-full-answer').textContent = d.note
 }
 async function handleDecision(button) {
   if (demo || busy || !desk.contains(button)) return
@@ -1988,6 +2011,7 @@ async function action(button) {
     case 'approve': case 'deny': case 'approve-browser': case 'deny-browser': await decide(button);break
     case 'answer-decision': case 'cancel-decision': await handleDecision(button);break
     case 'write-decision': writeDecision(id);break
+    case 'view-decision': viewDecision(id);break
     case 'explain': explain();break
     case 'drain': case 'allow-work': {
       if (demo || busy || !desk.contains(button)) break

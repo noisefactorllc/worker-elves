@@ -2104,12 +2104,14 @@ test('dashboard views, focus restoration and small-screen dialog error visibilit
     }
     assert.equal(await statePolls(), beforePolls)
 
-    // Submit a written answer on the optionless decision -> Recorded, then ack -> Seen.
+    // Submit a written answer on the optionless decision (focus starts in textarea) -> Recorded, then ack -> Seen.
     await page.eval(`document.querySelector('[data-decision-id="${writtenOnly.id}"] [data-action="write-decision"]').click()`)
     await page.waitFor('!document.querySelector("#shade").hidden && !!document.querySelector("#contents textarea[name=note]")')
+    assert.equal(await page.eval('document.activeElement?.name'), 'note')
     await page.eval(`document.querySelector('#contents textarea[name=note]').value = 'Use copy A with shorter heading.'`)
     await page.eval(`document.querySelector('#contents .primary').click()`)
-    await page.waitFor(`document.querySelector("#shade").hidden && /Answer: Use copy A with shorter heading\\. · Recorded · waiting for coordinator/.test(document.querySelector('[data-decision-id="${writtenOnly.id}"]')?.textContent || '')`)
+    await page.waitFor(`document.querySelector("#shade").hidden && /Recorded · waiting for coordinator/.test(document.querySelector('[data-decision-id="${writtenOnly.id}"] .meta')?.textContent || '')`)
+    assert.equal(await page.eval(`document.querySelector('[data-decision-id="${writtenOnly.id}"] .decision-answer')?.textContent`), 'Answer: Use copy A with shorter heading.')
 
     const ack = await fetch(root + '/api/decisions/' + writtenOnly.id + '/ack', {
       method: 'POST',
@@ -2120,12 +2122,38 @@ test('dashboard views, focus restoration and small-screen dialog error visibilit
     await page.eval('window.dispatchEvent(new Event("visibilitychange"))')
     await page.waitFor(`/Seen by River/.test(document.querySelector('[data-decision-id="${writtenOnly.id}"]')?.textContent || '')`)
 
-    // Submit a written-only override on the optioned decision (keeping "Write my own" selected).
+    // Submit a 2,000-character multi-line answer on the optioned decision -> row stays compact (< 150px at 390px) and dialog opens full text with line breaks.
+    await page.cdp('Emulation.setDeviceMetricsOverride', { width: 390, height: 844, deviceScaleFactor: 1, mobile: true })
+    const longLead = 'First line with <img src=x onerror=alert(1)> and guidance.\nSecond paragraph: '
+    const longTail = 'Keep cedar grain consistent across every panel. '.repeat(50)
+    const longAnswer = (longLead + longTail).slice(0, 1999) + '.'
+    assert.equal(longAnswer.length, 2000)
+    assert.ok(longAnswer.includes('\n'))
     await page.eval(`document.querySelector('[data-decision-id="${optioned.id}"] [data-action="write-decision"]').click()`)
     await page.waitFor('!document.querySelector("#shade").hidden && !!document.querySelector("#contents .decision-choices")')
-    await page.eval(`document.querySelector('#contents textarea[name=note]').value = 'Use cedar finish instead.'`)
+    await page.eval(`document.querySelector('#contents textarea[name=note]').value = ${JSON.stringify(longAnswer)}`)
     await page.eval(`document.querySelector('#contents .primary').click()`)
-    await page.waitFor(`document.querySelector("#shade").hidden && /Answer: Use cedar finish instead\\. · Recorded · waiting for coordinator/.test(document.querySelector('[data-decision-id="${optioned.id}"]')?.textContent || '')`)
+    await page.waitFor(`document.querySelector("#shade").hidden && /Recorded · waiting for coordinator/.test(document.querySelector('[data-decision-id="${optioned.id}"] .meta')?.textContent || '')`)
+    const rowHeight = await page.eval(`document.querySelector('[data-decision-id="${optioned.id}"]').getBoundingClientRect().height`)
+    assert.ok(rowHeight < 150, `Expected compact recorded row < 150px at 390px, got ${rowHeight}`)
+    assert.equal(await page.eval('document.querySelector(".decisions").scrollWidth <= document.querySelector(".decisions").clientWidth'), true)
+    assert.equal(await page.eval('document.querySelectorAll(".decisions img").length'), 0)
+
+    await page.eval(`document.querySelector('[data-decision-id="${optioned.id}"] [data-action="view-decision"]').click()`)
+    await page.waitFor('!document.querySelector("#shade").hidden && !!document.querySelector(".decision-full-answer")')
+    assert.equal(await page.eval('document.querySelector(".decision-full-answer").textContent'), longAnswer)
+    assert.equal(await page.eval('getComputedStyle(document.querySelector(".decision-full-answer")).whiteSpace'), 'pre-wrap')
+    assert.equal(await page.eval('document.querySelectorAll("#contents img").length'), 0)
+    assert.equal(await page.eval('document.querySelector("#dialog").scrollWidth <= document.querySelector("#dialog").clientWidth'), true)
+    // Live poll redraw while viewing full answer must not close the dialog, and Escape returns focus to Read full answer.
+    await page.eval('window.dispatchEvent(new Event("visibilitychange"))')
+    await new Promise(r => setTimeout(r, 150))
+    assert.equal(await page.eval('document.querySelector("#shade").hidden'), false)
+    assert.equal(await page.eval('document.querySelector(".decision-full-answer").textContent'), longAnswer)
+    await page.press('Escape')
+    await page.waitFor('document.querySelector("#shade").hidden')
+    assert.equal(await page.eval('document.activeElement?.dataset?.action'), 'view-decision')
+    assert.equal(await page.eval('document.activeElement?.dataset?.id'), optioned.id)
   })
 
   await t.test('Workshop shows Watching vs Silent liveness without re-rendering Board on timestamp churn', async st => {
