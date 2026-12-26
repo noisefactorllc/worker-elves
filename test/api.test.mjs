@@ -6344,13 +6344,14 @@ test('extension seams enforce selected cohort on GET cloud routes, renew cookies
   assert.equal(unknownReply.status, 400)
   assert.equal(unknownReply.data.error, 'Unknown recipient')
 
-  // Ordinary read marks seen; read --guard returns BOTH member and active service pending messages; watch sets replyRequired.
+  // Ordinary read marks seen; read --guard returns BOTH member and active service pending messages;
+  // watch sets replyRequired for member requests unconditionally, and for service requests with X-Watch-Service: 1.
   const leadRead = (await send('GET', '/messages', leadA)).data.messages
   assert.ok(leadRead.some(m => m.id === svcToLead.id && m.from === 'assistant'))
   const guardRead = (await send('GET', '/messages?guard=1', leadA)).data.messages
   assert.ok(guardRead.some(m => m.id === svcToLead.id && m.from === 'assistant'))
   assert.ok(guardRead.some(m => m.id === memberAsk.data.id && m.from === peerA.id))
-  const watchPastCursor = (await send('GET', `/messages?watch=1&after=${svcToLead.id}`, leadA)).data
+  const watchPastCursor = (await send('GET', `/messages?watch=1&after=${svcToLead.id}`, { ...leadA, headers: { 'x-watch-service': '1' } })).data
   assert.equal(watchPastCursor.replyRequired, true)
 
   // Plain send after read clears service_coordination and invokes onMessage; real member request stays pending.
@@ -6817,6 +6818,28 @@ test('537ca374 F1 & O1: expired unanswered decisions alert author and coordinato
   assert.equal((await send('POST', '/coordinator', { ...owner, body: { term, memberId: peer.id } })).status, 200)
   assert.equal((await send('GET', `/messages?after=${nextMax}`, peer)).data.messages.length, 0)
 
+  // 98b5436e Required: upgrading a pre-existing DB without decision_expiry_alerts marks already-expired decisions
+  // once on first creation so coordinators are not flooded, while newly expiring decisions still alert after restart!
+  const beforeUpgradeMax = sql('SELECT coalesce(max(id),0) AS m FROM messages WHERE workspace=?', workspaceId).m
+  reopen(() => {
+    const udb = new DatabaseSync(dbPath)
+    try {
+      udb.exec('DROP TABLE decision_expiry_alerts')
+      const insOld = udb.prepare(`INSERT INTO decisions(id,workspace,title,rationale,options,status,revision,authorId,author,createdAt,expiresAt)
+        VALUES(?,?,'OldExpired','','["Yes","No"]','open',1,?,'Peer',?,?)`)
+      for (let i = 0; i < 5; i++) insOld.run(`old-exp-${i}`, workspaceId, peer.id, clock - 600_000, clock - 10_000)
+      insOld.run('future-exp-1', workspaceId, peer.id, clock, clock + 60_000)
+    } finally { udb.close() }
+  })
+  // First read after upgrade emits ZERO alerts for the 5 pre-existing expired decisions.
+  assert.equal((await send('GET', `/messages?after=${beforeUpgradeMax}`, peer)).data.messages.filter(m => m.body.includes('expired without an answer')).length, 0)
+  // Advance past future-exp-1 across another restart -> DOES alert once (proving backfill only runs on first creation!).
+  clock += 61_000
+  reopen()
+  const postRestartExpiry = (await send('GET', `/messages?after=${beforeUpgradeMax}`, peer)).data.messages.filter(m => m.body.includes('expired without an answer'))
+  assert.equal(postRestartExpiry.length, 1)
+  assert.equal(postRestartExpiry[0].body, 'Decision future-exp-1 expired without an answer. Ask again if it is still needed.')
+
   // O1: When all 128 remaining decisions are answered-unacked, 129th decision returns coordinator-ack message!
   const db = new DatabaseSync(dbPath)
   try {
@@ -6874,16 +6897,19 @@ test('service_coordination: newer arrival after read, deactivation, drained lead
   const guardMsgs = (await send('GET', '/messages?guard=1', lead)).data.messages
   assert.deepEqual(guardMsgs.map(m => m.id), [q1.id, q2.id])
 
-  // 2. Restart persists service_coordination intact.
+  // 2. Restart persists service_coordination intact; legacy watch without X-Watch-Service does NOT hot-loop past cursor,
+  //    while current watch with X-Watch-Service: 1 sets replyRequired: true.
   reopen()
   const stAfterReopen = (await send('GET', '/state', lead)).data
   assert.equal(stAfterReopen.guard.serviceIssues?.[0]?.messageId, q2.id)
-  assert.equal((await send('GET', `/messages?watch=1&after=${q2.id}`, lead)).data.replyRequired, true)
+  assert.equal((await send('GET', `/messages?watch=1&after=${q2.id}`, lead)).data.replyRequired, undefined, 'old client without X-Watch-Service must not hot-loop past cursor')
+  const svcWatchHeaders = { headers: { 'x-watch-service': '1' } }
+  assert.equal((await send('GET', `/messages?watch=1&after=${q2.id}`, { ...lead, ...svcWatchHeaders })).data.replyRequired, true)
 
   // 3. Even after >20 minutes unattended (with coordinator checking in via watch/state), NO election fires!
   for (let i = 0; i < 4; i++) {
     clock += 6 * 60_000
-    assert.equal((await send('GET', `/messages?watch=1&after=${q2.id}`, lead)).data.replyRequired, true)
+    assert.equal((await send('GET', `/messages?watch=1&after=${q2.id}`, { ...lead, ...svcWatchHeaders })).data.replyRequired, true)
   }
   const peerState = (await send('GET', '/state', peer)).data
   assert.equal(peerState.leadership.election, undefined, 'service messages must never trigger unattended coordinator election')
@@ -6892,7 +6918,7 @@ test('service_coordination: newer arrival after read, deactivation, drained lead
   // 4. Drained coordinator STILL sees serviceIssues, replyRequired, and read --guard.
   assert.equal((await send('POST', '/rotation', { ...owner, body: { memberId: lead.id, draining: true } })).status, 200)
   assert.equal((await send('GET', '/state', lead)).data.guard.serviceIssues?.[0]?.messageId, q2.id)
-  assert.equal((await send('GET', `/messages?watch=1&after=${q2.id}`, lead)).data.replyRequired, true)
+  assert.equal((await send('GET', `/messages?watch=1&after=${q2.id}`, { ...lead, ...svcWatchHeaders })).data.replyRequired, true)
   assert.equal((await send('POST', '/rotation', { ...owner, body: { memberId: lead.id, draining: false } })).status, 200)
 
   // 5. Deactivation immediately suppresses serviceIssues, replyRequired, and read --guard so watch never wedges.
@@ -6900,7 +6926,7 @@ test('service_coordination: newer arrival after read, deactivation, drained lead
   const stDeact = (await send('GET', '/state', lead)).data
   assert.equal(stDeact.guard.serviceIssues, undefined)
   assert.equal(stDeact.serviceParticipants, undefined)
-  assert.equal((await send('GET', `/messages?watch=1&after=${q2.id}`, lead)).data.replyRequired, undefined)
+  assert.equal((await send('GET', `/messages?watch=1&after=${q2.id}`, { ...lead, ...svcWatchHeaders })).data.replyRequired, undefined)
   assert.equal((await send('GET', '/messages?guard=1', lead)).data.messages.length, 0)
   assert.equal((await send('POST', '/guard/dismiss', { ...lead, body: { memberId: 'helper', messageId: q2.id, reason: 'Inactive' } })).status, 400)
   activeWorkspaces.add(ws)

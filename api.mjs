@@ -440,11 +440,6 @@ const schema = `
   );
   CREATE INDEX IF NOT EXISTS decisions_by_workspace ON decisions(workspace, createdAt DESC);
   CREATE INDEX IF NOT EXISTS decisions_by_card ON decisions(card) WHERE card IS NOT NULL;
-  -- Alert-once suppression for expired unanswered decisions (status stays 'open' for 128-cap compatibility).
-  CREATE TABLE IF NOT EXISTS decision_expiry_alerts (
-    decision TEXT PRIMARY KEY REFERENCES decisions(id) ON DELETE CASCADE,
-    at INTEGER NOT NULL
-  );
   CREATE TABLE IF NOT EXISTS messages (
     id INTEGER PRIMARY KEY AUTOINCREMENT, workspace TEXT NOT NULL REFERENCES workspaces(id),
     sender TEXT NOT NULL, recipient TEXT NOT NULL, body TEXT NOT NULL, createdAt INTEGER NOT NULL, expiresAt INTEGER
@@ -1898,6 +1893,19 @@ export function createApi({ dbPath, origin, basePath, trustProxy = false, client
       CREATE TABLE archive_service (id INTEGER PRIMARY KEY CHECK (id=1));
       INSERT INTO archive_service SELECT 1 WHERE EXISTS (SELECT 1 FROM retired_browsers);
       COMMIT;`)
+  }
+  if (lacks('decision_expiry_alerts', 'decision')) {
+    // Alert-once suppression for expired unanswered decisions (status stays 'open' for 128-cap compatibility).
+    // Mark decisions that were already expired before this table existed so first upgrade never floods coordinators.
+    const upgradeNow = Date.now()
+    db.exec(`BEGIN IMMEDIATE;
+      CREATE TABLE decision_expiry_alerts (
+        decision TEXT PRIMARY KEY REFERENCES decisions(id) ON DELETE CASCADE,
+        at INTEGER NOT NULL
+      );`)
+    db.prepare("INSERT OR IGNORE INTO decision_expiry_alerts(decision,at) SELECT id,? FROM decisions WHERE status='open' AND expiresAt<=?")
+      .run(upgradeNow, upgradeNow)
+    db.exec('COMMIT')
   }
   for (const [table, column] of [['workspaces', 'recoveryBrowser'], ['invites', 'browser'],
     ['browser_codes', 'browser'], ['browser_requests', 'issuer']]) {
@@ -3690,6 +3698,9 @@ export function createApi({ dbPath, origin, basePath, trustProxy = false, client
           check(/^\d+$/.test(rawAfterEvent) && Number.isSafeInteger(Number(rawAfterEvent)), 400, 'Invalid event cursor')
           afterEvent = Number(rawAfterEvent)
         }
+        const serviceWatch = watchFlag && !review && (
+          req.headers['x-watch-service'] === '1' || url.searchParams.get('service') === '1'
+        )
         const readWatch = (currentActor, stamp) => {
           const isLead = currentActor.role === 'coordinator'
           const watching = isLead && !review && watchFlag
@@ -3697,7 +3708,7 @@ export function createApi({ dbPath, origin, basePath, trustProxy = false, client
           const activeServiceId = activeService(currentActor.workspace)
           const replyRequired = watching && (
             Boolean(query('SELECT 1 FROM coordination WHERE coordinator=? AND pending IS NOT NULL', currentActor.id)) ||
-            Boolean(activeServiceId && query('SELECT 1 FROM service_coordination WHERE coordinator=? AND service=? AND pending IS NOT NULL',
+            Boolean(serviceWatch && activeServiceId && query('SELECT 1 FROM service_coordination WHERE coordinator=? AND service=? AND pending IS NOT NULL',
               currentActor.id, activeServiceId))
           )
           if (isLead && !review) {

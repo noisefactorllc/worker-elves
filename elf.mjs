@@ -375,7 +375,7 @@ async function poll(session, path, watch) {
             const budget = watch.deadline - Date.now()
             const hold = allowHold && !final && watch.longPoll ? Math.min(10000, Math.max(0, budget - 1000)) : 0
             const extraHeaders = watch.longPoll
-                ? { ...(hold > 0 ? { 'X-Watch-Wait': String(hold) } : {}), 'X-Watch-After-Event': String(watch.afterEvent ?? 0) }
+                ? { ...(hold > 0 ? { 'X-Watch-Wait': String(hold) } : {}), 'X-Watch-After-Event': String(watch.afterEvent ?? 0), 'X-Watch-Service': '1' }
                 : undefined
             try {
                 return await request(session, path, 'GET', undefined, undefined, remaining, extraHeaders)
