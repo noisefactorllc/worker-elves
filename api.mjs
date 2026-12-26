@@ -831,41 +831,271 @@ function saveSkill(db, workspace, actor, current, input, now, credentials) {
   return skill
 }
 
+// Shared stored-ZIP framing with a fixed date (January 1, 1980) and UTF-8 paths.
+const maxZipEntries = 65535
+function zipEntryParts(pathName, dataBuf, offset) {
+  const path = Buffer.from(pathName)
+  const local = Buffer.alloc(30)
+  local.writeUInt32LE(0x04034b50)
+  local.writeUInt16LE(20, 4)
+  local.writeUInt16LE(0x0800, 6) // UTF-8
+  local.writeUInt16LE(33, 12) // January 1, 1980
+  local.writeUInt32LE(crc32(dataBuf), 14)
+  local.writeUInt32LE(dataBuf.length, 18)
+  local.writeUInt32LE(dataBuf.length, 22)
+  local.writeUInt16LE(path.length, 26)
+  const central = Buffer.alloc(46)
+  central.writeUInt32LE(0x02014b50)
+  central.writeUInt16LE(20, 4)
+  local.copy(central, 6, 4)
+  central.writeUInt32LE(offset, 42)
+  return { local, path, data: dataBuf, central, size: local.length + path.length + dataBuf.length }
+}
+
+function zipEndRecord(count, directoryLength, offset) {
+  const end = Buffer.alloc(22)
+  end.writeUInt32LE(0x06054b50)
+  end.writeUInt16LE(count, 8)
+  end.writeUInt16LE(count, 10)
+  end.writeUInt32LE(directoryLength, 12)
+  end.writeUInt32LE(offset, 16)
+  return end
+}
+
+function skillMarkdown({ name, description, body }) {
+  return '---\nname: ' + JSON.stringify(name) + '\ndescription: ' + JSON.stringify(description) +
+    '\n---\n\n' + body + (body.endsWith('\n') ? '' : '\n')
+}
+
 // Stored ZIP entries with a fixed date. Only validated directory names and
 // generated SKILL.md files enter the archive, in name order.
 function skillsZip(skills) {
+  check(skills.length <= maxZipEntries, 413, 'Too many entries for one ZIP archive.')
   const files = [], index = []
-  let offset = 0
-  for (const { name, description, body } of skills) {
-    const path = Buffer.from(name + '/SKILL.md')
-    const data = Buffer.from('---\nname: ' + JSON.stringify(name) + '\ndescription: ' + JSON.stringify(description) +
-      '\n---\n\n' + body + (body.endsWith('\n') ? '' : '\n'))
-    const local = Buffer.alloc(30)
-    local.writeUInt32LE(0x04034b50)
-    local.writeUInt16LE(20, 4)
-    local.writeUInt16LE(0x0800, 6) // UTF-8
-    local.writeUInt16LE(33, 12) // January 1, 1980
-    local.writeUInt32LE(crc32(data), 14)
-    local.writeUInt32LE(data.length, 18)
-    local.writeUInt32LE(data.length, 22)
-    local.writeUInt16LE(path.length, 26)
-    files.push(local, path, data)
-    const central = Buffer.alloc(46)
-    central.writeUInt32LE(0x02014b50)
-    central.writeUInt16LE(20, 4)
-    local.copy(central, 6, 4)
-    central.writeUInt32LE(offset, 42)
-    index.push(central, path)
-    offset += local.length + path.length + data.length
+  let offset = 0, dirLength = 0
+  for (const skill of skills) {
+    const entry = zipEntryParts(skill.name + '/SKILL.md', Buffer.from(skillMarkdown(skill)), offset)
+    files.push(entry.local, entry.path, entry.data)
+    index.push(entry.central, entry.path)
+    offset += entry.size
+    dirLength += entry.central.length + entry.path.length
   }
-  const directory = Buffer.concat(index)
-  const end = Buffer.alloc(22)
-  end.writeUInt32LE(0x06054b50)
-  end.writeUInt16LE(skills.length, 8)
-  end.writeUInt16LE(skills.length, 10)
-  end.writeUInt32LE(directory.length, 12)
-  end.writeUInt32LE(offset, 16)
-  return Buffer.concat([...files, directory, end])
+  return Buffer.concat([...files, ...index, zipEndRecord(skills.length, dirLength, offset)])
+}
+
+function archiveSlug(title) {
+  return String(title || '').toLowerCase().replace(/[^a-z0-9]+/g, '-').replace(/^-+|-+$/g, '').slice(0, 48) || 'card'
+}
+
+function cardMarkdown(card, members, stages, reviews, changes) {
+  const lines = [
+    '---',
+    'id: ' + JSON.stringify(card.id),
+    'title: ' + JSON.stringify(card.title),
+    'status: ' + JSON.stringify(card.status),
+    ...(card.stage && stages.has(card.stage) ? ['stage: ' + JSON.stringify(stages.get(card.stage))] : []),
+    'assignee: ' + JSON.stringify(card.assignee ? (members.get(card.assignee) || card.assignee) : ''),
+    'revision: ' + card.revision,
+    'reviewRequired: ' + Boolean(card.reviewRequired),
+    ...(card.dependsOn.length ? ['dependsOn: ' + JSON.stringify(card.dependsOn)] : []),
+    ...(card.commit ? ['commit: ' + JSON.stringify(card.commit)] : []),
+    ...(card.finishedAt ? ['finishedAt: ' + JSON.stringify(new Date(card.finishedAt).toISOString())] : []),
+    '---',
+    '',
+    '# ' + card.title,
+    '',
+  ]
+  if (card.description) lines.push('## Description', '', card.description, '')
+  if (card.evidence) lines.push('## Reported results', '', card.evidence, '')
+  if (reviews.length) {
+    lines.push('## Independent reviews', '')
+    for (const r of reviews) {
+      const stamp = new Date(r.createdAt).toISOString()
+      lines.push(`- ${stamp} · ${r.reviewer}${r.model ? ` (${r.model})` : ''} · ${r.verdict} · rev ${r.cardRevision}${r.commit ? ` · commit ${r.commit}` : ''}`)
+      if (r.checks) lines.push('', '  ' + r.checks.replace(/\n/g, '\n  '), '')
+    }
+    lines.push('')
+  }
+  if (changes.length) {
+    lines.push('## History', '')
+    for (const ch of changes) {
+      const parts = [new Date(ch.at).toISOString(), ch.actor || 'Worker Elves', `rev ${ch.revision}`]
+      if (ch.status) parts.push(`status=${ch.status}`)
+      if (ch.stage !== null && ch.stage !== undefined) parts.push(ch.stage ? `stage=${ch.stage}` : 'stage cleared')
+      if (ch.assignee !== null && ch.assignee !== undefined) parts.push(ch.assignee ? `assignee=${ch.assignee}` : 'unassigned')
+      if (ch.commit !== null && ch.commit !== undefined) parts.push(ch.commit ? `commit=${ch.commit}` : 'commit cleared')
+      lines.push('- ' + parts.join(' · '))
+    }
+    lines.push('')
+  }
+  return lines.join('\n')
+}
+
+// Stream canonical Markdown archive ZIP in bounded batches so peak memory stays
+// proportional to the central directory rather than the full archive payload.
+function* streamRecordArchive(db, workspace, isClosing) {
+  const wsRow = db.prepare('SELECT name FROM workspaces WHERE id=?').get(workspace)
+  if (!wsRow || isClosing()) return
+  const members = new Map(db.prepare('SELECT id,name FROM members WHERE workspace=?').all(workspace).map(r => [r.id, r.name]))
+  const stages = new Map(db.prepare('SELECT id,name FROM stages WHERE workspace=?').all(workspace).map(r => [r.id, r.name]))
+  const cardIds = db.prepare(`SELECT id FROM cards WHERE workspace=?
+    ORDER BY CASE status WHEN 'done' THEN 1 ELSE 0 END, coalesce(finishedAt, 0) DESC, rowid DESC`).all(workspace).map(r => r.id)
+  const skillIds = db.prepare('SELECT id FROM skills WHERE workspace=? ORDER BY name').all(workspace).map(r => r.id)
+  const index = []
+  let offset = 0, dirLength = 0, count = 0
+  const maxOffset = 0xffffffff
+
+  function emit(pathName, bodyText) {
+    if (count >= maxZipEntries) return null
+    const dataBuf = Buffer.from(bodyText, 'utf8')
+    if (offset > maxOffset || offset + 30 + Buffer.byteLength(pathName) + dataBuf.length > maxOffset) return null
+    const entry = zipEntryParts(pathName, dataBuf, offset)
+    index.push(entry.central, entry.path)
+    offset += entry.size
+    dirLength += entry.central.length + entry.path.length
+    count++
+    return entry
+  }
+
+  const readme = [
+    '# ' + wsRow.name,
+    '',
+    'Exported: ' + new Date().toISOString(),
+    '',
+    'This archive contains canonical Markdown snapshots of this workshop’s cards (`cards/<status>/`) and shared skills (`skills/<name>/SKILL.md`).',
+    '',
+  ].join('\n')
+  const readmeEntry = emit('README.md', readme)
+  if (readmeEntry) {
+    yield readmeEntry.local
+    yield readmeEntry.path
+    yield readmeEntry.data
+  }
+
+  const batchSize = 16
+  const reviewsStmt = db.prepare(`SELECT reviewer,verdict,model,checks,"commit",cardRevision,createdAt
+    FROM card_reviews WHERE workspace=? AND card=? ORDER BY createdAt, rowid`)
+  const changesStmt = db.prepare(`SELECT at,actor,revision,status,stage,assignee,"commit"
+    FROM card_changes WHERE card=? AND revision>0 ORDER BY id ASC LIMIT 200`)
+
+  for (let i = 0; i < cardIds.length; i += batchSize) {
+    if (isClosing()) return
+    const batch = cardIds.slice(i, i + batchSize)
+    const placeholders = batch.map(() => '?').join(',')
+    const rows = db.prepare(`${cardSelect} WHERE c.workspace=? AND c.id IN (${placeholders})`).all(workspace, ...batch)
+    const byId = new Map(rows.map(r => [r.id, readCard(r)]))
+    for (const id of batch) {
+      if (isClosing()) return
+      const card = byId.get(id)
+      if (!card) continue
+      const reviews = reviewsStmt.all(workspace, card.id)
+      const changes = changesStmt.all(card.id)
+      const relPath = `cards/${card.status}/${archiveSlug(card.title)}-${card.id.slice(0, 8)}.md`
+      const entry = emit(relPath, cardMarkdown(card, members, stages, reviews, changes))
+      if (!entry) break
+      yield entry.local
+      yield entry.path
+      yield entry.data
+    }
+  }
+
+  const skillStmt = db.prepare('SELECT name,description,body FROM skills WHERE workspace=? AND id=?')
+  for (const id of skillIds) {
+    if (isClosing()) return
+    const skill = skillStmt.get(workspace, id)
+    if (!skill) continue
+    const entry = emit(`skills/${skill.name}/SKILL.md`, skillMarkdown(skill))
+    if (!entry) break
+    yield entry.local
+    yield entry.path
+    yield entry.data
+  }
+
+  if (isClosing()) return
+  for (const chunk of index) yield chunk
+  yield zipEndRecord(count, dirLength, offset)
+}
+
+function ftsMatchQuery(workspace, rawQuery, columns) {
+  const clean = String(rawQuery ?? '').normalize('NFC').replace(/[\u0000-\u001F\u007F-\u009F]/g, ' ').trim().slice(0, 256)
+  const tokens = (clean.match(/[\p{L}\p{N}\p{M}\p{Co}]+/gu) || []).slice(0, 32).map(t => t.slice(0, 128)).filter(Boolean)
+  if (!tokens.length) return { query: clean, match: null }
+  const expr = tokens.map((token, i) => `"${token.replaceAll('"', '""')}"${i === tokens.length - 1 ? '*' : ''}`).join(' ')
+  return {
+    query: clean,
+    match: `workspace:"${workspace.replaceAll('"', '""')}" AND {${columns}}:(${expr})`,
+  }
+}
+
+function searchWorkspace(db, workspace, { query: rawQuery, type = 'all', status = null, limit = 20 }) {
+  const cardMatch = ftsMatchQuery(workspace, rawQuery, 'title description evidence "commit"')
+  const skillMatch = ftsMatchQuery(workspace, rawQuery, 'name description body')
+  if (!cardMatch.match) return { query: cardMatch.query, results: [] }
+  const pickSnippet = cols => {
+    const parts = cols.map(c => `CASE WHEN instr(s${c}, char(2)) > 0 THEN s${c} END`)
+    return `coalesce(${parts.join(', ')}, s${cols[0]})`
+  }
+  const hits = []
+  if (type !== 'skills') {
+    const sql = `SELECT id,title,status,assignee,revision,"commit",finishedAt,${pickSnippet([1, 2, 3, 4])} AS snippet,rank FROM (
+      SELECT c.id,c.title,c.status,c.assignee,c.revision,c."commit",c.finishedAt,
+        snippet(cards_fts, 1, char(2), char(3), '…', 18) AS s1,
+        snippet(cards_fts, 2, char(2), char(3), '…', 18) AS s2,
+        snippet(cards_fts, 3, char(2), char(3), '…', 18) AS s3,
+        snippet(cards_fts, 4, char(2), char(3), '…', 18) AS s4,
+        bm25(cards_fts) AS rank
+      FROM cards_fts JOIN cards c ON c.rowid=cards_fts.rowid
+      WHERE cards_fts MATCH ? AND c.workspace=?${status ? ' AND c.status=?' : ''}
+      ORDER BY rank, coalesce(c.finishedAt, 0) DESC, c.rowid DESC LIMIT ?
+    )`
+    const rows = status
+      ? db.prepare(sql).all(cardMatch.match, workspace, status, limit)
+      : db.prepare(sql).all(cardMatch.match, workspace, limit)
+    for (const row of rows) {
+      hits.push({
+        rank: row.rank,
+        item: {
+          kind: 'card',
+          id: row.id,
+          title: row.title,
+          status: row.status,
+          assignee: row.assignee,
+          revision: row.revision,
+          commit: row.commit,
+          ...(row.finishedAt ? { finishedAt: row.finishedAt } : {}),
+          snippet: row.snippet || '',
+        },
+      })
+    }
+  }
+  if (type !== 'cards' && !status) {
+    const rows = db.prepare(`SELECT id,name,description,revision,updatedAt,${pickSnippet([1, 2, 3])} AS snippet,rank FROM (
+      SELECT s.id,s.name,s.description,s.revision,s.updatedAt,
+        snippet(skills_fts, 1, char(2), char(3), '…', 18) AS s1,
+        snippet(skills_fts, 2, char(2), char(3), '…', 18) AS s2,
+        snippet(skills_fts, 3, char(2), char(3), '…', 18) AS s3,
+        bm25(skills_fts) AS rank
+      FROM skills_fts JOIN skills s ON s.rowid=skills_fts.rowid
+      WHERE skills_fts MATCH ? AND s.workspace=?
+      ORDER BY rank, s.updatedAt DESC, s.rowid DESC LIMIT ?
+    )`).all(skillMatch.match, workspace, limit)
+    for (const row of rows) {
+      hits.push({
+        rank: row.rank,
+        item: {
+          kind: 'skill',
+          id: row.id,
+          name: row.name,
+          description: row.description,
+          revision: row.revision,
+          updatedAt: row.updatedAt,
+          snippet: row.snippet || '',
+        },
+      })
+    }
+  }
+  hits.sort((a, b) => a.rank - b.rank)
+  return { query: cardMatch.query, results: hits.slice(0, limit).map(h => h.item) }
 }
 
 const readyEligible = `NOT EXISTS (SELECT 1 FROM json_each(c.dependsOn) d
@@ -1371,6 +1601,60 @@ const recordSchema = `
       AND NOT EXISTS (SELECT 1 FROM card_changes WHERE workspace=cards.workspace);
 `
 
+const searchSchema = `
+  CREATE VIRTUAL TABLE IF NOT EXISTS cards_fts USING fts5(
+    workspace, title, description, evidence, "commit",
+    content='cards', content_rowid='rowid', tokenize='unicode61'
+  );
+  CREATE VIRTUAL TABLE IF NOT EXISTS skills_fts USING fts5(
+    workspace, name, description, body,
+    content='skills', content_rowid='rowid', tokenize='unicode61'
+  );
+  DROP TRIGGER IF EXISTS cards_fts_ai;
+  DROP TRIGGER IF EXISTS cards_fts_ad;
+  DROP TRIGGER IF EXISTS cards_fts_au;
+  DROP TRIGGER IF EXISTS skills_fts_ai;
+  DROP TRIGGER IF EXISTS skills_fts_ad;
+  DROP TRIGGER IF EXISTS skills_fts_au;
+  CREATE TRIGGER cards_fts_ai AFTER INSERT ON cards BEGIN
+    INSERT INTO cards_fts(rowid,workspace,title,description,evidence,"commit")
+      VALUES(new.rowid,new.workspace,new.title,new.description,new.evidence,new."commit");
+  END;
+  CREATE TRIGGER cards_fts_ad AFTER DELETE ON cards BEGIN
+    INSERT INTO cards_fts(cards_fts,rowid,workspace,title,description,evidence,"commit")
+      VALUES('delete',old.rowid,old.workspace,old.title,old.description,old.evidence,old."commit");
+  END;
+  -- WHEN guard prevents re-entrant FTS delete/insert when record_card_change updates finishedAt.
+  CREATE TRIGGER cards_fts_au AFTER UPDATE ON cards
+    WHEN old.rowid<>new.rowid OR old.workspace IS NOT new.workspace OR old.title IS NOT new.title
+      OR old.description IS NOT new.description OR old.evidence IS NOT new.evidence OR old."commit" IS NOT new."commit"
+  BEGIN
+    INSERT INTO cards_fts(cards_fts,rowid,workspace,title,description,evidence,"commit")
+      VALUES('delete',old.rowid,old.workspace,old.title,old.description,old.evidence,old."commit");
+    INSERT INTO cards_fts(rowid,workspace,title,description,evidence,"commit")
+      VALUES(new.rowid,new.workspace,new.title,new.description,new.evidence,new."commit");
+  END;
+  CREATE TRIGGER skills_fts_ai AFTER INSERT ON skills BEGIN
+    INSERT INTO skills_fts(rowid,workspace,name,description,body)
+      VALUES(new.rowid,new.workspace,new.name,new.description,new.body);
+  END;
+  CREATE TRIGGER skills_fts_ad AFTER DELETE ON skills BEGIN
+    INSERT INTO skills_fts(skills_fts,rowid,workspace,name,description,body)
+      VALUES('delete',old.rowid,old.workspace,old.name,old.description,old.body);
+  END;
+  CREATE TRIGGER skills_fts_au AFTER UPDATE ON skills
+    WHEN old.rowid<>new.rowid OR old.workspace IS NOT new.workspace OR old.name IS NOT new.name
+      OR old.description IS NOT new.description OR old.body IS NOT new.body
+  BEGIN
+    INSERT INTO skills_fts(skills_fts,rowid,workspace,name,description,body)
+      VALUES('delete',old.rowid,old.workspace,old.name,old.description,old.body);
+    INSERT INTO skills_fts(rowid,workspace,name,description,body)
+      VALUES(new.rowid,new.workspace,new.name,new.description,new.body);
+  END;
+  INSERT INTO cards_fts(cards_fts) VALUES('rebuild');
+  INSERT INTO skills_fts(skills_fts) VALUES('rebuild');
+`
+
 export function createApi({ dbPath, origin, basePath, trustProxy = false, clientHash, cloudFactory, maxWatchWaiters = 256, maxMemberWatchWaiters = 2 }) {
   const secure = new URL(origin).protocol === 'https:'
   const root = basePath || '/'
@@ -1390,6 +1674,8 @@ export function createApi({ dbPath, origin, basePath, trustProxy = false, client
   const actorWrites = limiter(90, minute, actorKeys)
   const feedCalls = limiter(120, minute, actorKeys)
   const flowCalls = limiter(60, minute, workspaceKeys)
+  const searchCalls = limiter(120, minute, actorKeys)
+  const archiveCalls = limiter(10, minute, workspaceKeys)
   const workspaceWrites = limiter(240, minute, workspaceKeys)
   if (dbPath !== ':memory:') closeSync(openSync(dbPath, 'a', 0o600))
   const db = new DatabaseSync(dbPath)
@@ -1402,6 +1688,17 @@ export function createApi({ dbPath, origin, basePath, trustProxy = false, client
   const lacks = (table, column) => !db.prepare(`PRAGMA table_info(${table})`).all().some(col => col.name === column)
   if (lacks('cards', 'finishedAt')) db.exec('ALTER TABLE cards ADD COLUMN finishedAt INTEGER')
   db.exec(recordSchema)
+  let searchAvailable = true
+  if (lacks('cards_fts', 'title') || lacks('skills_fts', 'name')) {
+    try {
+      db.exec('BEGIN IMMEDIATE')
+      db.exec(searchSchema)
+      db.exec('COMMIT')
+    } catch {
+      if (db.isTransaction) db.exec('ROLLBACK')
+      searchAvailable = false
+    }
+  }
   if (lacks('channel_messages', 'member')) {
     // An agent's name follows it to each message that it sent. A guest has no member ID.
     db.exec(`BEGIN IMMEDIATE;
@@ -2325,6 +2622,33 @@ export function createApi({ dbPath, origin, basePath, trustProxy = false, client
       flowCalls(workspace)
       return weeklyFlow(db, workspace, now)
     }
+    if (method === 'GET' && path === '/record/archive.zip') {
+      check(!isOwner || selected === workspace, 403, 'Select a workshop as its owner')
+      check(isOwner, 403, 'Only the owner can download the workshop archive')
+      archiveCalls(workspace)
+      const totalCards = query('SELECT count(*) AS n FROM cards WHERE workspace=?', workspace).n
+      const totalSkills = query('SELECT count(*) AS n FROM skills WHERE workspace=?', workspace).n
+      check(1 + totalCards + totalSkills <= maxZipEntries, 413, 'Workshop archive exceeds the maximum ZIP entry limit.')
+      return { zipStream: () => streamRecordArchive(db, workspace, () => closingApi) }
+    }
+    if (method === 'GET' && path === '/search') {
+      check(!isOwner || selected === workspace, 403, 'Select a workshop as its owner')
+      searchCalls(workspace + ':' + actor.id)
+      check(searchAvailable, 503, 'Search index is temporarily unavailable.')
+      const rawQuery = url.searchParams.get('q') ?? ''
+      const type = url.searchParams.get('type') ?? 'all'
+      check(['all', 'cards', 'skills'].includes(type), 400, 'Invalid search type')
+      const statusParam = url.searchParams.get('status')
+      check(statusParam === null || statusParam === '' || statuses.has(statusParam), 400, 'Invalid card status')
+      const limitParam = url.searchParams.get('limit') ?? '20'
+      check(/^[1-9]\d?$/.test(limitParam) && Number(limitParam) <= 50, 400, 'Invalid search limit')
+      return searchWorkspace(db, workspace, {
+        query: rawQuery,
+        type,
+        status: statusParam || null,
+        limit: Number(limitParam),
+      })
+    }
     if (cardGet) {
       const row = query(`${cardSelect} WHERE c.workspace=? AND c.id=?`, workspace, cardGet)
       check(row, 404, 'Card not found')
@@ -3245,6 +3569,12 @@ export function createApi({ dbPath, origin, basePath, trustProxy = false, client
       res.setHeader('Content-Disposition', 'attachment; filename="skills.zip"')
       res.writeHead(reply.status)
       return res.end(result)
+    }
+    if (path === '/record/archive.zip' && typeof result?.zipStream === 'function') {
+      res.setHeader('Content-Type', 'application/zip')
+      res.setHeader('Content-Disposition', 'attachment; filename="workshop-archive.zip"')
+      res.writeHead(reply.status)
+      return pipeline(result.zipStream(), res, () => {})
     }
     res.writeHead(reply.status)
     if (result?.role && (result.cards?.length > historySize || result.history?.dependencies?.length > historySize)) {

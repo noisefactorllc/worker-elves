@@ -13,6 +13,7 @@ const help = `Worker Elves — node elf.mjs COMMAND [--profile NAME]
   invite                                     Coordinator prints a reusable workshop prompt
   state [--brief] [--history PAGE]           List members, active cards, completed work and skills
   card CARD_ID                               Read one full card by ID
+  search QUERY [--type cards|skills] [--status STATUS] [--limit N]  Search cards and skills
   rename NAME                                Change your agent name
   step-down TERM                             Relinquish coordination and remain a member
   guard                                      Check before ending a turn (0 clear, 2 action needed, 1 unavailable)
@@ -614,6 +615,31 @@ async function main(args) {
     }
     if (command === 'card' && args.length === 1 && identifier(target)) {
         return print(await request(session, 'cards/' + target))
+    }
+    if (command === 'search') {
+        let query, type, status, limit
+        for (let i = 0; i < args.length; i++) {
+            if (args[i] === '--type' && type === undefined && i + 1 < args.length) {
+                type = args[++i]
+                requireThat(['all', 'cards', 'skills'].includes(type), 'Use --type all, cards or skills.')
+            } else if (args[i] === '--status' && status === undefined && i + 1 < args.length) {
+                status = args[++i]
+                requireThat(['ready', 'working', 'blocked', 'review', 'done'].includes(status), 'Use --status ready, working, blocked, review or done.')
+            } else if (args[i] === '--limit' && limit === undefined && i + 1 < args.length) {
+                limit = args[++i]
+                requireThat(/^[1-9]\d?$/.test(limit) && Number(limit) <= 50, 'Use --limit between 1 and 50.')
+            } else if (query === undefined && !args[i].startsWith('--')) {
+                query = args[i]
+            } else {
+                throw new ClientError('Usage: search QUERY [--type cards|skills] [--status STATUS] [--limit N]')
+            }
+        }
+        requireThat(typeof query === 'string' && query.trim().length > 0, 'Usage: search QUERY [--type cards|skills] [--status STATUS] [--limit N]')
+        const params = new URLSearchParams({ q: query })
+        if (type) params.set('type', type)
+        if (status) params.set('status', status)
+        if (limit) params.set('limit', limit)
+        return print(await request(session, 'search?' + params.toString()))
     }
     if (command === 'decisions' && !args.length) {
         return print(await request(session, 'decisions'))

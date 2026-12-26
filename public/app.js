@@ -19,12 +19,18 @@ const startHere = 'Start each trusted coding agent in its own copy of your share
 let workspace, sampleWorkspace, demo, tab, sortBy = 'status', generation = 0, timer, polling, previous, focusBack, opener, busy = false
 // Selection is per tab. Only the independent HttpOnly grants convey access.
 const selectionKey = 'elves.cohort.' + base
-let selected, skillSearch = '', record, flow, flowCards
+let selected, skillSearch = '', recordSearch = '', searchResults = null, searchError = null, searchRequest = 0, searchTimer = null, record, flow, flowCards
 const latestDone = 10
 try { selected = sessionStorage.getItem(selectionKey) } catch {}
 function selectCohort(id) {
   if (selected !== id) {
     skillSearch = ''
+    recordSearch = ''
+    searchResults = null
+    searchError = null
+    searchRequest++
+    clearTimeout(searchTimer)
+    searchTimer = null
     record = flow = null
   }
   selected = id
@@ -78,13 +84,16 @@ function rotateExamples() {
 rotateExamples()
 
 async function api(path, method='GET', data, cohort=selected) {
+  const isArchive = path === 'record/archive.zip'
+  const isZip = path === 'skills.zip' || isArchive
   const response = await fetch(base+'/api/'+path, {
-    method, credentials:'same-origin', redirect:'error', cache:'no-store', signal:AbortSignal.timeout(12000),
+    method, credentials:'same-origin', redirect:'error', cache:'no-store',
+    signal:AbortSignal.timeout(isArchive ? 60000 : 12000),
     headers:{...(data ? {'Content-Type':'application/json'} : {}),...(cohort ? {'X-Cohort-Id':cohort} : {})},
     body:JSON.stringify(data)
   })
-  if (response.ok && path==='skills.zip') {
-    if (response.headers.get('content-type')!=='application/zip') throw Error('Could not download skills. Please retry.')
+  if (response.ok && isZip) {
+    if (response.headers.get('content-type')!=='application/zip') throw Error(isArchive ? 'Could not download archive. Please retry.' : 'Could not download skills. Please retry.')
     return response.blob()
   }
   const body = await response.json().catch(() => ({}))
@@ -596,12 +605,80 @@ async function loadRecord(page=1) {
     }
   } finally { recordWaiting-- }
 }
+function highlightSnippet(raw) {
+  return escape(raw || '').replaceAll('\x02', '<mark>').replaceAll('\x03', '</mark>')
+}
+async function runRecordSearch(query) {
+  const trimmed = query.trim()
+  const cohort = workspace?.workspaceId
+  const req = ++searchRequest
+  if (!trimmed || !cohort || demo) {
+    searchResults = null
+    searchError = null
+    if (tab === 'record') renderRecordSearchPreserveFocus()
+    return
+  }
+  try {
+    const data = await api('search?' + new URLSearchParams({ q: trimmed, limit: '25' }), 'GET', undefined, cohort)
+    if (cohort !== selected || req !== searchRequest) return
+    searchResults = data.results || []
+    searchError = null
+  } catch (error) {
+    if (cohort !== selected || req !== searchRequest) return
+    searchResults = null
+    searchError = error.message || 'Search unavailable.'
+  }
+  if (tab === 'record') renderRecordSearchPreserveFocus()
+}
+function renderRecordSearchPreserveFocus() {
+  const focused = document.activeElement
+  const keepInput = focused?.id === 'record-search'
+  const start = keepInput ? focused.selectionStart : null
+  const end = keepInput ? focused.selectionEnd : null
+  render()
+  if (keepInput) {
+    const input = $('#record-search')
+    if (input) {
+      input.focus({ preventScroll: true })
+      if (start !== null && end !== null) input.setSelectionRange(start, end)
+    }
+  }
+}
+function searchResultsMarkup() {
+  if (!recordSearch.trim()) return ''
+  if (searchError) return `<p class="meta" role="status">${escape(searchError)}</p>`
+  if (!searchResults) return '<p class="meta" role="status">Searching…</p>'
+  if (!searchResults.length) return '<p class="meta" role="status">No matching cards or skills.</p>'
+  return `<ul class="search-results">${searchResults.map(hit => {
+    if (hit.kind === 'skill') {
+      return `<li><button class="row" data-action="skill" data-id="${escape(hit.id)}">
+        <span class="task">${escape(hit.name)}<small class="search-snippet">${highlightSnippet(hit.snippet || hit.description)}</small></span>
+        <span class="meta">Skill · Rev ${hit.revision}</span>
+        <span class="meta">${hit.updatedAt ? escape(dateAndTime(hit.updatedAt)) : ''}</span>
+        <span class="chevron" aria-hidden="true">›</span></button></li>`
+    }
+    return `<li><button class="row" data-action="search-card" data-id="${escape(hit.id)}" data-status="${escape(hit.status)}">
+      <span class="task">${escape(hit.title)}<small class="search-snippet">${highlightSnippet(hit.snippet)}</small></span>
+      <span class="meta">${escape(states[hit.status] || hit.status)}${hit.commit ? ' · ' + escape(hit.commit.slice(0, 8)) : ''}</span>
+      <span class="meta">${hit.finishedAt ? `<time datetime="${new Date(hit.finishedAt).toISOString()}">${escape(dateAndTime(hit.finishedAt))}</time>` : ''}</span>
+      <span class="chevron" aria-hidden="true">›</span></button></li>`
+  }).join('')}</ul>`
+}
 function recordView() {
-  if (!record) return '<section class="sheet"><h2>Record</h2><p role="status">Loading finished cards…</p></section>'
+  const searchBar = demo ? '' : `<input id="record-search" type="search" aria-label="Search cards and skills" placeholder="Search cards and skills" value="${escape(recordSearch)}">`
+  if (recordSearch.trim()) {
+    return `${flowView()}<section class="sheet record"><h2>Record</h2>
+      <p class="meta">Search across active cards, finished cards, and shared skills.</p>
+      ${searchBar}
+      ${searchResultsMarkup()}
+    </section>`
+  }
+  if (!record) return `<section class="sheet record"><h2>Record</h2>${searchBar}<p role="status">Loading finished cards…</p></section>`
   const {cards,page,pages,total} = record
-  if (!total) return flowView()+'<section class="sheet"><h2>Record</h2><p class="empty">Finished cards will appear here with the date of each change.</p></section>'
+  if (!total) return `${flowView()}<section class="sheet record"><h2>Record</h2>${searchBar}<p class="empty">Finished cards will appear here with the date of each change.</p></section>`
   return `${flowView()}<section class="sheet record"><h2>Record</h2>
     <p class="meta">Every finished card, latest first.</p>
+    ${searchBar}
     <ul>${cards.map(c=>`<li><button class="row" data-action="finished" data-id="${escape(c.id)}">
       <span class="task">${escape(c.title)}${stageOf(c)?`<small><bdi>${escape(stageOf(c).name)}</bdi></small>`:''}</span>
       <span class="owner">${avatar(c.assignee)}${escape(profile(c.assignee)?.name||'Unassigned')}</span>
@@ -703,8 +780,20 @@ async function fillReviews(id) {
   catch (error) { markup = '<p class="meta">'+escape(error.message)+'</p>' }
   if (contents.contains(place)) place.innerHTML = markup
 }
-function finishedCard(id,button) {
-  const card = record.cards.find(c=>c.id===id)
+async function finishedCard(id,button,loadedCard=null) {
+  const cohort = workspace.workspaceId
+  let card = loadedCard || record?.cards?.find(c=>c.id===id) || cardsById.get(id)
+  if (!card) {
+    show('Opening card…','<p role="status">Loading card details…</p>',button)
+    const loading = contents.firstElementChild
+    try {
+      card = await api('cards/'+id,'GET',undefined,cohort)
+    } catch (error) {
+      if (contents.contains(loading)) { close(); notice(error.message) }
+      return
+    }
+    if (!contents.contains(loading) || selected!==cohort) return
+  }
   const hasReviews = !!(card.reviewRequired || card.review)
   show(card.title,`<p class="meta">Done${stageOf(card)?' · '+escape(stageOf(card).name):''}${card.finishedAt?' · '+escape(dateAndTime(card.finishedAt)):''} · ${escape(profile(card.assignee)?.name||'Unassigned')}${card.commit?' · Commit '+escape(card.commit):''}</p>
     ${card.description?`<h3>Description</h3><pre class="skill-body">${escape(card.description)}</pre>`:''}
@@ -714,6 +803,23 @@ function finishedCard(id,button) {
     <div class="form-end"><button class="primary" id="edit-finished">Edit card</button></div>`,button)
   $('#edit-finished').onclick=()=>editor(id,card)
   return Promise.all([fillChanges(id), ...(hasReviews?[fillReviews(id)]:[])])
+}
+async function openSearchCard(id, button) {
+  const cohort = workspace.workspaceId
+  let card = cardsById.get(id) || record?.cards?.find(c => c.id === id)
+  if (!card || (card.status !== 'done' && !cardsById.has(id))) {
+    show('Opening card…', '<p role="status">Loading card details…</p>', button)
+    const loading = contents.firstElementChild
+    try {
+      card = await api('cards/' + id, 'GET', undefined, cohort)
+    } catch (error) {
+      if (contents.contains(loading)) { close(); notice(error.message) }
+      return
+    }
+    if (!contents.contains(loading) || selected !== cohort) return
+  }
+  if (card.status === 'done') return finishedCard(id, button, card)
+  editor(id, card)
 }
 function board() {
   if (!workspace.cards.length) return `<section class="sheet empty"><canvas width="80" height="80" data-elf="128" aria-hidden="true"></canvas><h2>What’s the first task?</h2>
@@ -809,6 +915,8 @@ function render() {
     <div class="cohort-tools flex">
       ${tab==='skills'?`<button class="link" data-action="skills-zip">Download ZIP</button>
         <button class="primary" data-action="new-skill">+ Add skill</button>`
+        : tab==='record' && !demo ? `<button class="link" data-action="record-archive">Download archive</button>
+        <button class="primary" data-action="invite">Copy join prompt</button>`
         : demo?'':`${tab==='board'?'<button class="link" data-action="stages">Stages</button>':''}
         <button class="${showingCards?'link':'primary'}" data-action="invite">Copy join prompt</button>`}
       ${showingCards?'<button class="primary" data-action="new">+ Add card</button>':''}
@@ -926,6 +1034,16 @@ async function downloadSkills() {
   if (version!==generation || selected!==cohort) return
   const link = document.createElement('a')
   link.download = 'skills.zip'
+  link.href = URL.createObjectURL(archive)
+  link.click()
+  setTimeout(()=>URL.revokeObjectURL(link.href),60000)
+}
+async function downloadArchive() {
+  const version = generation, cohort = workspace.workspaceId
+  const archive = await api('record/archive.zip','GET',undefined,cohort)
+  if (version!==generation || selected!==cohort) return
+  const link = document.createElement('a')
+  link.download = 'workshop-archive.zip'
   link.href = URL.createObjectURL(archive)
   link.click()
   setTimeout(()=>URL.revokeObjectURL(link.href),60000)
@@ -1372,6 +1490,8 @@ async function action(button) {
     case 'new-skill': editSkill();break
     case 'skill': await readSkill(button);break
     case 'skills-zip': await downloadSkills();break
+    case 'record-archive': await downloadArchive();break
+    case 'search-card': await openSearchCard(id, button);break
     case 'older': case 'newer': {
       await loadRecord(record.page+(action==='older'?1:-1))
       if (tab!=='record') break
@@ -1386,7 +1506,11 @@ async function action(button) {
       render()
       desk.querySelector('.tabs [data-action="record"]')?.focus()
       await loadRecord()
-      if (tab==='record') { render(); desk.querySelector('.tabs [data-action="record"]')?.focus() }
+      if (tab==='record') {
+        const focused = document.activeElement
+        if (focused?.id === 'record-search') renderRecordSearchPreserveFocus()
+        else { render(); desk.querySelector('.tabs [data-action="record"]')?.focus() }
+      }
       break
     }
     case 'finished': await finishedCard(id,button);break
@@ -1583,6 +1707,25 @@ document.addEventListener('click',e=>{
 })
 desk.addEventListener('input',e=>{
   if (e.target.id==='skill-search') filterSkills()
+  else if (e.target.id==='record-search') {
+    recordSearch = e.target.value
+    clearTimeout(searchTimer)
+    if (!recordSearch.trim()) {
+      searchResults = null
+      searchError = null
+      searchRequest++
+      renderRecordSearchPreserveFocus()
+    } else {
+      searchTimer = setTimeout(() => { runRecordSearch(recordSearch).catch(report) }, 180)
+    }
+  }
+})
+desk.addEventListener('keydown',e=>{
+  if (e.target.id==='record-search' && e.key==='Enter') {
+    e.preventDefault()
+    clearTimeout(searchTimer)
+    runRecordSearch(recordSearch).catch(report)
+  }
 })
 desk.addEventListener('change',e=>{
   if(e.target.id==='sort') {sortBy=e.target.value;render();$('#sort').focus()}
@@ -1597,7 +1740,7 @@ const memberView = m => {
   const read = m.lastRead ? (readAge<1 ? 'now' : readAge<60 ? readAge : new Date(m.lastRead).toLocaleDateString()) : 'never'
   return { ...m, lastSeen:seen, lastWatch:Boolean(m.lastWatch), lastRead:read }
 }
-const view = () => JSON.stringify([workspace && { ...workspace, members:(workspace.members || []).map(memberView) }, tab==='record' ? [record,flow] : null])
+const view = () => JSON.stringify([workspace && { ...workspace, members:(workspace.members || []).map(memberView) }, tab==='record' ? [record,flow,recordSearch,searchResults,searchError] : null])
 let requestId=0
 async function refresh() {
   if (demo || desk.hidden) return
@@ -1625,13 +1768,13 @@ async function refresh() {
     if (previous!==view()) {
       // Heartbeats must not destroy keyboard focus on otherwise unchanged controls.
       const focused = document.activeElement
-      const row = ['edit','skill','finished'].includes(focused.dataset.action) ? captureFocus(focused) : null
+      const row = ['edit','skill','finished','search-card'].includes(focused.dataset.action) ? captureFocus(focused) : null
       const at = row ? -1 : [...desk.querySelectorAll('button,a,select,summary')].indexOf(focused)
       render()
       if (row) {
         findOpener(row)?.focus({preventScroll:true})
-      } else if (focused.id==='skill-search') {
-        const input = $('#skill-search')
+      } else if (focused.id==='skill-search' || focused.id==='record-search') {
+        const input = $('#'+focused.id)
         if (input) {
           input.focus({preventScroll:true})
           input.setSelectionRange(focused.selectionStart,focused.selectionEnd)

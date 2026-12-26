@@ -256,7 +256,9 @@ ul{padding:0;margin:0;list-style:none}
 .row:hover{background:var(--hf-bg-muted)}
 .skills .row{grid-template-columns:minmax(0,1fr) minmax(0,28%) 18px;padding-inline:var(--hf-space-1);overflow-wrap:anywhere}
 .skills ul,#no-skills{margin-top:var(--hf-space-4)}
-#skill-search{margin-top:var(--hf-space-4-half)}
+#skill-search,#record-search{margin-top:var(--hf-space-4-half)}
+.search-results{margin-top:var(--hf-space-4)}
+.search-snippet mark{background:var(--hf-bg-muted);color:inherit;padding:0 2px;border-radius:2px}
 .stages .person .flex{gap:var(--hf-space-3)}
 .record .row{grid-template-columns:minmax(0,1fr) minmax(0,24%) 190px 18px;padding-inline:var(--hf-space-1);overflow-wrap:anywhere}
 .flow-ready{fill:var(--hf-flow-ready);background:var(--hf-flow-ready)}

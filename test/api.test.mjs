@@ -59,8 +59,9 @@ async function setup(t, { secure = false, trustProxy = false, cloudFactory, maxW
     })
     assert.match(r.headers.get('cache-control'), /no-store/)
     if (r.headers.get('content-type') === 'application/zip') {
-      assert.equal(r.headers.get('content-disposition'), 'attachment; filename="skills.zip"')
-      return { status:r.status, archive:Buffer.from(await r.arrayBuffer()) }
+      const disposition = r.headers.get('content-disposition')
+      assert.match(disposition, /^attachment; filename="(?:skills|workshop-archive)\.zip"$/)
+      return { status:r.status, archive:Buffer.from(await r.arrayBuffer()), disposition }
     }
     const data = await r.json()
     const setCookie = r.headers.get('set-cookie')
@@ -5569,4 +5570,164 @@ test('unrelated member reviews, evidence edits, and blocked cards do not break i
   assert.deepEqual(await idle(), [b.id, c.id].sort())
   assert.deepEqual((await mg(b)).issues, [{ action: 'requestCard', coordinatorId: lead.id, cardId: blockedReady.id }])
   assert.deepEqual((await mg(c)).issues, [{ action: 'requestCard', coordinatorId: lead.id, cardId: blockedReady.id }])
+})
+
+test('FTS5 search survives nested finishedAt triggers, enforces tenant isolation, sanitizes hostile/Unicode queries, and degrades cleanly on startup failure', async t => {
+  const { send, workspace, enroll, reopen, dbPath } = await setup(t)
+  const checkFts = () => {
+    const db = new DatabaseSync(dbPath)
+    try {
+      db.exec("INSERT INTO cards_fts(cards_fts, rank) VALUES('integrity-check', 1)")
+      db.exec("INSERT INTO skills_fts(skills_fts, rank) VALUES('integrity-check', 1)")
+    } finally { db.close() }
+  }
+  const cookieA = await workspace()
+  const wsA = (await send('GET', '/state', { cookie: cookieA })).data.workspaceId
+  const leadA = await enroll(cookieA, 'LeadA', 'coordinator')
+  const peerA = await enroll(cookieA, 'PeerA')
+
+  const cookieB = await workspace()
+  const wsB = (await send('GET', '/state', { cookie: cookieB })).data.workspaceId
+  const leadB = await enroll(cookieB, 'LeadB', 'coordinator')
+
+  // Single-card nested-trigger transition chain on a brand-new DB (working -> review+evidence -> done -> ready -> done)
+  const c1 = (await send('POST', '/cards', { ...leadA, body: { title: 'FTS5 search café 中文文档 поиск खोज', description: 'Check <img src=x onerror=alert(1)> safety' } })).data
+  assert.equal((await send('PATCH', '/cards/' + c1.id, { ...leadA, body: { revision: c1.revision, status: 'working', assignee: peerA.id } })).status, 200)
+  let r = await send('PATCH', '/cards/' + c1.id, { ...peerA, body: { revision: 2, status: 'review', commit: 'cd26e5c90c4a8cf2f17783b6980f908cd99885c4', evidence: 'Verified <img src=x onerror=alert(1)> safely' } })
+  assert.equal(r.status, 200)
+  checkFts()
+  r = await send('PATCH', '/cards/' + c1.id, { ...leadA, body: { revision: 3, status: 'done' } })
+  assert.equal(r.status, 200)
+  checkFts()
+  r = await send('PATCH', '/cards/' + c1.id, { ...leadA, body: { revision: 4, status: 'ready' } })
+  assert.equal(r.status, 200)
+  checkFts()
+  r = await send('PATCH', '/cards/' + c1.id, { ...leadA, body: { revision: 5, status: 'done', evidence: 'Final <img src=x onerror=alert(1)> note' } })
+  assert.equal(r.status, 200)
+  checkFts()
+
+  // Repeat across server restart
+  reopen()
+  r = await send('PATCH', '/cards/' + c1.id, { ...leadA, body: { revision: 6, status: 'review', evidence: 'Post-restart evidence' } })
+  assert.equal(r.status, 200)
+  r = await send('PATCH', '/cards/' + c1.id, { ...leadA, body: { revision: 7, status: 'done', evidence: 'Post-restart final <img src=x onerror=alert(1)>' } })
+  assert.equal(r.status, 200)
+  checkFts()
+
+  // Add skill in A and overlapping word in B
+  const skA = (await send('POST', '/skills', { ...leadA, body: { name: 'fts-check', description: 'Verify café query', body: 'Run 中文文档 check on cd26e5c9' } })).data
+  assert.ok(skA.id)
+  const cB = (await send('POST', '/cards', { ...leadB, body: { title: 'Sharedword café secret-B', description: 'Belongs only to B' } })).data
+  assert.ok(cB.id)
+  checkFts()
+
+  // Multi-workshop owner without X-Cohort-Id gets 403; with X-Cohort-Id sees only that workshop
+  const combinedCookie = cookieA + '; ' + cookieB
+  assert.equal((await send('GET', '/search?q=café', { cookie: combinedCookie })).status, 403)
+  const resA = await send('GET', '/search?q=' + encodeURIComponent('café'), { cookie: combinedCookie, headers: { 'x-cohort-id': wsA } })
+  assert.equal(resA.status, 200)
+  assert.ok(resA.data.results.some(x => x.kind === 'card' && x.id === c1.id))
+  assert.ok(resA.data.results.some(x => x.kind === 'skill' && x.id === skA.id))
+  assert.ok(!resA.data.results.some(x => x.id === cB.id))
+
+  // No bm25 score and no raw evidence field leaked; HTML in snippet uses control markers (not HTML tags)
+  const htmlHit = (await send('GET', '/search?q=onerror&type=cards', leadA)).data.results[0]
+  assert.equal(htmlHit.id, c1.id)
+  assert.equal(htmlHit.rank, undefined)
+  assert.equal(htmlHit.score, undefined)
+  assert.equal(htmlHit.evidence, undefined)
+  assert.ok(htmlHit.snippet.includes('\x02onerror\x03'))
+  assert.ok(!htmlHit.snippet.includes('<b>'))
+
+  // Prefix matching on short commit hash + CJK + Cyrillic + Hindi + title-only column -1
+  assert.equal((await send('GET', '/search?q=cd26e5c9&type=cards', leadA)).data.results[0]?.id, c1.id)
+  assert.equal((await send('GET', '/search?q=' + encodeURIComponent('中文') + '&type=cards', leadA)).data.results[0]?.id, c1.id)
+  assert.equal((await send('GET', '/search?q=' + encodeURIComponent('поиск') + '&type=cards', leadA)).data.results[0]?.id, c1.id)
+  assert.equal((await send('GET', '/search?q=' + encodeURIComponent('खोज') + '&type=cards', leadA)).data.results[0]?.id, c1.id)
+
+  // Hostile FTS5 syntax never throws 500/503
+  for (const hostile of [
+    'title:foo', 'NEAR(a b)', 'alpha AND beta OR NOT gamma', 'wild*card',
+    '((foo))', 'hyphen-ated', 'a"b', '!!! ??? ...', '', '   ', 'a'.repeat(300),
+  ]) {
+    const hr = await send('GET', '/search?q=' + encodeURIComponent(hostile), leadA)
+    assert.equal(hr.status, 200, `hostile query failed: ${hostile}`)
+    assert.ok(Array.isArray(hr.data.results))
+  }
+  assert.equal((await send('GET', '/search?q=ok&type=bogus', leadA)).status, 400)
+  assert.equal((await send('GET', '/search?q=ok&status=bogus', leadA)).status, 400)
+  assert.equal((await send('GET', '/search?q=ok&limit=99', leadA)).status, 400)
+
+  // Graceful startup when FTS index build fails (simulated full DB under max_page_count)
+  reopen(() => {
+    const db = new DatabaseSync(dbPath)
+    try {
+      db.exec('DROP TABLE cards_fts; DROP TABLE skills_fts;')
+      // Install a conflicting ordinary table so CREATE VIRTUAL TABLE fails with an error during migration
+      db.exec('CREATE TABLE cards_fts (id TEXT);')
+    } finally { db.close() }
+  })
+  assert.equal((await send('GET', '/state', leadA)).status, 200)
+  assert.equal((await send('GET', '/search?q=café', leadA)).status, 503)
+})
+
+test('streaming GET /api/record/archive.zip enforces owner/cohort auth and exports valid canonical Markdown ZIP', async t => {
+  const { send, workspace, enroll } = await setup(t)
+  const cookieA = await workspace()
+  const wsA = (await send('GET', '/state', { cookie: cookieA })).data.workspaceId
+  const leadA = await enroll(cookieA, 'LeadA', 'coordinator')
+  const peerA = await enroll(cookieA, 'PeerA')
+
+  const cookieB = await workspace()
+  const leadB = await enroll(cookieB, 'LeadB', 'coordinator')
+  await send('POST', '/cards', { ...leadB, body: { title: 'Other workshop secret card' } })
+
+  const c1 = (await send('POST', '/cards', { ...leadA, body: { title: 'Ship streaming archive', description: 'Canonical export', reviewRequired: true } })).data
+  await send('PATCH', '/cards/' + c1.id, { ...leadA, body: { revision: 1, status: 'working', assignee: peerA.id } })
+  await send('PATCH', '/cards/' + c1.id, { ...peerA, body: { revision: 2, status: 'review', commit: '1234567890abcdef', evidence: 'All checks green' } })
+  await send('POST', '/cards/' + c1.id + '/reviews', { ...leadA, body: { revision: 3, verdict: 'approved', model: 'Claude', checks: 'Verified' } })
+  await send('PATCH', '/cards/' + c1.id, { ...leadA, body: { revision: 3, status: 'done' } })
+  await send('POST', '/skills', { ...leadA, body: { name: 'export-runbook', description: 'Export checklist', body: '1. Download archive.' } })
+
+  // Member and unselected owner are refused
+  assert.equal((await send('GET', '/record/archive.zip', leadA)).status, 403)
+  assert.equal((await send('GET', '/record/archive.zip', { cookie: cookieA + '; ' + cookieB })).status, 403)
+
+  // Selected owner receives valid ZIP stream containing README, card markdown (with reviews & history), and skill markdown
+  const res = await send('GET', '/record/archive.zip', { cookie: cookieA + '; ' + cookieB, headers: { 'x-cohort-id': wsA } })
+  assert.equal(res.status, 200)
+  assert.equal(res.disposition, 'attachment; filename="workshop-archive.zip"')
+  const buf = res.archive
+  assert.equal(buf.readUInt32LE(0), 0x04034b50)
+  assert.equal(buf.readUInt32LE(buf.length - 22), 0x06054b50)
+  // 3 entries: README.md, 1 card, 1 skill
+  assert.equal(buf.readUInt16LE(buf.length - 12), 3)
+  assert.equal(buf.readUInt16LE(buf.length - 14), 3)
+
+  // Parse local file headers to verify every filename, size, and payload
+  const entries = new Map()
+  let off = 0
+  while (off + 30 <= buf.length && buf.readUInt32LE(off) === 0x04034b50) {
+    const compSize = buf.readUInt32LE(off + 18)
+    const nameLen = buf.readUInt16LE(off + 26)
+    const extraLen = buf.readUInt16LE(off + 28)
+    const name = buf.subarray(off + 30, off + 30 + nameLen).toString('utf8')
+    const dataStart = off + 30 + nameLen + extraLen
+    const data = buf.subarray(dataStart, dataStart + compSize).toString('utf8')
+    entries.set(name, data)
+    off = dataStart + compSize
+  }
+  assert.equal(entries.size, 3)
+  assert.ok(entries.has('README.md'))
+  const cardPath = `cards/done/ship-streaming-archive-${c1.id.slice(0, 8)}.md`
+  assert.ok(entries.has(cardPath), [...entries.keys()].join(', '))
+  const cardMd = entries.get(cardPath)
+  assert.match(cardMd, /commit: "1234567890abcdef"/)
+  assert.match(cardMd, /## Description[\s\S]*Canonical export/)
+  assert.match(cardMd, /## Reported results[\s\S]*All checks green/)
+  assert.match(cardMd, /## Independent reviews[\s\S]*LeadA \(Claude\) · approved/)
+  assert.match(cardMd, /## History/)
+  assert.ok(entries.has('skills/export-runbook/SKILL.md'))
+  assert.match(entries.get('skills/export-runbook/SKILL.md'), /Export checklist/)
+  assert.ok(!buf.toString('utf8').includes('Other workshop secret card'))
 })

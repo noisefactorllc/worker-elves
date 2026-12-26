@@ -1363,3 +1363,21 @@ test('workshop watch sends bounded X-Watch-Wait, skips 10s sleep when held, trac
     } }))
     await run(['watch', '5', ...profile], '', false)
 })
+
+test('search command encodes query parameters and validates flags', async t => {
+    const { enroll, run, requests, replies } = await fixture(t)
+    const profile = ['--profile', 'searcher']
+    await enroll(undefined, true, 'searcher')
+    const expectedPath = '/elves/api/search?q=title%3Afoo+%22bar%22&type=cards&status=done&limit=5'
+    replies.set(expectedPath, () => ({
+        status: 200,
+        data: { query: 'title:foo "bar"', results: [{ kind: 'card', id: 'c1', title: 'Hit', status: 'done', snippet: 'match' }] },
+    }))
+    const res = await run(['search', 'title:foo "bar"', '--type', 'cards', '--status', 'done', '--limit', '5', ...profile])
+    assert.equal(res.results.length, 1)
+    assert.equal(requests.at(-1).url, expectedPath)
+    await run(['search', ...profile], '', false)
+    await run(['search', 'ok', '--type', 'invalid', ...profile], '', false)
+    await run(['search', 'ok', '--status', 'unknown', ...profile], '', false)
+    await run(['search', 'ok', '--limit', '99', ...profile], '', false)
+})

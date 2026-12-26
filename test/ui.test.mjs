@@ -1836,4 +1836,78 @@ test('dashboard views, focus restoration and small-screen dialog error visibilit
     await new Promise(r => setTimeout(r, 150))
     assert.equal(await page.eval('document.querySelector(".board.lanes").dataset.marker'), 'kept')
   })
+
+  await t.test('Record search escapes HTML snippets, preserves input focus across refreshes, opens off-page finished cards, and exposes archive export cleanly at 320px', async st => {
+    const { root } = await startApp(st, '/elves')
+    const page = await browser.newPage(st)
+    await page.cdp('Emulation.setDeviceMetricsOverride', { width: 320, height: 568, deviceScaleFactor: 1, mobile: true })
+    const code = await createLiveWorkspace(page, root)
+    const leadToken = randomBytes(32).toString('base64url')
+    const req = await fetch(root + '/api/requests', {
+      method: 'POST',
+      headers: { 'Content-Type': 'application/json', Authorization: 'Bearer ' + leadToken },
+      body: JSON.stringify({ name: 'Lead', code }),
+    }).then(r => r.json())
+    await page.eval(`fetch('${root}/api/requests/${req.id}', { method: 'POST', headers: { 'Content-Type': 'application/json' }, body: JSON.stringify({ role: 'coordinator', verification: '${req.verification}' }) })`)
+
+    // Create 52 finished cards so the oldest target card sits on Record page 2 (off page 1).
+    const oldest = await fetch(root + '/api/cards', {
+      method: 'POST',
+      headers: { 'Content-Type': 'application/json', Authorization: 'Bearer ' + leadToken },
+      body: JSON.stringify({ title: 'Needle old page card', status: 'done', evidence: 'XSS probe <img src=x onerror=window.__xss=1> needlehit' }),
+    }).then(r => r.json())
+    for (let i = 0; i < 51; i++) {
+      await fetch(root + '/api/cards', {
+        method: 'POST',
+        headers: { 'Content-Type': 'application/json', Authorization: 'Bearer ' + leadToken },
+        body: JSON.stringify({ title: 'Filler finished ' + i, status: 'done' }),
+      })
+    }
+
+    await page.eval('window.dispatchEvent(new Event("visibilitychange"))')
+    await page.focus('.tabs [data-action=record]')
+    await page.press('Enter')
+    await page.waitFor('document.querySelector("#record-search") && document.querySelector("[data-action=record-archive]")')
+
+    // Confirm no horizontal overflow at 320px and archive button works via owner cookie + X-Cohort-Id.
+    assert.ok(await page.eval('document.documentElement.scrollWidth <= document.documentElement.clientWidth'))
+    const archiveOk = await page.eval(`(async () => {
+      const cohort = sessionStorage.getItem('elves.cohort./elves')
+      const r = await fetch('${root}/api/record/archive.zip', { credentials: 'same-origin', headers: { 'X-Cohort-Id': cohort } })
+      return r.status === 200 && r.headers.get('content-type') === 'application/zip'
+    })()`)
+    assert.equal(archiveOk, true)
+
+    // Search for the off-page card, assert escaped HTML + <mark>, and verify focus/caret stay intact across a live refresh with new data.
+    await page.eval(`(() => {
+      const input = document.querySelector('#record-search')
+      input.focus()
+      input.value = 'needlehit'
+      input.setSelectionRange(3, 3)
+      input.dispatchEvent(new Event('input', { bubbles: true }))
+    })()`)
+    await page.waitFor('document.querySelector(".search-results [data-action=search-card]")')
+    assert.equal(await page.eval('window.__xss'), undefined)
+    assert.equal(await page.eval('document.querySelectorAll(".search-results img").length'), 0)
+    assert.equal(await page.eval('document.querySelector(".search-results mark")?.textContent'), 'needlehit')
+    assert.equal(await page.eval('document.activeElement?.id'), 'record-search')
+    assert.deepEqual(await page.eval('[document.activeElement.selectionStart, document.activeElement.selectionEnd]'), [3, 3])
+
+    // Add a new card to trigger a state redraw during refresh() and confirm focus + caret survive.
+    await fetch(root + '/api/cards', {
+      method: 'POST',
+      headers: { 'Content-Type': 'application/json', Authorization: 'Bearer ' + leadToken },
+      body: JSON.stringify({ title: 'Live poll change' }),
+    })
+    await page.eval('window.dispatchEvent(new Event("visibilitychange"))')
+    await new Promise(r => setTimeout(r, 200))
+    assert.equal(await page.eval('document.activeElement?.id'), 'record-search')
+    assert.deepEqual(await page.eval('[document.activeElement.selectionStart, document.activeElement.selectionEnd]'), [3, 3])
+
+    // Click the off-page finished card result -> opens dialog via GET /api/cards/:id without throwing.
+    await page.focus('.search-results [data-action=search-card]')
+    await page.press('Enter')
+    await page.waitFor('!document.querySelector("#shade").hidden && document.querySelector("#dialog-title").textContent === "Needle old page card"')
+    assert.equal(await page.eval('document.querySelector("#dialog-title").textContent'), oldest.title)
+  })
 })
