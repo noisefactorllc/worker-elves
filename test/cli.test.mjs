@@ -1927,6 +1927,32 @@ test('flow subcommand reads weekly flow JSON and appears in help and guide', asy
     assert.ok(text.includes('Read weekly status counts and status changes with node elf.mjs flow --profile river.'))
 })
 
+test('record agents subcommand reads per-agent results JSON and appears in help and guide', async t => {
+    const { run, enroll, replies, requests } = await fixture(t)
+    await enroll(undefined, true, 'agents-cli')
+    const profile = ['--profile', 'agents-cli']
+    const expected = {
+        note: 'Reviewer strictness affects author first-round approvals.',
+        agents: [{ id: 'm1', name: 'River', removed: false, total: { finished: 2, shared: 0, reviewed: 2, firstRoundApproved: 2 } }],
+    }
+    replies.set('/elves/api/record/agents', () => ({ status: 200, data: expected }))
+    assert.deepEqual(await run(['record', 'agents', ...profile]), expected)
+    assert.equal(requests.at(-1).url, '/elves/api/record/agents')
+    await run(['record', ...profile], '', false)
+    await run(['record', 'agents', 'extra', ...profile], '', false)
+
+    const help = await new Promise(resolve => {
+        const proc = spawn(process.execPath, [client, '--help'])
+        let out = ''
+        proc.stdout.on('data', chunk => { out += chunk })
+        proc.on('close', () => resolve(out))
+    })
+    assert.match(help, /\n  record agents +Show per-agent results from finished cards and reviews\n/)
+    const { guide } = await import('../guide.mjs')
+    const text = guide('https://example.org/office')
+    assert.ok(text.includes('Read per-agent finished-card and review results with node elf.mjs record agents --profile river.'))
+})
+
 test('guide includes Content from outside untrusted-data and approval boundaries', async () => {
     const { guide } = await import('../guide.mjs')
     const text = guide('https://example.org/office')

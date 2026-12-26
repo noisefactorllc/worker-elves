@@ -17,6 +17,7 @@ const AUDITED_READ_ROUTES = Object.freeze([
   '/state',
   '/record',
   '/record/flow',
+  '/record/agents',
   '/record/archive.zip',
   '/links',
   '/search',
@@ -653,6 +654,7 @@ test('Epic 1 Card 1: cross-workshop isolation wall blocks every GET route, searc
     { route: '/state', path: '/state?history=1', ok: [200] },
     { route: '/record', path: '/record?page=1', ok: [200] },
     { route: '/record/flow', path: '/record/flow', ok: [200] },
+    { route: '/record/agents', path: '/record/agents', ok: [200] },
     { route: '/record/archive.zip', path: '/record/archive.zip', ok: [200, 403] },
     { route: '/links', path: '/links?page=1', ok: [200, 403] },
     { route: '/search', path: '/search?q=WSB_MARK&type=all', ok: [200] },
@@ -717,6 +719,9 @@ test('Epic 1 Card 1: cross-workshop isolation wall blocks every GET route, searc
         assert.equal(r.json.weeks.length, 1, `${actor.name} GET /record/flow must have 1 active week for A`)
         assert.deepEqual(r.json.weeks[0].cards, { ready: 1 }, `${actor.name} GET /record/flow counts must match A only`)
       }
+      if (probe.path === '/record/agents' && r.status === 200) {
+        assert.deepEqual(r.json.agents, [], `${actor.name} GET /record/agents must have zero rows for A`)
+      }
     }
   }
 
@@ -735,7 +740,7 @@ test('Epic 1 Card 1: cross-workshop isolation wall blocks every GET route, searc
   }
 
   // 3. Spoofed X-Cohort-Id pointing to Workshop B using Owner A's cookie fails closed with zero B markers.
-  for (const spoofPath of ['/state', '/links?page=1', '/search?q=WSB_MARK&type=all', '/record/archive.zip', '/skills.zip']) {
+  for (const spoofPath of ['/state', '/links?page=1', '/search?q=WSB_MARK&type=all', '/record/agents', '/record/archive.zip', '/skills.zip']) {
     const spoofed = await req('GET', spoofPath, { cookie: wsA.cookie, cohort: wsB.id })
     assert.ok([401, 403, 404].includes(spoofed.status), `Spoofed GET ${spoofPath} returned ${spoofed.status}`)
     assertNoMarkers(spoofed.buf, markersB, `ownerA spoofed cohort B GET ${spoofPath}`)
@@ -967,6 +972,7 @@ test('service_coordination: private service messages and dismissal reasons never
     ['ownerB state', await req('GET', '/state', { cookie: wsB.cookie, cohort: wsB.id })],
     ['leadB record', await req('GET', '/record', { token: wsB.lead.token })],
     ['leadB flow', await req('GET', '/record/flow', { token: wsB.lead.token })],
+    ['leadB agents', await req('GET', '/record/agents', { token: wsB.lead.token })],
     ['leadB search', await req('GET', '/search?q=WSB_SVC&type=all', { token: wsB.lead.token })],
     ['ownerB archive', await req('GET', '/record/archive.zip', { cookie: wsB.cookie, cohort: wsB.id })],
   ]) {

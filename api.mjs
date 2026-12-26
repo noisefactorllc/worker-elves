@@ -386,6 +386,28 @@ const schema = `
     WHEN OLD.status='working' AND (NEW.status<>'working' OR NEW.assignee<>OLD.assignee) BEGIN
     DELETE FROM card_activity WHERE card=NEW.id;
   END;
+  -- Optional card classification outside cards so traits never alter card revision or board layout.
+  CREATE TABLE IF NOT EXISTS card_traits (
+    card TEXT PRIMARY KEY REFERENCES cards(id) ON DELETE CASCADE ON UPDATE CASCADE,
+    kind TEXT NOT NULL DEFAULT '' CHECK (kind IN ('', 'code', 'review', 'plan', 'text', 'research')),
+    difficulty TEXT NOT NULL DEFAULT '' CHECK (difficulty IN ('', 'low', 'high'))
+  );
+  -- Preserve each member ID's last known name after removal without merging rejoined IDs.
+  CREATE TABLE IF NOT EXISTS member_history (
+    workspace TEXT NOT NULL REFERENCES workspaces(id) ON DELETE CASCADE,
+    member TEXT NOT NULL,
+    name TEXT NOT NULL,
+    PRIMARY KEY (workspace, member)
+  );
+  CREATE TRIGGER IF NOT EXISTS remember_member_insert AFTER INSERT ON members BEGIN
+    INSERT OR REPLACE INTO member_history(workspace, member, name) VALUES(NEW.workspace, NEW.id, NEW.name);
+  END;
+  CREATE TRIGGER IF NOT EXISTS remember_member_rename AFTER UPDATE OF name ON members BEGIN
+    INSERT OR REPLACE INTO member_history(workspace, member, name) VALUES(NEW.workspace, NEW.id, NEW.name);
+  END;
+  CREATE TRIGGER IF NOT EXISTS remember_member_delete BEFORE DELETE ON members BEGIN
+    INSERT OR REPLACE INTO member_history(workspace, member, name) VALUES(OLD.workspace, OLD.id, OLD.name);
+  END;
   -- Without its last cloud worker, a workshop gets the cards of the group back.
   CREATE TRIGGER IF NOT EXISTS empty_group AFTER DELETE ON members
     WHEN OLD.role='cloud' AND NOT EXISTS (SELECT 1 FROM members WHERE workspace=OLD.workspace AND role='cloud')
@@ -566,14 +588,17 @@ function openChannels(db) {
     COMMIT;`)
 }
 
+const cardKinds = new Set(['code', 'review', 'plan', 'text', 'research'])
+const cardDifficulties = new Set(['low', 'high'])
 const cardSelect = `SELECT c.id, c.title, c.description, c.status, c.assignee, c.dependsOn, c.revision, c.evidence, c."commit", c.finishedAt,
   coalesce(ca.text,'') AS activity, ca.at AS activityAt, s.stage,
-  (p.card IS NOT NULL) AS reviewRequired, cp.name AS program
-  FROM cards c LEFT JOIN card_activity ca ON ca.card=c.id LEFT JOIN card_stages s ON s.card=c.id LEFT JOIN card_review_policy p ON p.card=c.id LEFT JOIN card_programs cp ON cp.card=c.id`
-function readCard({ stage, finishedAt, reviewRequired, program, ...card }) {
+  (p.card IS NOT NULL) AS reviewRequired, cp.name AS program,
+  coalesce(ct.kind,'') AS kind, coalesce(ct.difficulty,'') AS difficulty
+  FROM cards c LEFT JOIN card_activity ca ON ca.card=c.id LEFT JOIN card_stages s ON s.card=c.id LEFT JOIN card_review_policy p ON p.card=c.id LEFT JOIN card_programs cp ON cp.card=c.id LEFT JOIN card_traits ct ON ct.card=c.id`
+function readCard({ stage, finishedAt, reviewRequired, program, kind, difficulty, ...card }) {
   return { ...card, dependsOn: JSON.parse(card.dependsOn), ...(stage ? { stage } : {}),
     ...(finishedAt ? { finishedAt } : {}), ...(reviewRequired ? { reviewRequired: true } : {}),
-    ...(program ? { program } : {}) }
+    ...(program ? { program } : {}), ...(kind ? { kind } : {}), ...(difficulty ? { difficulty } : {}) }
 }
 
 function reviewTarget(card) {
@@ -1526,6 +1551,7 @@ function changeCard(db, workspace, actor, method, id, input, url, now = Date.now
     return { ok: true }
   }
   const allowed = ['title', 'description', 'assignee', 'dependsOn', 'status', 'commit', 'evidence', 'stage', 'reviewRequired']
+  if (actor.role === 'owner' || actor.role === 'coordinator') allowed.push('kind', 'difficulty')
   const ownCoordinatorCard = actor.role === 'coordinator' && (patch
     ? existing.assignee === actor.id && (!Object.hasOwn(input, 'assignee') || input.assignee === actor.id)
     : input.assignee === actor.id)
@@ -1535,7 +1561,32 @@ function changeCard(db, workspace, actor, method, id, input, url, now = Date.now
     allowed.push('revision')
   }
   fields(input, allowed)
+  const parseTrait = (value, valid, label) => {
+    if (value === null || value === '') return ''
+    check(typeof value === 'string' && valid.has(value), 400, `Invalid ${label}`)
+    return value
+  }
   const inputKeys = Object.keys(input)
+  const traitOnly = patch && Object.hasOwn(input, 'revision') &&
+    inputKeys.every(k => k === 'revision' || k === 'kind' || k === 'difficulty') &&
+    (Object.hasOwn(input, 'kind') || Object.hasOwn(input, 'difficulty'))
+  if (traitOnly) {
+    const nextKind = Object.hasOwn(input, 'kind') ? parseTrait(input.kind, cardKinds, 'kind') : (existing.kind || '')
+    const nextDifficulty = Object.hasOwn(input, 'difficulty') ? parseTrait(input.difficulty, cardDifficulties, 'difficulty') : (existing.difficulty || '')
+    if (nextKind || nextDifficulty) {
+      db.prepare('INSERT OR REPLACE INTO card_traits(card,kind,difficulty) VALUES(?,?,?)').run(existing.id, nextKind, nextDifficulty)
+    } else {
+      db.prepare('DELETE FROM card_traits WHERE card=?').run(existing.id)
+    }
+    const updated = { ...existing }
+    if (nextKind) updated.kind = nextKind
+    else delete updated.kind
+    if (nextDifficulty) updated.difficulty = nextDifficulty
+    else delete updated.difficulty
+    const { summary } = loadCardReviews(db, updated)
+    if (summary) updated.review = summary
+    return updated
+  }
   if (patch && inputKeys.length === 2 && Object.hasOwn(input, 'revision') && Object.hasOwn(input, 'activity')) {
     const nextActivity = text(input.activity, 'activity', 120)
     check(!/[\p{Cc}\p{Zl}\p{Zp}]/u.test(nextActivity), 400, 'Invalid activity')
@@ -1564,6 +1615,8 @@ function changeCard(db, workspace, actor, method, id, input, url, now = Date.now
   if (existing?.reviewRequired && !reviewRequired) {
     check(actor.role === 'owner', 403, 'Only the owner can remove a card review requirement')
   }
+  const nextKind = Object.hasOwn(input, 'kind') ? parseTrait(input.kind, cardKinds, 'kind') : (existing?.kind || '')
+  const nextDifficulty = Object.hasOwn(input, 'difficulty') ? parseTrait(input.difficulty, cardDifficulties, 'difficulty') : (existing?.difficulty || '')
   const card = {
     title: '', description: '', assignee: '', dependsOn: [], status: 'ready', commit: '', evidence: '',
     activity: '', activityAt: null,
@@ -1571,6 +1624,8 @@ function changeCard(db, workspace, actor, method, id, input, url, now = Date.now
   }
   delete card.reviewRequired
   delete card.review
+  delete card.kind
+  delete card.difficulty
   const program = existing?.program ?? (actor.role === 'feed' ? (actor.name || '') : '')
   delete card.program
   // A stage alone moves the card to the status of that stage. A card keeps its stage while it
@@ -1711,6 +1766,11 @@ function changeCard(db, workspace, actor, method, id, input, url, now = Date.now
   }
   if (reviewRequired) db.prepare('INSERT OR IGNORE INTO card_review_policy(card) VALUES(?)').run(card.id)
   else db.prepare('DELETE FROM card_review_policy WHERE card=?').run(card.id)
+  if (nextKind || nextDifficulty) {
+    db.prepare('INSERT OR REPLACE INTO card_traits(card,kind,difficulty) VALUES(?,?,?)').run(card.id, nextKind, nextDifficulty)
+  } else {
+    db.prepare('DELETE FROM card_traits WHERE card=?').run(card.id)
+  }
   if (addedAuthors.size) {
     const recordAuthor = db.prepare('INSERT OR IGNORE INTO card_authors(card,actor) VALUES(?,?)')
     for (const authorId of addedAuthors) recordAuthor.run(card.id, authorId)
@@ -1727,6 +1787,8 @@ function changeCard(db, workspace, actor, method, id, input, url, now = Date.now
   else delete card.finishedAt
   if (reviewRequired) card.reviewRequired = true
   if (program) card.program = program
+  if (nextKind) card.kind = nextKind
+  if (nextDifficulty) card.difficulty = nextDifficulty
   const { summary } = loadCardReviews(db, card)
   if (summary) card.review = summary
   return card
@@ -1955,6 +2017,192 @@ function weeklyFlow(db, workspace, now, weeks = 12) {
   return { weeks: first < 0 ? [] : result.slice(first), historyLimitBytes: recordBudget }
 }
 
+const agentResultsNote = "Reviewer strictness affects author first-round approvals; read author results alongside each reviewer's changes-requested share. Below 10 items, counts are shown without percentages."
+function medianValue(samples) {
+  if (!samples.length) return null
+  const sorted = [...samples].sort((a, b) => a - b)
+  const mid = Math.floor(sorted.length / 2)
+  return sorted.length % 2 ? sorted[mid] : Math.round((sorted[mid - 1] + sorted[mid]) / 2)
+}
+function makeAgentBucket() {
+  return { finished: 0, shared: 0, reviewed: 0, firstRoundApproved: 0, totalRounds: 0, toReview: [], toDone: [] }
+}
+function finishAgentBucket(bucket) {
+  return {
+    finished: bucket.finished,
+    shared: bucket.shared,
+    reviewed: bucket.reviewed,
+    firstRoundApproved: bucket.firstRoundApproved,
+    ...(bucket.reviewed >= 10 ? { firstRoundPercent: Math.round((bucket.firstRoundApproved / bucket.reviewed) * 1000) / 10 } : {}),
+    rounds: {
+      cards: bucket.reviewed,
+      total: bucket.totalRounds,
+      average: bucket.reviewed ? Math.round((bucket.totalRounds / bucket.reviewed) * 100) / 100 : null,
+    },
+    workingToFirstReview: { cards: bucket.toReview.length, medianMs: medianValue(bucket.toReview) },
+    workingToDone: { cards: bucket.toDone.length, medianMs: medianValue(bucket.toDone) },
+  }
+}
+function agentResults(db, workspace, actor) {
+  const activeNames = new Map()
+  for (const row of db.prepare('SELECT id, name FROM members WHERE workspace=?').iterate(workspace)) {
+    activeNames.set(row.id, row.name)
+  }
+  const knownNames = new Map(activeNames)
+  const hasTable = name => Boolean(db.prepare("SELECT 1 FROM sqlite_master WHERE type='table' AND name=?").get(name))
+  if (hasTable('member_history')) {
+    for (const row of db.prepare('SELECT member, name FROM member_history WHERE workspace=?').iterate(workspace)) {
+      if (!knownNames.has(row.member) && row.name) knownNames.set(row.member, row.name)
+    }
+  }
+  const finishedCards = db.prepare("SELECT id, assignee, finishedAt FROM cards WHERE workspace=? AND status='done'").all(workspace)
+  const finishedById = new Map(finishedCards.map(c => [c.id, c]))
+
+  const traitsByCard = new Map()
+  if (finishedById.size && hasTable('card_traits')) {
+    for (const row of db.prepare("SELECT ct.card, ct.kind, ct.difficulty FROM card_traits ct JOIN cards c ON c.id=ct.card WHERE c.workspace=? AND c.status='done'").iterate(workspace)) {
+      traitsByCard.set(row.card, row)
+    }
+  }
+
+  const authorsByCard = new Map()
+  for (const row of db.prepare('SELECT ca.card, ca.actor FROM card_authors ca JOIN cards c ON c.id=ca.card WHERE c.workspace=?').iterate(workspace)) {
+    let set = authorsByCard.get(row.card)
+    if (!set) authorsByCard.set(row.card, set = new Set())
+    set.add(row.actor)
+  }
+
+  const reviewsByCard = new Map()
+  const reviewerStats = new Map()
+  for (const row of db.prepare('SELECT card, reviewerId, reviewer, verdict, "commit", criteriaHash, evidenceHash, createdAt FROM card_reviews WHERE workspace=? ORDER BY createdAt, rowid').iterate(workspace)) {
+    if (!knownNames.has(row.reviewerId) && row.reviewer) knownNames.set(row.reviewerId, row.reviewer)
+    const cardAuthors = authorsByCard.get(row.card)
+    if (cardAuthors?.has(row.reviewerId)) continue
+    let rev = reviewerStats.get(row.reviewerId)
+    if (!rev) reviewerStats.set(row.reviewerId, rev = { verdicts: 0, changesRequested: 0 })
+    rev.verdicts++
+    if (row.verdict === 'changes_requested') rev.changesRequested++
+    if (finishedById.has(row.card)) {
+      let list = reviewsByCard.get(row.card)
+      if (!list) reviewsByCard.set(row.card, list = [])
+      list.push(row)
+    }
+  }
+
+  const timingByCard = new Map()
+  if (finishedById.size) {
+    for (const row of db.prepare("SELECT card, at, status FROM card_changes WHERE workspace=? AND status IN ('working','review','done') ORDER BY id").iterate(workspace)) {
+      if (!finishedById.has(row.card)) continue
+      let t = timingByCard.get(row.card)
+      if (!t) timingByCard.set(row.card, t = { workingAt: null, reviewAt: null, doneAt: null })
+      if (row.status === 'working' && t.workingAt === null) t.workingAt = row.at
+      else if (row.status === 'review' && t.workingAt !== null && t.reviewAt === null && row.at >= t.workingAt) t.reviewAt = row.at
+      else if (row.status === 'done') t.doneAt = row.at
+    }
+  }
+
+  const byAgent = new Map()
+  const getAgent = id => {
+    let entry = byAgent.get(id)
+    if (!entry) byAgent.set(id, entry = { total: makeAgentBucket(), byKind: new Map(), byDifficulty: new Map() })
+    return entry
+  }
+  const addToBucket = (bucket, { isShared, reviewed, firstRound, rounds, toReviewMs, toDoneMs }) => {
+    bucket.finished++
+    if (isShared) bucket.shared++
+    if (reviewed) {
+      bucket.reviewed++
+      if (firstRound) bucket.firstRoundApproved++
+      bucket.totalRounds += rounds
+    }
+    if (toReviewMs !== null) bucket.toReview.push(toReviewMs)
+    if (toDoneMs !== null) bucket.toDone.push(toDoneMs)
+  }
+
+  const fallbackAssigneeStmt = db.prepare("SELECT assignee FROM card_changes WHERE card=? AND assignee IS NOT NULL AND assignee<>'' ORDER BY id DESC LIMIT 1")
+  for (const card of finishedCards) {
+    const trait = traitsByCard.get(card.id)
+    const kind = trait?.kind || 'unspecified'
+    const difficulty = trait?.difficulty || 'unspecified'
+    const rawAuthors = [...(authorsByCard.get(card.id) || [])].filter(a => a && a !== 'owner' && a !== cloudGroup)
+    const concreteAssignee = card.assignee && card.assignee !== cloudGroup ? card.assignee : ''
+    let authors
+    if (kind === 'review' && concreteAssignee) {
+      authors = [concreteAssignee]
+    } else if (rawAuthors.length) {
+      authors = rawAuthors
+    } else if (concreteAssignee) {
+      authors = [concreteAssignee]
+    } else {
+      continue
+    }
+    if (concreteAssignee && !knownNames.has(concreteAssignee)) {
+      const seen = fallbackAssigneeStmt.get(card.id)?.assignee
+      if (seen && seen !== 'Next free worker') knownNames.set(concreteAssignee, seen)
+    }
+    const reviews = reviewsByCard.get(card.id) || []
+    let rounds = 0
+    let prevTarget = ''
+    let prevWasChanges = false
+    for (const r of reviews) {
+      const target = `${r.commit}|${r.criteriaHash}|${r.evidenceHash}`
+      if (rounds === 0 || prevWasChanges || target !== prevTarget) rounds++
+      prevTarget = target
+      prevWasChanges = r.verdict === 'changes_requested'
+    }
+    const reviewed = reviews.length > 0
+    const firstRound = reviewed && rounds === 1 && !reviews.some(r => r.verdict === 'changes_requested')
+    const timing = timingByCard.get(card.id)
+    const workingAt = timing?.workingAt ?? null
+    const doneAt = card.finishedAt ?? timing?.doneAt ?? null
+    const toReviewMs = workingAt !== null && timing?.reviewAt !== null && timing.reviewAt >= workingAt ? timing.reviewAt - workingAt : null
+    const toDoneMs = workingAt !== null && doneAt !== null && doneAt >= workingAt ? doneAt - workingAt : null
+    const sample = { isShared: authors.length > 1, reviewed, firstRound, rounds, toReviewMs, toDoneMs }
+    for (const authorId of authors) {
+      const entry = getAgent(authorId)
+      addToBucket(entry.total, sample)
+      let kb = entry.byKind.get(kind)
+      if (!kb) entry.byKind.set(kind, kb = makeAgentBucket())
+      addToBucket(kb, sample)
+      let dbucket = entry.byDifficulty.get(difficulty)
+      if (!dbucket) entry.byDifficulty.set(difficulty, dbucket = makeAgentBucket())
+      addToBucket(dbucket, sample)
+    }
+  }
+
+  for (const reviewerId of reviewerStats.keys()) getAgent(reviewerId)
+
+  const selfOnly = actor.role === 'member' || actor.role === 'cloud'
+  const ids = [...byAgent.keys()].filter(id => !selfOnly || id === actor.id)
+  const agents = ids.map(id => {
+    const entry = byAgent.get(id)
+    const rev = reviewerStats.get(id) || { verdicts: 0, changesRequested: 0 }
+    const byKind = {}
+    for (const key of ['code', 'review', 'plan', 'text', 'research', 'unspecified']) {
+      if (entry.byKind.has(key)) byKind[key] = finishAgentBucket(entry.byKind.get(key))
+    }
+    const byDifficulty = {}
+    for (const key of ['low', 'high', 'unspecified']) {
+      if (entry.byDifficulty.has(key)) byDifficulty[key] = finishAgentBucket(entry.byDifficulty.get(key))
+    }
+    return {
+      id,
+      name: knownNames.get(id) || '',
+      removed: !activeNames.has(id),
+      total: finishAgentBucket(entry.total),
+      byKind,
+      byDifficulty,
+      asReviewer: {
+        verdicts: rev.verdicts,
+        changesRequested: rev.changesRequested,
+        ...(rev.verdicts >= 10 ? { changesRequestedPercent: Math.round((rev.changesRequested / rev.verdicts) * 1000) / 10 } : {}),
+      },
+    }
+  }).sort((a, b) => a.name.localeCompare(b.name) || a.id.localeCompare(b.id))
+
+  return { note: agentResultsNote, agents }
+}
+
 // These need the finishedAt column, which an older database gets after the schema.
 const recordSchema = `
   CREATE INDEX IF NOT EXISTS finished_cards ON cards(workspace,finishedAt) WHERE status='done';
@@ -2105,6 +2353,8 @@ export function createApi({ dbPath, origin, basePath, trustProxy = false, client
   }
   db.exec('CREATE UNIQUE INDEX IF NOT EXISTS watch_events_vacancy_card ON watch_events(workspace, card) WHERE recipient IS NULL')
   db.exec(recordSchema)
+  db.exec(`INSERT OR IGNORE INTO member_history(workspace, member, name) SELECT workspace, id, name FROM members;
+    INSERT OR IGNORE INTO member_history(workspace, member, name) SELECT workspace, reviewerId, reviewer FROM card_reviews;`)
   let searchAvailable = true
   if (lacks('cards_fts', 'title') || lacks('skills_fts', 'name')) {
     try {
@@ -3216,6 +3466,12 @@ export function createApi({ dbPath, origin, basePath, trustProxy = false, client
     if (method === 'GET' && path === '/record/flow') {
       flowCalls(workspace)
       return weeklyFlow(db, workspace, now)
+    }
+    if (method === 'GET' && path === '/record/agents') {
+      check(!isOwner || selected === workspace, 403, 'Select a workshop as its owner')
+      check(['owner', 'coordinator', 'member', 'cloud'].includes(actor.role), 403, 'Not allowed')
+      flowCalls(workspace)
+      return agentResults(db, workspace, actor)
     }
     if (method === 'GET' && path === '/record/archive.zip') {
       check(!isOwner || selected === workspace, 403, 'Select a workshop as its owner')

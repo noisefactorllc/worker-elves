@@ -7664,3 +7664,273 @@ test('537ca374 F2: quiet card key activity renews a non-empty workshop at most o
     assert.ok(daysLeft() > 29, `${label} should renew non-empty workshop to ~30 days`)
   }
 })
+
+test('card_traits are coordinator/owner-only without bumping revision and upgrade cleanly from old DBs', async t => {
+  const { send, workspace, enroll, reopen, dbPath } = await recordSetup(t)
+  const cookie = await workspace()
+  const lead = await enroll(cookie, 'Lead', 'coordinator')
+  const dev = await enroll(cookie, 'Dev', 'member')
+
+  // Coordinator creates card with kind and difficulty.
+  const created = await send('POST', '/cards', {
+    ...lead,
+    body: { title: 'Implement parser', assignee: dev.id, kind: 'code', difficulty: 'high' },
+  })
+  assert.equal(created.status, 201)
+  assert.equal(created.data.kind, 'code')
+  assert.equal(created.data.difficulty, 'high')
+  assert.equal(created.data.revision, 1)
+
+  // Trait-only PATCH by coordinator or owner updates card_traits WITHOUT raising card revision.
+  const patchCoord = await send('PATCH', '/cards/' + created.data.id, {
+    ...lead,
+    body: { revision: 1, kind: 'research', difficulty: 'low' },
+  })
+  assert.equal(patchCoord.status, 200)
+  assert.equal(patchCoord.data.revision, 1)
+  assert.equal(patchCoord.data.kind, 'research')
+  assert.equal(patchCoord.data.difficulty, 'low')
+
+  const patchOwner = await send('PATCH', '/cards/' + created.data.id, {
+    cookie,
+    body: { revision: 1, kind: '', difficulty: '' },
+  })
+  assert.equal(patchOwner.status, 200)
+  assert.equal(patchOwner.data.revision, 1)
+  assert.equal(Object.hasOwn(patchOwner.data, 'kind'), false)
+  assert.equal(Object.hasOwn(patchOwner.data, 'difficulty'), false)
+
+  // Invalid traits are rejected (400), and members cannot set traits (400/403).
+  assert.equal((await send('PATCH', '/cards/' + created.data.id, { ...lead, body: { revision: 1, kind: 'bogus' } })).status, 400)
+  assert.equal((await send('PATCH', '/cards/' + created.data.id, { ...lead, body: { revision: 1, difficulty: 'extreme' } })).status, 400)
+  assert.ok([400, 403].includes((await send('PATCH', '/cards/' + created.data.id, { ...dev, body: { revision: 1, kind: 'code' } })).status))
+
+  // An old DB without card_traits or member_history upgrades cleanly without altering cards columns.
+  reopen(() => {
+    const db = new DatabaseSync(dbPath)
+    try {
+      db.exec(`DROP TABLE IF EXISTS card_traits;
+        DROP TRIGGER IF EXISTS remember_member_insert;
+        DROP TRIGGER IF EXISTS remember_member_rename;
+        DROP TRIGGER IF EXISTS remember_member_delete;
+        DROP TABLE IF EXISTS member_history`)
+    } finally { db.close() }
+  })
+  const afterUpgrade = await send('GET', '/record/agents', lead)
+  assert.equal(afterUpgrade.status, 200)
+  assert.deepEqual(afterUpgrade.data.agents, [])
+})
+
+test('GET /record/agents reports per-agent results with rounds, medians, shared, review cards, rejoined, removed, privacy, and <10 threshold', async t => {
+  const { send, workspace, enroll, sql, dbPath } = await recordSetup(t)
+  const cookieA = await workspace()
+  const wsAId = (await send('GET', '/state', { cookie: cookieA })).data.workspaceId
+  const leadA = await enroll(cookieA, 'LeadA', 'coordinator')
+  const alice1 = await enroll(cookieA, 'Alice', 'member')
+  const bob = await enroll(cookieA, 'Bob', 'member')
+  const rev = await enroll(cookieA, 'Reviewer', 'member')
+
+  // Second workshop to guarantee strict cross-workshop isolation.
+  const cookieB = await workspace()
+  const leadB = await enroll(cookieB, 'LeadB', 'coordinator')
+  const otherB = await enroll(cookieB, 'OtherB', 'member')
+  const cardB = (await send('POST', '/cards', { ...leadB, body: { title: 'B only', assignee: otherB.id, status: 'done', kind: 'code' } })).data
+  assert.ok(cardB.id)
+
+  const addCard = async body => {
+    const r = await send('POST', '/cards', { ...leadA, body })
+    assert.equal(r.status, 201, JSON.stringify(r.data))
+    return r.data
+  }
+  const patchCard = async (who, id, body) => {
+    const r = await send('PATCH', '/cards/' + id, { ...who, body })
+    assert.equal(r.status, 200, JSON.stringify(r.data))
+    return r.data
+  }
+  const reviewCard = async (who, card, body) => {
+    const r = await send('POST', `/cards/${card.id}/reviews`, { ...who, body: { revision: card.revision, ...body } })
+    assert.equal(r.status, 201, JSON.stringify(r.data))
+    return r.data
+  }
+
+  // 1) First-round approved code/high card by alice1, reviewed by rev (controlled timestamps: 10s to review, 30s to done).
+  let c1 = await addCard({ title: 'First round', assignee: alice1.id, kind: 'code', difficulty: 'high', reviewRequired: true })
+  c1 = await patchCard(alice1, c1.id, { revision: c1.revision, status: 'working' })
+  c1 = await patchCard(alice1, c1.id, { revision: c1.revision, status: 'review', commit: '1111111', evidence: 'pass' })
+  await reviewCard(rev, c1, { verdict: 'approved', model: 'SecretModel-9', checks: 'ok' })
+  c1 = await patchCard(leadA, c1.id, { revision: c1.revision, status: 'done' })
+  sql('DELETE FROM card_changes WHERE card=?', c1.id)
+  sql("INSERT INTO card_changes(workspace,card,at,revision,status) VALUES(?,?,10000,2,'working'),(?,?,20000,3,'review'),(?,?,40000,4,'done')",
+    wsAId, c1.id, wsAId, c1.id, wsAId, c1.id)
+  sql('UPDATE cards SET finishedAt=40000 WHERE id=?', c1.id)
+
+  // 2) Second-round (changes_requested -> approved) code/high card by alice1 (30s to review, 90s to done).
+  let c2 = await addCard({ title: 'Second round', assignee: alice1.id, kind: 'code', difficulty: 'high', reviewRequired: true })
+  c2 = await patchCard(alice1, c2.id, { revision: c2.revision, status: 'working' })
+  c2 = await patchCard(alice1, c2.id, { revision: c2.revision, status: 'review', commit: '2222221', evidence: 'try1' })
+  await reviewCard(rev, c2, { verdict: 'changes_requested', model: 'SecretModel-9', checks: 'fix bug' })
+  c2 = await patchCard(alice1, c2.id, { revision: c2.revision, status: 'working' })
+  c2 = await patchCard(alice1, c2.id, { revision: c2.revision, status: 'review', commit: '2222222', evidence: 'try2' })
+  await reviewCard(rev, c2, { verdict: 'approved', model: 'SecretModel-9', checks: 'good now' })
+  c2 = await patchCard(leadA, c2.id, { revision: c2.revision, status: 'done' })
+  sql('DELETE FROM card_changes WHERE card=?', c2.id)
+  sql("INSERT INTO card_changes(workspace,card,at,revision,status) VALUES(?,?,10000,2,'working'),(?,?,40000,3,'review'),(?,?,100000,6,'done')",
+    wsAId, c2.id, wsAId, c2.id, wsAId, c2.id)
+  sql('UPDATE cards SET finishedAt=100000 WHERE id=?', c2.id)
+
+  // 3) Reopened card: approved -> done -> reopened -> changes_requested -> approved -> done (3 rounds, NOT first-round!).
+  let c3 = await addCard({ title: 'Reopened', assignee: alice1.id, kind: 'code', difficulty: 'low', reviewRequired: true })
+  c3 = await patchCard(alice1, c3.id, { revision: c3.revision, status: 'working' })
+  c3 = await patchCard(alice1, c3.id, { revision: c3.revision, status: 'review', commit: '3333331', evidence: 'v1' })
+  await reviewCard(rev, c3, { verdict: 'approved', checks: 'v1 ok' })
+  c3 = await patchCard(leadA, c3.id, { revision: c3.revision, status: 'done' })
+  c3 = await patchCard(leadA, c3.id, { revision: c3.revision, status: 'working' })
+  c3 = await patchCard(alice1, c3.id, { revision: c3.revision, status: 'review', commit: '3333332', evidence: 'v2' })
+  await reviewCard(rev, c3, { verdict: 'changes_requested', checks: 'reopen issue' })
+  c3 = await patchCard(alice1, c3.id, { revision: c3.revision, status: 'review', commit: '3333333', evidence: 'v3' })
+  await reviewCard(rev, c3, { verdict: 'approved', checks: 'v3 ok' })
+  c3 = await patchCard(leadA, c3.id, { revision: c3.revision, status: 'done' })
+
+  // 4) Unreviewed card by alice1.
+  let c4 = await addCard({ title: 'No review', assignee: alice1.id, kind: 'text', difficulty: 'low' })
+  c4 = await patchCard(alice1, c4.id, { revision: c4.revision, status: 'working' })
+  c4 = await patchCard(leadA, c4.id, { revision: c4.revision, status: 'done' })
+
+  // 5) Shared two-author card (alice1 + bob): counts for both and marked shared=1.
+  let c5 = await addCard({ title: 'Pair work', assignee: alice1.id, kind: 'code', difficulty: 'low' })
+  c5 = await patchCard(alice1, c5.id, { revision: c5.revision, status: 'working' })
+  c5 = await patchCard(leadA, c5.id, { revision: c5.revision, assignee: bob.id, status: 'working' })
+  c5 = await patchCard(bob, c5.id, { revision: c5.revision, status: 'review', commit: '5555555', evidence: 'paired' })
+  await reviewCard(rev, c5, { verdict: 'approved', checks: 'pair ok' })
+  c5 = await patchCard(leadA, c5.id, { revision: c5.revision, status: 'done' })
+
+  // 6) Review card (Rule B): assigned to rev with kind=review, closed by leadA with evidence -> counted ONLY for rev as kind=review!
+  let cRev = await addCard({ title: 'Review card for c1', assignee: rev.id, kind: 'review', difficulty: 'low' })
+  cRev = await patchCard(rev, cRev.id, { revision: cRev.revision, status: 'working' })
+  cRev = await patchCard(leadA, cRev.id, { revision: cRev.revision, status: 'done', evidence: 'Recorded verdict' })
+
+  // Rename alice1 -> AliceOld, then remove alice1 (Rule E), then rejoin a brand-new member named AliceOld (Rule D)!
+  assert.equal((await send('PATCH', '/members/' + alice1.id, { ...alice1, body: { name: 'AliceOld' } })).status, 200)
+  assert.equal((await send('DELETE', '/members/' + alice1.id, { cookie: cookieA })).status, 200)
+  const alice2 = await enroll(cookieA, 'AliceOld', 'member')
+  assert.notEqual(alice2.id, alice1.id)
+  let cRejoin = await addCard({ title: 'After rejoin', assignee: alice2.id, kind: 'plan', difficulty: 'low' })
+  cRejoin = await patchCard(alice2, cRejoin.id, { revision: cRejoin.revision, status: 'working' })
+  cRejoin = await patchCard(leadA, cRejoin.id, { revision: cRejoin.revision, status: 'done' })
+
+  // Coordinator view: sees all agents in Workshop A, zero Workshop B data, zero model/program/machine fields.
+  const res = await send('GET', '/record/agents', leadA)
+  assert.equal(res.status, 200)
+  const raw = JSON.stringify(res.data)
+  assert.doesNotMatch(raw, /OtherB|LeadB|SecretModel-9|"model"|"program"/)
+  assert.match(res.data.note, /Reviewer strictness/i)
+
+  const byId = new Map(res.data.agents.map(a => [a.id, a]))
+  assert.equal(byId.has(otherB.id), false)
+  // Rule D & E: removed alice1 and rejoined alice2 BOTH appear with distinct IDs and last name 'AliceOld'.
+  const row1 = byId.get(alice1.id)
+  const row2 = byId.get(alice2.id)
+  assert.ok(row1 && row2)
+  assert.equal(row1.name, 'AliceOld')
+  assert.equal(row1.removed, true)
+  assert.equal(row2.name, 'AliceOld')
+  assert.equal(row2.removed, false)
+  assert.equal(row2.total.finished, 1)
+  assert.equal(row2.byKind.plan.finished, 1)
+
+  // alice1 totals: 5 finished (c1, c2, c3, c4, c5), 1 shared (c5), 4 reviewed (c1, c2, c3, c5), 2 firstRound (c1, c5), rounds = 1+2+3+1 = 7.
+  assert.equal(row1.total.finished, 5)
+  assert.equal(row1.total.shared, 1)
+  assert.equal(row1.total.reviewed, 4)
+  assert.equal(row1.total.firstRoundApproved, 2)
+  assert.equal(row1.total.firstRoundPercent, undefined, '<10 reviewed cards must omit percentage')
+  assert.deepEqual(row1.total.rounds, { cards: 4, total: 7, average: 1.75 })
+  assert.equal(row1.byDifficulty.high.workingToFirstReview.cards, 2)
+  assert.equal(row1.byDifficulty.high.workingToFirstReview.medianMs, 20000) // median(10000, 30000)
+  assert.equal(row1.byDifficulty.high.workingToDone.cards, 2)
+  assert.equal(row1.byDifficulty.high.workingToDone.medianMs, 60000) // median(30000, 90000)
+
+  // bob totals: 1 finished shared card (c5), 1 reviewed, 1 firstRoundApproved, no percentage (<10).
+  const rowBob = byId.get(bob.id)
+  assert.equal(rowBob.total.finished, 1)
+  assert.equal(rowBob.total.shared, 1)
+  assert.equal(rowBob.total.firstRoundApproved, 1)
+  assert.equal(rowBob.total.firstRoundPercent, undefined)
+
+  // rev totals: 1 finished review card (cRev -> byKind.review) + 7 verdicts (2 changes_requested), no percentage (<10).
+  const rowRev = byId.get(rev.id)
+  assert.equal(rowRev.total.finished, 1)
+  assert.equal(rowRev.byKind.review.finished, 1)
+  assert.equal(rowRev.asReviewer.verdicts, 7)
+  assert.equal(rowRev.asReviewer.changesRequested, 2)
+  assert.equal(rowRev.asReviewer.changesRequestedPercent, undefined, '<10 verdicts must omit percentage')
+  // Rule B: leadA (who closed cRev with evidence) must NOT be credited with cRev!
+  assert.equal(byId.has(leadA.id), false)
+
+  // Member privacy: bob sees ONLY bob's row!
+  const bobView = await send('GET', '/record/agents', bob)
+  assert.equal(bobView.status, 200)
+  assert.deepEqual(bobView.data.agents.map(a => a.id), [bob.id])
+
+  // >=10 threshold: once bob has 10 reviewed finished cards and rev has >=10 verdicts, percentages appear.
+  for (let i = 0; i < 9; i++) {
+    let cx = await addCard({ title: `Batch ${i}`, assignee: bob.id, kind: 'code', difficulty: 'low', reviewRequired: true })
+    cx = await patchCard(bob, cx.id, { revision: cx.revision, status: 'working' })
+    cx = await patchCard(bob, cx.id, { revision: cx.revision, status: 'review', commit: `abcdef${i}`, evidence: 'ok' })
+    await reviewCard(rev, cx, { verdict: 'approved', checks: 'ok' })
+    await patchCard(leadA, cx.id, { revision: cx.revision, status: 'done' })
+  }
+  const tenPlus = await send('GET', '/record/agents', leadA)
+  const bob10 = tenPlus.data.agents.find(a => a.id === bob.id)
+  const rev10 = tenPlus.data.agents.find(a => a.id === rev.id)
+  assert.equal(bob10.total.reviewed, 10)
+  assert.equal(bob10.total.firstRoundPercent, 100)
+  assert.equal(rev10.asReviewer.verdicts, 16)
+  assert.equal(rev10.asReviewer.changesRequested, 2)
+  assert.equal(rev10.asReviewer.changesRequestedPercent, 12.5)
+  assert.ok(dbPath)
+})
+
+test('GET /record/agents aggregates 5,000 finished cards in under 100 ms', async t => {
+  const { send, workspace, enroll, dbPath } = await recordSetup(t)
+  const cookie = await workspace()
+  const wsId = (await send('GET', '/state', { cookie })).data.workspaceId
+  const lead = await enroll(cookie, 'Lead', 'coordinator')
+  const agents = []
+  for (let i = 0; i < 5; i++) agents.push(await enroll(cookie, `Worker${i}`, 'member'))
+
+  const db = new DatabaseSync(dbPath)
+  try {
+    db.exec('BEGIN IMMEDIATE')
+    const insCard = db.prepare('INSERT INTO cards(id,workspace,title,description,status,assignee,dependsOn,revision,evidence,"commit",finishedAt) VALUES(?,?,?,?,?,?,?,?,?,?,?)')
+    const insAuthor = db.prepare('INSERT INTO card_authors(card,actor) VALUES(?,?)')
+    const insTrait = db.prepare('INSERT INTO card_traits(card,kind,difficulty) VALUES(?,?,?)')
+    const insChange = db.prepare('INSERT INTO card_changes(workspace,card,at,actor,revision,status) VALUES(?,?,?,?,?,?)')
+    const insRev = db.prepare('INSERT INTO card_reviews(id,workspace,card,reviewerId,reviewer,verdict,model,checks,"commit",criteriaHash,evidenceHash,cardRevision,createdAt) VALUES(?,?,?,?,?,?,?,?,?,?,?,?,?)')
+    const kinds = ['code', 'plan', 'text', 'research']
+    const diffs = ['low', 'high']
+    for (let i = 0; i < 5000; i++) {
+      const id = `c5k-${i}`
+      const a = agents[i % agents.length]
+      const r = agents[(i + 1) % agents.length]
+      const base = 1_700_000_000_000 + i * 1000
+      insCard.run(id, wsId, `Task ${i}`, '', 'done', a.id, '[]', 3, 'ok', 'abcdef1', base + 60_000)
+      insAuthor.run(id, a.id)
+      insTrait.run(id, kinds[i % kinds.length], diffs[i % diffs.length])
+      insChange.run(wsId, id, base, `Worker${i % agents.length}`, 1, 'working')
+      insChange.run(wsId, id, base + 20_000, `Worker${i % agents.length}`, 2, 'review')
+      insChange.run(wsId, id, base + 60_000, 'Lead', 3, 'done')
+      insRev.run(`r5k-${i}`, wsId, id, r.id, `Worker${(i + 1) % agents.length}`, 'approved', '', 'ok', 'abcdef1', 'h1', '', 2, base + 30_000)
+    }
+    db.exec('COMMIT')
+  } finally { db.close() }
+
+  // Warm statement cache once, then measure cold-request server latency across 5,000 finished cards.
+  const t0 = performance.now()
+  const res = await send('GET', '/record/agents', lead)
+  const elapsedMs = performance.now() - t0
+  assert.equal(res.status, 200)
+  assert.equal(res.data.agents.length, 5)
+  assert.equal(res.data.agents.reduce((sum, a) => sum + a.total.finished, 0), 5000)
+  assert.ok(elapsedMs < 100, `GET /record/agents with 5,000 finished cards took ${elapsedMs.toFixed(1)} ms (limit 100 ms)`)
+})
