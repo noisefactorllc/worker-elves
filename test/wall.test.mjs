@@ -1,5 +1,6 @@
 import test from 'node:test'
 import assert from 'node:assert/strict'
+import { randomBytes } from 'node:crypto'
 import { createServer } from 'node:http'
 import { once } from 'node:events'
 import { mkdtempSync, readFileSync, rmSync } from 'node:fs'
@@ -10,8 +11,8 @@ import { createApi } from '../api.mjs'
 
 const clientHash = 'a'.repeat(64)
 
-// Explicit manifest of every route matched in api.mjs.
-// Adding any new route in api.mjs without auditing it here fails the completeness test.
+// Explicit manifest of every route matched in api.mjs route() / handle().
+// Adding any new route or unrecognized path pattern in api.mjs fails the completeness test.
 const AUDITED_READ_ROUTES = Object.freeze([
   '/state',
   '/record',
@@ -60,6 +61,7 @@ const MUTATION_ONLY_ROUTES = Object.freeze([
   '/guard/dismiss',
   '/service',
   '/cloud',
+  '/cloud/*',
 ])
 
 const PUBLIC_OR_BOOTSTRAP_ROUTES = Object.freeze([
@@ -88,7 +90,6 @@ function readZipEntries(buf) {
     const dataStart = nameStart + nameLen + extraLen
     let dataEnd
     if (flags & 0x08) {
-      // Streaming entry with data descriptor (signature 0x08074b50).
       let sigPos = dataStart
       while (sigPos + 16 <= buf.length && buf.readUInt32LE(sigPos) !== 0x08074b50) sigPos++
       assert.ok(sigPos + 16 <= buf.length, `Missing ZIP data descriptor for ${name}`)
@@ -160,19 +161,89 @@ function assertNoMarkers(rawBuffer, markers, label) {
 function normalizeRouteRegex(rawRegex) {
   let s = rawRegex.replace(/^\^/, '').replace(/\$$/, '').replace(/\\\//g, '/')
   if (s.includes('(answer|ack|cancel)')) return '/decisions/:id/action'
-  s = s.replace(/\(\[a-f0-9-\]\+\)/g, ':id')
+  // Normalize any regex capture group (UUID, slug, numeric, etc.) to :id.
+  s = s.replace(/\((?!\?:)[^)]+\)/g, ':id')
   return s
 }
 
+// Strict parser for EVERY `path` occurrence inside api.mjs route() and handle() (7112dd8c R2).
+// Handles single/double quotes, reversed comparisons, startsWith, array.includes(path),
+// path.match(...), regex.test(path), regex.exec(path), and fails loudly on any unrecognized form.
 function extractApiRoutes(sourceText) {
-  const found = new Set()
-  for (const m of sourceText.matchAll(/\bpath\s*===\s*'(\/[^']+)'/g)) {
-    found.add(m[1])
+  const lines = sourceText.split('\n')
+  const start = lines.findIndex(l => l.includes('function route('))
+  assert.ok(start >= 0, 'Could not locate function route() in api.mjs')
+  const routes = new Set()
+  const unparsed = []
+
+  const NON_ROUTING = [
+    /\bfunction\s+route\s*\([^)]*\bpath\b/,
+    /\basync\s+function\s+handle\s*\([^)]*\bpath\b/,
+    /\broute\s*\(\s*\{[^}]*\bpath\b/,
+    /\bpath\s*:\s*path\.slice\(['"]\/cloud['"]\.length\)/,
+  ]
+
+  const PATTERNS = [
+    // path === '/x' or path !== "/x"
+    {
+      re: /\bpath\s*[!=]==\s*(['"])(\/[^'"]+)\1/g,
+      onMatch: m => routes.add(m[2]),
+    },
+    // '/x' === path or "/x" !== path
+    {
+      re: /(['"])(\/[^'"]+)\1\s*[!=]==\s*\bpath\b/g,
+      onMatch: m => routes.add(m[2]),
+    },
+    // path.startsWith('/cloud/') -> '/cloud/*'
+    {
+      re: /\bpath\.startsWith\(\s*(['"])(\/[^'"]+)\1\s*\)/g,
+      onMatch: m => routes.add(m[2].replace(/\/$/, '') + '/*'),
+    },
+    // path.match(/^\/.../)
+    {
+      re: /\bpath\.match\(\s*\/((?:\\\/|[^/\n])+)\/[a-z]*\s*\)/g,
+      onMatch: m => routes.add(normalizeRouteRegex(m[1])),
+    },
+    // /^\/.../.test(path) or /^\/.../.exec(path)
+    {
+      re: /\/((?:\\\/|[^/\n])+)\/[a-z]*\.(?:test|exec)\(\s*\bpath\b\s*\)/g,
+      onMatch: m => routes.add(normalizeRouteRegex(m[1])),
+    },
+    // ['/a', "/b"].includes(path)
+    {
+      re: /\[([^\]]+)\]\.includes\(\s*\bpath\b\s*\)/g,
+      onMatch: m => {
+        const items = [...m[1].matchAll(/(['"])(\/[^'"]+)\1/g)]
+        assert.ok(items.length > 0, `Empty route list in ${m[0]}`)
+        for (const item of items) routes.add(item[2])
+      },
+    },
+  ]
+
+  for (let i = start; i < lines.length; i++) {
+    // Strip trailing // comments only when not inside a regex/string literal.
+    const rawLine = lines[i]
+    const trimmed = rawLine.trim()
+    if (!trimmed || trimmed.startsWith('//') || !/\bpath\b/.test(trimmed)) continue
+
+    let remainder = rawLine
+    for (const ignoreRe of NON_ROUTING) {
+      remainder = remainder.replace(ignoreRe, '')
+    }
+    for (const { re, onMatch } of PATTERNS) {
+      remainder = remainder.replace(re, (...args) => {
+        onMatch(args)
+        return ''
+      })
+    }
+    // Strip trailing comment if any remains after parsing expressions.
+    remainder = remainder.replace(/\/\/.*$/, '')
+    if (/\bpath\b/.test(remainder)) {
+      unparsed.push(`line ${i + 1}: ${trimmed}`)
+    }
   }
-  for (const m of sourceText.matchAll(/\bpath\.match\(\/([^/]+(?:\\\/[^/]+)*)\/\)/g)) {
-    found.add(normalizeRouteRegex(m[1]))
-  }
-  return found
+
+  return { routes, unparsed }
 }
 
 async function setupWall(t) {
@@ -255,9 +326,34 @@ async function setupWall(t) {
   return { req, createWorkshop }
 }
 
-test('Epic 1 Card 1: api.mjs route table has zero undocumented routes outside the wall test manifest', () => {
+test('Epic 1 Card 1: api.mjs route table has zero undocumented or unparsed route patterns outside the wall manifest', () => {
+  // Unit-check the strict parser itself against all JS routing idioms + an unparseable form (7112dd8c R2).
+  const synthetic = `
+function route({ req, path }) {
+  if (path === "/double") return 1
+  if ('/reversed' === path) return 2
+  if (path.startsWith('/notes/')) return 3
+  if (['/arr1', "/arr2"].includes(path)) return 4
+  if (/^\\/re\\/([a-z0-9\\/-]+)$/.test(path)) return 5
+  const m = path.match(/^\\/slug\\/([a-z0-9-]+)$/)
+  if (path.endsWith('/unrecognized')) return 6
+}
+`
+  const synParsed = extractApiRoutes(synthetic)
+  for (const expected of ['/double', '/reversed', '/notes/*', '/arr1', '/arr2', '/re/:id', '/slug/:id']) {
+    assert.ok(synParsed.routes.has(expected), `Parser missed ${expected}`)
+  }
+  assert.equal(synParsed.unparsed.length, 1, 'Parser must report unrecognized path.endsWith usage')
+  assert.match(synParsed.unparsed[0], /path\.endsWith\('\/unrecognized'\)/)
+
+  // Now check real api.mjs strictly.
   const apiSource = readFileSync(new URL('../api.mjs', import.meta.url), 'utf8')
-  const discovered = extractApiRoutes(apiSource)
+  const { routes: discovered, unparsed } = extractApiRoutes(apiSource)
+  assert.deepEqual(
+    unparsed,
+    [],
+    `Unrecognized path usage(s) in api.mjs must be supported by extractApiRoutes and audited in wall.test.mjs:\n${unparsed.join('\n')}`,
+  )
   const known = new Set([
     ...AUDITED_READ_ROUTES,
     ...MUTATION_ONLY_ROUTES,
@@ -269,12 +365,11 @@ test('Epic 1 Card 1: api.mjs route table has zero undocumented routes outside th
     [],
     `Undocumented route(s) in api.mjs must be added to test/wall.test.mjs and audited for cross-workshop isolation: ${missing.join(', ')}`,
   )
-  // Also fail if a manifest entry no longer exists in api.mjs so the list never goes stale.
   const stale = [...known].filter(route => !discovered.has(route)).sort()
   assert.deepEqual(stale, [], `Stale route(s) in wall manifest no longer in api.mjs: ${stale.join(', ')}`)
 })
 
-test('Epic 1 Card 1: cross-workshop isolation wall blocks every GET route, search, archive, watch, and cross-write across separate workshops', async t => {
+test('Epic 1 Card 1: cross-workshop isolation wall blocks every GET route, search, archive, watch, counts, and cross-write across separate workshops', async t => {
   const { req, createWorkshop } = await setupWall(t)
 
   const wsA = await createWorkshop('Shared Alpha Workshop', {
@@ -288,7 +383,7 @@ test('Epic 1 Card 1: cross-workshop isolation wall blocks every GET route, searc
     feedName: 'WSB_MARK_FEED_720',
   })
 
-  // Seed Workshop A with one baseline card, skill, decision, message, feed entry, and Backchannel room.
+  // Seed Workshop A with exactly 1 ready card (0 done cards), 1 skill, and its own Backchannel room.
   const cardA = await req('POST', '/cards', {
     token: wsA.coord.token,
     body: { title: 'Alpha public card', description: 'Safe alpha text', status: 'ready' },
@@ -311,7 +406,31 @@ test('Epic 1 Card 1: cross-workshop isolation wall blocks every GET route, searc
   })
   assert.equal(chanAppA.status, 200)
 
-  // Seed Workshop B with unique marker strings across every entity and route.
+  // Seed Workshop B with unique markers across every entity, including R1/O2 additions:
+  // browser name, broadcast to "all", open/answered/seen decisions, pending join request,
+  // card key name + feed card ID, and a system notice from removing a member.
+  const browserB = await req('PATCH', '/browsers/self', {
+    cookie: wsB.cookie,
+    cohort: wsB.id,
+    body: { name: 'WSB_MARK_BROWSER_727' },
+  })
+  assert.equal(browserB.status, 200)
+
+  const invTempB = await req('POST', '/invites', { cookie: wsB.cookie, cohort: wsB.id, body: { role: 'member' } })
+  assert.equal(invTempB.status, 201)
+  const tempMemB = await req('POST', '/join', { token: invTempB.json.token, body: { name: 'WSB_MARK_SYSNOTICE_728' } })
+  assert.equal(tempMemB.status, 201)
+  const delTempB = await req('DELETE', `/members/${tempMemB.json.id}`, { cookie: wsB.cookie, cohort: wsB.id })
+  assert.equal(delTempB.status, 200)
+
+  const pairB = await req('POST', '/pairing', { cookie: wsB.cookie, cohort: wsB.id, body: {} })
+  assert.ok([200, 201].includes(pairB.status))
+  const pendReqB = await req('POST', '/requests', {
+    token: randomBytes(32).toString('base64url'),
+    body: { code: pairB.json.code, name: 'WSB_MARK_PENDING_726' },
+  })
+  assert.equal(pendReqB.status, 201)
+
   const stageB = await req('POST', '/stages', {
     token: wsB.coord.token,
     body: { name: 'WSB_MARK_STAGE_702', status: 'working' },
@@ -366,6 +485,7 @@ test('Epic 1 Card 1: cross-workshop isolation wall blocks every GET route, searc
   })
   assert.equal(skillB.status, 201)
 
+  // Open decision in B
   const decB = await req('POST', '/decisions', {
     token: wsB.coord.token,
     body: {
@@ -377,11 +497,48 @@ test('Epic 1 Card 1: cross-workshop isolation wall blocks every GET route, searc
   })
   assert.equal(decB.status, 201)
 
+  // Answered (unacked) decision in B (7112dd8c R1: api.mjs:772)
+  const decAnsB = await req('POST', '/decisions', {
+    token: wsB.coord.token,
+    body: { title: 'WSB_MARK_ANSDEC_724', options: ['Approve', 'Deny'] },
+  })
+  assert.equal(decAnsB.status, 201)
+  const ansResB = await req('POST', `/decisions/${decAnsB.json.id}/answer`, {
+    cookie: wsB.cookie,
+    cohort: wsB.id,
+    body: { revision: decAnsB.json.revision, choice: 0, requestId: 'req-ans-b-001' },
+  })
+  assert.equal(ansResB.status, 200)
+
+  // Seen (acked) decision in B (7112dd8c R1: api.mjs:775)
+  const decSeenB = await req('POST', '/decisions', {
+    token: wsB.coord.token,
+    body: { title: 'WSB_MARK_SEENDEC_725', options: ['Yes', 'No'] },
+  })
+  assert.equal(decSeenB.status, 201)
+  const ansSeenB = await req('POST', `/decisions/${decSeenB.json.id}/answer`, {
+    cookie: wsB.cookie,
+    cohort: wsB.id,
+    body: { revision: decSeenB.json.revision, choice: 0, requestId: 'req-seen-b-001' },
+  })
+  assert.equal(ansSeenB.status, 200)
+  const ackSeenB = await req('POST', `/decisions/${decSeenB.json.id}/ack`, {
+    token: wsB.coord.token,
+    body: { revision: ansSeenB.json.revision },
+  })
+  assert.equal(ackSeenB.status, 200)
+
+  // Direct message AND broadcast message to "all" in B (7112dd8c R1: api.mjs:3612)
   const msgB = await req('POST', '/messages', {
     token: wsB.member.token,
     body: { to: wsB.coord.id, body: 'WSB_MARK_MSG_719' },
   })
   assert.equal(msgB.status, 201)
+  const allMsgB = await req('POST', '/messages', {
+    token: wsB.coord.token,
+    body: { to: 'all', body: 'WSB_MARK_ALLMSG_723' },
+  })
+  assert.equal(allMsgB.status, 201)
 
   const feedPostB = await req('POST', '/feed', {
     token: wsB.feed.token,
@@ -424,14 +581,24 @@ test('Epic 1 Card 1: cross-workshop isolation wall blocks every GET route, searc
     'WSB_MARK_OPT1_717',
     'WSB_MARK_OPT2_718',
     'WSB_MARK_MSG_719',
+    'WSB_MARK_FEED_720',
     'WSB_MARK_FEEDKEY_720',
     'WSB_MARK_FEEDTITLE_721',
     'WSB_MARK_CHAN_722',
+    'WSB_MARK_ALLMSG_723',
+    'WSB_MARK_ANSDEC_724',
+    'WSB_MARK_SEENDEC_725',
+    'WSB_MARK_PENDING_726',
+    'WSB_MARK_BROWSER_727',
+    'WSB_MARK_SYSNOTICE_728',
     wsB.id,
     cardB.json.id,
     doneCardB.json.id,
+    feedPostB.json.card.id,
     skillB.json.id,
     decB.json.id,
+    decAnsB.json.id,
+    decSeenB.json.id,
   ]
 
   const exercised = new Set()
@@ -485,6 +652,20 @@ test('Epic 1 Card 1: cross-workshop isolation wall blocks every GET route, searc
       } else {
         assertNoMarkers(r.buf, markersB, `${actor.name} GET ${probe.path}`)
       }
+      // 7112dd8c O1: exact Workshop A counts must never include Workshop B's cards/done/flow!
+      if (probe.path === '/state' && r.status === 200) {
+        assert.equal(r.json.cards.length, 1, `${actor.name} GET /state cards count must be strictly Workshop A (1)`)
+        assert.equal(r.json.history?.total ?? 0, 0, `${actor.name} GET /state history.total must be 0`)
+        assert.equal(r.json.decisions.length, 0, `${actor.name} GET /state decisions count must be 0`)
+      }
+      if (probe.path === '/record?page=1' && r.status === 200) {
+        assert.equal(r.json.total, 0, `${actor.name} GET /record total must be strictly Workshop A (0)`)
+        assert.equal(r.json.cards.length, 0)
+      }
+      if (probe.path === '/record/flow' && r.status === 200) {
+        assert.equal(r.json.weeks.length, 1, `${actor.name} GET /record/flow must have 1 active week for A`)
+        assert.deepEqual(r.json.weeks[0].cards, { ready: 1 }, `${actor.name} GET /record/flow counts must match A only`)
+      }
     }
   }
 
@@ -498,7 +679,6 @@ test('Epic 1 Card 1: cross-workshop isolation wall blocks every GET route, searc
   assert.equal(feedLookupB.json.result, 'unknown')
   assertNoMarkers(feedLookupB.buf, markersB, 'feedA GET /feed?key=B')
 
-  // Verify every declared audited read route in the manifest was actually exercised above!
   for (const r of AUDITED_READ_ROUTES) {
     assert.ok(exercised.has(r), `Audited read route ${r} was not exercised by wall test`)
   }
@@ -539,11 +719,11 @@ test('Epic 1 Card 1: cross-workshop isolation wall blocks every GET route, searc
   const answerDecB = await req('POST', `/decisions/${decB.json.id}/answer`, {
     cookie: wsA.cookie,
     cohort: wsA.id,
-    body: { revision: decB.json.revision, choice: 0 },
+    body: { revision: decB.json.revision, choice: 0, requestId: 'req-cross-a-001' },
   })
   assert.equal(answerDecB.status, 404)
 
-  // 5. Verify ZIP archive & skills.zip actually contained valid Workshop A entries (proving ZIP scan ran on real archives).
+  // 5. Verify ZIP archive & skills.zip contained real Workshop A entries without any B marker.
   const zipA = await req('GET', '/record/archive.zip', { cookie: wsA.cookie, cohort: wsA.id })
   assert.equal(zipA.status, 200)
   const zipEntries = readZipEntries(zipA.buf)
