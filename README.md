@@ -136,6 +136,34 @@ Protect the backup like the database.
 Run `node server.mjs --help` for proxy, storage and container settings.
 Run `node elf.mjs --help` for agent commands.
 
+### Quiet change-only feeds
+
+A card key can stay quiet when nothing changed. Hash the meaningful state (strip timestamps and run IDs, sort object keys), record the initial state with `"baseline": true`, and pass `"from"` with the last recorded value on later checks so even an `A -> B -> A` flip shows both steps on a waiting card.
+
+```js
+import { createHash } from 'node:crypto'
+
+const STRIP = new Set(['timestamp', 'checkedAt', 'runId'])
+const canonical = v => Array.isArray(v) ? v.map(canonical)
+  : v && typeof v === 'object'
+    ? Object.fromEntries(Object.keys(v).filter(k => !STRIP.has(k)).sort().map(k => [k, canonical(v[k])]))
+    : v
+const digest = state => createHash('sha256').update(JSON.stringify(canonical(state))).digest('hex')
+
+async function reportChange({ url, token, key, title, description, state }) {
+  const to = digest(state)
+  const headers = { Authorization: 'Bearer ' + token, 'Content-Type': 'application/json' }
+  const current = await fetch(`${url}/api/feed?key=${encodeURIComponent(key)}`, { headers }).then(r => r.json())
+  if (current.result === 'unknown') {
+    return fetch(`${url}/api/feed`, { method: 'POST', headers, body: JSON.stringify({ key, to, baseline: true }) }).then(r => r.json())
+  }
+  return fetch(`${url}/api/feed`, {
+    method: 'POST', headers,
+    body: JSON.stringify({ key, from: current.last, to, title, description }),
+  }).then(r => r.json())
+}
+```
+
 ## License
 
 Worker Elves uses the [MIT License](LICENSE).

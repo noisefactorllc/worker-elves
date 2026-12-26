@@ -4133,6 +4133,58 @@ test('a card key merges by name, ignores a repeat, reports a gap and keeps the e
   assert.equal((await feed({ ...card, to: 'z9' })).data.result, 'merged')
 })
 
+test('Epic 2 Card 1: POST /feed baseline:true seeds quietly, ignores known keys, and preserves A->B->A steps with from', async t => {
+  const { send, key, feed, cards, lead } = await feedSetup(t)
+
+  // Non-boolean baseline is rejected with 400.
+  assert.equal((await feed({ key: 'sweep:dns', to: 'hashA', baseline: 'true' })).status, 400)
+  assert.equal((await feed({ key: 'sweep:dns', to: 'hashA', baseline: 1 })).status, 400)
+
+  // Baseline on a new key saves the value without creating any card or watch event.
+  const base = await feed({ key: 'sweep:dns', to: 'hashA', baseline: true })
+  assert.equal(base.status, 200)
+  assert.deepEqual(base.data, { result: 'baseline', last: 'hashA', card: null })
+  assert.equal((await cards()).length, 0)
+  assert.deepEqual((await send('GET', '/feed?key=sweep:dns', { token: key })).data, { result: 'known', last: 'hashA', card: null })
+
+  // Same value after baseline returns repeat and creates no card.
+  const quiet = await feed({ key: 'sweep:dns', from: 'hashA', to: 'hashA', title: 'DNS changed', description: 'Unchanged' })
+  assert.equal(quiet.status, 200)
+  assert.deepEqual(quiet.data, { result: 'repeat', last: 'hashA', card: null })
+  assert.equal((await cards()).length, 0)
+
+  // Baseline on an already-known key changes nothing.
+  const knownBase = await feed({ key: 'sweep:dns', to: 'hashZ', baseline: true })
+  assert.equal(knownBase.status, 200)
+  assert.deepEqual(knownBase.data, { result: 'baseline', last: 'hashA', card: null })
+  assert.equal((await cards()).length, 0)
+
+  // State moves A -> B: creates exactly one card.
+  const toB = await feed({ key: 'sweep:dns', from: 'hashA', to: 'hashB', title: 'DNS changed', description: 'Moved to B' })
+  assert.equal(toB.status, 200)
+  assert.equal(toB.data.result, 'added')
+  assert.equal(toB.data.last, 'hashB')
+  assert.equal((await cards()).length, 1)
+  assert.equal((await cards())[0].description, 'Moved to B\n\nSource: hashA..hashB')
+
+  // State flips back B -> A while card waits: merges and keeps B visible in the card text!
+  const backToA = await feed({ key: 'sweep:dns', from: 'hashB', to: 'hashA', title: 'DNS returned', description: 'Returned to A' })
+  assert.equal(backToA.status, 200)
+  assert.equal(backToA.data.result, 'merged')
+  assert.equal(backToA.data.last, 'hashA')
+  assert.equal(backToA.data.card.id, toB.data.card.id)
+  assert.equal((await cards())[0].description, 'Returned to A\n\nSource: hashA..hashB..hashA')
+
+  // Human edits the waiting card; subsequent A -> C replaces Source: hashA..hashB..hashA cleanly with Source: hashA..hashC.
+  await send('PATCH', '/cards/' + toB.data.card.id, {
+    ...lead,
+    body: { revision: backToA.data.card.revision, description: 'Investigate DNS flap.\n\nSource: hashA..hashB..hashA' },
+  })
+  const toC = await feed({ key: 'sweep:dns', from: 'hashA', to: 'hashC', title: 'DNS changed again', description: 'Moved to C' })
+  assert.equal(toC.data.result, 'merged')
+  assert.equal((await cards())[0].description, 'Investigate DNS flap.\n\nSource: hashA..hashC')
+})
+
 test('a card key lists its own open cards', async t => {
   const { send, key, feed, lead, owner } = await feedSetup(t)
   const one = (await feed({ key: 'one', title: 'One', to: '1' })).data.card

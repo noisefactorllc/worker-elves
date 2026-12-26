@@ -1537,15 +1537,25 @@ function feedCard(db, feed, method, input, url) {
     changeCard(db, workspace, feed, 'DELETE', made.card, {}, new URL('?revision=' + read(made.card).revision, url))
     return answer('withdrawn', name)
   }
-  fields(input, ['key', 'title', 'description', 'from', 'to', 'dependsOn', 'version'])
+  fields(input, ['key', 'title', 'description', 'from', 'to', 'dependsOn', 'version', 'baseline'])
   const name = named(input.key)
   const point = (value, field) => {
     check(typeof value === 'string' && /^[\x21-\x7e]{1,100}$/.test(value), 400, 'Invalid ' + field)
     return value
   }
   const to = point(input.to, 'to')
-  const from = Object.hasOwn(input, 'from') ? point(input.from, 'from') : null
+  const baseline = Object.hasOwn(input, 'baseline') ? input.baseline : false
+  check(typeof baseline === 'boolean', 400, 'Invalid baseline')
   const row = known(name)
+  if (baseline) {
+    if (!row) {
+      check(db.prepare('SELECT count(*) AS n FROM feed_names WHERE feed=?').get(feed.id).n < feedNames,
+        409, 'This key has no room for another name')
+      db.prepare('INSERT INTO feed_names(feed,name,last) VALUES(?,?,?)').run(feed.id, name, to)
+    }
+    return answer('baseline', name)
+  }
+  const from = Object.hasOwn(input, 'from') ? point(input.from, 'from') : null
   if (row?.last === to) return answer('repeat', name)
   if (row && from !== null && from !== row.last) return answer('gap', name)
   // The program chose the dependencies from a list. Another run can have added a card since then.
@@ -1557,16 +1567,27 @@ function feedCard(db, feed, method, input, url) {
     check(known(named(key)) && key !== name, 400, 'Invalid dependencies')
     return newest(key, true)?.card
   }).filter(Boolean)
-  const source = (first, last) => 'Source: ' + (first ? first + '..' : '') + last
+  const source = (first, last, via = '') => 'Source: ' + (first ? first + '..' : '') + (via ? via + '..' : '') + last
+  const isSourceLine = (line, first, last) =>
+    line === source(first, last) ||
+    (Boolean(first) && line.startsWith('Source: ' + first + '..') && line.endsWith('..' + last))
   const body = text(input.description ?? '', 'description', 4000)
   const waiting = newest(name)
   const held = waiting && waits(waiting) ? read(waiting.card) : null
   let change
   if (held) {
-    const line = source(waiting.first, to)
+    const via = waiting.first && from !== null && to === waiting.first && waiting.last && waiting.last !== to
+      ? waiting.last : ''
+    let line = source(waiting.first, to, via)
     // The last writer of a text that a person edited is that person. Then only the source line follows.
-    change = digest(held) === waiting.text ? { title: input.title, description: (body + '\n\n' + line).trim() }
-      : { description: [...held.description.split('\n').filter(l => l !== source(waiting.first, waiting.last)), line].join('\n').trim() }
+    if (digest(held) === waiting.text) {
+      if ((body + '\n\n' + line).trim().length > 4000) line = source(waiting.first, to)
+      change = { title: input.title, description: (body + '\n\n' + line).trim() }
+    } else {
+      const kept = held.description.split('\n').filter(l => !isSourceLine(l, waiting.first, waiting.last))
+      if ([...kept, line].join('\n').trim().length > 4000) line = source(waiting.first, to)
+      change = { description: [...kept, line].join('\n').trim() }
+    }
     change.dependsOn = [...new Set([...held.dependsOn, ...wanted])]
     // Finished dependencies hold nothing back. They make room for new ones.
     if (change.dependsOn.length > 32) change.dependsOn = change.dependsOn.filter(id => read(id).status !== 'done')
