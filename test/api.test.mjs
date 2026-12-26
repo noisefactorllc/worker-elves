@@ -1936,6 +1936,149 @@ test('an upgrade adds stages to an existing board without changing its cards', a
   assert.equal((await send('PATCH', '/cards/' + card.id, { ...lead, body: { revision: 1, stage: added.id } })).data.stage, added.id)
 })
 
+test('working cards publish bounded stamped activity in a side table without raising card revision', async t => {
+  const { send, workspace, enroll, dbPath } = await setup(t)
+  const cookie = await workspace()
+  const lead = await enroll(cookie, 'Lead', 'coordinator')
+  const member = await enroll(cookie, 'Lake')
+  const other = await enroll(cookie, 'Pine')
+  const { workspaceId } = (await send('GET', '/state', { cookie })).data
+  const owner = { cookie, headers: { 'x-cohort-id': workspaceId } }
+  const card = (await send('POST', '/cards', { ...lead, body: { title: 'Chart', assignee: member.id, status: 'working' } })).data
+  assert.deepEqual([card.activity, card.activityAt], ['', null])
+  let revision = card.revision
+  const edit = async (who, body) => {
+    const result = await send('PATCH', '/cards/' + card.id, { ...who, body: { revision, ...body } })
+    if (result.status === 200) revision = result.data.revision
+    return result
+  }
+  const stored = async () => (await send('GET', '/state', { ...member })).data.cards.find(c => c.id === card.id)
+  const beforeCapacity = (await send('GET', '/state', owner)).data.capacity.activeBytes.used
+  const before = Date.now()
+  const first = await edit(member, { activity: 'Running the tests' })
+  const after = Date.now()
+  assert.equal(first.status, 200)
+  assert.deepEqual([first.data.activity, first.data.revision], ['Running the tests', 1])
+  assert.ok(first.data.activityAt >= before && first.data.activityAt <= after)
+  const firstAt = first.data.activityAt
+  assert.equal((await send('GET', '/state', owner)).data.capacity.activeBytes.used, beforeCapacity)
+  // Reading state and repeating the same update do not write, bump revision or restamp.
+  assert.equal((await stored()).activityAt, firstAt)
+  const repeat = await edit(member, { activity: 'Running the tests' })
+  assert.equal(repeat.status, 200)
+  assert.deepEqual([repeat.data.revision, repeat.data.activityAt], [1, firstAt])
+  assert.equal((await stored()).revision, 1)
+  // An owner save using the pre-note revision still succeeds without conflict and keeps the note.
+  const ownerSaved = await send('PATCH', '/cards/' + card.id, { ...owner, body: { revision: 1, title: 'Chart totals' } })
+  assert.equal(ownerSaved.status, 200)
+  revision = ownerSaved.data.revision
+  assert.deepEqual([ownerSaved.data.title, ownerSaved.data.activity, ownerSaved.data.activityAt, ownerSaved.data.revision],
+    ['Chart totals', 'Running the tests', firstAt, 2])
+  // A reviewRequired-only PATCH is never dropped by a no-op check.
+  const requireReview = await edit(lead, { reviewRequired: true })
+  assert.equal(requireReview.status, 200)
+  assert.equal(requireReview.data.reviewRequired, true)
+  assert.equal(requireReview.data.revision, 3)
+  assert.equal((await stored()).reviewRequired, true)
+  const clearReview = await edit(owner, { reviewRequired: false })
+  assert.equal(clearReview.status, 200)
+  assert.equal(clearReview.data.reviewRequired, undefined)
+  assert.equal(clearReview.data.revision, 4)
+  await new Promise(resolve => setTimeout(resolve, 5))
+  const second = await edit(member, { activity: '  Comparing totals  ' })
+  assert.equal(second.status, 200)
+  assert.deepEqual([second.data.activity, second.data.revision], ['Comparing totals', 4])
+  assert.ok(second.data.activityAt > firstAt)
+  // Clear with an empty note keeps the working timestamp null without raising revision.
+  const cleared = await edit(member, { activity: '   ' })
+  assert.deepEqual([cleared.data.activity, cleared.data.activityAt, cleared.data.revision], ['', null, 4])
+  // Validation and ownership failures leave the card untouched.
+  for (const bad of ['line one\nline two', 'x'.repeat(121), 'bad\u0007bell', 7]) {
+    assert.equal((await edit(member, { activity: bad })).status, 400)
+  }
+  assert.equal((await edit(other, { activity: 'Not mine' })).status, 403)
+  assert.equal((await edit(lead, { activity: 'Lead note' })).status, 400)
+  assert.equal((await send('PATCH', '/cards/' + card.id, { ...owner, body: { revision, activity: 'Owner note' } })).status, 400)
+  assert.deepEqual([(await stored()).activity, (await stored()).revision], ['', 4])
+  // Leaving working clears activity on blocked, review, done, reassignment, removal, and direct SQL.
+  const noteForBlocked = await edit(member, { activity: 'Before blocked' })
+  assert.equal(noteForBlocked.data.activity, 'Before blocked')
+  const blocked = await edit(member, { status: 'blocked' })
+  assert.deepEqual([blocked.data.status, blocked.data.activity, blocked.data.activityAt], ['blocked', '', null])
+  const backWorking = await edit(member, { status: 'working', activity: 'Back to work' })
+  assert.equal(backWorking.data.activity, 'Back to work')
+  const review = await edit(member, { status: 'review', activity: 'ignored' })
+  assert.equal(review.status, 400)
+  const moved = await edit(member, { status: 'review' })
+  assert.deepEqual([moved.data.activity, moved.data.activityAt], ['', null])
+  const doneWork = await edit(member, { status: 'working', activity: 'Finishing up' })
+  assert.equal(doneWork.data.activity, 'Finishing up')
+  const done = await edit(member, { status: 'done', evidence: 'Passed' })
+  assert.deepEqual([done.data.status, done.data.activity, done.data.activityAt], ['done', '', null])
+  const restarted = await edit(member, { status: 'working', activity: 'Starting the second pass' })
+  assert.equal(restarted.status, 200)
+  assert.equal(restarted.data.activity, 'Starting the second pass')
+  assert.ok(restarted.data.activityAt > second.data.activityAt)
+  // Direct SQL status transition clears card_activity via trigger.
+  const sqlDb = new DatabaseSync(dbPath)
+  try {
+    sqlDb.prepare("UPDATE cards SET status='blocked' WHERE id=?").run(card.id)
+    assert.equal(sqlDb.prepare('SELECT 1 FROM card_activity WHERE card=?').get(card.id), undefined)
+  } finally { sqlDb.close() }
+  assert.deepEqual([(await stored()).status, (await stored()).activity, (await stored()).activityAt], ['blocked', '', null])
+  const resumed = await edit(member, { status: 'working', activity: 'After direct SQL' })
+  assert.equal(resumed.data.activity, 'After direct SQL')
+  // Reassigning clears the previous agent's note, so the new assignee starts without a stale claim.
+  const reassigned = await edit(lead, { assignee: other.id })
+  assert.deepEqual([reassigned.data.activity, reassigned.data.activityAt], ['', null])
+  const otherNote = await send('PATCH', '/cards/' + card.id, { ...other, body: { revision: reassigned.data.revision, activity: 'Picking this up' } })
+  assert.deepEqual([otherNote.data.activity, otherNote.data.revision], ['Picking this up', reassigned.data.revision])
+  // Removing the agent moves the working card to Blocked and clears the note via trigger.
+  assert.equal((await send('DELETE', '/members/' + other.id, { cookie })).status, 200)
+  const removed = await stored()
+  assert.deepEqual([removed.status, removed.assignee, removed.activity, removed.activityAt], ['blocked', '', '', null])
+
+  // Coordinator can publish activity on its own working card without raising revision, never on another agent's card.
+  const own = (await send('POST', '/cards', { ...lead, body: { title: 'Lead task', assignee: lead.id, status: 'working' } })).data
+  const ownNote = await send('PATCH', '/cards/' + own.id, { ...lead, body: { revision: own.revision, activity: 'Triaging queue' } })
+  assert.equal(ownNote.status, 200)
+  assert.deepEqual([ownNote.data.activity, ownNote.data.revision], ['Triaging queue', own.revision])
+  assert.ok(ownNote.data.activityAt >= before)
+  const ownRepeat = await send('PATCH', '/cards/' + own.id, { ...lead, body: { revision: ownNote.data.revision, activity: 'Triaging queue' } })
+  assert.equal(ownRepeat.status, 200)
+  assert.deepEqual([ownRepeat.data.revision, ownRepeat.data.activityAt], [ownNote.data.revision, ownNote.data.activityAt])
+  // Coordinator cannot set activity while reassigning to another member.
+  assert.equal((await send('PATCH', '/cards/' + own.id, { ...lead, body: { revision: ownNote.data.revision, assignee: member.id, activity: 'For member' } })).status, 400)
+})
+
+test('an upgrade adds the card_activity side table without altering cards columns or card_usage', async t => {
+  const { send, workspace, enroll, reopen, dbPath } = await setup(t)
+  const cookie = await workspace()
+  const lead = await enroll(cookie, 'Lead', 'coordinator')
+  const member = await enroll(cookie, 'Lake')
+  const card = (await send('POST', '/cards', { ...lead, body: { title: 'Before', assignee: member.id, status: 'working' } })).data
+  reopen(() => {
+    const db = new DatabaseSync(dbPath)
+    try {
+      db.exec('DROP TRIGGER IF EXISTS clear_card_activity; DROP TABLE IF EXISTS card_activity')
+    } finally { db.close() }
+  })
+  const state = (await send('GET', '/state', member)).data
+  assert.deepEqual([state.cards[0].activity, state.cards[0].activityAt], ['', null])
+  const updated = await send('PATCH', '/cards/' + card.id, { ...member, body: { revision: card.revision, activity: 'Migrated note' } })
+  assert.equal(updated.status, 200)
+  assert.deepEqual([updated.data.activity, updated.data.revision], ['Migrated note', 1])
+  const db = new DatabaseSync(dbPath)
+  try {
+    const cols = db.prepare('PRAGMA table_info(cards)').all().map(c => c.name)
+    assert.equal(cols.includes('activity'), false)
+    assert.equal(cols.includes('activityAt'), false)
+    assert.ok(db.prepare("SELECT 1 FROM sqlite_master WHERE type='table' AND name='card_activity'").get())
+    assert.ok(db.prepare("SELECT 1 FROM sqlite_master WHERE type='trigger' AND name='clear_card_activity'").get())
+    assert.deepEqual(db.prepare('PRAGMA foreign_key_check').all(), [])
+  } finally { db.close() }
+})
+
 test('owner transfer rotates access, blocks overwrite and consumes a grant once', async t => {
   const { send, workspace, enroll } = await setup(t)
   const cookie = await workspace()

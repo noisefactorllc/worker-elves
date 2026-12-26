@@ -2360,3 +2360,298 @@ test('dashboard views, focus restoration and small-screen dialog error visibilit
     assert.equal(log.filter(e => e[0] === 'tab' && e[1] === null && e[2] === 'room').length, 2, JSON.stringify(log))
   })
 })
+
+test('live activity on the dashboard', async t => {
+  const browser = await launchBrowser(t)
+  await t.test('working cards drive the overview, strip, spinner and milestone reactions', async st => {
+    const { root } = await startApp(st)
+    const page = await browser.newPage(st)
+    await page.cdp('Emulation.setDeviceMetricsOverride', { width: 1440, height: 900, deviceScaleFactor: 1, mobile: false })
+    const code = await createLiveWorkspace(page, root)
+    const call = (path, body, method = 'POST') => page.eval(`(async () => {
+      const response = await fetch(${JSON.stringify(root + '/api/' + path)}, {
+        method: ${JSON.stringify(method)}, headers: {'Content-Type': 'application/json'}, body: ${JSON.stringify(JSON.stringify(body))}
+      })
+      if (!response.ok) throw Error(await response.text())
+      return response.json()
+    })()`)
+    const join = async (name, role) => {
+      const { id, verification } = await submitJoinRequest(root, code, name)
+      await call('requests/' + id, { role, verification })
+      return id
+    }
+    await join('River', 'coordinator')
+    const lakeToken = randomBytes(32).toString('base64url')
+    const { id: member, verification } = await submitJoinRequest(root, code, 'Lake', lakeToken)
+    await call('requests/' + member, { role: 'member', verification })
+    const memberCall = async (path, body) => {
+      const response = await fetch(root + '/api/' + path, {
+        method: 'PATCH', headers: { Authorization: 'Bearer ' + lakeToken, 'Content-Type': 'application/json' }, body: JSON.stringify(body)
+      })
+      const text = await response.text()
+      assert.ok(response.ok, text)
+      return JSON.parse(text)
+    }
+    const refresh = () => page.eval('window.dispatchEvent(new Event("visibilitychange"))')
+    const card = await call('cards', { title: 'Build dashboard', assignee: member, status: 'working' })
+    await refresh()
+    await page.waitFor('document.querySelector(".overview .overview-agent") && document.querySelector(".card")')
+    assert.deepEqual(await page.eval(`[...document.querySelectorAll('.overview-agent')].map(row => [
+      row.querySelector('.overview-name').textContent, row.querySelector('.status').textContent
+    ])`), [['Lake', 'Working'], ['River', 'Idle']])
+    assert.match(await page.eval('document.querySelector(".card .live-line").textContent'), /In progress/)
+    assert.ok(await page.eval('document.querySelector(".card .spin-arrow")'))
+    assert.equal(await page.eval('document.querySelector(".recent")'), null)
+
+    // One 12-second refresh costs one state read; unchanged state does not churn the DOM or add polls.
+    const polls = () => page.eval('performance.getEntriesByType("resource").filter(r=>new URL(r.name).pathname.endsWith("/api/state")).length')
+    const initialPolls = await polls()
+    await page.eval('window.sameCard = document.querySelector(".card")')
+    await refresh()
+    await page.waitFor(`performance.getEntriesByType("resource").filter(r=>new URL(r.name).pathname.endsWith("/api/state")).length === ${initialPolls + 1}`)
+    await new Promise(resolve => setTimeout(resolve, 300))
+    assert.equal(await polls(), initialPolls + 1)
+    assert.equal(await page.eval('document.querySelector(".card") === window.sameCard'), true)
+
+    const stamped = await memberCall('cards/' + card.id, { revision: card.revision, activity: 'Running the browser checks' })
+    await refresh()
+    await page.waitFor('document.querySelector(".recent-item")')
+    assert.equal(await polls(), initialPolls + 2)
+    assert.equal(await page.eval('document.querySelector(".card .live-line .live-text").textContent'), 'Running the browser checks')
+    assert.match(await page.eval('document.querySelector(".card .live-line").textContent'), /Running the browser checks · /)
+    assert.equal(await page.eval('document.querySelector(".card .live-line time").getAttribute("datetime")'), new Date(stamped.activityAt).toISOString())
+    assert.match((await page.eval(`document.querySelector('.overview-agent[data-member="${member}"]').textContent`)).replace(/\s+/g,' '), /Working.*Build dashboard.*Running the browser checks · /)
+    assert.equal(await page.eval('getComputedStyle(document.querySelector(".recent-strip")).listStyleType'), 'none')
+    const recent = `.recent-item[data-id="${card.id}"]`
+    assert.equal(await page.eval(`document.querySelector('${recent}').dataset.action`), 'show-card')
+    assert.match((await page.eval(`document.querySelector('${recent}').textContent`)).replace(/\s+/g,' '), /Lake.*Running the browser checks.*Build dashboard/)
+    assert.equal(await page.eval(`document.querySelector('${recent} time').getAttribute('datetime')`), new Date(stamped.activityAt).toISOString())
+    assert.equal(
+      await page.eval(`document.querySelector('${recent} time').getAttribute('title')`),
+      await page.eval(`new Date(${JSON.stringify(stamped.activityAt)}).toLocaleString()`)
+    )
+    assert.equal(await page.eval(`document.querySelector('${recent}').hasAttribute('aria-label')`), false)
+
+    // The strip item opens the same card editor and returns focus after closing.
+    await page.focus(recent)
+    await page.press('Enter')
+    await page.waitFor('!document.querySelector("#shade").hidden && document.querySelector("#contents input[name=title]").value === "Build dashboard"')
+    await page.press('Escape')
+    await page.waitFor('document.querySelector("#shade").hidden')
+    assert.equal((await page.active()).action, 'show-card')
+
+    // Screen readers get the card link and status controls in the accessibility tree.
+    const { nodes } = await page.cdp('Accessibility.getFullAXTree')
+    assert.ok(nodes.some(node => node.role?.value === 'button' && node.name?.value === 'Open card Build dashboard'))
+    assert.ok(nodes.some(node => node.role?.value === 'button' && /Lake.*Running the browser checks.*Build dashboard/.test((node.name?.value || '').replace(/\s+/g, ' '))))
+    assert.ok(nodes.some(node => node.role?.value === 'status'))
+
+    await page.cdp('Emulation.setEmulatedMedia', { features: [{ name: 'prefers-reduced-motion', value: 'no-preference' }] })
+    assert.equal(await page.eval('getComputedStyle(document.querySelector(".spin-arrow")).animationName'), 'elf-spin')
+    await page.cdp('Emulation.setEmulatedMedia', { features: [{ name: 'prefers-reduced-motion', value: 'reduce' }] })
+    assert.equal(await page.eval('getComputedStyle(document.querySelector(".spin-arrow")).animationName'), 'none')
+    await page.cdp('Emulation.setEmulatedMedia', { features: [{ name: 'prefers-reduced-motion', value: 'no-preference' }] })
+
+    // Desktop and all four Duo viewports stay inside the viewport.
+    for (const [width, height, mobile] of [[1440, 900, false], [382, 580, true], [594, 368, true], [669, 867, true], [951, 585, true]]) {
+      await page.cdp('Emulation.setDeviceMetricsOverride', { width, height, deviceScaleFactor: 1, mobile })
+      await page.eval('window.scrollTo(0,0)')
+      const report = JSON.parse(await page.eval(`JSON.stringify({
+        innerWidth,
+        documentWidth: document.documentElement.scrollWidth,
+        overflowing: [...document.querySelectorAll('.overview,.overview-agent,.recent,.recent-item,.card,.live-line')]
+          .filter(el => el.scrollWidth > el.clientWidth + 1).map(el => el.className)
+      })`))
+      assert.equal(report.innerWidth, width, JSON.stringify(report))
+      assert.ok(report.documentWidth <= width, JSON.stringify({ ...report, width, height }))
+      assert.deepEqual(report.overflowing, [], JSON.stringify({ ...report, width, height }))
+    }
+    await page.cdp('Emulation.setDeviceMetricsOverride', { width: 1440, height: 900, deviceScaleFactor: 1, mobile: false })
+
+    // A milestone moves the card out of Working, briefly reacts on the elf and is announced politely.
+    await page.cdp('Emulation.setEmulatedMedia', { features: [{ name: 'prefers-reduced-motion', value: 'reduce' }] })
+    const review = await memberCall('cards/' + card.id, { revision: stamped.revision, status: 'review', evidence: 'Checks passed' })
+    await refresh()
+    await page.waitFor('document.querySelector(".overview-agent .elf-reaction")')
+    assert.equal(await page.eval('document.querySelector(".overview-agent .elf-reaction").textContent'), '👀')
+    assert.equal(await page.eval('document.querySelector(".elf-reaction").getAttribute("aria-hidden")'), 'true')
+    assert.equal(await page.eval('getComputedStyle(document.querySelector(".elf-reaction")).animationName'), 'none')
+    assert.equal(await page.eval('document.querySelector("#live-updates").textContent'), 'Build dashboard: In review.')
+    assert.equal(await page.eval('document.querySelector("#live-updates").getAttribute("aria-live")'), 'polite')
+    assert.equal(await page.eval('document.querySelector(".live-line")'), null)
+    assert.equal(await page.eval('document.querySelector(".recent")'), null)
+    await page.cdp('Emulation.setEmulatedMedia', { features: [{ name: 'prefers-reduced-motion', value: 'no-preference' }] })
+    await page.waitFor('!document.querySelector(".overview-agent .elf-reaction")', 5000)
+
+    const done = await memberCall('cards/' + card.id, { revision: review.revision, status: 'done', evidence: 'Checks passed' })
+    assert.equal(done.status, 'done')
+    await refresh()
+    await page.waitFor('document.querySelector(".overview-agent .elf-reaction")?.textContent === "🎉"')
+    assert.equal(await page.eval('document.querySelector("#live-updates").textContent'), 'Build dashboard: Done.')
+  })
+
+  await t.test('recent activity focus survives reorder and removal, and live region stays mounted', async st => {
+    const { root } = await startApp(st)
+    const page = await browser.newPage(st)
+    await page.cdp('Emulation.setDeviceMetricsOverride', { width: 1440, height: 900, deviceScaleFactor: 1, mobile: false })
+    const code = await createLiveWorkspace(page, root)
+    const call = (path, body, method = 'POST') => page.eval(`(async () => {
+      const response = await fetch(${JSON.stringify(root + '/api/' + path)}, {
+        method: ${JSON.stringify(method)}, headers: {'Content-Type': 'application/json'}, body: ${JSON.stringify(JSON.stringify(body))}
+      })
+      if (!response.ok) throw Error(await response.text())
+      return response.json()
+    })()`)
+    const leadToken = randomBytes(32).toString('base64url')
+    const { id: lead, verification: vLead } = await submitJoinRequest(root, code, 'River', leadToken)
+    await call('requests/' + lead, { role: 'coordinator', verification: vLead })
+    const lakeToken = randomBytes(32).toString('base64url')
+    const { id: member, verification: vLake } = await submitJoinRequest(root, code, 'Lake', lakeToken)
+    await call('requests/' + member, { role: 'member', verification: vLake })
+    const agentPatch = async (token, path, body) => {
+      const response = await fetch(root + '/api/' + path, {
+        method: 'PATCH', headers: { Authorization: 'Bearer ' + token, 'Content-Type': 'application/json' }, body: JSON.stringify(body)
+      })
+      const text = await response.text()
+      assert.ok(response.ok, text)
+      return JSON.parse(text)
+    }
+    const refresh = () => page.eval('window.dispatchEvent(new Event("visibilitychange"))')
+
+    const cardA = await call('cards', { title: 'Lead work', assignee: lead, status: 'working' })
+    const cardB = await call('cards', { title: 'Member work', assignee: member, status: 'working' })
+    const a1 = await agentPatch(leadToken, 'cards/' + cardA.id, { revision: cardA.revision, activity: 'Step one' })
+    await new Promise(resolve => setTimeout(resolve, 10))
+    const b1 = await agentPatch(lakeToken, 'cards/' + cardB.id, { revision: cardB.revision, activity: 'Step two' })
+    await refresh()
+    await page.waitFor('document.querySelectorAll(".recent-item").length === 2')
+    assert.deepEqual(
+      await page.eval('[...document.querySelectorAll(".recent-item")].map(el => el.dataset.id)'),
+      [cardB.id, cardA.id]
+    )
+
+    // Capture the mounted live region node and focus the second Recent activity button (cardA).
+    await page.eval('window.__liveNode = document.getElementById("live-updates")')
+    await page.focus(`.recent-item[data-id="${cardA.id}"]`)
+    await new Promise(resolve => setTimeout(resolve, 10))
+    const a2 = await agentPatch(leadToken, 'cards/' + cardA.id, { revision: a1.revision, activity: 'Step one updated' })
+    await refresh()
+    await page.waitFor(`document.querySelector(".recent-item")?.dataset.id === ${JSON.stringify(cardA.id)}`)
+    const afterReorder = JSON.parse(await page.eval(`JSON.stringify({
+      id: document.activeElement?.dataset?.id || '',
+      inRecent: Boolean(document.activeElement?.closest('.recent')),
+      inOverview: Boolean(document.activeElement?.closest('.overview')),
+      sameLive: document.getElementById('live-updates') === window.__liveNode
+    })`))
+    assert.deepEqual(afterReorder, { id: cardA.id, inRecent: true, inOverview: false, sameLive: true })
+
+    // Remove cardA from Recent activity (moves to review): focus falls back to remaining recent item (cardB),
+    // and the same live-region element stays mounted with the milestone announcement.
+    await agentPatch(leadToken, 'cards/' + cardA.id, { revision: a2.revision, status: 'review', evidence: 'Done' })
+    await refresh()
+    await page.waitFor('document.querySelectorAll(".recent-item").length === 1')
+    const afterFirstRemoval = JSON.parse(await page.eval(`JSON.stringify({
+      id: document.activeElement?.dataset?.id || '',
+      inRecent: Boolean(document.activeElement?.closest('.recent')),
+      sameLive: document.getElementById('live-updates') === window.__liveNode,
+      liveText: document.getElementById('live-updates')?.textContent || ''
+    })`))
+    assert.deepEqual(afterFirstRemoval, {
+      id: cardB.id, inRecent: true, sameLive: true, liveText: 'Lead work: In review.'
+    })
+
+    // Remove the last Recent activity item (cardB): focus falls back to the active tab, never BODY.
+    await agentPatch(lakeToken, 'cards/' + cardB.id, { revision: b1.revision, status: 'review', evidence: 'Done' })
+    await refresh()
+    await page.waitFor('!document.querySelector(".recent")')
+    const afterAllRemoved = JSON.parse(await page.eval(`JSON.stringify({
+      tag: document.activeElement?.tagName || '',
+      inTabs: Boolean(document.activeElement?.closest('.tabs')),
+      pressed: document.activeElement?.getAttribute('aria-pressed') || '',
+      sameLive: document.getElementById('live-updates') === window.__liveNode
+    })`))
+    assert.deepEqual(afterAllRemoved, { tag: 'BUTTON', inTabs: true, pressed: 'true', sameLive: true })
+  })
+
+  await t.test('8-agent phone layout collapses idle agents onto one line, hides Recent activity and keeps board cards visible', async st => {
+    const { root } = await startApp(st)
+    const page = await browser.newPage(st)
+    const code = await createLiveWorkspace(page, root)
+    const call = (path, body, method = 'POST') => page.eval(`(async () => {
+      const response = await fetch(${JSON.stringify(root + '/api/' + path)}, {
+        method: ${JSON.stringify(method)}, headers: {'Content-Type': 'application/json'}, body: ${JSON.stringify(JSON.stringify(body))}
+      })
+      if (!response.ok) throw Error(await response.text())
+      return response.json()
+    })()`)
+    const join = async (name, role) => {
+      const token = randomBytes(32).toString('base64url')
+      const { id, verification } = await submitJoinRequest(root, code, name, token)
+      await call('requests/' + id, { role, verification })
+      return { id, token }
+    }
+    const agentPatch = async (token, path, body) => {
+      const response = await fetch(root + '/api/' + path, {
+        method: 'PATCH', headers: { Authorization: 'Bearer ' + token, 'Content-Type': 'application/json' }, body: JSON.stringify(body)
+      })
+      const text = await response.text()
+      assert.ok(response.ok, text)
+      return JSON.parse(text)
+    }
+    const lead = await join('River', 'coordinator')
+    const workers = [lead]
+    for (const name of ['Lake', 'Pine', 'Ash', 'Bramble', 'Fern', 'Hazel', 'Pip']) {
+      workers.push(await join(name, 'member'))
+    }
+    const card1 = await call('cards', { title: 'Ship phone layout', assignee: workers[0].id, status: 'working' })
+    await agentPatch(workers[0].token, 'cards/' + card1.id, { revision: card1.revision, activity: 'Checking phone layout' })
+    await call('cards', { title: 'Queued card', status: 'ready' })
+    await page.eval('window.dispatchEvent(new Event("visibilitychange"))')
+    await page.waitFor('document.querySelectorAll(".overview-agent").length === 8 && document.querySelector(".card")')
+
+    const measure = async (width, height) => {
+      await page.cdp('Emulation.setDeviceMetricsOverride', { width, height, deviceScaleFactor: 1, mobile: true })
+      await page.eval('window.scrollTo(0,0)')
+      return JSON.parse(await page.eval(`(() => {
+        const idle = document.querySelector('.overview-idle')
+        const recent = document.querySelector('.recent')
+        const firstCard = document.querySelector('.board .card')
+        return JSON.stringify({
+          documentWidth: document.documentElement.scrollWidth,
+          idleHeight: idle ? Math.round(idle.getBoundingClientRect().height) : 0,
+          idleCount: document.querySelectorAll('.overview-idle .overview-agent').length,
+          recentDisplay: recent ? getComputedStyle(recent).display : 'missing',
+          cardTop: firstCard ? Math.round(firstCard.getBoundingClientRect().top) : 9999,
+          overflowing: [...document.querySelectorAll('.overview,.overview-agent,.card,.live-line')]
+            .filter(el => el.scrollWidth > el.clientWidth + 1).map(el => el.className)
+        })
+      })()`))
+    }
+
+    // 1 Working with note + 7 Idle: fits cleanly at both 320x568 and 390x844 with Recent activity hidden.
+    for (const [width, height] of [[320, 568], [390, 844]]) {
+      const report = await measure(width, height)
+      assert.ok(report.documentWidth <= width, JSON.stringify({ ...report, width, height }))
+      assert.deepEqual(report.overflowing, [], JSON.stringify({ ...report, width, height }))
+      assert.equal(report.idleCount, 7, JSON.stringify(report))
+      assert.equal(report.recentDisplay, 'none', JSON.stringify(report))
+      assert.ok(report.idleHeight > 0 && report.idleHeight <= 56, `Idle row must stay one compact line: ${JSON.stringify({ ...report, width, height })}`)
+      assert.ok(report.cardTop < height - 40, `First board card must be visible on first phone screen: ${JSON.stringify({ ...report, width, height })}`)
+    }
+
+    // 3 Working agents with live notes + 5 Idle at 390x844: first board card stays on the first screen.
+    const card2 = await call('cards', { title: 'Verify storage trigger', assignee: workers[1].id, status: 'working' })
+    const card3 = await call('cards', { title: 'Audit mobile spacing', assignee: workers[2].id, status: 'working' })
+    await agentPatch(workers[1].token, 'cards/' + card2.id, { revision: card2.revision, activity: 'Testing direct SQL clear' })
+    await agentPatch(workers[2].token, 'cards/' + card3.id, { revision: card3.revision, activity: 'Measuring first viewport' })
+    await page.eval('window.dispatchEvent(new Event("visibilitychange"))')
+    await page.waitFor('document.querySelectorAll(".overview-list .overview-agent").length === 3')
+    const threeWorking = await measure(390, 844)
+    assert.ok(threeWorking.documentWidth <= 390, JSON.stringify(threeWorking))
+    assert.deepEqual(threeWorking.overflowing, [], JSON.stringify(threeWorking))
+    assert.equal(threeWorking.idleCount, 5, JSON.stringify(threeWorking))
+    assert.equal(threeWorking.recentDisplay, 'none', JSON.stringify(threeWorking))
+    assert.ok(threeWorking.idleHeight > 0 && threeWorking.idleHeight <= 56, JSON.stringify(threeWorking))
+    assert.ok(threeWorking.cardTop < 844 - 40, `First board card must stay visible at 390x844 with 3 working notes: ${JSON.stringify(threeWorking)}`)
+  })
+})

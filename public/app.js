@@ -16,7 +16,7 @@ const homeNav = nav.innerHTML
 const extraLink = nav.querySelector('[data-extension]')?.outerHTML || ''
 const copyButton = $('#copy')
 const startHere = 'Start each trusted coding agent in its own copy of your shared base repo. No repo yet? Start with your idea.'
-let workspace, sampleWorkspace, demo, tab, sortBy = 'status', generation = 0, timer, polling, previous, focusBack, opener, busy = false
+let workspace, sampleWorkspace, demo, tab, sortBy = 'status', generation = 0, timer, polling, previous, previousWorkspace = null, focusBack, opener, busy = false
 // Selection is per tab. Only the independent HttpOnly grants convey access.
 const selectionKey = 'elves.cohort.' + base
 let selected, skillSearch = '', recordSearch = '', recordComposing = false, searchResults = null, searchError = null, searchRequest = 0, searchTimer = null, record, flow, flowCards, linksData = null
@@ -34,6 +34,7 @@ function selectCohort(id) {
     clearTimeout(searchTimer)
     searchTimer = null
     record = flow = linksData = null
+    previousWorkspace = null
   }
   selected = id
   try {
@@ -154,18 +155,26 @@ function report(error) {
   el.hidden = false
   el.scrollIntoView({block:'nearest'})
 }
+function surfaceOf(el) {
+  if (el.closest('.recent')) return '.recent'
+  if (el.closest('.overview')) return '.overview'
+  return ''
+}
 function captureFocus(el) {
   if (!el || el === document.body) return null
   if (!desk.contains(el)) return {el}
   const {action, id} = el.dataset
-  const same = action ? [...desk.querySelectorAll('button')].filter(item => item.dataset.action === action) : []
-  return {el, inDesk:true, action, id, index:same.indexOf(el)}
+  const surface = surfaceOf(el)
+  const root = surface ? desk.querySelector(surface) : desk
+  const same = action && root ? [...root.querySelectorAll('button')].filter(item => item.dataset.action === action) : []
+  return {el, inDesk:true, action, id, surface, index:same.indexOf(el)}
 }
 function findOpener(target) {
   if (!target) return null
   if (target.el?.isConnected && !target.el.disabled && !target.el.closest('[hidden]')) return target.el
   if (!target.inDesk || desk.hidden || !target.action) return null
-  const same = [...desk.querySelectorAll('button')].filter(item => item.dataset.action === target.action)
+  const root = target.surface ? desk.querySelector(target.surface) : desk
+  const same = root ? [...root.querySelectorAll('button')].filter(item => item.dataset.action === target.action) : []
   if (target.id !== undefined) {
     const exact = same.find(item => item.dataset.id === target.id)
     if (exact) return exact
@@ -373,7 +382,9 @@ function sample() {
   ]
   const cards = examples.map(([title,status,assignee,description],i)=>({
     id:String(i+1),title,description,status,assignee,dependsOn:[[],['1'],['2'],['2'],[],['3','4']][i],
-    revision:1,evidence:i===1?'Sample review passed. Midnight and daylight saving cases passed.':'',commit:i===1?'a13f920':''
+    revision:1,evidence:i===1?'Sample review passed. Midnight and daylight saving cases passed.':'',commit:i===1?'a13f920':'',
+    activity:i===3?'Comparing CSV totals with the web report':'',
+    activityAt:i===3?Date.now()-180000:null
   }))
   return {name:'Reporting tools',members,cards,invites:[]}
 }
@@ -430,8 +441,43 @@ function avatar(id) {
   const n = [...id].reduce((v,c)=>(v*31+c.charCodeAt(0))%128,0)
   return '<canvas class="elf" aria-hidden="true" data-elf="'+n+'"></canvas>'
 }
+function avatarSlot(id) {
+  return id ? '<span class="avatar-slot" data-avatar="'+escape(id)+'">'+avatar(id)+'</span>' : avatar(id)
+}
 function renderPeople() {
   for(const img of document.querySelectorAll('canvas[data-elf]')) portrait(img,Number(img.dataset.elf))
+}
+function relativeTime(ms, now=Date.now()) {
+  const seconds = Math.max(0, Math.floor((now-ms)/1000))
+  if (seconds < 10) return 'just now'
+  if (seconds < 60) return seconds+' sec ago'
+  const minutes = Math.floor(seconds/60)
+  if (minutes < 60) return minutes===1?'1 min ago':minutes+' min ago'
+  const hours = Math.floor(minutes/60)
+  if (hours < 24) return hours===1?'1 hr ago':hours+' hr ago'
+  const days = Math.floor(hours/24)
+  return days===1?'1 day ago':days+' days ago'
+}
+function timeTag(ms) {
+  if (!ms) return ''
+  const date = new Date(ms)
+  return `<time datetime="${date.toISOString()}" data-relative="${ms}" title="${escape(date.toLocaleString())}">${escape(relativeTime(ms))}</time>`
+}
+function refreshTimes() {
+  const now = Date.now()
+  for (const time of desk.querySelectorAll('time[data-relative]')) {
+    const next = relativeTime(Number(time.dataset.relative), now)
+    if (time.textContent!==next) time.textContent = next
+  }
+}
+function spinArrow() {
+  return '<svg class="spin-arrow" viewBox="0 0 24 24" aria-hidden="true" focusable="false"><path d="M20 12a8 8 0 1 1-2.4-5.7"/><path d="M20 4.5V9h-4.5"/></svg>'
+}
+function liveLine(c) {
+  if (c.status !== 'working') return ''
+  const note = c.activity ? `<span class="live-text">${escape(c.activity)}</span>${c.activityAt?' · '+timeTag(c.activityAt):''}`
+    : '<span class="live-text" aria-hidden="true">In progress</span>'
+  return `<span class="live-line">${spinArrow()}${note}</span>`
 }
 function waiting(card) {
   return card.dependsOn.filter(id=>cardsById.get(id)?.status!=='done')
@@ -464,9 +510,70 @@ function workStatus(m) {
   if (!cards.length) return '<div class="activity"><span class="status">Idle</span></div>'
   return cards.map(c=>{
     const stage = stageOf(c)
+    const note = c.activity ? `<span class="work-note"> · ${escape(c.activity)}${c.activityAt?' · '+timeTag(c.activityAt):''}</span>` : ''
     return `<div class="activity"><span class="status working">Working</span>
-      <span><bdi>${escape(c.title)}</bdi>${stage?' <small>· <bdi>'+escape(stage.name)+'</bdi></small>':''}</span></div>`
+      <span><bdi>${escape(c.title)}</bdi>${stage?' <small>· <bdi>'+escape(stage.name)+'</bdi></small>':''}${note}</span></div>`
   }).join('')
+}
+function agentState(m) {
+  if (m.rotation) return { label:rotationLabel(m), tone:'', cards:[] }
+  const cards = workspace.cards.filter(c=>c.assignee===m.id)
+  for (const status of ['working','blocked','review']) {
+    const matching = cards.filter(c=>c.status===status)
+    if (matching.length) return { label:status==='working'?'Working':states[status], tone:status, cards:matching }
+  }
+  return { label:'Idle', tone:'', cards:[] }
+}
+function memberName(m) {
+  if (!m) return 'Unassigned'
+  return m.id === cloudGroup.id ? m.name : (extension?.name?.(m) || m.name)
+}
+function agentOverview() {
+  const members = workspace.members.filter(m => isMember(m) || m.role === 'cloud')
+  if (!members.length) return ''
+  const entries = members.map(m => ({ m, state: agentState(m) }))
+  const active = entries.filter(e => e.state.cards.length)
+  const idle = entries.filter(e => !e.state.cards.length)
+  const renderActive = ({ m, state }) => {
+    const detail = state.cards.map(c => `<span class="overview-task">
+      <button type="button" class="task-link" data-action="show-card" data-id="${escape(c.id)}" aria-label="Open card ${escape(c.title)}"><bdi>${escape(c.title)}</bdi></button>
+      ${c.activity ? `<span class="overview-note">${escape(c.activity)}${c.activityAt ? ' · ' + timeTag(c.activityAt) : ''}</span>` : ''}
+    </span>`).join('')
+    return `<li class="overview-agent" data-member="${escape(m.id)}">
+      ${avatarSlot(m.id)}
+      <div class="overview-body">
+        <div class="overview-head"><bdi class="overview-name">${escape(memberName(m))}</bdi><span class="status ${state.tone}">${escape(state.label)}</span></div>
+        ${detail}
+      </div>
+    </li>`
+  }
+  const renderIdle = ({ m, state }) => `<li class="overview-agent overview-compact" data-member="${escape(m.id)}">
+    ${avatarSlot(m.id)}<bdi class="overview-name">${escape(memberName(m))}</bdi><span class="status ${state.tone}">${escape(state.label)}</span>
+  </li>`
+  return `<section class="overview" aria-labelledby="agent-overview-title">
+    <h2 id="agent-overview-title">Agent status</h2>
+    ${active.length ? `<ul class="overview-list">${active.map(renderActive).join('')}</ul>` : ''}
+    ${idle.length ? `<ul class="overview-idle">${idle.map(renderIdle).join('')}</ul>` : ''}
+  </section>`
+}
+function recentActivity() {
+  const recent = workspace.cards.filter(c=>c.activity && c.activityAt)
+    .sort((a,b)=>b.activityAt-a.activityAt).slice(0,6)
+  if (!recent.length) return ''
+  return `<section class="recent" aria-labelledby="recent-activity-title">
+    <h2 id="recent-activity-title">Recent activity</h2>
+    <ol class="recent-strip">${recent.map(c=>{
+      const agent = profile(c.assignee)
+      return `<li><button type="button" class="recent-item" data-action="show-card" data-id="${escape(c.id)}">
+        ${avatarSlot(c.assignee)}
+        <span class="recent-body">
+          <span class="recent-top"><bdi class="recent-agent">${escape(memberName(agent))}</bdi>${timeTag(c.activityAt)}</span>
+          <span class="recent-note">${escape(c.activity)}</span>
+          <span class="recent-card"><bdi>${escape(c.title)}</bdi></span>
+        </span>
+      </button></li>`
+    }).join('')}</ol>
+  </section>`
 }
 function agentList(members) {
   return members.map(m=>{
@@ -478,7 +585,7 @@ function agentList(members) {
     const readAge = m.lastRead ? Math.floor((Date.now()-m.lastRead)/60000) : null
     const readNote = m.lastRead ? (readAge<1 ? 'Read just now' : readAge<60 ? 'Read '+readAge+' min ago' : 'Read '+new Date(m.lastRead).toLocaleDateString()) : 'Never read'
     const liveness = demo || drained ? '' : watching ? ' · Watching' : (m.lastWatch ? ' · Silent · ' : ' · Not watching · ') + readNote
-    return `<li class="person agent">${avatar(m.id)}<div><h3><bdi>${escape(m.name)}</bdi></h3>
+    return `<li class="person agent">${avatarSlot(m.id)}<div><h3><bdi>${escape(m.name)}</bdi></h3>
       <span class="meta">${lead?'<strong>Coordinator</strong>':'Member'}${m.rotation?' · <strong>'+rotationLabel(m)+'</strong>':''} · ${when}${liveness}</span>
       ${workStatus(m)}</div>
       <div class="agent-actions">
@@ -697,8 +804,8 @@ function cardRow(c) {
   }
   return `<li><button data-action="edit" data-id="${escape(c.id)}" class="${columns?'card':'row'}">
     <span class="status ${c.status}${stage?' staged':''}">${states[c.status]}${stage?' · <bdi>'+escape(stage.name)+'</bdi>':''}</span>
-    <span class="task">${escape(c.title)}${note?`<small class="${pending.length?'waiting':''}">${escape(note)}</small>`:''}</span>
-    <span class="owner">${avatar(c.assignee)}${escape(agent?.name||'Unassigned')}</span>
+    <span class="task">${escape(c.title)}${note?`<small class="${pending.length?'waiting':''}">${escape(note)}</small>`:''}${liveLine(c)}</span>
+    <span class="owner">${avatarSlot(c.assignee)}${escape(agent?.name||'Unassigned')}</span>
     <span class="chevron" aria-hidden="true">›</span></button>${attentionLinks(c)}</li>`
 }
 // The finished cards that the board shows, latest first. A card from before its date was kept comes last.
@@ -1073,6 +1180,8 @@ function render() {
   if (!activeExt && !['board','list','team','record','skills','links'].includes(tab)) tab = 'board'
   const showingCards = tab==='board' || tab==='list'
   const scrollLeft = previous && desk.querySelector('.lanes')?.scrollLeft
+  const idleLeft = previous && desk.querySelector('.overview-idle')?.scrollLeft
+  const recentLeft = previous && desk.querySelector('.recent-strip')?.scrollLeft
   const flowLeft = desk.querySelector('.flow-scroll')?.scrollLeft
   const numbers = desk.querySelector('.weekly details')?.open
   const reading = drawnFlow===flow && desk.querySelector('.flow-note')?.textContent
@@ -1134,12 +1243,16 @@ function render() {
   } else {
     notifyExtensionTab(null)
     desk.innerHTML = `${beforeMarkup}
-      ${showingCards?board():tab==='record'?recordView():tab==='skills'?skillLibrary():tab==='links'?sharedLinks():roster()}
+      ${showingCards?agentOverview()+recentActivity()+board():tab==='record'?recordView():tab==='skills'?skillLibrary():tab==='links'?sharedLinks():roster()}
       ${extraLink}`
   }
   const lanes = desk.querySelector('.lanes')
   if (tab==='skills') filterSkills()
   if (lanes && scrollLeft) lanes.scrollLeft = scrollLeft
+  const idleRow = desk.querySelector('.overview-idle')
+  if (idleRow && idleLeft) idleRow.scrollLeft = idleLeft
+  const recentRow = desk.querySelector('.recent-strip')
+  if (recentRow && recentLeft) recentRow.scrollLeft = recentLeft
   // On a narrow screen the latest weeks come first.
   const chart = desk.querySelector('.flow-scroll')
   if (chart) {
@@ -1780,7 +1893,7 @@ async function action(button) {
       break
     }
     case 'finished': await finishedCard(id,button);break
-    case 'edit': case 'new': editor(id);break
+    case 'edit': case 'new': case 'show-card': editor(id);break
     case 'stages': stages();break
     case 'feeds': feeds();break
     case 'replace-feed': {
@@ -2028,6 +2141,41 @@ desk.addEventListener('change',e=>{
   if(e.target.id==='sort') {sortBy=e.target.value;render();$('#sort').focus()}
 })
 
+const milestones = {
+  done:{symbol:'🎉', label:states.done},
+  review:{symbol:'👀', label:states.review},
+  blocked:{symbol:'✋', label:states.blocked}
+}
+function milestoneChanges(prior, next) {
+  if (!prior?.workspaceId || prior.workspaceId!==next.workspaceId) return []
+  const before = new Map(prior.cards.map(c=>[c.id,c]))
+  const fallback = next.leadership?.coordinatorId || next.members?.find(isMember)?.id || ''
+  return next.cards.flatMap(card=>{
+    const old = before.get(card.id)
+    if (!old || old.status===card.status || !milestones[card.status]) return []
+    return [{id:card.id, title:card.title, status:card.status, member:card.assignee || fallback}]
+  })
+}
+function celebrate(changes) {
+  const latest = new Map()
+  for (const change of changes) if (change.member) latest.set(change.member, change)
+  for (const [member, change] of latest) {
+    const slot = desk.querySelector(`.overview-agent [data-avatar="${CSS.escape(member)}"]`) ||
+      desk.querySelector(`.agent [data-avatar="${CSS.escape(member)}"]`) ||
+      desk.querySelector(`[data-avatar="${CSS.escape(member)}"]`)
+    if (!slot) continue
+    for (const old of slot.querySelectorAll('.elf-reaction')) old.remove()
+    const bubble = document.createElement('span')
+    bubble.className = 'elf-reaction reaction-'+change.status
+    bubble.setAttribute('aria-hidden','true')
+    bubble.textContent = milestones[change.status].symbol
+    slot.append(bubble)
+    clearTimeout(slot.reactionTimer)
+    slot.reactionTimer = setTimeout(()=>bubble.remove(),2800)
+  }
+  const live = $('#live-updates')
+  if (live) live.textContent = changes.map(change=>`${change.title}: ${milestones[change.status].label}.`).join(' ')
+}
 // What the page shows. A redraw is needed only when this differs.
 const memberView = m => {
   if (tab!=='team') return { ...m, lastSeen:0, lastWatch:0, lastRead:0, watching:false }
@@ -2046,7 +2194,10 @@ async function refresh() {
     const next=await api('state')
     if (id!==requestId) return
     selectCohort(next.workspaceId)
+    const prior = previousWorkspace
+    const changes = prior ? milestoneChanges(prior, next) : []
     workspace=next
+    previousWorkspace=next
     try { extension?.onWorkspaceChange?.(workspace) } catch {}
     if (tab==='record' && !recordWaiting) {
       // An open page of the record shows its own changes. The state holds only the latest cards.
@@ -2078,7 +2229,7 @@ async function refresh() {
         ? (focused.dataset.requestId ? ['data-request-id', focused.dataset.requestId]
           : focused.dataset.decisionId ? ['data-decision-id', focused.dataset.decisionId] : null)
         : null
-      const row = inExtHost || focusedRowAttr ? null : ['edit','skill','finished','search-card'].includes(focused.dataset.action) ? captureFocus(focused) : null
+      const row = inExtHost || focusedRowAttr ? null : ['edit','skill','finished','search-card','show-card'].includes(focused.dataset.action) ? captureFocus(focused) : null
       const at = (inExtHost || focusedRowAttr || row) ? -1 : [...desk.querySelectorAll('button,a,select,summary')].indexOf(focused)
       render()
       if (inExtHost) {
@@ -2105,6 +2256,8 @@ async function refresh() {
         }
       }
     }
+    refreshTimes()
+    if (changes.length) celebrate(changes)
   } catch(error) {
     if (id!==requestId) return
     if (error.status!==401) throw error
@@ -2113,12 +2266,14 @@ async function refresh() {
       close(false)
       workspace=null
       previous=null
+      previousWorkspace=null
       desk.innerHTML='<p>Opening your dashboard…</p>'
       return refresh()
     }
     notifyExtensionTab(null, true)
     clearInterval(polling)
     previous=null
+    previousWorkspace=null
     workspace=null
     close(false)
     desk.innerHTML=`<section class="sheet empty"><canvas width="80" height="80" data-elf="128" aria-hidden="true"></canvas><h2>Start your workshop</h2>
@@ -2157,6 +2312,7 @@ async function route() {
   tab='board'
   workspace=null
   previous=null
+  previousWorkspace=null
   nav.innerHTML=extraLink+'<button class="plain explain">How it works</button>'+(demo?'<a class="pill" href="#dashboard">Dashboard ↗</a>':'<a class="pill" href="#home">Home</a>')
   if (demo) {workspace=sampleWorkspace ??= sample();render();return}
   desk.innerHTML='<p>Opening your dashboard…</p>'

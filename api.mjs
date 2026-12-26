@@ -376,6 +376,16 @@ const schema = `
     WHEN OLD.status='working' AND (NEW.status<>'working' OR NEW.assignee<>OLD.assignee) BEGIN
     DELETE FROM card_silence WHERE card=NEW.id;
   END;
+  -- Live single-line progress note for a Working card, stored outside cards so notes never raise revision.
+  CREATE TABLE IF NOT EXISTS card_activity (
+    card TEXT PRIMARY KEY REFERENCES cards(id) ON DELETE CASCADE ON UPDATE CASCADE,
+    text TEXT NOT NULL,
+    at INTEGER NOT NULL
+  );
+  CREATE TRIGGER IF NOT EXISTS clear_card_activity AFTER UPDATE OF status, assignee ON cards
+    WHEN OLD.status='working' AND (NEW.status<>'working' OR NEW.assignee<>OLD.assignee) BEGIN
+    DELETE FROM card_activity WHERE card=NEW.id;
+  END;
   -- Without its last cloud worker, a workshop gets the cards of the group back.
   CREATE TRIGGER IF NOT EXISTS empty_group AFTER DELETE ON members
     WHEN OLD.role='cloud' AND NOT EXISTS (SELECT 1 FROM members WHERE workspace=OLD.workspace AND role='cloud')
@@ -555,9 +565,10 @@ function openChannels(db) {
     COMMIT;`)
 }
 
-const cardSelect = `SELECT c.id, c.title, c.description, c.status, c.assignee, c.dependsOn, c.revision, c.evidence, c."commit", c.finishedAt, s.stage,
+const cardSelect = `SELECT c.id, c.title, c.description, c.status, c.assignee, c.dependsOn, c.revision, c.evidence, c."commit", c.finishedAt,
+  coalesce(ca.text,'') AS activity, ca.at AS activityAt, s.stage,
   (p.card IS NOT NULL) AS reviewRequired, cp.name AS program
-  FROM cards c LEFT JOIN card_stages s ON s.card=c.id LEFT JOIN card_review_policy p ON p.card=c.id LEFT JOIN card_programs cp ON cp.card=c.id`
+  FROM cards c LEFT JOIN card_activity ca ON ca.card=c.id LEFT JOIN card_stages s ON s.card=c.id LEFT JOIN card_review_policy p ON p.card=c.id LEFT JOIN card_programs cp ON cp.card=c.id`
 function readCard({ stage, finishedAt, reviewRequired, program, ...card }) {
   return { ...card, dependsOn: JSON.parse(card.dependsOn), ...(stage ? { stage } : {}),
     ...(finishedAt ? { finishedAt } : {}), ...(reviewRequired ? { reviewRequired: true } : {}),
@@ -1483,7 +1494,7 @@ function cardBytes(card) {
     .reduce((sum, value) => sum + Buffer.byteLength(value), 0)
 }
 
-function changeCard(db, workspace, actor, method, id, input, url) {
+function changeCard(db, workspace, actor, method, id, input, url, now = Date.now()) {
   const row = id && db.prepare(`${cardSelect} WHERE c.workspace=? AND c.id=?`).get(workspace, id)
   if (id) check(row, 404, 'Card not found')
   const existing = row && readCard(row)
@@ -1495,8 +1506,9 @@ function changeCard(db, workspace, actor, method, id, input, url) {
     // A cloud worker takes a Ready card of the group. One transaction gives it to one worker.
     taken = actor.role === 'cloud' && patch && existing.assignee === cloudGroup && existing.status === 'ready' && input.status === 'working'
     check(patch && (taken || existing.assignee === actor.id), 403, 'Only update your own assignments')
-    fields(input, ['revision', 'status', 'evidence', 'commit', ...(actor.role === 'member' ? ['stage'] : [])])
-    if (actor.role === 'cloud') check(['working','blocked','review'].includes(input.status), 403, 'The workshop reviews cloud assignments')
+    fields(input, ['revision', 'status', 'evidence', 'commit', 'activity', ...(actor.role === 'member' ? ['stage'] : [])])
+    const cloudStatus = Object.hasOwn(input, 'status') ? input.status : existing.status
+    if (actor.role === 'cloud') check(['working','blocked','review'].includes(cloudStatus), 403, 'The workshop reviews cloud assignments')
   }
   if (actor.role === 'service') {
     check(!Object.hasOwn(input, 'evidence') && !Object.hasOwn(input, 'commit'), 403, 'Only agents or the owner can edit commit or reported results')
@@ -1509,11 +1521,39 @@ function changeCard(db, workspace, actor, method, id, input, url) {
     return { ok: true }
   }
   const allowed = ['title', 'description', 'assignee', 'dependsOn', 'status', 'commit', 'evidence', 'stage', 'reviewRequired']
+  const ownCoordinatorCard = actor.role === 'coordinator' && (patch
+    ? existing.assignee === actor.id && (!Object.hasOwn(input, 'assignee') || input.assignee === actor.id)
+    : input.assignee === actor.id)
+  if (actor.role === 'member' || actor.role === 'cloud' || ownCoordinatorCard) allowed.push('activity')
   if (patch) {
     check(input.revision === existing.revision, 409, 'Reload this card before editing')
     allowed.push('revision')
   }
   fields(input, allowed)
+  const inputKeys = Object.keys(input)
+  if (patch && inputKeys.length === 2 && Object.hasOwn(input, 'revision') && Object.hasOwn(input, 'activity')) {
+    const nextActivity = text(input.activity, 'activity', 120)
+    check(!/[\p{Cc}\p{Zl}\p{Zp}]/u.test(nextActivity), 400, 'Invalid activity')
+    if (existing.status !== 'working') {
+      check(nextActivity === '', 400, 'Activity belongs to working cards')
+      const unchanged = { ...existing }
+      const { summary } = loadCardReviews(db, unchanged)
+      if (summary) unchanged.review = summary
+      return unchanged
+    }
+    if (nextActivity === existing.activity) {
+      const unchanged = { ...existing }
+      const { summary } = loadCardReviews(db, unchanged)
+      if (summary) unchanged.review = summary
+      return unchanged
+    }
+    if (nextActivity) db.prepare('INSERT OR REPLACE INTO card_activity(card,text,at) VALUES(?,?,?)').run(existing.id, nextActivity, now)
+    else db.prepare('DELETE FROM card_activity WHERE card=?').run(existing.id)
+    const updated = { ...existing, activity: nextActivity, activityAt: nextActivity ? now : null }
+    const { summary } = loadCardReviews(db, updated)
+    if (summary) updated.review = summary
+    return updated
+  }
   const reviewRequired = Object.hasOwn(input, 'reviewRequired') ? input.reviewRequired : Boolean(existing?.reviewRequired)
   check(typeof reviewRequired === 'boolean', 400, 'Invalid review policy')
   if (existing?.reviewRequired && !reviewRequired) {
@@ -1521,6 +1561,7 @@ function changeCard(db, workspace, actor, method, id, input, url) {
   }
   const card = {
     title: '', description: '', assignee: '', dependsOn: [], status: 'ready', commit: '', evidence: '',
+    activity: '', activityAt: null,
     ...existing, ...input, id: id || randomUUID(), revision: (existing?.revision || 0) + 1
   }
   delete card.reviewRequired
@@ -1543,6 +1584,8 @@ function changeCard(db, workspace, actor, method, id, input, url) {
   card.title = text(card.title, 'title', 180, true)
   card.description = text(card.description, 'description', 4000)
   card.evidence = text(card.evidence, 'evidence', 4000)
+  card.activity = text(card.activity, 'activity', 120)
+  check(!/[\p{Cc}\p{Zl}\p{Zp}]/u.test(card.activity), 400, 'Invalid activity')
   check(typeof card.commit === 'string' && /^(?:[a-f0-9]{7,64})?$/i.test(card.commit), 400, 'Invalid commit')
   if (existing && existing.commit !== card.commit) {
     if (!Object.hasOwn(input, 'evidence')) card.evidence = ''
@@ -1598,6 +1641,27 @@ function changeCard(db, workspace, actor, method, id, input, url) {
     card.status = 'ready'
     card.evidence = ''
   }
+  // Activity is a live note on a working card. The server stamps a change, never the client.
+  const activityProvided = Object.hasOwn(input, 'activity')
+  const continuingWork = existing?.status === 'working' && card.status === 'working' &&
+    existing.assignee === card.assignee
+  if (card.status !== 'working') {
+    check(!activityProvided || card.activity === '', 400, 'Activity belongs to working cards')
+    card.activity = ''
+    card.activityAt = null
+  } else if (continuingWork) {
+    if (activityProvided && card.activity !== existing.activity) {
+      card.activityAt = card.activity ? now : null
+    } else {
+      card.activity = existing.activity
+      card.activityAt = existing.activityAt ?? null
+    }
+  } else if (activityProvided && card.activity) {
+    card.activityAt = now
+  } else {
+    card.activity = ''
+    card.activityAt = null
+  }
   const completed = card.status === 'done'
   const sameBudget = existing && (existing.status === 'done') === completed
   const delta = cardBytes(card) - (sameBudget ? cardBytes(existing) : 0)
@@ -1632,6 +1696,13 @@ function changeCard(db, workspace, actor, method, id, input, url) {
   } else {
     db.prepare('INSERT INTO cards (title,description,assignee,dependsOn,status,"commit",evidence,revision,workspace,id) VALUES (?,?,?,?,?,?,?,?,?,?)').run(...data)
     if (program) db.prepare('INSERT OR REPLACE INTO card_programs(card,name) VALUES(?,?)').run(card.id, program)
+  }
+  if (card.status === 'working' && card.activity) {
+    if (!continuingWork || card.activity !== existing.activity) {
+      db.prepare('INSERT OR REPLACE INTO card_activity(card,text,at) VALUES(?,?,?)').run(card.id, card.activity, card.activityAt)
+    }
+  } else {
+    db.prepare('DELETE FROM card_activity WHERE card=?').run(card.id)
   }
   if (reviewRequired) db.prepare('INSERT OR IGNORE INTO card_review_policy(card) VALUES(?)').run(card.id)
   else db.prepare('DELETE FROM card_review_policy WHERE card=?').run(card.id)
@@ -3756,7 +3827,7 @@ export function createApi({ dbPath, origin, basePath, trustProxy = false, client
       const prior = cardId ? query('SELECT status,assignee FROM cards WHERE workspace=? AND id=?', workspace, cardId) : null
       const attach = leader && method !== 'DELETE' && cloud?.selectProject && Object.hasOwn(input, 'project')
       const { project, ...rest } = input
-      const card = changeCard(db, workspace, actor, method, cardId, attach ? rest : input, url)
+      const card = changeCard(db, workspace, actor, method, cardId, attach ? rest : input, url, now)
       const warnings = []
       if (attach) cloud.selectProject(workspace, card, project)
       else if (leader && method === 'PATCH' && card.status === 'ready') {
