@@ -2477,7 +2477,11 @@ test('polls, rename and owner transfer preserve the claim deadline and late gran
 })
 
 test('last active slot is claimed atomically, preserving refused invitations and cards', async t => {
-  const { send, workspace, invite, dbPath } = await setup(t)
+  let limits
+  const { send, workspace, invite, dbPath } = await setup(t, {
+    cloudFactory({ workspaceLimits }) { limits = workspaceLimits }
+  })
+  assert.deepEqual(limits, { active: 256, pending: 1024 })
   const db = new DatabaseSync(dbPath)
   try {
     const cards = await workspace()

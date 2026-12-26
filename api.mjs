@@ -2248,6 +2248,7 @@ export function createApi({ dbPath, origin, basePath, trustProxy = false, client
   }
   const cloud = cloudFactory?.({
     db, root: origin + basePath, maintain, changeCard: cloudChangeCard, setRotation, notify, postServiceMessage,
+    workspaceLimits: { active: maxWorkspaces, pending: maxPending },
     announce, rotation, ownerActive,
     searchWorkspace: (workspace, opts) => searchAvailable ? searchWorkspace(db, workspace, opts) : { available: false, query: String(opts?.query ?? ''), results: [] },
     Problem,
