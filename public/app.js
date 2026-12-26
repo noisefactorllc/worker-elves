@@ -19,12 +19,21 @@ const startHere = 'Start each trusted coding agent in its own copy of your share
 let workspace, sampleWorkspace, demo, tab, sortBy = 'status', generation = 0, timer, polling, previous, focusBack, opener, busy = false
 // Selection is per tab. Only the independent HttpOnly grants convey access.
 const selectionKey = 'elves.cohort.' + base
-let selected, skillSearch = '', historyPage = 1
+let selected, skillSearch = '', recordSearch = '', recordComposing = false, searchResults = null, searchError = null, searchRequest = 0, searchTimer = null, record, flow, flowCards, linksData = null
+const latestDone = 10
 try { selected = sessionStorage.getItem(selectionKey) } catch {}
 function selectCohort(id) {
   if (selected !== id) {
+    notifyExtensionTab(null, true)
     skillSearch = ''
-    historyPage = 1
+    recordSearch = ''
+    recordComposing = false
+    searchResults = null
+    searchError = null
+    searchRequest++
+    clearTimeout(searchTimer)
+    searchTimer = null
+    record = flow = linksData = null
   }
   selected = id
   try {
@@ -77,8 +86,49 @@ function rotateExamples() {
 rotateExamples()
 
 async function api(path, method='GET', data, cohort=selected) {
+  const isArchive = path === 'record/archive.zip'
+  if (isArchive) {
+    // Limit inactivity between chunks rather than total download duration for large archives.
+    const controller = new AbortController()
+    const idleMs = 30000
+    let idleTimer
+    const resetIdle = () => {
+      clearTimeout(idleTimer)
+      idleTimer = setTimeout(() => controller.abort(new DOMException('Archive download timed out.', 'TimeoutError')), idleMs)
+    }
+    resetIdle()
+    try {
+      const response = await fetch(base+'/api/'+path, {
+        method, credentials:'same-origin', redirect:'error', cache:'no-store',
+        signal:controller.signal,
+        headers:{...(cohort ? {'X-Cohort-Id':cohort} : {})},
+      })
+      if (!response.ok) {
+        clearTimeout(idleTimer)
+        const body = await response.json().catch(() => ({}))
+        throw Object.assign(new Error(body.error || 'Could not reach your workspace. Please retry.'),{status:response.status})
+      }
+      if (response.headers.get('content-type')!=='application/zip') throw Error('Could not download archive. Please retry.')
+      if (!response.body?.getReader) {
+        resetIdle()
+        return await response.blob()
+      }
+      const reader = response.body.getReader()
+      const chunks = []
+      for (;;) {
+        resetIdle()
+        const { done, value } = await reader.read()
+        if (done) break
+        chunks.push(value)
+      }
+      return new Blob(chunks, { type: 'application/zip' })
+    } finally {
+      clearTimeout(idleTimer)
+    }
+  }
   const response = await fetch(base+'/api/'+path, {
-    method, credentials:'same-origin', redirect:'error', cache:'no-store', signal:AbortSignal.timeout(12000),
+    method, credentials:'same-origin', redirect:'error', cache:'no-store',
+    signal:AbortSignal.timeout(12000),
     headers:{...(data ? {'Content-Type':'application/json'} : {}),...(cohort ? {'X-Cohort-Id':cohort} : {})},
     body:JSON.stringify(data)
   })
@@ -125,8 +175,14 @@ function findOpener(target) {
 }
 // A browser that waits for approval shows its pairing code in a dialog.
 // It withdraws the request when that dialog closes.
-let signIn
+let signIn, browserWatch, lastBrowserName = ''
+function stopWatchingBrowsers() {
+  if (!browserWatch) return
+  clearInterval(browserWatch.timer)
+  browserWatch = null
+}
 function leave() {
+  stopWatchingBrowsers()
   if (!signIn) return
   const {id,timer} = signIn
   signIn = null
@@ -322,7 +378,9 @@ function sample() {
   return {name:'Reporting tools',members,cards,invites:[]}
 }
 
-let membersById, cardsById
+let membersById, cardsById, activeExtensionTab = null
+const extensionHost = document.createElement('div')
+extensionHost.className = 'extension-tab-host'
 const extension = extraLink ? (await import('./extension.js')).default({
   base, escape, show, form, avatar, renderPeople, api, refresh, profile, nextRole, notice, options, expiry,
   rotationControl, rotationLabel, renameControl, workStatus,
@@ -330,15 +388,42 @@ const extension = extraLink ? (await import('./extension.js')).default({
   get current() { return !desk.hidden && !demo && workspace },
   get generation() { return generation },
   get selected() { return selected },
+  get tab() { return tab },
   get busy() { return busy },
   set busy(value) { busy=value },
   card: id => cardsById.get(id)
 }) : null
+function extensionTabs() {
+  if (demo || !extension) return []
+  try {
+    const raw = typeof extension.tabs === 'function' ? extension.tabs() : extension.tabs
+    return Array.isArray(raw) ? raw.filter(t => t && typeof t.id === 'string' && typeof t.label === 'string') : []
+  } catch { return [] }
+}
+function isExtensionTab(id) {
+  return Boolean(id) && extensionTabs().some(t => t.id === id)
+}
+function notifyExtensionTab(nextTab, resetDom = false) {
+  const next = nextTab && isExtensionTab(nextTab) ? nextTab : null
+  if (next === activeExtensionTab) {
+    if (resetDom && !next) extensionHost.textContent = ''
+    return
+  }
+  const prev = activeExtensionTab
+  activeExtensionTab = next
+  if (!next) {
+    if (extensionHost.parentNode) extensionHost.remove()
+    if (resetDom) extensionHost.textContent = ''
+  }
+  try { extension?.onTabChange?.(next, prev) } catch {}
+}
 function isMember(m) {
   return m.role==='member' || m.role==='coordinator'
 }
+// A card can wait for a hosted worker. The first free one takes it.
+const cloudGroup = {id:'cloud',name:'Next free worker'}
 function profile(id) {
-  return membersById.get(id)
+  return id===cloudGroup.id ? cloudGroup : membersById.get(id)
 }
 function avatar(id) {
   if (!id) return '<span class="blank" aria-hidden="true"></span>'
@@ -388,8 +473,13 @@ function agentList(members) {
     const age = Math.floor((Date.now()-m.lastSeen)/60000)
     const when = age<1 ? 'Checked in just now' : age<60 ? 'Seen '+age+' min ago' : 'Seen '+new Date(m.lastSeen).toLocaleDateString()
     const lead = m.role==='coordinator'
+    const drained = m.rotation?.status==='drained'
+    const watching = Boolean(m.watching)
+    const readAge = m.lastRead ? Math.floor((Date.now()-m.lastRead)/60000) : null
+    const readNote = m.lastRead ? (readAge<1 ? 'Read just now' : readAge<60 ? 'Read '+readAge+' min ago' : 'Read '+new Date(m.lastRead).toLocaleDateString()) : 'Never read'
+    const liveness = demo || drained ? '' : watching ? ' · Watching' : (m.lastWatch ? ' · Silent · ' : ' · Not watching · ') + readNote
     return `<li class="person agent">${avatar(m.id)}<div><h3><bdi>${escape(m.name)}</bdi></h3>
-      <span class="meta">${lead?'<strong>Coordinator</strong>':'Member'}${m.rotation?' · <strong>'+rotationLabel(m)+'</strong>':''} · ${when}</span>
+      <span class="meta">${lead?'<strong>Coordinator</strong>':'Member'}${m.rotation?' · <strong>'+rotationLabel(m)+'</strong>':''} · ${when}${liveness}</span>
       ${workStatus(m)}</div>
       <div class="agent-actions">
         ${renameControl(m)}
@@ -419,7 +509,7 @@ function joinRequests() {
   const role = nextRole()
   return `<section class="sheet requests"><h2>Join requests</h2>
     <p>Match each pairing code with your agent or trusted teammate before approving. ${role==='coordinator'?'The next agent you approve becomes your coordinator.':'Members can be elected coordinator.'}</p>
-    <ul>${workspace.requests.map(r=>`<li class="person">
+    <ul>${workspace.requests.map(r=>`<li class="person" tabindex="-1" data-request-id="${escape(r.id)}">
       <div><h3><bdi>${escape(r.name)}</bdi></h3>
       <span class="meta">Expires at ${escape(expiry(r.expiresAt))}</span></div>
       <strong>${escape(r.verification)}</strong>
@@ -431,13 +521,44 @@ function browserRequests() {
   if (demo || !workspace.browserRequests?.length) return ''
   return `<section class="sheet requests"><h2>Browser requests</h2>
     <p>Match each pairing code with the new browser before approving. An approved browser has owner access.</p>
-    <ul>${workspace.browserRequests.map(r=>`<li class="person">
+    <ul>${workspace.browserRequests.map(r=>`<li class="person" tabindex="-1" data-request-id="${escape(r.id)}">
       <div><h3><bdi>${escape(r.name)}</bdi></h3>
       <span class="meta">Expires at ${escape(expiry(r.expiresAt))}</span></div>
       <strong>${escape(r.verification)}</strong>
       <div class="flex"><button class="primary" data-action="approve-browser" data-id="${escape(r.id)}" data-verification="${escape(r.verification)}">Approve browser</button>
       <button class="link danger" data-action="deny-browser" data-id="${escape(r.id)}">Deny</button></div>
     </li>`).join('')}</ul></section>`
+}
+function decisionCards() {
+  if (demo) return ''
+  const items = (workspace.decisions || []).filter(d => d.status === 'open' || d.status === 'answered' || d.status === 'seen')
+  if (!items.length) return ''
+  const rows = items.map(d => {
+    const linked = d.card && cardsById.get(d.card)?.title
+    if (d.status !== 'open') {
+      const delivery = d.status === 'seen'
+        ? `Seen by <bdi>${escape(d.seenByName || 'coordinator')}</bdi>`
+        : 'Recorded · waiting for coordinator'
+      return `<li class="decision-card decision-recorded" data-decision-id="${escape(d.id)}">
+        <div class="decision-head">
+          <h3><bdi>${escape(d.title)}</bdi></h3>
+          <span class="meta">${linked ? `Card: <bdi>${escape(linked)}</bdi> · ` : ''}Choice: <strong><bdi>${escape(d.choiceLabel)}</bdi></strong>${d.note ? ` · <bdi>${escape(d.note)}</bdi>` : ''} · ${delivery}</span>
+        </div></li>`
+    }
+    return `<li class="decision-card" tabindex="-1" data-decision-id="${escape(d.id)}">
+      <div class="decision-head">
+        <h3><bdi>${escape(d.title)}</bdi></h3>
+        <span class="meta">${linked ? `Card: <bdi>${escape(linked)}</bdi> · ` : ''}Asked by <bdi>${escape(d.author)}</bdi> · Expires ${escape(dateAndTime(d.expiresAt))}</span>
+      </div>
+      ${d.rationale ? `<p class="decision-rationale"><bdi>${escape(d.rationale)}</bdi></p>` : ''}
+      ${d.desktopFallback ? `<p class="decision-desktop"><strong>Finish on desktop:</strong> <bdi>${escape(d.desktopFallback)}</bdi></p>` : ''}
+      <div class="decision-options">
+        ${d.options.map((opt, idx) => `<button class="${idx===0?'primary':'pill'}" data-action="answer-decision" data-id="${escape(d.id)}" data-revision="${d.revision}" data-choice="${idx}"><bdi>${escape(opt)}</bdi></button>`).join('')}
+        <button class="link danger" data-action="cancel-decision" data-id="${escape(d.id)}" data-revision="${d.revision}">Cancel</button>
+      </div></li>`
+  }).join('')
+  return `<section class="sheet requests decisions"><h2>Decisions</h2>
+    <ul>${rows}</ul></section>`
 }
 function browserName(b) {
   return b.name ?? 'First browser'
@@ -450,12 +571,13 @@ function browserList() {
     const when = b.current ? 'This browser' : age<1 ? 'Seen just now' : age<60 ? 'Seen '+age+' min ago' : 'Seen '+new Date(b.lastSeen).toLocaleDateString()
     return `<li class="person browser"><div><h3><bdi>${escape(browserName(b))}</bdi></h3>
       <span class="meta">${when}</span></div>
-      <div class="agent-actions">${several?`<button class="link danger" data-action="remove-browser" data-id="${escape(b.id)}">Remove</button>`:''}</div></li>`
+      <div class="agent-actions">${b.current?'<button class="link" data-action="rename-browser">Rename</button>':''}${several?`<button class="link danger" data-action="remove-browser" data-id="${escape(b.id)}">Remove</button>`:''}</div></li>`
   }).join('')
   return `<section class="sheet browsers"><h2>Browsers</h2>
     <p class="meta">Each browser here has owner access to this workshop.</p>
     <ul>${rows}</ul>
-    <div class="channel-tools flex"><button class="pill" data-action="add-browser">Add a browser</button></div></section>`
+    <div class="channel-tools flex"><button class="pill" data-action="add-browser">Add a browser</button>
+      <button class="link" data-action="sign-in">Sign in with a code</button></div></section>`
 }
 function channelPanel() {
   if (demo || !workspace.channel) return ''
@@ -492,7 +614,7 @@ function roster() {
     ${electionStatus()}
     ${rotationTools()}
     ${members.length ? '<ul>'+agentList(members)+'</ul>' : !workspace.requests.length ? '<p class="empty">Paste the prompt into a trusted coding agent. Join requests will appear here.</p>':''}
-    ${pending ? '<h3>Invitations</h3><ul>'+pending+'</ul>':''}</section>`+(extension?.panel() || '')+channelPanel()+browserList()
+    ${pending ? '<h3>Invitations</h3><ul>'+pending+'</ul>':''}</section>`+(extension?.panel() || '')+channelPanel()+browserList()+(extension?.footer?.() || '')
 }
 // A stage is a named step inside one status. A card is in a stage only while it has that status.
 function stagesOf(status) {
@@ -500,6 +622,68 @@ function stagesOf(status) {
 }
 function stageOf(card) {
   return stagesOf(card.status).find(s=>s.id===card.stage)
+}
+const webUrlPattern = /(https?:\/\/[^\s<>"'`\\|]+)/gi
+function safeWebUrl(href) {
+  if (typeof href !== 'string' || !URL.canParse(href)) return null
+  const url = new URL(href)
+  if ((url.protocol !== 'http:' && url.protocol !== 'https:') || url.username || url.password) return null
+  return url
+}
+function trimUrlCandidate(raw) {
+  if (raw.length > 2048) return ''
+  let end = raw.length
+  while (end > 0 && '.,;:!?*'.includes(raw[end - 1])) end--
+  let parenDiff = 0, bracketDiff = 0
+  for (let i = 0; i < end; i++) {
+    const ch = raw[i]
+    if (ch === '(') parenDiff--
+    else if (ch === ')') parenDiff++
+    else if (ch === '[') bracketDiff--
+    else if (ch === ']') bracketDiff++
+  }
+  while (end > 0) {
+    const ch = raw[end - 1]
+    if (ch === ')' && parenDiff > 0) { end--; parenDiff-- }
+    else if (ch === ']' && bracketDiff > 0) { end--; bracketDiff-- }
+    else if ('.,;:!?*'.includes(ch)) { end-- }
+    else break
+  }
+  return raw.slice(0, end)
+}
+function cleanLinkText(value) {
+  return String(value ?? '').replace(/\p{Cf}+/gu, '').replace(/\p{Cc}+/gu, ' ').replace(/\s+/g, ' ').trim()
+}
+function webAnchor(url, label = '', { showUrl = false, className = '' } = {}) {
+  const host = `<bdi dir="ltr">${escape(url.host)}</bdi>`
+  let text
+  if (showUrl) {
+    text = `<bdi dir="ltr">${escape(url.href)}</bdi>`
+  } else {
+    const caption = cleanLinkText(label)
+    text = caption && caption.toLowerCase() !== url.host.toLowerCase()
+      ? `<bdi>${escape(caption)}</bdi> · ${host}`
+      : host
+  }
+  return `<a${className ? ` class="${escape(className)}"` : ''} href="${escape(url.href)}" target="_blank" rel="noopener noreferrer">${text}</a>`
+}
+const maxAttentionLinks = 5
+function attentionLinks(card) {
+  if (card.status !== 'blocked') return ''
+  const links = new Map()
+  for (const line of [card.description, card.evidence].filter(Boolean).join('\n').split(/\r?\n/)) {
+    for (const match of line.matchAll(webUrlPattern)) {
+      const url = safeWebUrl(trimUrlCandidate(match[0]))
+      if (!url || links.has(url.href)) continue
+      const label = line.slice(0, match.index).trim().match(/^([^:]{1,48}):$/)?.[1]
+      const filename = url.pathname.split('/').filter(Boolean).at(-1)
+      links.set(url.href, webAnchor(url, label || filename || ''))
+      if (links.size >= maxAttentionLinks) break
+    }
+    if (links.size >= maxAttentionLinks) break
+  }
+  if (!links.size) return ''
+  return '<div class="attention-links" role="group" aria-label="Links for this card">' + [...links.values()].join('') + '</div>'
 }
 function cardRow(c) {
   const agent = profile(c.assignee)
@@ -515,25 +699,262 @@ function cardRow(c) {
     <span class="status ${c.status}${stage?' staged':''}">${states[c.status]}${stage?' · <bdi>'+escape(stage.name)+'</bdi>':''}</span>
     <span class="task">${escape(c.title)}${note?`<small class="${pending.length?'waiting':''}">${escape(note)}</small>`:''}</span>
     <span class="owner">${avatar(c.assignee)}${escape(agent?.name||'Unassigned')}</span>
-    <span class="chevron" aria-hidden="true">›</span></button></li>`
+    <span class="chevron" aria-hidden="true">›</span></button>${attentionLinks(c)}</li>`
 }
+// The finished cards that the board shows, latest first. A card from before its date was kept comes last.
+const latest = cards => demo ? cards : cards.map((c,i)=>[c,i])
+  .sort(([a,i],[b,j])=>(b.finishedAt||0)-(a.finishedAt||0) || j-i).slice(0,latestDone).map(([c])=>c)
 function lane(status,stage) {
-  const cards = workspace.cards.filter(c=>c.status===status && stageOf(c)===stage)
+  const all = workspace.cards.filter(c=>c.status===status && stageOf(c)===stage)
+  const cards = status==='done' ? latest(all) : all
+  const count = status==='done' && !stage && !stagesOf('done').length && workspace.history
+    ? workspace.history.total : all.length
+  // Older finished cards are in the record.
+  const more = status==='done' && (cards.length<all.length || workspace.history)
   const id = 'lane-'+escape(stage?.id || status)
   const label = stage ? `<span class="stage"><bdi>${escape(stage.name)}</bdi> <small>${states[status]}</small></span>` : states[status]
   return `<section class="lane" aria-labelledby="${id}">
-    <h2 class="status ${status}" id="${id}">${label} <span>${cards.length}</span></h2>
-    ${cards.length?`<ul>${cards.map(cardRow).join('')}</ul>`:'<p class="meta">No cards</p>'}
+    <h2 class="status ${status}" id="${id}">${label} <span>${count}</span></h2>
+    ${cards.length?`<ul>${cards.map(cardRow).join('')}</ul>`:`<p class="meta">${more?'No recent cards':'No cards'}</p>`}
+    ${more?'<button class="link" data-action="record">All finished cards</button>':''}
   </section>`
 }
-function completedPages() {
-  if (!workspace.history) return ''
-  const {page,pages,total} = workspace.history
-  return `<nav class="history flex" aria-label="Completed cards">
-    <span class="meta" aria-live="polite">${total} completed · Page ${page} of ${pages}</span>
-    <button class="link" data-action="newer" ${page===1?'disabled':''}>Newer</button>
-    <button class="link" data-action="older" ${page===pages?'disabled':''}>Older</button>
-  </nav>`
+const dateAndTime = at => new Date(at).toLocaleString([],{dateStyle:'medium',timeStyle:'short'})
+// Newer and Older win over a refresh in the background.
+let recordRequest = 0, recordWaiting = 0
+async function loadRecord(page=1) {
+  const {workspaceId:cohort,cards} = workspace
+  const request = ++recordRequest
+  recordWaiting++
+  try {
+    const [next,weekly] = await Promise.all([api('record?page='+page,'GET',undefined,cohort),
+      page===1 ? api('record/flow','GET',undefined,cohort).catch(()=>null) : flow])
+    if (cohort===selected && request===recordRequest) {
+      record = next
+      flow = weekly || flow
+      if (page===1) flowCards = weekly && JSON.stringify([cards,next.total])
+    }
+  } finally { recordWaiting-- }
+}
+function highlightSnippet(raw) {
+  return escape(raw || '').replaceAll('\x02', '<mark>').replaceAll('\x03', '</mark>')
+}
+async function runRecordSearch(query) {
+  const trimmed = query.trim()
+  const cohort = workspace?.workspaceId
+  const req = ++searchRequest
+  if (!trimmed || !cohort || demo) {
+    searchResults = null
+    searchError = null
+    if (tab === 'record') renderRecordSearchPreserveFocus()
+    return
+  }
+  try {
+    const data = await api('search?' + new URLSearchParams({ q: trimmed, limit: '25' }), 'GET', undefined, cohort)
+    if (cohort !== selected || req !== searchRequest) return
+    searchResults = data.results || []
+    searchError = null
+  } catch (error) {
+    if (cohort !== selected || req !== searchRequest) return
+    searchResults = null
+    searchError = error.message || 'Search unavailable.'
+  }
+  if (tab === 'record' && !(recordComposing && document.activeElement?.id === 'record-search')) renderRecordSearchPreserveFocus()
+}
+function renderRecordSearchPreserveFocus() {
+  const focused = document.activeElement
+  const keepInput = focused?.id === 'record-search'
+  const start = keepInput ? focused.selectionStart : null
+  const end = keepInput ? focused.selectionEnd : null
+  render()
+  if (keepInput) {
+    const input = $('#record-search')
+    if (input) {
+      input.focus({ preventScroll: true })
+      if (start !== null && end !== null) input.setSelectionRange(start, end)
+    }
+  }
+}
+function searchResultsMarkup() {
+  if (!recordSearch.trim()) return ''
+  if (searchError) return `<p class="meta" role="status">${escape(searchError)}</p>`
+  if (!searchResults) return '<p class="meta" role="status">Searching…</p>'
+  if (!searchResults.length) return '<p class="meta" role="status">No matching cards or skills.</p>'
+  return `<ul class="search-results">${searchResults.map(hit => {
+    if (hit.kind === 'skill') {
+      return `<li><button class="row" data-action="skill" data-id="${escape(hit.id)}">
+        <span class="task">${escape(hit.name)}<small class="search-snippet">${highlightSnippet(hit.snippet || hit.description)}</small></span>
+        <span class="meta">Skill · Rev ${hit.revision}</span>
+        <span class="meta">${hit.updatedAt ? escape(dateAndTime(hit.updatedAt)) : ''}</span>
+        <span class="chevron" aria-hidden="true">›</span></button></li>`
+    }
+    return `<li><button class="row" data-action="search-card" data-id="${escape(hit.id)}" data-status="${escape(hit.status)}">
+      <span class="task">${escape(hit.title)}<small class="search-snippet">${highlightSnippet(hit.snippet)}</small></span>
+      <span class="meta">${escape(states[hit.status] || hit.status)}${hit.commit ? ' · ' + escape(hit.commit.slice(0, 8)) : ''}</span>
+      <span class="meta">${hit.finishedAt ? `<time datetime="${new Date(hit.finishedAt).toISOString()}">${escape(dateAndTime(hit.finishedAt))}</time>` : ''}</span>
+      <span class="chevron" aria-hidden="true">›</span></button></li>`
+  }).join('')}</ul>`
+}
+function recordView() {
+  const searchBar = demo ? '' : `<input id="record-search" type="search" aria-label="Search cards and skills" placeholder="Search cards and skills" value="${escape(recordSearch)}">`
+  if (recordSearch.trim()) {
+    return `${flowView()}<section class="sheet record"><h2>Record</h2>
+      <p class="meta">Search across active cards, finished cards, and shared skills.</p>
+      ${searchBar}
+      ${searchResultsMarkup()}
+    </section>`
+  }
+  if (!record) return `<section class="sheet record"><h2>Record</h2>${searchBar}<p role="status">Loading finished cards…</p></section>`
+  const {cards,page,pages,total} = record
+  if (!total) return `${flowView()}<section class="sheet record"><h2>Record</h2>${searchBar}<p class="empty">Finished cards will appear here with the date of each change.</p></section>`
+  return `${flowView()}<section class="sheet record"><h2>Record</h2>
+    <p class="meta">Every finished card, latest first.</p>
+    ${searchBar}
+    <ul>${cards.map(c=>`<li><button class="row" data-action="finished" data-id="${escape(c.id)}">
+      <span class="task">${escape(c.title)}${stageOf(c)?`<small><bdi>${escape(stageOf(c).name)}</bdi></small>`:''}</span>
+      <span class="owner">${avatar(c.assignee)}${escape(profile(c.assignee)?.name||'Unassigned')}</span>
+      <span class="meta">${c.finishedAt?`<time datetime="${new Date(c.finishedAt).toISOString()}">${escape(dateAndTime(c.finishedAt))}</time>`:'No date'}</span>
+      <span class="chevron" aria-hidden="true">›</span></button></li>`).join('')}</ul>
+    ${pages>1?`<nav class="history flex" aria-label="Finished cards">
+      <span class="meta" aria-live="polite">${total} finished · Page ${page} of ${pages}</span>
+      <button class="link" data-action="newer" ${page===1?'disabled':''}>Newer</button>
+      <button class="link" data-action="older" ${page===pages?'disabled':''}>Older</button></nav>`:''}
+  </section>`
+}
+const count = n => n+(n===1?' card':' cards')
+const shortDay = at => new Date(at).toLocaleDateString([],{month:'short',day:'numeric'})
+// Each column is the end of a week. The bands are as wide as the number of cards.
+function flowView() {
+  const weeks = flow?.weeks
+  if (!weeks?.length) return ''
+  const keys = Object.keys(states)
+  const width = 960, height = 240, bar = 14, gap = 3
+  const sum = w => keys.reduce((n,k)=>n+(w.cards[k]||0),0)
+  const scale = (height-gap*(keys.length-1))/Math.max(...weeks.map(sum))
+  const x = i => weeks.length===1 ? 24 : 24+i*(width-48-bar)/(weeks.length-1)
+  const places = weeks.map(w=>{
+    let y = height-keys.reduce((n,k)=>n+(w.cards[k]?w.cards[k]*scale+gap:0),-gap)
+    return Object.fromEntries(keys.filter(k=>w.cards[k]).map(k=>{
+      const place = {y,out:y,in:y,size:w.cards[k]*scale}
+      y += place.size+gap
+      return [k,place]
+    }))
+  })
+  const order = (a,b)=>keys.indexOf(a.from)-keys.indexOf(b.from) || keys.indexOf(a.to)-keys.indexOf(b.to)
+  const bands = weeks.flatMap((w,i)=>[...w.moves].sort(order).map(m=>{
+    const from = places[i-1][m.from], to = places[i][m.to], size = m.cards*scale
+    const x1 = x(i-1)+bar, x2 = x(i), middle = (x1+x2)/2, y1 = from.out, y2 = to.in
+    from.out += size
+    to.in += size
+    const text = `${count(m.cards)} ${m.from===m.to?'stayed '+states[m.to]:'went from '+states[m.from]+' to '+states[m.to]} in the week to ${shortDay(w.until)}`
+    return `<path class="flow-${m.from}" data-flow="${escape(text)}" d="M${x1} ${y1}C${middle} ${y1} ${middle} ${y2} ${x2} ${y2}v${size}C${middle} ${y2+size} ${middle} ${y1+size} ${x1} ${y1+size}z"/>`
+  }))
+  const bars = weeks.flatMap((w,i)=>Object.entries(places[i]).map(([k,p])=>
+    `<rect class="flow-${k}" data-flow="${escape(`${count(w.cards[k])} ${k==='done'?'finished in the week to':states[k]+' on'} ${shortDay(w.until)}`)}" x="${x(i)}" y="${p.y}" width="${bar}" height="${Math.max(p.size,1.5)}" rx="2"/>`))
+  const shown = keys.filter(k=>weeks.some(w=>w.cards[k]))
+  return `<section class="sheet weekly"><h2>Weekly flow</h2>
+    <p class="meta">The cards in each state at the end of a week. Finished cards leave after their week.</p>
+    <ul class="legend flex">${shown.map(k=>`<li class="flex"><span class="flow-${k}" aria-hidden="true"></span>${states[k]}</li>`).join('')}</ul>
+    <div class="flow-scroll"><svg viewBox="0 0 ${width} ${height+26}" role="img" aria-label="Weekly flow of cards. The numbers are in the table below.">
+      <g class="bands">${bands.join('')}</g>${bars.join('')}
+      ${weeks.map((w,i)=>`<text x="${x(i)+bar/2}" y="${height+20}" text-anchor="middle">${escape(shortDay(w.until))}</text>`).join('')}</svg></div>
+    <p class="meta flow-note" aria-live="polite">Point at a band or tap it to read its number.</p>
+    <details><summary>Show the numbers</summary><div class="flow-scroll"><table><thead><tr><th scope="col">Week to</th>${shown.map(k=>`<th scope="col">${states[k]}</th>`).join('')}</tr></thead>
+      <tbody>${[...weeks].reverse().map(w=>`<tr><th scope="row">${escape(shortDay(w.until))}</th>${shown.map(k=>`<td>${w.cards[k]||0}</td>`).join('')}</tr>`).join('')}</tbody></table></div></details>
+  </section>`
+}
+for (const type of ['pointerover','click']) desk.addEventListener(type,e=>{
+  const mark = e.target.closest?.('[data-flow]')
+  if (mark) desk.querySelector('.flow-note').textContent = mark.dataset.flow+'.'
+})
+function changeList(changes) {
+  if (!changes.length) return '<p class="meta">No dated changes. The last ones are from before this record started.</p>'
+  return '<ol class="changes">'+changes.map(c=>{
+    const lines = []
+    if (c.status) lines.push('Status: '+states[c.status])
+    if (c.stage!==undefined) lines.push(c.stage?'Stage: '+c.stage:'Left its stage')
+    if (c.assignee!==undefined) lines.push(c.assignee?'Agent: '+c.assignee:'Unassigned')
+    if (c.commit!==undefined) lines.push(c.commit?'Commit: '+c.commit:'Commit cleared')
+    if (c.evidence==='') lines.push('Results cleared')
+    const preview = c.evidence ? resultsPreview(c.evidence) : ''
+    return `<li><p class="meta"><time datetime="${new Date(c.at).toISOString()}">${escape(dateAndTime(c.at))}</time> · <bdi>${escape(c.actor||'Worker Elves')}</bdi></p>
+      ${lines.map(line=>`<p>${escape(line)}</p>`).join('')}
+      ${preview?`<details><summary>Reported results</summary><div class="results-preview">${preview}</div></details>`:''}</li>`
+  }).join('')+'</ol>'
+}
+async function fillChanges(id) {
+  const place = $('#changes')
+  const cohort = workspace.workspaceId
+  let markup
+  try { markup = changeList((await api('cards/'+id+'/changes','GET',undefined,cohort)).changes) }
+  catch (error) { markup = '<p class="meta">'+escape(error.message)+'</p>' }
+  if (contents.contains(place)) place.innerHTML = markup
+}
+const reviewStates = {approved:'Approved',changes_requested:'Changes requested',stale:'Review stale',pending:'Review required'}
+function reviewList({reviews,reviewRequired,state}) {
+  const lead = reviewRequired ? `<p class="meta">Independent review required · ${escape(reviewStates[state]||state)}</p>` : ''
+  if (!reviews.length) return lead+'<p class="meta">No independent reviews recorded yet.</p>'
+  return lead+'<ol class="changes">'+reviews.map(r=>{
+    const verdict = r.verdict==='approved' ? 'Approved' : 'Changes requested'
+    const freshness = r.current ? 'Current' : r.independent===false ? 'Reviewer authored card' : 'Earlier revision'
+    const meta = [dateAndTime(r.createdAt), r.reviewer, ...(r.model?[r.model]:[])]
+    const details = [verdict+' · '+freshness, ...(r.commit?['Commit: '+r.commit]:[])]
+    return `<li><p class="meta"><time datetime="${new Date(r.createdAt).toISOString()}">${escape(meta[0])}</time> · <bdi>${escape(meta[1])}</bdi>${meta[2]?' · <bdi>'+escape(meta[2])+'</bdi>':''}</p>
+      ${details.map(line=>`<p>${escape(line)}</p>`).join('')}
+      ${r.checks?`<details><summary>Checks and notes</summary><pre class="skill-body">${escape(r.checks)}</pre></details>`:''}</li>`
+  }).join('')+'</ol>'
+}
+async function fillReviews(id) {
+  const place = $('#reviews')
+  const cohort = workspace.workspaceId
+  let markup
+  try { markup = reviewList(await api('cards/'+id+'/reviews','GET',undefined,cohort)) }
+  catch (error) { markup = '<p class="meta">'+escape(error.message)+'</p>' }
+  if (contents.contains(place)) place.innerHTML = markup
+}
+async function finishedCard(id,button,loadedCard=null) {
+  const cohort = workspace.workspaceId
+  // Never take a stub from cardsById (history.dependencies only has id and title).
+  let card = loadedCard || record?.cards?.find(c=>c.id===id) || workspace.cards.find(c=>c.id===id)
+  if (!card) {
+    show('Opening card…','<p role="status">Loading card details…</p>',button)
+    const loading = contents.firstElementChild
+    try {
+      card = await api('cards/'+id,'GET',undefined,cohort)
+    } catch (error) {
+      if (contents.contains(loading)) { close(); notice(error.message) }
+      return
+    }
+    if (!contents.contains(loading) || selected!==cohort) return
+  }
+  const hasReviews = !!(card.reviewRequired || card.review)
+  const preview = card.evidence ? resultsPreview(card.evidence) : ''
+  show(card.title,`<p class="meta">Done${stageOf(card)?' · '+escape(stageOf(card).name):''}${card.finishedAt?' · '+escape(dateAndTime(card.finishedAt)):''} · ${escape(profile(card.assignee)?.name||'Unassigned')}${card.commit?' · Commit '+escape(card.commit):''}</p>
+    ${card.description?`<h3>Description</h3><pre class="skill-body">${escape(card.description)}</pre>`:''}
+    ${preview?`<h3>Reported results</h3><div class="results-preview">${preview}</div>`:''}
+    ${hasReviews?'<h3>Independent reviews</h3><div id="reviews"><p role="status">Loading…</p></div>':''}
+    <h3>History</h3><div id="changes"><p role="status">Loading…</p></div>
+    <div class="form-end"><button class="primary" id="edit-finished">Edit card</button></div>`,button)
+  $('#edit-finished').onclick=()=>editor(id,card)
+  return Promise.all([fillChanges(id), ...(hasReviews?[fillReviews(id)]:[])])
+}
+async function openSearchCard(id, button) {
+  const cohort = workspace.workspaceId
+  // Load via cards/:id unless the full card is already in workspace.cards or record.cards.
+  let card = workspace.cards.find(c => c.id === id) || record?.cards?.find(c => c.id === id)
+  if (!card) {
+    show('Opening card…', '<p role="status">Loading card details…</p>', button)
+    const loading = contents.firstElementChild
+    try {
+      card = await api('cards/' + id, 'GET', undefined, cohort)
+    } catch (error) {
+      if (contents.contains(loading)) { close(); notice(error.message) }
+      return
+    }
+    if (!contents.contains(loading) || selected !== cohort) return
+  }
+  if (card.status === 'done') return finishedCard(id, button, card)
+  editor(id, card)
 }
 function board() {
   if (!workspace.cards.length) return `<section class="sheet empty"><canvas width="80" height="80" data-elf="128" aria-hidden="true"></canvas><h2>What’s the first task?</h2>
@@ -541,17 +962,20 @@ function board() {
     <button class="pill" data-action="new">Create your first card</button></section>`
   if (tab==='board') return `<section class="board lanes${workspace.stages?.length?' staged':''}" aria-label="Tasks by status">${
     Object.keys(states).flatMap(status=>[lane(status),...stagesOf(status).map(stage=>lane(status,stage))]).join('')}</section>`
-  const cards = [...workspace.cards]
+  const finished = workspace.cards.filter(c=>c.status==='done')
+  const shown = latest(finished)
+  const cards = [...workspace.cards.filter(c=>c.status!=='done'),...shown]
+  if (sortBy==='created') cards.sort((a,b)=>workspace.cards.indexOf(a)-workspace.cards.indexOf(b))
   const order = ['blocked','working','review','ready','done']
   if (sortBy==='status') cards.sort((a,b)=>order.indexOf(a.status)-order.indexOf(b.status))
   else if (sortBy==='agent') cards.sort((a,b)=>(profile(a.assignee)?.name||'').localeCompare(profile(b.assignee)?.name||''))
   return `<section class="sheet board">
     <div class="sort"><span>Tasks</span><label>Sort by <select id="sort">${options({status:'Status',agent:'Agent',created:'Created'},sortBy)}</select></label></div>
-    <ul>${cards.map(cardRow).join('')}</ul></section>`
+    <ul>${cards.map(cardRow).join('')}</ul>${shown.length<finished.length || workspace.history?'<button class="link" data-action="record">All finished cards</button>':''}</section>`
 }
 function attribution(skill) {
   const author = skill.authorId==='owner' ? 'Owner' : 'Agent <bdi>'+escape(skill.author)+'</bdi>'
-  return `Revision ${skill.revision} · ${author}`
+  return `Revision ${skill.revision} · ${author}${skill.locked?' · Locked':''}`
 }
 function skillLibrary() {
   const skills = workspace.skills || []
@@ -599,20 +1023,29 @@ function capacityWarning(capacity) {
   return `<div class="ribbon capacity" role="status"><strong>Workshop capacity warning</strong>
     ${messages.map(message=>`<span>${escape(message)}</span>`).join('')}</div>`
 }
-// Do not turn agent-supplied labels into the destination of a different link.
+// Reuse the shared URL validator and anchor helper; never replace a link's URL with agent-supplied label text.
 function sharedAnchor(value) {
-  if (!URL.canParse(value)) return ''
-  const url = new URL(value)
-  if (!['http:','https:'].includes(url.protocol) || url.username || url.password) return ''
-  return `<a class="under shared-url" href="${escape(url.href)}" target="_blank" rel="noopener noreferrer" dir="ltr">${escape(url.href)}</a>`
+  const url = safeWebUrl(value)
+  return url ? webAnchor(url, '', { showUrl: true, className: 'under shared-url' }) : ''
 }
 function sharedTime(time) {
   if (!time) return 'Earlier card'
   const date = new Date(time)
   return `<time datetime="${date.toISOString()}">${escape(date.toLocaleString([], {dateStyle:'medium',timeStyle:'short'}))}</time>`
 }
+let linksRequest = 0, linksWaiting = 0
+async function loadLinks(page = 1) {
+  const cohort = workspace.workspaceId
+  const request = ++linksRequest
+  linksWaiting++
+  try {
+    const next = await api('links?page=' + page, 'GET', undefined, cohort)
+    if (cohort === selected && request === linksRequest) linksData = next
+  } finally { linksWaiting-- }
+}
 function sharedLinks() {
-  const {resources=[],links=[],linkPage=1,moreLinks} = workspace
+  if (!linksData) return '<section class="sheet shared-links" aria-labelledby="links-title"><h2 id="links-title">Workshop links</h2><p role="status">Loading links…</p></section>'
+  const {resources=[],links=[],linkPage=1,moreLinks} = linksData
   return `<section class="sheet shared-links" aria-labelledby="links-title">
     <h2 id="links-title">Workshop links</h2>
     ${resources.length?`<section class="pinned-links" aria-labelledby="resources-title">
@@ -632,44 +1065,91 @@ function sharedLinks() {
       <button class="link" data-action="links-older" ${moreLinks?'':'disabled'}>Older</button></nav>`:''}
   </section>`
 }
-
+let drawnFlow
 function render() {
   if (!workspace) return
+  const extTabs = extensionTabs()
+  const activeExt = !demo && extTabs.some(t => t.id === tab)
+  if (!activeExt && !['board','list','team','record','skills','links'].includes(tab)) tab = 'board'
   const showingCards = tab==='board' || tab==='list'
   const scrollLeft = previous && desk.querySelector('.lanes')?.scrollLeft
+  const flowLeft = desk.querySelector('.flow-scroll')?.scrollLeft
+  const numbers = desk.querySelector('.weekly details')?.open
+  const reading = drawnFlow===flow && desk.querySelector('.flow-note')?.textContent
   membersById = new Map(workspace.members.map(m=>[m.id,m]))
   cardsById = new Map(workspace.cards.map(c=>[c.id,c]))
   for (const c of workspace.history?.dependencies || []) cardsById.set(c.id,{...c,status:'done'})
-  desk.innerHTML = `
+  const tabSlots = new Set(['board','list','team','record','skills','links'])
+  const renderExtTabs = slot => extTabs
+    .filter(t => slot ? t.after === slot : !tabSlots.has(t.after))
+    .map(t=>`<button data-action="ext-tab" data-id="${escape(t.id)}" aria-pressed="${tab===t.id}"><bdi>${escape(t.label)}</bdi>${t.badge?` <span class="tab-badge" aria-label="${escape(t.badgeLabel||'Unread')}">${escape(String(t.badge))}</span>`:''}</button>`)
+    .join('')
+  const beforeMarkup = `
     ${demo?`<div class="ribbon">Interactive demo · Changes stay in this tab. <a class="under" href="#home">Start your own workshop →</a></div>`:''}
     <div class="heading flex"><h1>${demo?escape(workspace.name):`<button class="switch" data-action="cohorts" aria-label="Switch workshop, current workshop ${escape(workspace.name)}" aria-haspopup="dialog"><bdi>${escape(workspace.name)}</bdi><svg width="22" height="22" viewBox="0 0 24 24" aria-hidden="true"><path d="m5 9 7 7 7-7"/></svg></button>`}</h1>
     ${demo ? '' : '<div class="cohort-tools flex"><button class="link" data-action="create">+ New workshop</button><button class="link" data-action="settings">Settings</button></div>'}</div>
     ${(workspace.notices || []).map(body => `<p class="ribbon" role="status"><span><strong>System notice</strong> · <bdi>${escape(body)}</bdi></span></p>`).join('')}
     ${capacityWarning(workspace.capacity)}
     <div class="tools flex"><div class="tabs" role="group" aria-label="Workspace view">
-      <button data-action="board" aria-pressed="${tab==='board'}">Board</button>
-      <button data-action="list" aria-pressed="${tab==='list'}">List</button>
-      <button data-action="team" aria-pressed="${tab==='team'}">Workshop</button>
-      ${demo?'':`<button data-action="skills" aria-pressed="${tab==='skills'}">Skills</button>
-      <button data-action="links" aria-pressed="${tab==='links'}">Links</button>`}
+      <button data-action="board" aria-pressed="${tab==='board'}">Board</button>${renderExtTabs('board')}
+      <button data-action="list" aria-pressed="${tab==='list'}">List</button>${renderExtTabs('list')}
+      <button data-action="team" aria-pressed="${tab==='team'}">Workshop</button>${renderExtTabs('team')}
+      ${demo?'':`<button data-action="record" aria-pressed="${tab==='record'}">Record</button>${renderExtTabs('record')}`}
+      ${demo?'':`<button data-action="skills" aria-pressed="${tab==='skills'}">Skills</button>${renderExtTabs('skills')}`}
+      ${demo?'':`<button data-action="links" aria-pressed="${tab==='links'}">Links</button>${renderExtTabs('links')}`}
+      ${renderExtTabs(null)}
     </div>
     <div class="cohort-tools flex">
       ${tab==='skills'?`<button class="link" data-action="skills-zip">Download ZIP</button>
         <button class="primary" data-action="new-skill">+ Add skill</button>`
+        : tab==='record' && !demo ? `<button class="link" data-action="record-archive">Download archive</button>
+        <button class="primary" data-action="invite">Copy join prompt</button>`
         : demo?'':`${tab==='board'?'<button class="link" data-action="stages">Stages</button>':''}
         <button class="${showingCards?'link':'primary'}" data-action="invite">Copy join prompt</button>`}
       ${showingCards?'<button class="primary" data-action="new">+ Add card</button>':''}
     </div></div>
     ${joinRequests()}
     ${browserRequests()}
-    ${!demo && showingCards && !workspace.members.length && !workspace.requests.length ? '<div class="nudge"><span>'+startHere+' Select Copy join prompt and paste it into each agent. Join requests will appear here.</span></div>':''}
-    ${showingCards?completedPages()+board():tab==='links'?sharedLinks():tab==='skills'?skillLibrary():roster()}
-    ${extraLink}`
+    ${decisionCards()}
+    ${!demo && showingCards && !workspace.members.length && !workspace.requests.length ? '<div class="nudge"><span>'+startHere+' Select Copy join prompt and paste it into each agent. Join requests will appear here.</span></div>':''}`
+  if (activeExt) {
+    // Keep one persistent host element so state refreshes never destroy live extension tab DOM or focus.
+    if (extensionHost.parentNode !== desk) {
+      desk.textContent = ''
+      const head = document.createElement('div')
+      head.className = 'desk-head'
+      head.innerHTML = beforeMarkup
+      const foot = document.createElement('div')
+      foot.className = 'desk-foot'
+      foot.innerHTML = extraLink
+      desk.append(head, extensionHost, foot)
+    } else {
+      const head = desk.querySelector(':scope > .desk-head')
+      const foot = desk.querySelector(':scope > .desk-foot')
+      if (head) head.innerHTML = beforeMarkup
+      if (foot) foot.innerHTML = extraLink
+    }
+    notifyExtensionTab(tab)
+    try { extension?.renderTab?.(tab, extensionHost) } catch {}
+  } else {
+    notifyExtensionTab(null)
+    desk.innerHTML = `${beforeMarkup}
+      ${showingCards?board():tab==='record'?recordView():tab==='skills'?skillLibrary():tab==='links'?sharedLinks():roster()}
+      ${extraLink}`
+  }
   const lanes = desk.querySelector('.lanes')
   if (tab==='skills') filterSkills()
   if (lanes && scrollLeft) lanes.scrollLeft = scrollLeft
+  // On a narrow screen the latest weeks come first.
+  const chart = desk.querySelector('.flow-scroll')
+  if (chart) {
+    chart.scrollLeft = flowLeft ?? chart.scrollWidth
+    desk.querySelector('.weekly details').open = !!numbers
+    if (reading) desk.querySelector('.flow-note').textContent = reading
+  }
+  drawnFlow = flow
   renderPeople()
-  previous = JSON.stringify(workspace)
+  previous = view()
 }
 
 function options(values,current) {
@@ -729,18 +1209,34 @@ async function readSkill(button) {
     return
   }
   if (!contents.contains(loading) || selected!==cohort) return
-  show(skill.name,`<p>${escape(skill.description)}</p>
-    <p class="meta">${attribution(skill)} · ${escape(new Date(skill.updatedAt).toLocaleDateString())}</p>
-    <pre class="skill-body"></pre>
-    <div class="form-end"><button class="primary" id="edit-skill">Edit skill</button>
-      <button class="link danger" id="remove-skill">Remove skill</button></div>`)
-  // Keep Markdown inert, including raw HTML, images and links.
-  $('.skill-body').textContent = skill.body
-  $('#edit-skill').onclick = ()=>editSkill(skill)
-  $('#remove-skill').onclick = ()=>confirmRemoval('Remove skill?',skill.name+' will be removed for everyone in this workshop.',async()=>{
-    await api(path+'?revision='+skill.revision,'DELETE',undefined,cohort)
-    await refresh()
-  })
+  const showSkill = current => {
+    show(current.name,`<p>${escape(current.description)}</p>
+      <p class="meta">${attribution(current)} · ${escape(new Date(current.updatedAt).toLocaleDateString())}</p>
+      ${current.locked?'<p class="meta">Locked against edits. Unlock first to edit or remove.</p>':''}
+      <pre class="skill-body"></pre>
+      <div class="form-end">${current.locked
+        ? '<button class="primary" id="toggle-skill-lock">Unlock skill</button>'
+        : '<button class="primary" id="edit-skill">Edit skill</button><button class="link" id="toggle-skill-lock">Lock skill</button><button class="link danger" id="remove-skill">Remove skill</button>'}</div>`)
+    // Keep Markdown inert, including raw HTML, images and links.
+    $('.skill-body').textContent = current.body
+    $('#edit-skill')?.addEventListener('click',()=>editSkill(current))
+    $('#toggle-skill-lock').onclick = async () => {
+      const btn = $('#toggle-skill-lock')
+      if (btn.disabled) return
+      btn.disabled = true
+      try {
+        const updated = await api(path,'PATCH',{revision:current.revision,locked:!current.locked},cohort)
+        if (cohort!==selected) return
+        if (contents.contains(btn)) showSkill(updated)
+        await refresh()
+      } catch (error) { report(error); btn.disabled = false }
+    }
+    $('#remove-skill')?.addEventListener('click',()=>confirmRemoval('Remove skill?',current.name+' will be removed for everyone in this workshop.',async()=>{
+      await api(path+'?revision='+current.revision,'DELETE',undefined,cohort)
+      await refresh()
+    }))
+  }
+  showSkill(skill)
 }
 async function downloadSkills() {
   const version = generation, cohort = workspace.workspaceId
@@ -748,6 +1244,16 @@ async function downloadSkills() {
   if (version!==generation || selected!==cohort) return
   const link = document.createElement('a')
   link.download = 'skills.zip'
+  link.href = URL.createObjectURL(archive)
+  link.click()
+  setTimeout(()=>URL.revokeObjectURL(link.href),60000)
+}
+async function downloadArchive() {
+  const version = generation, cohort = workspace.workspaceId
+  const archive = await api('record/archive.zip','GET',undefined,cohort)
+  if (version!==generation || selected!==cohort) return
+  const link = document.createElement('a')
+  link.download = 'workshop-archive.zip'
   link.href = URL.createObjectURL(archive)
   link.click()
   setTimeout(()=>URL.revokeObjectURL(link.href),60000)
@@ -800,8 +1306,11 @@ function settings() {
   form('Workspace settings',`
     <label>Name<input required name="name" value="${escape(workspace.name)}" maxlength="100"></label>
     ${extension?.settings || ''}
+    <h3>Card keys</h3>
+    <p>A program with a card key can add cards to this board and do nothing else.</p>
+    <button type="button" class="under" data-action="feeds">${workspace.feeds?.length?'Manage card keys':'Create a card key'}</button>
     <h3>Move dashboard access</h3>
-    <p>This browser holds the owner cookie. New workspaces last an hour. Approve an agent or save a card within the first hour. If no agent joins, the workspace expires 24 hours after you create it, even with cards. An empty board expires 24 hours after the first agent joins${extension?.expiryNote || ' or you remove the last card.'} With at least one card, the workspace expires after 30 days without activity from you or an agent. Open the dashboard at least once every 365 days to renew this browser's cookie. Before clearing cookies or switching devices, make a one-time code. Open Dashboard on the new device and choose “Use a transfer code”. Every signed-in browser will lose access.</p>
+    <p>This browser holds the owner cookie. New workspaces last an hour. Approve an agent or save a card within the first hour. If no agent joins, the workspace expires 24 hours after you create it, even with cards. An empty board expires 24 hours after the first agent joins${extension?.expiryNote || ' or you remove the last card.'} With at least one card, the workspace expires after 30 days without activity from you, an agent or a program with a card key. Open the dashboard at least once every 365 days to renew this browser's cookie. Before clearing cookies or switching devices, make a one-time code. Open Dashboard on the new device and choose “Use a transfer code”. Every signed-in browser will lose access.</p>
     <p>Only this workshop moves. Its coordinator leaves the Backchannel. ${workspace.channel?.shared?'Your other workshops keep the room and its history.':'Transfer permanently deletes its hosted Coordinator Backchannel and message history.'}</p>
     ${extension?.transferNote || ''}
     <button type="button" class="under" data-action="transfer">Create transfer code</button>`,
@@ -830,6 +1339,29 @@ function sampleEdit(card, fields) {
   else all.push({...fields,id:crypto.randomUUID(),revision:1})
   render()
 }
+function feeds() {
+  const list = workspace.feeds || []
+  const rows = list.map(feed=>`<li class="person"><span class="task"><bdi>${escape(feed.name)}</bdi> <small>${feed.lastUsed?'Last used '+escape(dateAndTime(feed.lastUsed)):'Not used yet'}</small></span>
+    <span class="flex"><button type="button" class="link" data-action="replace-feed" data-id="${escape(feed.id)}">Replace key</button>
+    <button type="button" class="link danger" data-action="remove-feed" data-id="${escape(feed.id)}">Remove</button></span></li>`).join('')
+  form('Card keys',`<p class="meta">A program with a card key can add cards, and change or withdraw its own cards that nobody has started. It cannot read messages or other cards.</p>
+    ${rows?`<ul class="stages">${rows}</ul>`:'<p>No card keys yet.</p>'}
+    <label>Name of the program<input required name="name" maxlength="40" autocomplete="off"></label>`,'Create key',async data=>{
+      const cohort = workspace.workspaceId
+      const {name,key} = await api('feeds','POST',{name:data.get('name')},cohort)
+      if (cohort===selected) showKey(name,key)
+      refresh().catch(report)
+    })
+}
+function showKey(name,key) {
+  // The key is on the page before anything else can fail.
+  show('Key for '+name,`<p>Copy this key now. It is shown only once. Store it where only the program can read it.</p>
+    <input aria-label="Card key" readonly>
+    <p>The program sends each card as JSON to <code>${escape(root)}/api/feed</code> with the header <code>Authorization: Bearer KEY</code>.</p>`)
+  const input = contents.querySelector('input')
+  input.value = key
+  input.select()
+}
 function stages() {
   const list = workspace.stages || []
   const rows = list.map(stage=>`<li class="person"><span class="task"><bdi>${escape(stage.name)}</bdi> <small>${states[stage.status]}</small></span>
@@ -848,14 +1380,30 @@ function stages() {
       if (cohort===selected && contents.contains(current)) stages()
     })
 }
-function editor(id) {
-  const card = workspace.cards.find(c=>c.id===id)
+function resultsPreview(value) {
+  const lines = String(value ?? '').split(/\r?\n/)
+  return lines.filter(line=>line.trim()).map(line=>{
+    const parts = line.split(webUrlPattern)
+    const content = parts.map((part,index)=>{
+      if (index%2===0) return escape(part)
+      const trimmed = trimUrlCandidate(part)
+      const url = safeWebUrl(trimmed)
+      if (!url) return escape(part)
+      return webAnchor(url, '', { showUrl: true }) + escape(part.slice(trimmed.length))
+    }).join('')
+    return '<p>'+content+'</p>'
+  }).join('')
+}
+function editor(id,given) {
+  const card = workspace.cards.find(c=>c.id===id) || given
   const deps = [...cardsById.values()].filter(c=>c.id!==id)
   const agents = Object.fromEntries(workspace.members.filter(m=>!m.rotation || m.id===card?.assignee)
     .map(m=>[m.id,(extension?.name(m) || m.name)+(m.rotation?' · '+rotationLabel(m):'')]))
+  if (workspace.members.some(m=>m.role==='cloud') || card?.assignee===cloudGroup.id) agents[cloudGroup.id] = cloudGroup.name
   // One control sets the status and the stage. Each stage follows its status.
   const steps = Object.fromEntries(Object.entries(states).flatMap(([status,label])=>
     [[status,label],...stagesOf(status).map(stage=>[stage.id,label+' · '+stage.name])]))
+  const preview = card?.evidence ? resultsPreview(card.evidence) : ''
   const fields = `
     <label>Title<input required maxlength="180" name="title" value="${escape(card?.title)}"></label>
     <div class="fields">
@@ -867,24 +1415,36 @@ function editor(id) {
     ${deps.length?`<details><summary>Depends on${card?.dependsOn.length?' · '+card.dependsOn.length:''}</summary>
       ${deps.map(c=>`<label class="choice"><input type="checkbox" name="dependsOn" value="${escape(c.id)}" ${card?.dependsOn.includes(c.id)?'checked':''}>${escape(c.title)}</label>`).join('')}
       </details>`:''}
+    <label class="choice"><input type="checkbox" name="reviewRequired" ${card?.reviewRequired?'checked':''}>Require independent review before Done</label>
     <details ${card?.evidence||card?.commit?'open':''}><summary>Review and test evidence</summary>
       <label>Commit<input name="commit" pattern="[A-Fa-f0-9]{7,64}" value="${escape(card?.commit)}" placeholder="Commit hash"></label>
-      <label>Reported results<textarea rows="6" name="evidence" maxlength="4000">${escape(card?.evidence)}</textarea></label>
+      ${preview?`<section class="results-preview" aria-label="Reported results">
+        <h3>Reported results</h3>${preview}
+      </section><details><summary>Edit reported results</summary>` : ''}
+      <label>Reported results<textarea rows="6" name="evidence" maxlength="4000">${escape(card?.evidence)}</textarea></label>${preview?'</details>':''}
       <p class="meta">Results are supplied by your team. Check the commit before accepting.</p>
-    </details>`
+    </details>
+    ${card && !demo && (card.reviewRequired || card.review)?`<details id="card-reviews"><summary>Independent reviews${card.review?' · '+escape(reviewStates[card.review.state]||card.review.state):''}</summary><div id="reviews"><p role="status">Loading…</p></div></details>`:''}
+    ${card && !demo?'<details id="card-history"><summary>History</summary><div id="changes"><p role="status">Loading…</p></div></details>':''}`
   form(card?'Edit card':'New card',fields,card?'Save changes':'Add card',async data=>{
     const fields = Object.fromEntries(data)
+    const reviewRequired = data.has('reviewRequired')
+    delete fields.reviewRequired
     fields.title = fields.title.trim()
     if (!fields.title) throw Error('Enter a card title.')
-    fields.dependsOn = data.getAll('dependsOn')
+    // A dependency that this page did not load stays.
+    fields.dependsOn = [...data.getAll('dependsOn'),...(card?.dependsOn || []).filter(key=>!cardsById.has(key))]
     if (card && fields.commit!==card.commit && fields.evidence && fields.evidence===card.evidence) {
       throw Error('Clear or update the evidence for this commit.')
     }
     if (fields.dependsOn.length>32) throw Error('Choose up to 32 dependencies.')
     const stage = (workspace.stages || []).find(s=>s.id===fields.status)
     if (stage) fields.status = stage.status
-    if (!demo) fields.stage = stage?.id || ''
-    if (demo) sampleEdit(card,fields)
+    if (!demo) {
+      fields.stage = stage?.id || ''
+      if (!card ? reviewRequired : reviewRequired !== !!card.reviewRequired) fields.reviewRequired = reviewRequired
+    }
+    if (demo) sampleEdit(card,{...fields,reviewRequired})
     else {
       if (card) await api('cards/'+id,'PATCH',{...fields,revision:card.revision})
       else await api('cards','POST',fields)
@@ -892,6 +1452,10 @@ function editor(id) {
     }
   },card?'<button type="button" id="remove-card" class="link danger">Remove card</button>':'')
   if (!card) contents.querySelector('select[name="assignee"]').value = ''
+  if (card && !demo) {
+    $('#card-reviews')?.addEventListener('toggle',()=>fillReviews(id),{once:true})
+    $('#card-history').addEventListener('toggle',()=>fillChanges(id),{once:true})
+  }
   if (card) $('#remove-card').onclick=()=>confirmRemoval('Remove card?',card.title,async()=>{
     if (demo) {
       if (workspace.cards.some(c=>c.dependsOn.includes(id))) throw Error('Another card depends on this one.')
@@ -904,30 +1468,160 @@ function editor(id) {
   })
 }
 
-async function decide(button) {
+function renderDialogRequests(list) {
+  const box = $('#dialog-requests')
+  if (!box) return
+  if (!list?.length) {
+    box.hidden = true
+    box.replaceChildren()
+    return
+  }
+  box.hidden = false
+  box.innerHTML = `<h3>Browser requests</h3>
+    <ul>${list.map(r=>`<li class="person" tabindex="-1" data-request-id="${escape(r.id)}">
+      <div><div class="browser-req-name"><bdi>${escape(r.name)}</bdi></div>
+      <span class="meta">Expires at ${escape(expiry(r.expiresAt))}</span></div>
+      <strong>${escape(r.verification)}</strong>
+      <div class="flex"><button type="button" class="primary" data-action="approve-browser" data-id="${escape(r.id)}" data-verification="${escape(r.verification)}">Approve browser</button>
+      <button type="button" class="link danger" data-action="deny-browser" data-id="${escape(r.id)}">Deny</button></div>
+    </li>`).join('')}</ul>`
+}
+const copyTimers = new WeakMap()
+let lastCopyMessage = ''
+function legacyCopy(text) {
+  const previousFocus = document.activeElement
+  const field = Object.assign(document.createElement('textarea'), {value:text})
+  field.setAttribute('readonly', '')
+  field.style.cssText = 'position:fixed;inset-block-start:0;opacity:0'
+  document.body.append(field)
+  field.select()
+  try {
+    return document.execCommand('copy')
+  } finally {
+    field.remove()
+    previousFocus?.focus({preventScroll:true})
+  }
+}
+function reportCopy(button, ok) {
+  const tip = button.nextElementSibling
+  clearTimeout(copyTimers.get(button))
+  button.removeAttribute('data-copied')
+  button.removeAttribute('data-failed')
+  let message = ok ? 'Copied' : 'Copy failed'
+  if (message === lastCopyMessage) message += '\u00A0'
+  lastCopyMessage = message
+  if (tip) tip.textContent = ''
+  void button.offsetWidth
+  button.setAttribute(ok ? 'data-copied' : 'data-failed', '')
+  if (tip) requestAnimationFrame(() => { tip.textContent = message })
+  copyTimers.set(button, setTimeout(() => {
+    button.removeAttribute('data-copied')
+    button.removeAttribute('data-failed')
+    if (tip) tip.textContent = ''
+  }, 2000))
+}
+async function copyFrom(button, target) {
+  const text = target.matches('input,textarea') ? target.value : target.innerText.trim()
+  if (!text) return
+  let ok = false
+  try {
+    if (navigator.clipboard?.writeText) {
+      await navigator.clipboard.writeText(text)
+      ok = true
+    }
+  } catch {}
+  if (!ok) ok = legacyCopy(text)
+  if (!ok && target.matches('input,textarea')) target.select()
+  reportCopy(button, ok)
+}
+
+const decisionRequests = new Map()
+function newRequestId() {
+  return crypto.randomUUID?.() || Array.from(crypto.getRandomValues(new Uint8Array(16)), b => b.toString(16).padStart(2, '0')).join('')
+}
+async function handleDecision(button) {
   if (demo || busy || !desk.contains(button)) return
+  const { action, id, revision, choice } = button.dataset
+  const list = () => [...desk.querySelectorAll('.decisions .decision-card:not(.decision-recorded)')]
+  const rowIndex = list().indexOf(button.closest('li'))
+  const cohort = workspace.workspaceId
+  const version = generation
+  const rev = Number(revision)
+  const key = `${cohort}:${id}:${rev}:${action}:${choice ?? ''}`
+  let reqId = decisionRequests.get(key)
+  if (action === 'answer-decision' && !reqId) {
+    if (decisionRequests.size >= 64) decisionRequests.clear()
+    reqId = newRequestId()
+    decisionRequests.set(key, reqId)
+  }
+  let ok = false
+  busy = true
+  requestId++
+  try {
+    if (action === 'answer-decision') {
+      await api('decisions/' + encodeURIComponent(id) + '/answer', 'POST', { revision: rev, choice: Number(choice), requestId: reqId }, cohort)
+    } else {
+      await api('decisions/' + encodeURIComponent(id) + '/cancel', 'POST', { revision: rev }, cohort)
+    }
+    decisionRequests.delete(key)
+    ok = true
+  } catch (error) {
+    if (error.status === 409) decisionRequests.delete(key)
+    if (cohort === selected) throw error
+  } finally {
+    busy = false
+    if (version === generation) {
+      await refresh()
+      if (version === generation && shade.hidden && !desk.hidden && workspace) {
+        if (ok) notice(action === 'answer-decision' ? 'Decision recorded.' : 'Decision cancelled.')
+        const remaining = list()
+        const same = !ok && [...desk.querySelectorAll('.decisions button')].find(item =>
+          item.dataset.id === id && item.dataset.action === action && item.dataset.choice === choice)
+        const row = remaining.length ? remaining[Math.min(Math.max(rowIndex, 0), remaining.length - 1)] : null
+        const next = same || row || desk.querySelector('.tabs [aria-pressed="true"]')
+        next?.focus()
+      }
+    }
+  }
+}
+async function decide(button) {
+  const inDialog = contents.contains(button)
+  if (demo || busy || (!desk.contains(button) && !inDialog)) return
+  const container = inDialog ? contents : desk
   const {action,id,role,verification} = button.dataset
+  const targetName = inDialog ? workspace?.browserRequests?.find(r=>r.id===id)?.name : null
   // Join requests and browser requests are separate lists. Focus stays in the list of the decision.
-  const list = () => [...desk.querySelectorAll('.requests li')].filter(li=>li.querySelector(`[data-action="${action}"]`))
+  const list = () => [...container.querySelectorAll('.requests li')].filter(li=>li.querySelector(`[data-action="${action}"]`))
   const rowIndex = list().indexOf(button.closest('li'))
   const browser = action.endsWith('-browser')
   const path = (browser?'browsers/requests/':'requests/')+encodeURIComponent(id)
   const version = generation
+  let ok = false
   busy = true
   requestId++
   try {
     if (action.startsWith('approve')) await api(path,'POST',browser?{verification}:{role,verification})
     else await api(path,'DELETE')
+    ok = true
   } finally {
     busy = false
     // Another owner tab may have acted first. Never retry with a different role.
     if (version===generation) {
       await refresh()
-      if (version===generation && shade.hidden && !desk.hidden && workspace) {
+      if (version===generation && inDialog && !shade.hidden && workspace && $('#dialog-requests')) {
+        if (browserWatch) browserWatch.shown = JSON.stringify(workspace.browserRequests || [])
+        renderDialogRequests(workspace.browserRequests)
+        if (ok && targetName && action==='approve-browser') notice(targetName+' approved.')
         const remaining = list()
-        const same = [...desk.querySelectorAll('.requests button')].find(item => item.dataset.id===id && item.dataset.action===action)
+        const same = !ok && [...container.querySelectorAll('.requests button')].find(item => item.dataset.id===id && item.dataset.action===action)
         const row = remaining.length ? remaining[Math.min(Math.max(rowIndex, 0), remaining.length - 1)] : null
-        const next = same || row?.querySelector(`[data-action="${action}"]`) || desk.querySelector('.tabs [aria-pressed="true"]')
+        const next = same || row || contents.querySelector('[data-action="cancel"]')
+        next?.focus()
+      } else if (version===generation && shade.hidden && !desk.hidden && workspace) {
+        const remaining = list()
+        const same = !ok && [...desk.querySelectorAll('.requests button')].find(item => item.dataset.id===id && item.dataset.action===action)
+        const row = remaining.length ? remaining[Math.min(Math.max(rowIndex, 0), remaining.length - 1)] : null
+        const next = same || row || desk.querySelector('.tabs [aria-pressed="true"]')
         next?.focus()
       }
     }
@@ -935,7 +1629,7 @@ async function decide(button) {
 }
 function awaitApproval({id,verification,expiresAt},name) {
   show('Waiting for approval',`<p>Pairing code</p>
-    <p><strong>${escape(verification)}</strong></p>
+    <p class="pairing-code"><strong>${escape(verification)}</strong></p>
     <p>In a signed-in browser, match this code under Browser requests and approve <bdi>${escape(name)}</bdi> by ${escape(expiry(expiresAt))}.</p>
     <button class="link danger" data-action="cancel">Cancel request</button>`)
   const check = async () => {
@@ -1021,24 +1715,91 @@ async function action(button) {
     }
     case 'cancel': close();break
     case 'links-older': case 'links-newer': {
-      await refresh(historyPage,workspace.linkPage+(action==='links-older'?1:-1))
+      await loadLinks((linksData?.linkPage || 1)+(action==='links-older'?1:-1))
+      if (tab!=='links') break
+      render()
       const focus = desk.querySelector('.history button[data-action="'+action+'"]:enabled') || desk.querySelector('.history button:enabled')
       focus?.focus()
       break
     }
-    case 'links': case 'board': case 'list': case 'team': case 'skills': tab=action;render();desk.querySelector(`.tabs [data-action="${action}"]`)?.focus();break
+    case 'links': {
+      tab = 'links'
+      render()
+      desk.querySelector('.tabs [data-action="links"]')?.focus()
+      await loadLinks(1)
+      if (tab==='links') {
+        const keepTab = !document.activeElement || document.activeElement === document.body || document.activeElement.dataset?.action === 'links'
+        render()
+        if (keepTab) desk.querySelector('.tabs [data-action="links"]')?.focus()
+      }
+      break
+    }
+    case 'board': case 'list': case 'team': case 'skills': tab=action;render();desk.querySelector(`.tabs [data-action="${action}"]`)?.focus();break
+    case 'ext-tab':
+      if (!demo && isExtensionTab(id)) {
+        tab = id
+        render()
+        desk.querySelector(`.tabs [data-action="ext-tab"][data-id="${CSS.escape(id)}"]`)?.focus()
+      }
+      break
+    case 'rename-browser': {
+      const selectedId = workspace.workspaceId
+      const own = workspace.browsers?.find(b => b.current)
+      form('Rename this browser',`<label>Browser name<input name="name" required maxlength="64" value="${escape(own?.name || '')}" placeholder="Work laptop"></label>`,
+        'Save name',async data=>{
+          await api('browsers/self','PATCH',{name:data.get('name')},selectedId)
+          if (selected===selectedId) await refresh()
+        })
+      $('#contents input')?.select()
+      break
+    }
     case 'new-skill': editSkill();break
     case 'skill': await readSkill(button);break
     case 'skills-zip': await downloadSkills();break
+    case 'record-archive': await downloadArchive();break
+    case 'search-card': await openSearchCard(id, button);break
     case 'older': case 'newer': {
-      await refresh(historyPage+(action==='older'?1:-1))
+      await loadRecord(record.page+(action==='older'?1:-1))
+      if (tab!=='record') break
+      render()
       const same = desk.querySelector('.history button[data-action="'+action+'"]:enabled')
       const focus = same || desk.querySelector('.history button:enabled')
       focus?.focus()
       break
     }
+    case 'record': {
+      tab = 'record'
+      render()
+      desk.querySelector('.tabs [data-action="record"]')?.focus()
+      await loadRecord()
+      if (tab==='record') {
+        const focused = document.activeElement
+        if (focused?.id === 'record-search') renderRecordSearchPreserveFocus()
+        else { render(); desk.querySelector('.tabs [data-action="record"]')?.focus() }
+      }
+      break
+    }
+    case 'finished': await finishedCard(id,button);break
     case 'edit': case 'new': editor(id);break
     case 'stages': stages();break
+    case 'feeds': feeds();break
+    case 'replace-feed': {
+      const feed = workspace.feeds.find(f=>f.id===id)
+      if (feed) form('Replace key?',`<p>The present key of <bdi>${escape(feed.name)}</bdi> stops working at once. Its cards stay.</p>`,'Replace key',async()=>{
+        const {key} = await api('feeds/'+id,'POST',{},workspace.workspaceId)
+        showKey(feed.name,key)
+        refresh().catch(report)
+      },'<button type="button" class="link" data-action="cancel">Cancel</button>')
+      break
+    }
+    case 'remove-feed': {
+      const feed = workspace.feeds.find(f=>f.id===id)
+      if (feed) confirmRemoval('Remove card key?',feed.name+' can no longer add cards. Its cards stay on the board.',async()=>{
+        await api('feeds/'+id,'DELETE',undefined,workspace.workspaceId)
+        await refresh()
+      })
+      break
+    }
     case 'remove-stage': {
       const stage = workspace.stages.find(s=>s.id===id)
       if (stage) confirmRemoval('Remove stage?','Cards in '+stage.name+' return to '+states[stage.status]+'.',async()=>{
@@ -1053,6 +1814,7 @@ async function action(button) {
     case 'settings': settings();break
     case 'invite': await invite(button);break
     case 'approve': case 'deny': case 'approve-browser': case 'deny-browser': await decide(button);break
+    case 'answer-decision': case 'cancel-decision': await handleDecision(button);break
     case 'explain': explain();break
     case 'drain': case 'allow-work': {
       if (demo || busy || !desk.contains(button)) break
@@ -1102,24 +1864,73 @@ async function action(button) {
       break
     }
     case 'add-browser': {
-      const {code,expiresAt} = await api('browsers/code','POST',{})
-      show('Add a browser',`<p>Open Dashboard in the new browser and choose “Sign in with a code”. Enter this code by ${escape(expiry(expiresAt))}.</p>
-        <input aria-label="Sign-in code" readonly>
-        <p>The new browser shows a pairing code. Match it under Browser requests here before approving.</p>
+      const cohortId = workspace.workspaceId
+      const version = generation
+      const {code,expiresAt} = await api('browsers/code','POST',{},cohortId)
+      if (version !== generation || selected !== cohortId) break
+      show('Add a browser',`<p>Share <bdi><b>${escape(workspace.name)}</b></bdi> with another browser. Enter this code by ${escape(expiry(expiresAt))}.</p>
+        <div class="code-box">
+          <input id="sign-in-code" class="code-field" aria-label="Sign-in code" readonly>
+          <span class="copy-wrap">
+            <button type="button" class="pill copy-code" command="--copy" commandfor="sign-in-code"><svg class="icon-copy" width="16" height="16" viewBox="0 0 24 24" aria-hidden="true"><rect x="8" y="7" width="13" height="15" rx="3"/><path d="M15 7V5a3 3 0 0 0-3-3H6a3 3 0 0 0-3 3v9a3 3 0 0 0 3 3h2"/></svg><svg class="icon-done" width="16" height="16" viewBox="0 0 24 24" aria-hidden="true"><path d="m5 13 4 4L19 7"/></svg>Copy code</button>
+            <span class="copy-tip" role="status"></span>
+          </span>
+        </div>
+        <p>On the other browser, choose “Sign in with a code” from Dashboard, <strong>Workshop → Browsers</strong>, or <strong>Switch workshop</strong>.</p>
+        <p>The other browser shows a pairing code. Match it under <strong>Browser requests</strong> before approving.</p>
+        <div id="dialog-requests" class="requests dialog-requests" hidden></div>
         <button data-action="cancel" class="primary">Done</button>`)
-      const input = contents.querySelector('input')
+      const input = $('#sign-in-code')
       input.value = code
-      input.select()
+      renderDialogRequests(workspace.browserRequests)
+      const watch = {cohortId, shown:JSON.stringify(workspace.browserRequests || []), timer:null}
+      const poll = async () => {
+        if (version !== generation || selected !== cohortId || shade.hidden || browserWatch !== watch || Date.now() >= expiresAt) {
+          if (browserWatch === watch) stopWatchingBrowsers()
+          return
+        }
+        if (busy || document.visibilityState !== 'visible') return
+        const next = await api('state','GET',undefined,cohortId)
+        if (version !== generation || selected !== cohortId || shade.hidden || browserWatch !== watch) return
+        workspace = next
+        if (previous !== view()) render()
+        const serialized = JSON.stringify(next.browserRequests || [])
+        if (serialized !== watch.shown) {
+          watch.shown = serialized
+          const active = document.activeElement
+          const inside = $('#dialog-requests')?.contains(active)
+          const activeId = active?.dataset?.id
+          const activeAction = active?.dataset?.action
+          const activeRowId = active?.dataset?.requestId
+          renderDialogRequests(next.browserRequests)
+          if (inside) {
+            const same = activeId && activeAction
+              ? $('#dialog-requests')?.querySelector(`[data-action="${activeAction}"][data-id="${CSS.escape(activeId)}"]`)
+              : activeRowId
+                ? $('#dialog-requests')?.querySelector(`li[data-request-id="${CSS.escape(activeRowId)}"]`)
+                : null
+            ;(same || $('#dialog-requests li') || contents.querySelector('[data-action="cancel"]'))?.focus({preventScroll:true})
+          }
+        }
+      }
+      watch.timer = setInterval(() => poll().catch(() => {}), 3000)
+      browserWatch = watch
       break
     }
-    case 'sign-in': form('Sign in with a code',`<p>In a signed-in browser, open Workshop and select “Add a browser” to get a code.</p>
-      <label>Sign-in code<input required name="code" autocomplete="off" autocapitalize="characters" spellcheck="false" maxlength="32"></label>
-      <label>Name for this browser<input required name="name" autocomplete="off" maxlength="64"></label>`,
-      'Request access',async data=>{
-        const name = data.get('name').trim()
-        const code = data.get('code').trim().toUpperCase().replace(/^([A-Z0-9]{4})([A-Z0-9]{4})$/,'$1-$2')
-        awaitApproval(await api('browsers/requests','POST',{code,name},null),name)
-      });break
+    case 'sign-in': {
+      const suggestedName = workspace?.browsers?.find(b=>b.current)?.name || lastBrowserName
+      form('Sign in with a code',`<p>In a signed-in browser, open <strong>Workshop → Browsers</strong> and select “Add a browser” to get a code.${workspace?' Your other workshops stay in this browser.':''}</p>
+        <label>Sign-in code<input required name="code" class="code-entry" placeholder="XXXX-XXXX" autocomplete="off" autocapitalize="characters" spellcheck="false" maxlength="32"></label>
+        <label>Name for this browser<input required name="name" autocomplete="off" maxlength="64" value="${escape(suggestedName)}" placeholder="e.g. Work laptop"></label>`,
+        'Request access',async data=>{
+          const name = data.get('name').trim()
+          const code = data.get('code').trim().toUpperCase().replace(/^([A-Z0-9]{4})[\s-]*([A-Z0-9]{4})$/,'$1-$2')
+          const request = await api('browsers/requests','POST',{code,name},null)
+          lastBrowserName = name
+          awaitApproval(request,name)
+        })
+      break
+    }
     case 'remove-browser': {
       const target = workspace.browsers.find(b=>b.id===id)
       if (target) confirmRemoval('Remove browser?',(target.current?'This browser':browserName(target))+' will lose access.',async()=>{
@@ -1139,7 +1950,19 @@ async function action(button) {
 }
 // A poll can replace an entire row between pressing and releasing the pointer.
 let pressedRequest
-desk.addEventListener('pointerdown',e=>{pressedRequest=e.target.closest('.requests button')})
+document.addEventListener('pointerdown',e=>{pressedRequest=e.target.closest('.requests button')})
+document.addEventListener('command',event=>{
+  if (event.command==='--copy') copyFrom(event.source,event.target)
+},true)
+if (!('CommandEvent' in window)) {
+  document.addEventListener('click',event=>{
+    if (event.defaultPrevented) return
+    const button=event.target.closest('button[command="--copy"]')
+    if (!button) return
+    const target=document.getElementById(button.getAttribute('commandfor'))
+    if (target) copyFrom(button,target)
+  })
+}
 document.addEventListener('click',e=>{
   if (e.target.closest('#contents a[href="#demo"]') && demo) return close()
   if (e.target.closest('#contents a[href="#dashboard"]') && !desk.hidden && !demo) return close()
@@ -1153,46 +1976,131 @@ document.addEventListener('click',e=>{
     else if (button.dataset.action) action(button).catch(report)
   } finally { opener = null }
 })
+desk.addEventListener('compositionstart',e=>{
+  if (e.target.id==='record-search') {
+    recordComposing = true
+    clearTimeout(searchTimer)
+  }
+})
+desk.addEventListener('compositionend',e=>{
+  if (e.target.id==='record-search') {
+    recordComposing = false
+    recordSearch = e.target.value
+    clearTimeout(searchTimer)
+    if (!recordSearch.trim()) {
+      searchResults = null
+      searchError = null
+      searchRequest++
+      renderRecordSearchPreserveFocus()
+    } else {
+      runRecordSearch(recordSearch).catch(report)
+    }
+  }
+})
 desk.addEventListener('input',e=>{
   if (e.target.id==='skill-search') filterSkills()
+  else if (e.target.id==='record-search') {
+    if (e.isComposing || recordComposing) {
+      clearTimeout(searchTimer)
+      return
+    }
+    recordSearch = e.target.value
+    clearTimeout(searchTimer)
+    if (!recordSearch.trim()) {
+      searchResults = null
+      searchError = null
+      searchRequest++
+      renderRecordSearchPreserveFocus()
+    } else {
+      searchTimer = setTimeout(() => { runRecordSearch(recordSearch).catch(report) }, 180)
+    }
+  }
+})
+desk.addEventListener('keydown',e=>{
+  if (e.target.id==='record-search' && e.key==='Enter') {
+    if (e.isComposing || recordComposing || e.keyCode===229) return
+    e.preventDefault()
+    clearTimeout(searchTimer)
+    runRecordSearch(recordSearch).catch(report)
+  }
 })
 desk.addEventListener('change',e=>{
   if(e.target.id==='sort') {sortBy=e.target.value;render();$('#sort').focus()}
 })
 
+// What the page shows. A redraw is needed only when this differs.
+const memberView = m => {
+  if (tab!=='team') return { ...m, lastSeen:0, lastWatch:0, lastRead:0, watching:false }
+  const age = Math.floor((Date.now()-m.lastSeen)/60000)
+  const seen = age<1 ? 'now' : age<60 ? age : new Date(m.lastSeen).toLocaleDateString()
+  const readAge = m.lastRead ? Math.floor((Date.now()-m.lastRead)/60000) : null
+  const read = m.lastRead ? (readAge<1 ? 'now' : readAge<60 ? readAge : new Date(m.lastRead).toLocaleDateString()) : 'never'
+  return { ...m, lastSeen:seen, lastWatch:Boolean(m.lastWatch), lastRead:read }
+}
+const view = () => JSON.stringify([workspace && { ...workspace, members:(workspace.members || []).map(memberView) }, tab==='record' ? [record,flow,recordSearch,searchResults,searchError] : tab==='links' ? linksData : null])
 let requestId=0
-async function refresh(page=historyPage,links=tab==='links'?workspace?.linkPage:1) {
+async function refresh() {
   if (demo || desk.hidden) return
   const id=++requestId
   try {
-    const query = new URLSearchParams()
-    if (page>1) query.set('history',page)
-    if (links>1) query.set('links',links)
-    const next=await api(query.size?'state?'+query:'state')
+    const next=await api('state')
     if (id!==requestId) return
     selectCohort(next.workspaceId)
-    historyPage=next.history?.page || 1
     workspace=next
-    const key = JSON.stringify(next)
-    if (previous!==key) {
+    try { extension?.onWorkspaceChange?.(workspace) } catch {}
+    if (tab==='record' && !recordWaiting) {
+      // An open page of the record shows its own changes. The state holds only the latest cards.
+      const request = recordRequest
+      const page = record?.page || 1
+      const fresh = await api('record?page='+page,'GET',undefined,next.workspaceId)
+      if (id!==requestId) return
+      // The chart takes more work than the list, so it is loaded again only after a card changed.
+      const cards = JSON.stringify([next.cards,fresh.total])
+      const weekly = cards===flowCards ? flow : await api('record/flow','GET',undefined,next.workspaceId).catch(()=>null)
+      if (id!==requestId) return
+      if (request===recordRequest && tab==='record') {
+        record = fresh
+        if (weekly) { flow = weekly; flowCards = cards }
+      }
+    }
+    if (tab==='links' && !linksWaiting) {
+      const request = linksRequest
+      const page = linksData?.linkPage || 1
+      const fresh = await api('links?page='+page,'GET',undefined,next.workspaceId)
+      if (id!==requestId) return
+      if (request===linksRequest && tab==='links') linksData = fresh
+    }
+    if (previous!==view() && !(recordComposing && document.activeElement?.id==='record-search')) {
       // Heartbeats must not destroy keyboard focus on otherwise unchanged controls.
       const focused = document.activeElement
-      const row = ['edit','skill'].includes(focused.dataset.action) ? captureFocus(focused) : null
-      const at = row ? -1 : [...desk.querySelectorAll('button,a,select')].indexOf(focused)
+      const inExtHost = extensionHost.contains(focused)
+      const focusedRowAttr = !inExtHost && focused?.tagName === 'LI' && focused.hasAttribute('tabindex')
+        ? (focused.dataset.requestId ? ['data-request-id', focused.dataset.requestId]
+          : focused.dataset.decisionId ? ['data-decision-id', focused.dataset.decisionId] : null)
+        : null
+      const row = inExtHost || focusedRowAttr ? null : ['edit','skill','finished','search-card'].includes(focused.dataset.action) ? captureFocus(focused) : null
+      const at = (inExtHost || focusedRowAttr || row) ? -1 : [...desk.querySelectorAll('button,a,select,summary')].indexOf(focused)
       render()
-      if (row) {
+      if (inExtHost) {
+        // Extension tab host DOM is preserved across render(); keep its focus untouched.
+      } else if (focusedRowAttr) {
+        const sameRow = desk.querySelector(`li[${focusedRowAttr[0]}="${CSS.escape(focusedRowAttr[1])}"]`)
+        ;(sameRow || desk.querySelector('.tabs [aria-pressed=true]'))?.focus({preventScroll:true})
+      } else if (row) {
         findOpener(row)?.focus({preventScroll:true})
-      } else if (focused.id==='skill-search') {
-        const input = $('#skill-search')
+      } else if (focused.id==='skill-search' || focused.id==='record-search') {
+        const input = $('#'+focused.id)
         if (input) {
           input.focus({preventScroll:true})
           input.setSelectionRange(focused.selectionStart,focused.selectionEnd)
         } else desk.querySelector('.tabs [aria-pressed=true]')?.focus()
       } else if (at >= 0) {
-        const replacement = desk.querySelectorAll('button,a,select')[at]
+        const replacement = desk.querySelectorAll('button,a,select,summary')[at]
         if (replacement && replacement.dataset.id===focused.dataset.id &&
             replacement.dataset.role===focused.dataset.role && replacement.dataset.verification===focused.dataset.verification &&
-            replacement.dataset.action===focused.dataset.action && replacement.tagName===focused.tagName) {
+            replacement.dataset.choice===focused.dataset.choice &&
+            replacement.dataset.action===focused.dataset.action && replacement.tagName===focused.tagName &&
+            (replacement.tagName!=='A' || replacement.href===focused.href)) {
           replacement.focus({preventScroll:true})
         }
       }
@@ -1208,6 +2116,7 @@ async function refresh(page=historyPage,links=tab==='links'?workspace?.linkPage:
       desk.innerHTML='<p>Opening your dashboard…</p>'
       return refresh()
     }
+    notifyExtensionTab(null, true)
     clearInterval(polling)
     previous=null
     workspace=null
@@ -1232,6 +2141,7 @@ async function route() {
   const version=++generation
   requestId++
   clearInterval(polling)
+  notifyExtensionTab(null)
   close(false)
   window.scrollTo(0,0)
   demo=location.hash==='#demo'
@@ -1256,6 +2166,10 @@ async function route() {
     if (version===generation) desk.innerHTML='<p>Couldn’t reach your dashboard. <button data-action="retry" class="under">Try again</button></p>'
   }
 }
+window.addEventListener('pagehide',()=>notifyExtensionTab(null))
+window.addEventListener('pageshow',event=>{
+  if (event.persisted && !demo && !desk.hidden && workspace) render()
+})
 window.addEventListener('hashchange',route)
 window.addEventListener('visibilitychange',()=>{if(document.visibilityState==='visible' && shade.hidden && workspace) refresh().catch(report)})
 route()

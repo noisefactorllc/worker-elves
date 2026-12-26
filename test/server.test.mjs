@@ -1,8 +1,13 @@
 import assert from 'node:assert/strict'
 import test from 'node:test'
 import { once } from 'node:events'
-import { readFile } from 'node:fs/promises'
-import { createHash } from 'node:crypto'
+import { spawnSync } from 'node:child_process'
+import { mkdtemp, readFile, rename, rm, writeFile } from 'node:fs/promises'
+import { existsSync } from 'node:fs'
+import { tmpdir } from 'node:os'
+import { join } from 'node:path'
+import { createHash, randomBytes } from 'node:crypto'
+import { fileURLToPath } from 'node:url'
 import { makeServer } from '../server.mjs'
 
 const origin = 'https://team.example'
@@ -57,11 +62,15 @@ test('landing and guide bind the client and assets to this mount',async t=>{
     assert.doesNotMatch(html+app,/\bNode\b|terminal|separate prompt|One-time invitation|private prompt/i)
     assert.ok(html.includes('people and agents you trust'))
     const client=await (await read(base+'/elf.mjs')).text()
+    const hooks=await (await read(base+'/elf-hooks.mjs')).text()
     assert.ok(html.includes('data-client="'+sha(client)+'"'))
     const guide=await (await read(base+'/start')).text()
     assert.ok(guide.includes(origin+base+'/elf.mjs'))
     assert.ok(guide.includes(sha(client)))
+    assert.ok(guide.includes(origin+base+'/elf-hooks.mjs'))
+    assert.ok(guide.includes(sha(hooks)))
     assert.ok(guide.includes('node elf.mjs invite --profile river'))
+    assert.ok(guide.includes('node elf.mjs search QUERY'))
     for (const instruction of ['node elf.mjs guard --profile river', 'Without hooks',
         'send MEMBER_ID --reply-to MESSAGE_ID', 'dismiss MEMBER_ID MESSAGE_ID', 'exit 2']) {
       assert.ok(guide.includes(instruction), instruction)
@@ -239,4 +248,143 @@ test('an installed client extension is covered by both digest checks',async t=>{
   const home=await landing.text()
   assert.ok(home.includes(sha(body)))
   assert.match(home,/<h2 id="how-title">[\s\S]*<\/section>\s*<figure>Installed video<\/figure>\s*<footer class="companies">/)
+})
+
+test('the health check fails while the database file cannot be read, and recovers',async t=>{
+  const dir=await mkdtemp(join(tmpdir(),'up-'))
+  t.after(()=>rm(dir,{recursive:true,force:true}))
+  const dbPath=join(dir,'channel.sqlite')
+  const server=makeServer({origin,basePath:'/elves',dbPath,version:'test'})
+  server.listen(0,'127.0.0.1')
+  await once(server,'listening')
+  t.after(()=>new Promise(resolve=>server.close(resolve)))
+  const up=async(expected,status)=>{
+    for (const path of ['/up','/elves/up']) {
+      const reply=await fetch('http://127.0.0.1:'+server.address().port+path)
+      assert.equal(reply.status,expected)
+      assert.equal(reply.headers.get('cache-control'),'no-store')
+      assert.deepEqual(await reply.json(),{status,service:'agent-channel-public',version:'test'})
+    }
+  }
+  await up(200,'ok')
+  // The server stays up with its own connection open in each of these cases.
+  await rename(dbPath,dbPath+'.away')
+  await up(503,'error')
+  const log=await readFile(dbPath+'-wal')
+  await writeFile(dbPath,'')
+  await up(503,'error')
+  assert.deepEqual(await readFile(dbPath+'-wal'),log,'keep the log that can hold the newest writes')
+  await rm(dbPath)
+  await rename(dbPath+'.away',dbPath)
+  await up(200,'ok')
+  // Move the log into the file first. Until then the log holds the header that readers use.
+  const flush=spawnSync(process.execPath,['--input-type=module','-e',`
+    import {DatabaseSync} from 'node:sqlite'
+    const db=new DatabaseSync(process.argv[1])
+    process.exit(db.prepare('PRAGMA wal_checkpoint(TRUNCATE)').get().busy)`,dbPath],{encoding:'utf8',timeout:10000})
+  assert.equal(flush.status,0,flush.stderr)
+  // Damage the header from another process. Closing the file in this one would drop SQLite's locks.
+  const swap=hex=>{
+    const run=spawnSync(process.execPath,['-e',`
+      const fs=require('node:fs'),file=fs.openSync(process.argv[1],'r+'),old=Buffer.alloc(16)
+      fs.readSync(file,old,0,16,0)
+      fs.writeSync(file,Buffer.from(process.argv[2],'hex'),0,16,0)
+      process.stdout.write(old.toString('hex'))`,dbPath,hex],{encoding:'utf8',timeout:10000})
+    assert.equal(run.status,0,run.stderr)
+    return run.stdout
+  }
+  const copy=spawnSync('cp',[dbPath,dbPath+'.copy'],{timeout:10000})
+  assert.equal(copy.status,0)
+  const header=swap('ff'.repeat(16))
+  // Repair it even after a failure. The server cannot close on a damaged file.
+  try { await up(503,'error') } finally { swap(header) }
+  await up(200,'ok')
+  // Empty the same file in place, then put its bytes back.
+  const bytes=await readFile(dbPath+'.copy')
+  const fill=data=>{
+    const run=spawnSync(process.execPath,['-e',`
+      const fs=require('node:fs'),file=fs.openSync(process.argv[1],'r+')
+      fs.ftruncateSync(file,0)
+      fs.writeSync(file,fs.readFileSync(0))`,dbPath],{input:data,timeout:10000})
+    assert.equal(run.status,0,String(run.stderr))
+  }
+  fill('')
+  try { await up(503,'error') } finally { fill(bytes) }
+  await up(200,'ok')
+})
+test('startup rejects a PORT outside 1-65535 before touching the database',async()=>{
+  const dir=await mkdtemp(join(tmpdir(),'elves-port-'))
+  const dbPath=join(dir,'data','channel.sqlite')
+  const start=(PORT,ORIGIN='http://127.0.0.1:'+PORT)=>spawnSync(process.execPath,
+    [fileURLToPath(new URL('../server.mjs',import.meta.url))],
+    {env:{...process.env,PORT,ORIGIN,BASE_PATH:'',DB_PATH:dbPath,CLOUD_MODULE:''},encoding:'utf8',timeout:20000})
+  for(const bad of ['0','65536','abc','',' 3000','1e3','-1','080']) {
+    const run=start(bad)
+    assert.equal(run.status,1,'PORT='+JSON.stringify(bad))
+    assert.match(run.stderr,/^Invalid PORT: expected an integer from 1 to 65535/)
+    assert.equal(existsSync(join(dir,'data')),false,'no database for PORT='+JSON.stringify(bad))
+  }
+  // An explicitly empty ORIGIN must still fail startup instead of falling back to loopback.
+  const empty=start('3000','')
+  assert.equal(empty.status,1)
+  assert.match(empty.stderr,/ERR_INVALID_URL/)
+  assert.equal(existsSync(join(dir,'data')),false)
+  await rm(dir,{recursive:true,force:true})
+})
+
+test('conditional requests honour RFC 9110 lists, weak tags and wildcards',async t=>{
+  const read=await service(t,'')
+  const asset=await read('/style.css')
+  assert.equal(asset.status,200)
+  const etag=asset.headers.get('etag')
+  for(const header of [etag,'W/'+etag,'"nope", '+etag,etag+', W/"other"','*',' * ']) {
+    assert.equal((await read('/style.css',{headers:{'if-none-match':header}})).status,304,header)
+  }
+  // Commas inside quotes are part of the tag, and "*" alone is the only wildcard.
+  for(const header of ['"a,*,b"','W/"a,*,b"','"other", *','"nope"','W/"nope"','*, "a"','*,' ]) {
+    assert.equal((await read('/style.css',{headers:{'if-none-match':header}})).status,200,header)
+  }
+  const up=await read('/up')
+  assert.equal(up.headers.get('cache-control'),'no-store')
+  for(const header of [up.headers.get('etag'),'*']) {
+    assert.equal((await read('/up',{headers:{'if-none-match':header}})).status,200,header)
+  }
+})
+
+test('48 scoped __Secure- owner cookies fit inside maxHeaderSize and authenticate state',async t=>{
+  const read=await service(t,'/elves')
+  const created=await read('/elves/api/workspace',{method:'POST',headers:{Origin:origin,'Content-Type':'application/json'},body:'{}'})
+  assert.equal(created.status,201)
+  const active=created.headers.get('set-cookie').split(';')[0]
+  assert.match(active,/^__Secure-channel_owner_[0-9a-f]{16}=[A-Za-z0-9_-]{43}$/)
+  const extra=Array.from({length:47},()=>{
+    const token=randomBytes(32).toString('base64url')
+    return '__Secure-channel_owner_'+sha(token).slice(0,16)+'='+token
+  })
+  const full=await read('/elves/api/state',{headers:{Cookie:[...extra,active].join('; ')}})
+  assert.equal(full.status,200)
+  const overToken=randomBytes(32).toString('base64url')
+  const over=await read('/elves/api/state',{headers:{Cookie:[...extra,active,'__Secure-channel_owner_'+sha(overToken).slice(0,16)+'='+overToken].join('; ')}})
+  assert.equal(over.status,400)
+})
+
+test('server.close wakes held watch long-polls immediately instead of delaying shutdown',async()=>{
+  const server=makeServer({origin,basePath:'/elves',dbPath:':memory:',version:'test'})
+  server.listen(0,'127.0.0.1')
+  await once(server,'listening')
+  const base='http://127.0.0.1:'+server.address().port+'/elves/api'
+  const created=await fetch(base+'/workspace',{method:'POST',headers:{Origin:origin,'Content-Type':'application/json'},body:'{}'})
+  const cookie=created.headers.get('set-cookie').split(';')[0]
+  const pair=await (await fetch(base+'/pairing',{method:'POST',headers:{Origin:origin,Cookie:cookie,'Content-Type':'application/json'},body:'{}'})).json()
+  const token=randomBytes(32).toString('base64url')
+  const req=await (await fetch(base+'/requests',{method:'POST',headers:{Authorization:'Bearer '+token,'Content-Type':'application/json'},body:JSON.stringify({name:'Lead',code:pair.code})})).json()
+  assert.equal((await fetch(base+'/requests/'+req.id,{method:'POST',headers:{Origin:origin,Cookie:cookie,'Content-Type':'application/json'},body:JSON.stringify({role:'coordinator',verification:req.verification})})).status,200)
+
+  const started=Date.now()
+  const held=fetch(base+'/messages?watch=1&after=0&wait=10000',{headers:{Authorization:'Bearer '+token}})
+  await new Promise(r=>setTimeout(r,50))
+  const closing=new Promise(resolve=>server.close(resolve))
+  const [resp]=await Promise.all([held,closing])
+  assert.equal(resp.status,200)
+  assert.ok(Date.now()-started<2000,'server.close should wake held long-polls immediately')
 })

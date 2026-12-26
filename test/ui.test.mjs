@@ -6,7 +6,7 @@ import { startApp, launchBrowser, createLiveWorkspace, submitJoinRequest } from 
 test('dashboard views, focus restoration and small-screen dialog error visibility', async t => {
   const browser = await launchBrowser(t)
 
-  await t.test('shared links work at desktop and folded sizes without extra polls',async t=>{
+  await t.test('shared links load lazily on Links tab and fit 6-tab mobile viewports without extra polls',async t=>{
     const {root} = await startApp(t)
     const page = await browser.newPage(t)
     const code = await createLiveWorkspace(page,root)
@@ -29,13 +29,26 @@ test('dashboard views, focus restoration and small-screen dialog error visibilit
     await page.waitFor('document.querySelector("[data-action=links]")')
     const click = selector=>page.eval(`document.querySelector('${selector}').click()`)
     const fits = async selector=>assert.equal(await page.eval(`document.querySelector('${selector}').scrollWidth <= document.querySelector('${selector}').clientWidth`),true,selector)
+    // Visiting Board/List/Workshop never fetches /api/links.
+    assert.equal(await page.eval('performance.getEntriesByType("resource").some(r=>r.name.includes("/api/links"))'),false)
     await page.eval('window.initialCount=performance.getEntriesByType("resource").filter(r=>r.name.includes("/api/state")).length')
-    for (const [width,height] of [[1440,900],[382,580],[594,368],[669,867],[951,585],[375,812],[320,568]]) {
+    for (const [width,height] of [[1440,900],[382,580],[594,368],[669,867],[951,585],[390,844],[320,568]]) {
       await page.cdp('Emulation.setDeviceMetricsOverride',{width,height,deviceScaleFactor:1,mobile:width<1000})
       await click('[data-action=board]')
       await fits('html')
       await fits('.tabs')
+      if (width <= 690) {
+        const tabCheck = await page.eval(`(() => {
+          const tabs = document.querySelector('.tabs').getBoundingClientRect()
+          return [...document.querySelectorAll('.tabs button')].every(b => {
+            const r = b.getBoundingClientRect()
+            return r.height >= 44 && r.right <= tabs.right + 1 && b.scrollWidth <= b.clientWidth + 1
+          })
+        })()`)
+        assert.equal(tabCheck, true, `6-tab mobile fit failed at ${width}px`)
+      }
       await click('[data-action=links]')
+      await page.waitFor('document.querySelector(".pinned-links strong")')
       await fits('html')
       await fits('.shared-links')
       await fits('.pinned-links')
@@ -45,6 +58,101 @@ test('dashboard views, focus restoration and small-screen dialog error visibilit
       await click('[data-action=list]')
     }
     assert.equal(await page.eval('performance.getEntriesByType("resource").filter(r=>r.name.includes("/api/state")).length-initialCount'),0)
+  })
+
+  await t.test('blocked cards link to evidence while preserving editable source',async t=>{
+    const {root} = await startApp(t)
+    const page = await browser.newPage(t)
+    await page.goto(root+'#demo')
+    const selector = '[data-action=edit][data-id="5"]'
+    await page.waitFor(`document.querySelector('${selector}')`)
+    const open = ()=>page.eval(`document.querySelector('${selector}').click()`)
+    await open()
+    const evidence = [
+      'Report: https://example.org/review.',
+      'https://evil.example/github.com',
+      'Your bank: https://evil.example/x',
+      'Alert\u202Egpj.exe: https://evil.example/y',
+      'https://example.org',
+      'https://example.org/',
+      'HTTPS://EXAMPLE.ORG/review',
+      'https://example.org/five',
+      'https://example.org/six',
+      'See (https://example.org/wiki/Foo_(bar)).',
+      '  node C:\\new\\test.mjs',
+      '<img src=x> https://user@example.org/private'
+    ].join('\n')
+    await page.eval(`document.querySelector('[name=evidence]').value=${JSON.stringify(evidence)}`)
+    await page.eval("document.querySelector('#contents .primary').click()")
+    await page.waitFor("document.querySelector('#shade').hidden")
+    assert.equal(await page.eval('document.querySelector(".attention-links")?.getAttribute("role")'), 'group')
+    const shown = await page.eval('[...document.querySelectorAll(".attention-links a")].map(a=>({href:a.href,text:a.textContent,host:a.querySelector("bdi[dir=ltr]")?.textContent}))')
+    assert.deepEqual(shown, [
+      {href:'https://example.org/review',text:'Report · example.org',host:'example.org'},
+      {href:'https://evil.example/github.com',text:'github.com · evil.example',host:'evil.example'},
+      {href:'https://evil.example/x',text:'Your bank · evil.example',host:'evil.example'},
+      {href:'https://evil.example/y',text:'Alertgpj.exe · evil.example',host:'evil.example'},
+      {href:'https://example.org/',text:'example.org',host:'example.org'}
+    ])
+    await open()
+    assert.equal(await page.eval('document.querySelector(".results-preview img")'),null)
+    assert.equal(await page.eval('document.querySelectorAll(".results-preview a").length'),10)
+    assert.equal(await page.eval('[...document.querySelectorAll(".results-preview a")].at(-1).href'),'https://example.org/wiki/Foo_(bar)')
+    const paragraphs = await page.eval('[...document.querySelectorAll(".results-preview p")].map(p=>p.textContent)')
+    assert.ok(paragraphs.includes('  node C:\\new\\test.mjs'))
+    assert.equal(await page.eval('getComputedStyle(document.querySelector(".results-preview p")).whiteSpace'),'pre-wrap')
+    assert.equal(await page.eval('document.querySelector("[name=evidence]").value'),evidence)
+    for (const [width,height] of [[1440,900],[382,580],[594,368],[669,867],[951,585]]) {
+      await page.cdp('Emulation.setDeviceMetricsOverride',{width,height,deviceScaleFactor:1,mobile:width<1000})
+      assert.equal(await page.eval('document.querySelector("#dialog").scrollWidth <= document.querySelector("#dialog").clientWidth'),true)
+    }
+    await page.press('Escape')
+    // Markdown-wrapped links, literal \n suffixes, pipes, and overlong trailing parens stay exact on board and in results.
+    await open()
+    const mdEvidence = [
+      '`https://example.org/run/1`',
+      '**https://example.org/run/2**',
+      'https://example.org/run/3\\nNext',
+      'https://example.org/run/4|extra',
+      'https://example.org/long/' + ')'.repeat(3000)
+    ].join('\n')
+    await page.eval(`document.querySelector('[name=evidence]').value=${JSON.stringify(mdEvidence)}`)
+    await page.eval("document.querySelector('#contents .primary').click()")
+    await page.waitFor("document.querySelector('#shade').hidden")
+    assert.deepEqual(
+      await page.eval('[...document.querySelectorAll(".attention-links a")].map(a=>a.href)'),
+      ['https://example.org/run/1','https://example.org/run/2','https://example.org/run/3','https://example.org/run/4']
+    )
+    await open()
+    assert.deepEqual(
+      await page.eval('[...document.querySelectorAll(".results-preview a")].map(a=>a.href)'),
+      ['https://example.org/run/1','https://example.org/run/2','https://example.org/run/3','https://example.org/run/4']
+    )
+    const mdParas = await page.eval('[...document.querySelectorAll(".results-preview p")].map(p=>p.textContent)')
+    assert.equal(mdParas[0], '`https://example.org/run/1`')
+    assert.equal(mdParas[1], '**https://example.org/run/2**')
+    assert.equal(mdParas[2], 'https://example.org/run/3\\nNext')
+    assert.equal(mdParas[3], 'https://example.org/run/4|extra')
+    await page.press('Escape')
+    // Finished cards (including long unbroken titles with no description) and card history reuse the formatted preview.
+    await createLiveWorkspace(page, root)
+    const doneEvidence = 'Checked https://example.org/pass and C:\\new\\run.mjs\n<img src=x>'
+    await page.eval(`fetch('${root}/api/cards',{method:'POST',headers:{'Content-Type':'application/json'},body:${JSON.stringify(JSON.stringify({title:'LongUnbrokenTitle'.repeat(10),status:'done',evidence:doneEvidence}))}})
+      .then(()=>window.dispatchEvent(new Event('visibilitychange')))`)
+    await page.waitFor('document.querySelector(".card")')
+    await page.eval('document.querySelector("[data-action=record]").click()')
+    await page.waitFor('document.querySelector(".record .row")')
+    await page.eval('document.querySelector(".record .row").click()')
+    await page.waitFor('document.querySelector("#contents .changes li")')
+    for (const [width,height] of [[1280,800],[390,844],[320,568]]) {
+      await page.cdp('Emulation.setDeviceMetricsOverride',{width,height,deviceScaleFactor:1,mobile:width<1000})
+      assert.equal(await page.eval('document.querySelector("#dialog").scrollWidth <= document.querySelector("#dialog").clientWidth'),true,'finished card dialog width '+width)
+    }
+    assert.equal(await page.eval('document.querySelector("#contents .results-preview img")'),null)
+    assert.equal(await page.eval('document.querySelector("#contents .results-preview a")?.href'),'https://example.org/pass')
+    assert.equal(await page.eval('document.querySelector("#contents .results-preview p")?.textContent'),'Checked https://example.org/pass and C:\\new\\run.mjs')
+    assert.equal(await page.eval('document.querySelector("#contents .changes .results-preview a")?.href'),'https://example.org/pass')
+    assert.equal(await page.eval('document.querySelector("#contents .changes .results-preview img")'),null)
   })
 
   await t.test('How it works introduces the private chat before the steps and stays local', async st => {
@@ -223,7 +331,45 @@ test('dashboard views, focus restoration and small-screen dialog error visibilit
     assert.deepEqual((await page.eval(groups))[1], ['In progress 2', '4', '5'])
   })
 
-  await t.test('board and list retain active cards and older completed dependencies across pages', async st => {
+  await t.test('the owner creates a card key that is shown once, replaces it and removes it', async st => {
+    const {root}=await startApp(st)
+    const page=await browser.newPage(st)
+    await page.cdp('Emulation.setDeviceMetricsOverride', {width:320,height:640,deviceScaleFactor:1,mobile:true})
+    const code=await createLiveWorkspace(page,root)
+    const bearer=randomBytes(32).toString('base64url')
+    const {id,verification}=await submitJoinRequest(root,code,'Lead',bearer)
+    await page.eval(`fetch('${root}/api/requests/${id}',{method:'POST',headers:{'Content-Type':'application/json'},body:${JSON.stringify(JSON.stringify({role:'coordinator',verification}))}}).then(r=>r.status)`)
+    const click=selector=>page.eval(`document.querySelector(${JSON.stringify(selector)}).click()`)
+    const open=async()=>{ await click('[data-action=settings]'); await click('#contents [data-action=feeds]'); await page.waitFor('document.querySelector("#contents [name=name][maxlength=\\"40\\"]")') }
+    const send=(key,to)=>fetch(root+'/api/feed',{method:'POST',headers:{Authorization:'Bearer '+key,'Content-Type':'application/json'},body:JSON.stringify({key:'one',title:'From a program',to})}).then(r=>r.status)
+    const shown=()=>page.eval('document.querySelector("[aria-label=\\"Card key\\"]").value')
+    await open()
+    await page.eval('document.querySelector("#contents [name=name]").value="Intake <b>"')
+    await page.eval('document.querySelector("#contents form").requestSubmit()')
+    await page.waitFor('document.querySelector("[aria-label=\\"Card key\\"]")')
+    const key=await shown()
+    assert.equal(await send(key,'1'),200)
+    assert.equal(await page.eval('document.querySelector("#dialog").scrollWidth<=document.querySelector("#dialog").clientWidth'),true)
+    await page.press('Escape')
+    await open()
+    assert.match(await page.eval('document.querySelector("#contents .stages").textContent'),/Intake <b>/)
+    assert.equal(await page.eval('document.querySelector("#dialog").scrollWidth<=document.querySelector("#dialog").clientWidth'),true)
+    assert.equal(await page.eval('document.body.innerHTML.includes('+JSON.stringify(key)+')'),false)
+    await click('[data-action=replace-feed]')
+    await page.eval('document.querySelector("#contents form").requestSubmit()')
+    await page.waitFor('document.querySelector("[aria-label=\\"Card key\\"]")')
+    const fresh=await shown()
+    assert.deepEqual([await send(key,'2'),await send(fresh,'2')],[401,200])
+    await page.press('Escape')
+    await open()
+    await click('[data-action=remove-feed]')
+    await page.eval('document.querySelector("#contents form").requestSubmit()')
+    await page.waitFor('document.querySelector("#shade").hidden')
+    assert.equal(await send(fresh,'3'),401)
+    await page.waitFor('[...document.querySelectorAll(".card")].some(e=>e.textContent.includes("From a program"))')
+  })
+
+  await t.test('the board shows the latest finished cards and the record keeps every one with its dates', async st => {
     const {root}=await startApp(st)
     const page=await browser.newPage(st)
     await page.cdp('Emulation.setDeviceMetricsOverride', {width:320,height:640,deviceScaleFactor:1,mobile:true})
@@ -234,25 +380,104 @@ test('dashboard views, focus restoration and small-screen dialog error visibilit
         if(!response.ok) throw Error(await response.text())
         return response.json()
       }
-      const first=await add({title:'First',status:'done',evidence:'Original'})
-      for(let i=0;i<50;i++)await add({title:'Done '+i,status:'done'})
-      await add({title:'Next',dependsOn:[first.id]})
+      const zero=await add({title:'Zero',status:'done'})
+      const first=await add({title:'First',description:'Why <b>first</b>',status:'done',evidence:'Original',commit:'abcdef1',dependsOn:[zero.id]})
+      for(let i=0;i<10;i++)await add({title:'Done '+i,status:'done'})
       window.dispatchEvent(new Event('visibilitychange'))
     })()`)
-    await page.waitFor('document.querySelector(".history")')
+    await page.waitFor('document.querySelectorAll("#lane-done ~ ul .card").length===10')
+    assert.equal(await page.eval('document.querySelector("#lane-done span").textContent'),'12')
+    await page.eval(`(async()=>{
+      const add=async body=>{
+        const response=await fetch('${root}/api/cards',{method:'POST',headers:{'Content-Type':'application/json'},body:JSON.stringify(body)})
+        if(!response.ok) throw Error(await response.text())
+        return response.json()
+      }
+      const state=await (await fetch('${root}/api/state')).json()
+      const first=state.cards.find(c=>c.title==='First')
+      for(let i=10;i<50;i++)await add({title:'Done '+i,status:'done'})
+      await add({title:'Next',dependsOn:[first.id]})
+      const last=await add({title:'Begun first'})
+      window.lateCard=last.id
+      window.dispatchEvent(new Event('visibilitychange'))
+    })()`)
+    await page.waitFor('document.querySelectorAll(".card").length===12')
+    assert.equal(await page.eval('document.querySelector("#lane-done span").textContent'),'52')
+    // The card that was finished last comes first.
+    await page.eval(`fetch('${root}/api/cards/'+lateCard,{method:'PATCH',headers:{'Content-Type':'application/json'},body:JSON.stringify({revision:1,status:'done'})})
+      .then(()=>window.dispatchEvent(new Event('visibilitychange')))`)
+    await page.waitFor('document.querySelectorAll(".card").length===11')
+    assert.equal(await page.eval('document.querySelector("#lane-done span").textContent'),'53')
+    assert.equal(await page.eval('document.querySelector("#lane-done ~ ul .task").textContent'),'Begun first')
     assert.equal(await page.eval('document.documentElement.scrollWidth'),320)
-    assert.equal(await page.eval('document.querySelectorAll(".card").length'),51)
+    assert.equal(await page.eval('document.querySelectorAll("#lane-done ~ ul .task")[1].textContent'),'Done 49')
     await page.eval('document.querySelector(".card").click()')
     assert.equal(await page.eval('document.querySelector("[name=dependsOn]:checked").parentNode.textContent'),'First')
     await page.press('Escape')
-    await page.eval('document.querySelector("[data-action=older]").click()')
-    await page.waitFor('document.querySelectorAll(".card").length===2')
     await page.eval('document.querySelector("[data-action=list]").click()')
-    await page.eval('[...document.querySelectorAll(".row")].find(r=>r.textContent.includes("First")).click()')
-    assert.equal(await page.eval('document.querySelector("[name=evidence]").value'),'Original')
+    assert.equal(await page.eval('document.querySelectorAll(".row").length'),11)
+
+    await page.eval('document.querySelector(".board > [data-action=record]").click()')
+    await page.waitFor('document.querySelectorAll(".record .row").length===50')
+    assert.equal(await page.eval('document.activeElement.dataset.action'),'record')
+    assert.match(await page.eval('document.querySelector(".record .row").textContent'),/^\s*Begun first/)
+    await page.eval('document.querySelector("[data-action=older]").click()')
+    // The chart, its table and the reading of one band.
+    assert.equal(await page.eval('document.querySelectorAll(".weekly rect").length'),2)
+    assert.equal(await page.eval('[...document.querySelectorAll(".weekly tbody tr:first-child td")].map(e=>e.textContent).join()'),'1,53')
+    await page.eval('document.querySelector(".weekly rect.flow-done").dispatchEvent(new MouseEvent("click",{bubbles:true}))')
+    assert.match(await page.eval('document.querySelector(".flow-note").textContent'),/^53 cards finished in the week to /)
+    assert.equal(await page.eval('document.documentElement.scrollWidth'),320)
+    await page.waitFor('document.querySelectorAll(".record .row").length===3')
+    assert.equal(await page.eval('document.activeElement.dataset.action'),'newer')
+    // A change by somebody else updates the chart, and keeps the open table and the focus.
+    await page.eval(`(()=>{const s=document.querySelector(".weekly summary");s.parentNode.open=true;s.focus()})()`)
+    await page.eval(`fetch('${root}/api/cards',{method:'POST',headers:{'Content-Type':'application/json'},body:JSON.stringify({title:'Another'})})
+      .then(()=>window.dispatchEvent(new Event('visibilitychange')))`)
+    await page.waitFor('document.querySelector(".weekly tbody td").textContent==="2"')
+    assert.equal(await page.eval('document.querySelector(".weekly details").open'),true)
+    assert.equal(await page.eval('document.activeElement.tagName'),'SUMMARY')
+    await page.eval('document.querySelectorAll(".record .row")[1].click()')
+    await page.waitFor('document.querySelector(".changes li")')
+    for (const width of [320,1280]) {
+      await page.cdp('Emulation.setDeviceMetricsOverride', {width,height:640,deviceScaleFactor:1,mobile:width===320})
+      assert.equal(await page.eval('document.querySelector("#dialog").scrollWidth<=document.querySelector("#dialog").clientWidth'),true)
+      assert.equal(await page.eval('document.documentElement.scrollWidth'),width)
+    }
+    assert.equal(await page.eval('document.querySelector("#contents pre").textContent'),'Why <b>first</b>')
+    assert.match(await page.eval('document.querySelector(".changes li").textContent'),/Owner\s*Status: Done\s*Commit: abcdef1\s*Reported results\s*Original/)
+    // An edit keeps a dependency that the board no longer loads.
+    await page.eval('document.querySelector("#edit-finished").click()')
+    await page.eval('document.querySelector("[name=title]").value="First again"')
+    await page.eval('document.querySelector("#contents form").requestSubmit()')
+    await page.waitFor('document.querySelector("#shade").hidden')
+    await page.waitFor('[...document.querySelectorAll(".record .task")].some(e=>e.textContent==="First again")')
+    const saved=await page.eval(`fetch('${root}/api/record?page=2').then(r=>r.json()).then(r=>r.cards[1].dependsOn.length)`)
+    assert.equal(saved,1)
+    // An edit of the same length changes no total. The page still shows it.
+    await page.eval('document.querySelectorAll(".record .row")[1].click()')
+    await page.eval('document.querySelector("#edit-finished").click()')
+    await page.eval('document.querySelector("[name=title]").value="First AGAIN"')
+    await page.eval('document.querySelector("#contents form").requestSubmit()')
+    await page.waitFor('[...document.querySelectorAll(".record .task")].some(e=>e.textContent==="First AGAIN")')
+    // A click on Newer wins over a refresh that is on its way, whichever answer comes last.
+    await page.eval(`window.plainFetch=window.fetch;window.fetch=async(...a)=>{const r=await plainFetch(...a);await new Promise(d=>setTimeout(d,String(a[0]).endsWith('page=2')?250:120));return r};
+      window.dispatchEvent(new Event('visibilitychange'));setTimeout(()=>document.querySelector('[data-action=newer]').click(),40)`)
+    await page.waitFor('document.querySelectorAll(".record .row").length===50')
+    await new Promise(resolve=>setTimeout(resolve,700))
+    assert.equal(await page.eval('document.querySelectorAll(".record .row").length'),50)
+    await page.eval('window.fetch=window.plainFetch;document.querySelector("[data-action=older]").click()')
+    await page.waitFor('document.querySelectorAll(".record .row").length===3')
+    // An unchanged refresh leaves the page alone.
+    await page.eval('window.sameRow=document.querySelector(".record .row");window.dispatchEvent(new Event("visibilitychange"))')
+    await new Promise(resolve=>setTimeout(resolve,300))
+    assert.equal(await page.eval('window.sameRow.isConnected'),true)
+    // The history of an open card loads only when it is opened.
+    await page.eval('document.querySelector("[data-action=board]").click()')
+    await page.eval('document.querySelector(".card").click()')
+    await page.eval('document.querySelector("#card-history summary").click()')
+    await page.waitFor('document.querySelector("#card-history .changes li")?.textContent.includes("Status: Ready")')
     await page.press('Escape')
-    await page.eval('document.querySelector("[data-action=newer]").click()')
-    await page.waitFor('document.querySelectorAll(".row").length===51')
   })
 
   await t.test('a mobile dashboard refresh preserves the visible column and focused task', async st => {
@@ -562,7 +787,7 @@ test('dashboard views, focus restoration and small-screen dialog error visibilit
     assert.equal(active.dataId, '6')
   })
 
-  await t.test('approve and deny move focus to the next request button or active tab', async st => {
+  await t.test('approve and deny move focus to the next request row (never an action button) or active tab', async st => {
     const { root } = await startApp(st)
     const page = await browser.newPage(st)
     const code = await createLiveWorkspace(page, root)
@@ -575,20 +800,28 @@ test('dashboard views, focus restoration and small-screen dialog error visibilit
     await page.goto(root + '#dashboard')
     await page.waitFor('document.querySelectorAll(".requests li").length === 3')
 
-    // Approve Alpha -> focus moves to Beta's approve button
+    // Approve Alpha with Enter -> focus moves to Beta's <li> row (never Beta's Approve button).
     await page.focus(`.requests [data-action="approve"][data-id="${alpha.id}"]`)
     await page.press('Enter')
     await page.waitFor('document.querySelectorAll(".requests li").length === 2')
     let active = await page.active()
-    assert.equal(active.action, 'approve')
-    assert.equal(active.dataId, beta.id)
+    assert.equal(active.tag, 'LI')
+    assert.equal(active.action, '')
+    assert.match(await page.eval('document.activeElement.textContent'), /Beta/)
 
-    // Approve Beta -> focus moves to Gamma's approve button
+    // A second Enter must NOT approve Beta.
+    await page.press('Enter')
+    await new Promise(r => setTimeout(r, 150))
+    assert.equal(await page.eval('document.querySelectorAll(".requests li").length'), 2)
+
+    // Explicitly focus Beta's Approve button -> approve Beta -> focus moves to Gamma's <li> row.
+    await page.focus(`.requests [data-action="approve"][data-id="${beta.id}"]`)
     await page.press('Enter')
     await page.waitFor('document.querySelectorAll(".requests li").length === 1')
     active = await page.active()
-    assert.equal(active.action, 'approve')
-    assert.equal(active.dataId, gamma.id)
+    assert.equal(active.tag, 'LI')
+    assert.equal(active.action, '')
+    assert.match(await page.eval('document.activeElement.textContent'), /Gamma/)
 
     // Deny Gamma (last request on Board tab) -> focus moves to active Board tab button
     await page.focus(`.requests [data-action="deny"][data-id="${gamma.id}"]`)
@@ -612,14 +845,71 @@ test('dashboard views, focus restoration and small-screen dialog error visibilit
     await page.press('Enter')
     await page.waitFor('document.querySelectorAll(".requests li").length === 1')
     active = await page.active()
-    assert.equal(active.action, 'deny')
-    assert.equal(active.dataId, epsilon.id)
+    assert.equal(active.tag, 'LI')
+    assert.equal(active.action, '')
+    assert.match(await page.eval('document.activeElement.textContent'), /Epsilon/)
 
+    // A second Enter must NOT deny Epsilon.
+    await page.press('Enter')
+    await new Promise(r => setTimeout(r, 150))
+    assert.equal(await page.eval('document.querySelectorAll(".requests li").length'), 1)
+
+    await page.focus(`.requests [data-action="deny"][data-id="${epsilon.id}"]`)
     await page.press('Enter')
     await page.waitFor('document.querySelectorAll(".requests li").length === 0')
     active = await page.active()
     assert.equal(active.action, 'team')
     assert.equal(active.pressed, 'true')
+
+    // Browser requests (desk & Add-a-browser dialog): double Enter approves at most one browser.
+    const signInCode = await page.eval(`fetch('${root}/api/browsers/code', { method: 'POST', headers: { 'Content-Type': 'application/json' }, body: '{}' }).then(r => r.json()).then(d => d.code)`)
+    const askBrowser = async name => {
+      const res = await fetch(root + '/api/browsers/requests', {
+        method: 'POST',
+        headers: { Origin: new URL(root).origin, 'Content-Type': 'application/json' },
+        body: JSON.stringify({ code: signInCode, name }),
+      })
+      assert.equal(res.status, 201)
+      return res.json()
+    }
+    const b1 = await askBrowser('Studio Mac')
+    const b2 = await askBrowser('Stranger Laptop')
+    await page.eval('window.dispatchEvent(new Event("visibilitychange"))')
+    await page.waitFor('document.querySelectorAll(".requests [data-action=approve-browser]").length === 2')
+    await page.focus(`.requests [data-action="approve-browser"][data-id="${b1.id}"]`)
+    await page.press('Enter')
+    await page.waitFor('document.querySelectorAll(".requests [data-action=approve-browser]").length === 1')
+    active = await page.active()
+    assert.equal(active.tag, 'LI')
+    assert.equal(active.action, '')
+    assert.match(await page.eval('document.activeElement.textContent'), /Stranger Laptop/)
+    await page.press('Enter')
+    await new Promise(r => setTimeout(r, 150))
+    assert.equal(await page.eval('document.querySelectorAll(".requests [data-action=approve-browser]").length'), 1)
+
+    // In Add-a-browser dialog with two pending requests, Enter moves focus to the next <li> and second Enter does not approve it.
+    const b3 = await askBrowser('Unverified Phone')
+    await page.focus('[data-action="add-browser"]')
+    await page.press('Enter')
+    await page.waitFor('document.querySelectorAll("#dialog-requests [data-action=approve-browser]").length === 2')
+    await page.focus(`#dialog-requests [data-action="approve-browser"][data-id="${b2.id}"]`)
+    await page.press('Enter')
+    await page.waitFor('document.querySelectorAll("#dialog-requests [data-action=approve-browser]").length === 1')
+    active = await page.active()
+    assert.equal(active.tag, 'LI')
+    assert.equal(active.action, '')
+    assert.match(await page.eval('document.activeElement.textContent'), /Unverified Phone/)
+    await page.press('Enter')
+    await new Promise(r => setTimeout(r, 150))
+    assert.equal(await page.eval('document.querySelectorAll("#dialog-requests [data-action=approve-browser]").length'), 1)
+    // Background refresh while focused on a request <li> keeps focus on that <li> (never drops to body or jumps to a button).
+    await page.focus(`#dialog-requests [data-action="deny-browser"][data-id="${b3.id}"]`)
+    await page.press('Enter')
+    await page.waitFor('document.querySelector("#dialog-requests")?.hidden')
+    active = await page.active()
+    assert.equal(active.action, 'cancel')
+    await page.press('Escape')
+    await page.waitFor('document.querySelector("#shade").hidden')
 
     // Remove agent dialogs on Workshop tab -> next remove button, then Workshop tab when none left
     const memberIds = await page.eval('[...document.querySelectorAll("#desk [data-action=remove]")].map(b => b.dataset.id)')
@@ -1073,6 +1363,107 @@ test('dashboard views, focus restoration and small-screen dialog error visibilit
     assert.deepEqual(await rows(owner), [['First browser', 'This browser', false]])
   })
 
+  await t.test('an established peer browser adds another workshop from Workshop -> Browsers and approves live', async st => {
+    const { root } = await startApp(st)
+    const owner = await browser.newPage(st)
+    const peer = await browser.newPage(st)
+    const press = async (page, selector) => { await page.focus(selector); await page.press('Enter') }
+    const fits = page => page.eval('[...document.querySelectorAll(".browsers li,.browsers .channel-tools,.requests li,#dialog")].every(e=>e.scrollWidth<=e.clientWidth)')
+    const narrow = page => page.cdp('Emulation.setDeviceMetricsOverride', { width: 320, height: 568, deviceScaleFactor: 1, mobile: true })
+
+    // Owner establishes a workshop with a coordinator.
+    const ownerCode = await createLiveWorkspace(owner, root)
+    const lead = await submitJoinRequest(root, ownerCode, 'Lead')
+    await owner.goto(root + '#home')
+    await owner.goto(root + '#dashboard')
+    await owner.waitFor(`document.querySelector('[data-action="approve"][data-id="${lead.id}"]')`)
+    await press(owner, `[data-action="approve"][data-id="${lead.id}"]`)
+    await owner.waitFor('!document.querySelector(".requests")')
+
+    // Peer already has its own workshop established.
+    await createLiveWorkspace(peer, root)
+    await peer.goto(root + '#home')
+    await peer.goto(root + '#dashboard')
+    await peer.waitFor('document.querySelector("#desk [data-action=settings]")')
+    await press(peer, '#desk [data-action="settings"]')
+    await peer.waitFor('document.querySelector("#contents input[name=name]")')
+    await peer.eval(`(() => {
+      const form = document.querySelector('#contents form')
+      form.querySelector('[name=name]').value = 'Peer Workshop'
+      form.requestSubmit()
+    })()`)
+    await peer.waitFor('document.querySelector("#shade").hidden && document.querySelector("#desk h1")?.textContent === "Peer Workshop"')
+
+    // Owner opens Add a browser on narrow viewport, sees workshop name, readable code and Copy code button.
+    await narrow(owner)
+    await press(owner, '.tabs [data-action="team"]')
+    await owner.waitFor('document.querySelector(".browsers [data-action=add-browser]")')
+    await press(owner, '.browsers [data-action="add-browser"]')
+    await owner.waitFor('document.querySelector("#sign-in-code")')
+    const signInCode = await owner.eval('document.querySelector("#sign-in-code").value')
+    assert.match(signInCode, /^[A-Z2-9]{4}-[A-Z2-9]{4}$/)
+    const dialogText = await owner.eval('document.querySelector("#contents").textContent')
+    assert.match(dialogText, /Share My workshop with another browser/)
+    assert.match(dialogText, /Workshop → Browsers/)
+    assert.match(dialogText, /Switch workshop/)
+    assert.ok(await fits(owner))
+    await owner.eval(`(() => {
+      window.__copied = ''
+      Object.defineProperty(navigator, 'clipboard', {
+        configurable: true,
+        value: { writeText: async text => { window.__copied = text } }
+      })
+    })()`)
+    await press(owner, '#contents .copy-code')
+    await owner.waitFor('document.querySelector("#contents .copy-tip")?.textContent.trim() === "Copied"')
+    assert.equal(await owner.eval('window.__copied'), signInCode)
+    assert.equal(await owner.eval('document.querySelector("#contents .copy-code").disabled'), false)
+    assert.ok(await fits(owner))
+
+    // Peer opens Workshop -> Browsers and signs in directly from there without losing Peer Workshop.
+    await narrow(peer)
+    await press(peer, '.tabs [data-action="team"]')
+    await peer.waitFor('document.querySelector(".browsers [data-action=sign-in]")')
+    assert.ok(await fits(peer))
+    await press(peer, '.browsers [data-action="sign-in"]')
+    await peer.waitFor('document.querySelector("#contents input[name=code]")')
+    assert.match(await peer.eval('document.querySelector("#contents").textContent'), /Your other workshops stay in this browser\./)
+    await peer.eval(`(() => {
+      const form = document.querySelector('#contents form')
+      form.querySelector('[name=code]').value = ${JSON.stringify(signInCode.toLowerCase().replace('-', ' '))}
+      form.querySelector('[name=name]').value = 'Studio Mac'
+      form.requestSubmit()
+    })()`)
+    await peer.waitFor('document.querySelector("#dialog-title").textContent === "Waiting for approval"')
+    const pairing = await peer.eval('document.querySelector("#contents .pairing-code strong").textContent')
+    assert.match(pairing, /^[A-Z2-9]{4}-[A-Z2-9]{4}$/)
+    assert.ok(await fits(peer))
+
+    // Owner's still-open Add a browser dialog receives the request live and approves it in place.
+    await owner.waitFor('document.querySelector("#dialog-requests [data-action=approve-browser]")', 10000)
+    assert.equal(await owner.eval('document.querySelector("#dialog-requests strong").textContent'), pairing)
+    assert.match(await owner.eval('document.querySelector("#dialog-requests").textContent'), /Studio Mac/)
+    assert.ok(await fits(owner))
+    await press(owner, '#dialog-requests [data-action="approve-browser"]')
+    await owner.waitFor('document.querySelector("#dialog-requests")?.hidden && document.querySelector("#notice").textContent === "Studio Mac approved."')
+    await press(owner, '#contents [data-action="cancel"]')
+    await owner.waitFor('document.querySelector("#shade").hidden')
+    assert.deepEqual(await owner.eval('[...document.querySelectorAll(".browsers li h3")].map(el => el.textContent)'), ['First browser', 'Studio Mac'])
+
+    // Peer switches to My workshop, keeps Peer Workshop in Switch workshop, and pre-fills its browser name next time.
+    await peer.waitFor('document.querySelector("#shade").hidden && document.querySelector("#desk h1")?.textContent === "My workshop"', 15000)
+    await press(peer, '#desk [data-action="cohorts"]')
+    await peer.waitFor('document.querySelectorAll("#contents .cohorts li").length === 2')
+    assert.deepEqual(
+      await peer.eval('[...document.querySelectorAll("#contents .cohorts bdi")].map(el => el.textContent).sort()'),
+      ['My workshop', 'Peer Workshop']
+    )
+    await press(peer, '#contents [data-action="sign-in"]')
+    await peer.waitFor('document.querySelector("#contents input[name=name]")')
+    assert.equal(await peer.eval('document.querySelector("#contents input[name=name]").value'), 'Studio Mac')
+    await peer.press('Escape')
+  })
+
   await t.test('Stages add named columns after their status, and the card editor moves a card into a stage', async st => {
     const { root } = await startApp(st)
     const page = await browser.newPage(st)
@@ -1427,5 +1818,520 @@ test('dashboard views, focus restoration and small-screen dialog error visibilit
     assert.ok(demoMetrics.errorTop >= demoMetrics.dialogTop - 0.5, `Expected #error top (${demoMetrics.errorTop}) >= dialog visible top (${demoMetrics.dialogTop})`)
     assert.ok(demoMetrics.errorBottom <= demoMetrics.dialogBottom + 0.5, `Expected #error bottom (${demoMetrics.errorBottom}) <= dialog visible bottom (${demoMetrics.dialogBottom})`)
     assert.ok(demoMetrics.errorBottom <= 568, `Expected #error bottom (${demoMetrics.errorBottom}) within 568px viewport`)
+  })
+
+  await t.test('optional review gate checkbox and independent review history work in card editor and record', async st => {
+    const { root } = await startApp(st)
+    const page = await browser.newPage(st)
+    await page.cdp('Emulation.setDeviceMetricsOverride', { width: 1280, height: 800, deviceScaleFactor: 1, mobile: false })
+    await createLiveWorkspace(page, root)
+    const ownerCall = (path, body, method = 'POST') => page.eval(`(async () => {
+      const response = await fetch(${JSON.stringify(root + '/api' + path)}, {
+        method:${JSON.stringify(method)}, headers:{'Content-Type':'application/json'}, body:${JSON.stringify(JSON.stringify(body))}
+      })
+      const data = await response.json()
+      return { status: response.status, data }
+    })()`)
+    const agentCall = async (token, path, body, method = 'POST') => {
+      const r = await fetch(root + '/api' + path, {
+        method,
+        headers: { Authorization: 'Bearer ' + token, ...(body ? { 'Content-Type': 'application/json' } : {}) },
+        body: body ? JSON.stringify(body) : undefined,
+      })
+      return { status: r.status, data: await r.json() }
+    }
+    const { data: leadInv } = await ownerCall('/invites', { role: 'coordinator' })
+    const { data: lead } = await agentCall(leadInv.token, '/join', { name: 'Lead', role: 'coordinator' })
+    const { data: revInv } = await ownerCall('/invites', { role: 'member' })
+    const { data: reviewer } = await agentCall(revInv.token, '/join', { name: 'Reviewer', role: 'member' })
+
+    // Create a gated card from the browser dialog using the checkbox.
+    await page.focus('[data-action="new"]')
+    await page.press('Enter')
+    await page.waitFor('!document.querySelector("#shade").hidden && document.querySelector("#contents input[name=reviewRequired]")')
+    await page.eval(`(() => {
+      const form = document.querySelector('#contents form')
+      form.elements.title.value = 'Gated UI card'
+      form.elements.description.value = 'Must be independently reviewed'
+      form.elements.reviewRequired.checked = true
+      form.requestSubmit()
+    })()`)
+    await page.waitFor('document.querySelector("#shade").hidden && document.querySelectorAll(".lanes .card").length === 1')
+    const cardId = await page.eval('document.querySelector(".lanes .card").dataset.id')
+
+    // Move card to review with commit, submit independent verdict, and inspect in editor + Record.
+    const moved = await agentCall(lead.token, '/cards/' + cardId, { revision: 1, status: 'review', commit: '1234567', evidence: 'Local pass' }, 'PATCH')
+    assert.equal(moved.status, 200)
+    const verdict = await agentCall(reviewer.token, '/cards/' + cardId + '/reviews', {
+      revision: moved.data.revision, verdict: 'approved', model: 'claude', checks: 'Independent diff check passed'
+    })
+    assert.equal(verdict.status, 201)
+    await page.eval('window.dispatchEvent(new Event("visibilitychange"))')
+    await page.waitFor(`document.querySelector('.card[data-id="${cardId}"] .status.review')`)
+
+    await page.eval(`document.querySelector('.card[data-id="${cardId}"]').click()`)
+    await page.waitFor('!document.querySelector("#shade").hidden && document.querySelector("#card-reviews")')
+    assert.equal(await page.eval('document.querySelector("#contents input[name=reviewRequired]").checked'), true)
+    assert.match(await page.eval('document.querySelector("#card-reviews summary").textContent'), /Independent reviews · Approved/)
+    await page.eval('document.querySelector("#card-reviews summary").click()')
+    await page.waitFor('document.querySelector("#card-reviews .changes li")?.textContent.includes("Independent diff check passed")')
+    const reviewText = await page.eval('document.querySelector("#card-reviews").textContent')
+    assert.match(reviewText, /Reviewer/)
+    assert.match(reviewText, /claude/)
+    assert.match(reviewText, /Approved · Current/)
+
+    // Move to Done via editor (now passes gate) and confirm Record shows Independent reviews.
+    await page.eval(`(() => {
+      const form = document.querySelector('#contents form')
+      form.elements.status.value = 'done'
+      form.requestSubmit()
+    })()`)
+    await page.waitFor('document.querySelector("#shade").hidden')
+    await page.eval('document.querySelector(".tabs [data-action=record]").click()')
+    await page.waitFor(`document.querySelector('.record [data-action=finished][data-id="${cardId}"]')`)
+    await page.eval(`document.querySelector('.record [data-action=finished][data-id="${cardId}"]').click()`)
+    await page.waitFor('!document.querySelector("#shade").hidden && document.querySelector("#reviews .changes li")?.textContent.includes("Approved · Current")')
+  })
+
+  await t.test('owner can lock and unlock a shared skill in the dashboard using two-step unlock', async st => {
+    const { root } = await startApp(st)
+    const page = await browser.newPage(st)
+    await page.cdp('Emulation.setDeviceMetricsOverride', { width: 1280, height: 800, deviceScaleFactor: 1, mobile: false })
+    await createLiveWorkspace(page, root)
+    await page.eval('document.querySelector(".tabs [data-action=skills]").click()')
+    await page.waitFor('document.querySelector("[data-action=new-skill]")')
+    await page.eval('document.querySelector("[data-action=new-skill]").click()')
+    await page.waitFor('!document.querySelector("#shade").hidden && document.querySelector("#contents input[name=name]")')
+    await page.eval(`(() => {
+      const form = document.querySelector('#contents form')
+      form.elements.name.value = 'pinned-rules'
+      form.elements.description.value = 'Workshop rules'
+      form.elements.body.value = 'Check tests before pushing.'
+      form.requestSubmit()
+    })()`)
+    await page.waitFor('document.querySelector("#shade").hidden && document.querySelector(".skills [data-action=skill]")')
+
+    // Open skill, lock it, verify Edit/Remove hidden and Locked badge shown in list.
+    await page.eval('document.querySelector(".skills [data-action=skill]").click()')
+    await page.waitFor('!document.querySelector("#shade").hidden && document.querySelector("#toggle-skill-lock")')
+    assert.equal(await page.eval('document.querySelector("#toggle-skill-lock").textContent'), 'Lock skill')
+    await page.eval('document.querySelector("#toggle-skill-lock").click()')
+    await page.waitFor('document.querySelector("#toggle-skill-lock")?.textContent === "Unlock skill"')
+    assert.equal(await page.eval('document.querySelector("#edit-skill")'), null)
+    assert.equal(await page.eval('document.querySelector("#remove-skill")'), null)
+    await page.waitFor('/Locked/.test(document.querySelector(".skills [data-action=skill] .meta")?.textContent || "")')
+
+    // Unlock in a separate step and confirm Edit and Remove return.
+    await page.eval('document.querySelector("#toggle-skill-lock").click()')
+    await page.waitFor('document.querySelector("#toggle-skill-lock")?.textContent === "Lock skill" && !!document.querySelector("#edit-skill")')
+    await page.waitFor('!/Locked/.test(document.querySelector(".skills [data-action=skill] .meta")?.textContent || "")')
+  })
+
+  await t.test('phone-first decision cards record answers atomically and show Recorded then Seen by coordinator', async st => {
+    const { root } = await startApp(st)
+    const page = await browser.newPage(st)
+    await page.cdp('Emulation.setDeviceMetricsOverride', { width: 320, height: 640, deviceScaleFactor: 2, mobile: true })
+    await createLiveWorkspace(page, root)
+
+    // Enroll a coordinator via API using the browser session's pairing code.
+    const pairing = await page.eval(`fetch('${root}/api/pairing', { method: 'POST', headers: { 'Content-Type': 'application/json' }, body: '{}' }).then(r => r.json())`)
+    const token = randomBytes(32).toString('base64url')
+    const req = await fetch(root + '/api/requests', {
+      method: 'POST',
+      headers: { 'Content-Type': 'application/json', Authorization: 'Bearer ' + token },
+      body: JSON.stringify({ name: 'River', code: pairing.code }),
+    }).then(r => r.json())
+    await page.eval(`fetch('${root}/api/requests/${req.id}', { method: 'POST', headers: { 'Content-Type': 'application/json' }, body: JSON.stringify({ role: 'coordinator', verification: '${req.verification}' }) })`)
+
+    // Coordinator files two decision cards, including an 80-char option and HTML-escaping check at 320px.
+    const longOption = 'Roll out canary release across primary region first and hold secondary 24 hours!'
+    assert.equal(longOption.length, 80)
+    const d1 = await fetch(root + '/api/decisions', {
+      method: 'POST',
+      headers: { 'Content-Type': 'application/json', Authorization: 'Bearer ' + token },
+      body: JSON.stringify({
+        title: 'Choose deploy target <img src=x onerror=alert(1)>',
+        rationale: 'Staging is green; ready to pick rollout.',
+        options: [longOption, 'Promote directly to full production right now'],
+        desktopFallback: 'Complete hardware key tap on desktop if prompted.',
+      }),
+    }).then(r => r.json())
+    const d2 = await fetch(root + '/api/decisions', {
+      method: 'POST',
+      headers: { 'Content-Type': 'application/json', Authorization: 'Bearer ' + token },
+      body: JSON.stringify({ title: 'Optional cleanup', options: ['Run', 'Skip'] }),
+    }).then(r => r.json())
+    assert.ok(d1.id && d2.id)
+
+    await page.eval('window.dispatchEvent(new Event("visibilitychange"))')
+    await page.waitFor(`document.querySelector('.decisions [data-decision-id="${d1.id}"]')`)
+    // Verify HTML is safely escaped, 80-char options wrap without clipping at 320px, expiry includes date, and tap target >= 44px.
+    assert.equal(await page.eval('document.querySelectorAll(".decisions img").length'), 0)
+    assert.equal(await page.eval('document.querySelector(".decisions").scrollWidth <= document.querySelector(".decisions").clientWidth'), true)
+    assert.equal(await page.eval(`(() => {
+      const sheet = document.querySelector('.decisions').getBoundingClientRect()
+      return [...document.querySelectorAll('.decisions .decision-options button')].every(b => b.getBoundingClientRect().right <= sheet.right + 1)
+    })()`), true)
+    assert.match(await page.eval(`document.querySelector('[data-decision-id="${d1.id}"] .meta').textContent`), /Expires .*,/)
+    assert.match(await page.eval(`document.querySelector('[data-decision-id="${d1.id}"] .decision-desktop').textContent`), /Finish on desktop: Complete hardware key tap/)
+    const btnHeight = await page.eval(`document.querySelector('[data-decision-id="${d1.id}"] [data-action="answer-decision"]').getBoundingClientRect().height`)
+    assert.ok(btnHeight >= 44, 'Decision option tap target should be at least 44px, got ' + btnHeight)
+
+    // A failed answer on choice 1 keeps focus on choice 1 (never moves focus to choice 0).
+    await page.eval(`(() => {
+      const orig = window.fetch
+      window.fetch = (url, opts) => String(url).includes('/decisions/${d1.id}/answer')
+        ? Promise.resolve(new Response(JSON.stringify({ error: 'Temporary failure' }), { status: 503, headers: { 'Content-Type': 'application/json' } }))
+        : orig(url, opts)
+      window.__restoreFetch = () => { window.fetch = orig }
+    })()`)
+    await page.eval(`document.querySelector('[data-decision-id="${d1.id}"] [data-action="answer-decision"][data-choice="1"]').click()`)
+    await page.waitFor('document.querySelector("#notice")?.textContent === "Temporary failure"')
+    assert.equal(await page.eval('document.activeElement?.dataset?.id'), d1.id)
+    assert.equal(await page.eval('document.activeElement?.dataset?.choice'), '1')
+    await page.eval('window.__restoreFetch()')
+
+    // Press Enter on first option -> Recorded · waiting for coordinator, live notice shown,
+    // and focus moves to the next open decision <li tabindex="-1"> (never its answer button).
+    await page.focus(`[data-decision-id="${d1.id}"] [data-action="answer-decision"][data-choice="0"]`)
+    await page.press('Enter')
+    await page.waitFor(`/Recorded · waiting for coordinator/.test(document.querySelector('[data-decision-id="${d1.id}"]')?.textContent || '')`)
+    assert.equal(await page.eval('document.querySelector("#notice").textContent'), 'Decision recorded.')
+    assert.equal(await page.eval('document.activeElement?.tagName'), 'LI')
+    assert.equal(await page.eval('document.activeElement?.dataset?.decisionId'), d2.id)
+    assert.equal(await page.eval('document.activeElement?.dataset?.action || ""'), '')
+
+    // A second Enter must NOT answer d2.
+    await page.press('Enter')
+    await new Promise(r => setTimeout(r, 150))
+    assert.equal(await page.eval(`Boolean(document.querySelector('[data-decision-id="${d2.id}"]:not(.decision-recorded) [data-action="answer-decision"]'))`), true)
+
+    // Cancel second (last open) decision -> removed, notice shown, focus moves to active tab (not body).
+    await page.eval(`document.querySelector('[data-decision-id="${d2.id}"] [data-action="cancel-decision"]').click()`)
+    await page.waitFor(`!document.querySelector('[data-decision-id="${d2.id}"]')`)
+    assert.equal(await page.eval('document.querySelector("#notice").textContent'), 'Decision cancelled.')
+    assert.equal(await page.eval('document.activeElement?.getAttribute("aria-pressed")'), 'true')
+
+    // Coordinator acks d1 -> dashboard updates to Seen by River.
+    const ack = await fetch(root + '/api/decisions/' + d1.id + '/ack', {
+      method: 'POST',
+      headers: { 'Content-Type': 'application/json', Authorization: 'Bearer ' + token },
+      body: JSON.stringify({ revision: 2 }),
+    })
+    assert.equal(ack.status, 200)
+    await page.eval('window.dispatchEvent(new Event("visibilitychange"))')
+    await page.waitFor(`/Seen by River/.test(document.querySelector('[data-decision-id="${d1.id}"]')?.textContent || '')`)
+  })
+
+  await t.test('Workshop shows Watching vs Silent liveness without re-rendering Board on timestamp churn', async st => {
+    const { root } = await startApp(st, '/elves')
+    const page = await browser.newPage(st)
+    await page.cdp('Emulation.setDeviceMetricsOverride', { width: 320, height: 568, deviceScaleFactor: 1, mobile: true })
+    const code = await createLiveWorkspace(page, root)
+    const leadToken = randomBytes(32).toString('base64url')
+    const peerToken = randomBytes(32).toString('base64url')
+    const enroll = async (name, token, role) => {
+      const req = await fetch(root + '/api/requests', {
+        method: 'POST',
+        headers: { 'Content-Type': 'application/json', Authorization: 'Bearer ' + token },
+        body: JSON.stringify({ name, code }),
+      }).then(r => r.json())
+      await page.eval(`fetch('${root}/api/requests/${req.id}', { method: 'POST', headers: { 'Content-Type': 'application/json' }, body: JSON.stringify({ role: '${role}', verification: '${req.verification}' }) })`)
+    }
+    await enroll('River', leadToken, 'coordinator')
+    await enroll('Lake', peerToken, 'member')
+    await page.eval('window.dispatchEvent(new Event("visibilitychange"))')
+
+    await page.focus('.tabs [data-action=team]')
+    await page.press('Enter')
+    await page.waitFor('document.querySelectorAll(".agent").length===2')
+    const metaOf = name => page.eval(`[...document.querySelectorAll(".agent")].find(el=>el.querySelector("h3").textContent===${JSON.stringify(name)})?.querySelector(".meta")?.textContent`)
+    assert.match(await metaOf('Lake'), /Member · Checked in just now · Not watching · Never read/)
+    assert.ok(await page.eval('[...document.querySelectorAll(".agent")].every(el=>el.scrollWidth<=el.clientWidth)'))
+
+    // Lake starts watching -> Workshop shows Watching.
+    const w = await fetch(root + '/api/messages?watch=1', { headers: { Authorization: 'Bearer ' + peerToken } })
+    assert.equal(w.status, 200)
+    await page.eval('window.dispatchEvent(new Event("visibilitychange"))')
+    await page.waitFor('/Watching/.test([...document.querySelectorAll(".agent")].find(el=>el.querySelector("h3").textContent==="Lake")?.querySelector(".meta")?.textContent || "")')
+    assert.match(await metaOf('Lake'), /Member · Checked in just now · Watching/)
+    assert.ok(await page.eval('[...document.querySelectorAll(".agent")].every(el=>el.scrollWidth<=el.clientWidth)'))
+
+    // On Board tab, repeated watch polls (raw timestamp churn) do not re-render Board DOM.
+    const added = await fetch(root + '/api/cards', {
+      method: 'POST',
+      headers: { 'Content-Type': 'application/json', Authorization: 'Bearer ' + leadToken },
+      body: JSON.stringify({ title: 'First task' }),
+    })
+    assert.equal(added.status, 201)
+    await page.eval('window.dispatchEvent(new Event("visibilitychange"))')
+    await page.focus('.tabs [data-action=board]')
+    await page.press('Enter')
+    await page.waitFor('document.querySelector(".board.lanes")')
+    await page.eval('document.querySelector(".board.lanes").dataset.marker = "kept"')
+    await fetch(root + '/api/messages?watch=1', { headers: { Authorization: 'Bearer ' + leadToken } })
+    await page.eval('window.dispatchEvent(new Event("visibilitychange"))')
+    await new Promise(r => setTimeout(r, 150))
+    assert.equal(await page.eval('document.querySelector(".board.lanes").dataset.marker'), 'kept')
+  })
+
+  await t.test('Record search escapes HTML snippets, preserves input focus across refreshes, opens off-page finished cards, and exposes archive export cleanly at 320px', async st => {
+    const { root } = await startApp(st, '/elves')
+    const page = await browser.newPage(st)
+    await page.cdp('Emulation.setDeviceMetricsOverride', { width: 320, height: 568, deviceScaleFactor: 1, mobile: true })
+    const code = await createLiveWorkspace(page, root)
+    const leadToken = randomBytes(32).toString('base64url')
+    const req = await fetch(root + '/api/requests', {
+      method: 'POST',
+      headers: { 'Content-Type': 'application/json', Authorization: 'Bearer ' + leadToken },
+      body: JSON.stringify({ name: 'Lead', code }),
+    }).then(r => r.json())
+    await page.eval(`fetch('${root}/api/requests/${req.id}', { method: 'POST', headers: { 'Content-Type': 'application/json' }, body: JSON.stringify({ role: 'coordinator', verification: '${req.verification}' }) })`)
+
+    // Create 52 finished cards so the oldest target card sits on Record page 2 (off page 1),
+    // plus an open dependent card so oldest appears as a stub in workspace.history.dependencies,
+    // plus a Japanese finished card for IME composition testing.
+    const oldest = await fetch(root + '/api/cards', {
+      method: 'POST',
+      headers: { 'Content-Type': 'application/json', Authorization: 'Bearer ' + leadToken },
+      body: JSON.stringify({ title: 'Needle old page card', status: 'done', description: 'Old prerequisite description', evidence: 'XSS probe <img src=x onerror=window.__xss=1> needlehit' }),
+    }).then(r => r.json())
+    await fetch(root + '/api/cards', {
+      method: 'POST',
+      headers: { 'Content-Type': 'application/json', Authorization: 'Bearer ' + leadToken },
+      body: JSON.stringify({ title: 'Open dependent card', status: 'ready', dependsOn: [oldest.id] }),
+    })
+    await fetch(root + '/api/cards', {
+      method: 'POST',
+      headers: { 'Content-Type': 'application/json', Authorization: 'Bearer ' + leadToken },
+      body: JSON.stringify({ title: '日本語検索タスク', status: 'done', evidence: '日本語の検証結果' }),
+    })
+    for (let i = 0; i < 51; i++) {
+      await fetch(root + '/api/cards', {
+        method: 'POST',
+        headers: { 'Content-Type': 'application/json', Authorization: 'Bearer ' + leadToken },
+        body: JSON.stringify({ title: 'Filler finished ' + i, status: 'done' }),
+      })
+    }
+
+    await page.eval('window.dispatchEvent(new Event("visibilitychange"))')
+    await page.focus('.tabs [data-action=record]')
+    await page.press('Enter')
+    await page.waitFor('document.querySelector("#record-search") && document.querySelector("[data-action=record-archive]")')
+
+    // Confirm no horizontal overflow at 320px and archive button works via owner cookie + X-Cohort-Id.
+    assert.ok(await page.eval('document.documentElement.scrollWidth <= document.documentElement.clientWidth'))
+    const archiveOk = await page.eval(`(async () => {
+      const cohort = sessionStorage.getItem('elves.cohort./elves')
+      const r = await fetch('${root}/api/record/archive.zip', { credentials: 'same-origin', headers: { 'X-Cohort-Id': cohort } })
+      return r.status === 200 && r.headers.get('content-type') === 'application/zip'
+    })()`)
+    assert.equal(archiveOk, true)
+
+    // Search for the off-page card (which is also in history.dependencies as a stub), assert escaped HTML + <mark>,
+    // and verify focus/caret stay intact across a live refresh with new data.
+    await page.eval(`(() => {
+      const input = document.querySelector('#record-search')
+      input.focus()
+      input.value = 'needlehit'
+      input.setSelectionRange(3, 3)
+      input.dispatchEvent(new Event('input', { bubbles: true }))
+    })()`)
+    await page.waitFor('document.querySelector(".search-results [data-action=search-card]")')
+    assert.equal(await page.eval('window.__xss'), undefined)
+    assert.equal(await page.eval('document.querySelectorAll(".search-results img").length'), 0)
+    assert.equal(await page.eval('document.querySelector(".search-results mark")?.textContent'), 'needlehit')
+    assert.equal(await page.eval('document.activeElement?.id'), 'record-search')
+    assert.deepEqual(await page.eval('[document.activeElement.selectionStart, document.activeElement.selectionEnd]'), [3, 3])
+
+    // Add a new card to trigger a state redraw during refresh() and confirm focus + caret survive.
+    await fetch(root + '/api/cards', {
+      method: 'POST',
+      headers: { 'Content-Type': 'application/json', Authorization: 'Bearer ' + leadToken },
+      body: JSON.stringify({ title: 'Live poll change' }),
+    })
+    await page.eval('window.dispatchEvent(new Event("visibilitychange"))')
+    await new Promise(r => setTimeout(r, 200))
+    assert.equal(await page.eval('document.activeElement?.id'), 'record-search')
+    assert.deepEqual(await page.eval('[document.activeElement.selectionStart, document.activeElement.selectionEnd]'), [3, 3])
+
+    // Click the off-page finished dependency card -> must load full details via GET /api/cards/:id (not empty dependency stub).
+    await page.focus('.search-results [data-action=search-card]')
+    await page.press('Enter')
+    await page.waitFor('!document.querySelector("#shade").hidden && document.querySelector("#dialog-title").textContent === "Needle old page card" && document.querySelector("#contents").textContent.includes("Old prerequisite description")')
+    assert.equal(await page.eval('document.querySelector("#dialog-title").textContent'), oldest.title)
+    assert.ok(await page.eval('document.querySelector("#contents").textContent.includes("Old prerequisite description")'))
+    assert.ok(await page.eval('document.querySelector("#contents").textContent.includes("needlehit")'))
+    await page.press('Escape')
+    await page.waitFor('document.querySelector("#shade").hidden')
+
+    // IME / CJK composition: input must NOT be replaced while composing (even past 180ms + live poll),
+    // and search fires cleanly on compositionend.
+    await page.eval(`(() => {
+      const input = document.querySelector('#record-search')
+      input.focus()
+      input.value = ''
+      input.dispatchEvent(new Event('input', { bubbles: true }))
+    })()`)
+    await page.waitFor('!document.querySelector(".search-results")')
+    await page.eval(`(() => {
+      const input = document.querySelector('#record-search')
+      input.focus()
+      input.__sameImeInput = true
+      input.dispatchEvent(new CompositionEvent('compositionstart', { bubbles: true }))
+      input.value = 'にほん'
+      input.dispatchEvent(new InputEvent('input', { bubbles: true, isComposing: true }))
+      input.dispatchEvent(new KeyboardEvent('keydown', { key: 'Enter', bubbles: true, isComposing: true }))
+    })()`)
+    await fetch(root + '/api/cards', {
+      method: 'POST',
+      headers: { 'Content-Type': 'application/json', Authorization: 'Bearer ' + leadToken },
+      body: JSON.stringify({ title: 'During IME poll change' }),
+    })
+    await page.eval('window.dispatchEvent(new Event("visibilitychange"))')
+    await new Promise(r => setTimeout(r, 260))
+    assert.equal(await page.eval('document.querySelector("#record-search")?.__sameImeInput'), true)
+    assert.equal(await page.eval('document.querySelector(".search-results")'), null)
+
+    await page.eval(`(() => {
+      const input = document.querySelector('#record-search')
+      input.value = '日本語検索'
+      input.dispatchEvent(new CompositionEvent('compositionend', { bubbles: true, data: '日本語検索' }))
+    })()`)
+    await page.waitFor('document.querySelector(".search-results [data-action=search-card]")?.textContent.includes("日本語検索タスク")')
+    assert.ok(await page.eval('document.querySelector(".search-results [data-action=search-card]").textContent.includes("日本語検索タスク")'))
+  })
+
+  await t.test('standalone browser rename UI and same-context second tab work cleanly, and extension tabs preserve live DOM across refreshes', async st => {
+    // 1. Standalone browser self-rename UI + same-context second tab (no cloud module).
+    const { root } = await startApp(st, '/elves')
+    const page = await browser.newPage(st)
+    await createLiveWorkspace(page, root)
+    await page.focus('.tabs [data-action=team]')
+    await page.press('Enter')
+    await page.waitFor('document.querySelector(".browsers [data-action=rename-browser]")')
+    await page.focus('.browsers [data-action=rename-browser]')
+    await page.press('Enter')
+    await page.waitFor('!document.querySelector("#shade").hidden && document.querySelector("#dialog-title").textContent === "Rename this browser"')
+    await page.eval(`(() => {
+      const form = document.querySelector('#contents form')
+      form.querySelector('input[name=name]').value = 'Desk Laptop'
+      form.requestSubmit()
+    })()`)
+    await page.waitFor('document.querySelector("#shade").hidden && document.querySelector(".browsers h3")?.textContent === "Desk Laptop"')
+    assert.equal(await page.eval('document.querySelector(".browsers h3").textContent'), 'Desk Laptop')
+
+    // Second tab in the same browser context shares owner cookies and sees the renamed browser.
+    const tab2 = await browser.newPage(st, { browserContextId: page.browserContextId })
+    await tab2.goto(root + '#dashboard')
+    await tab2.waitFor('document.querySelector(".tabs [data-action=team]")')
+    await tab2.focus('.tabs [data-action=team]')
+    await tab2.press('Enter')
+    await tab2.waitFor('document.querySelector(".browsers h3")?.textContent === "Desk Laptop"')
+    assert.equal(await tab2.eval('document.querySelector(".browsers h3").textContent'), 'Desk Laptop')
+
+    // 2. Native extension tab seam preserves live DOM/focus across state refreshes and detaches on route/cohort/demo exits.
+    const extScript = `export default function(ctx) {
+      window.__extLog = []
+      return {
+        panel: () => '',
+        action: () => {},
+        tabs: () => [{ id: 'room', label: 'Room', after: 'list', badge: ctx.workspace?.cards?.length || 0 }],
+        renderTab: (id, host) => {
+          if (!host.querySelector('#ext-draft')) {
+            const box = document.createElement('section')
+            box.className = 'sheet'
+            const input = document.createElement('input')
+            input.id = 'ext-draft'
+            input.setAttribute('aria-label', 'Draft')
+            box.append(input)
+            host.append(box)
+          }
+        },
+        onTabChange: (next, prev) => {
+          window.__extLog.push(['tab', next, prev, ctx.selected])
+        },
+        onWorkspaceChange: ws => {
+          window.__extLog.push(['ws', ws?.workspaceId, ws?.cards?.length])
+        },
+      }
+    }`
+    const extCloudFactory = () => ({ state: () => ({}), close: () => {} })
+    extCloudFactory.enabled = true
+    extCloudFactory.presentation = ({ add }) => {
+      add('/extension.js', 'text/javascript; charset=utf-8', extScript)
+      return { link: '<a class="link" data-extension href="#dashboard">Ext</a>' }
+    }
+    const extApp = await startApp(st, '/elves', extCloudFactory)
+    const extPage = await browser.newPage(st)
+    const extCode = await createLiveWorkspace(extPage, extApp.root)
+    const leadToken = randomBytes(32).toString('base64url')
+    const req = await fetch(extApp.root + '/api/requests', {
+      method: 'POST',
+      headers: { 'Content-Type': 'application/json', Authorization: 'Bearer ' + leadToken },
+      body: JSON.stringify({ name: 'Lead', code: extCode }),
+    }).then(r => r.json())
+    await extPage.eval(`fetch('${extApp.root}/api/requests/${req.id}', { method: 'POST', headers: { 'Content-Type': 'application/json' }, body: JSON.stringify({ role: 'coordinator', verification: '${req.verification}' }) })`)
+
+    await extPage.waitFor('document.querySelector(".tabs [data-action=ext-tab][data-id=room]")')
+    assert.deepEqual(
+      await extPage.eval('[...document.querySelectorAll(".tabs button")].map(b => b.dataset.id || b.dataset.action)'),
+      ['board', 'list', 'room', 'team', 'record', 'skills', 'links'],
+      'extension tab with after:"list" renders right after List',
+    )
+    // Verify 7-tab mobile fit at 320px and 390px: no sideways scroll, >=44px touch targets, no cut labels.
+    for (const [width, height] of [[320, 568], [390, 844]]) {
+      await extPage.cdp('Emulation.setDeviceMetricsOverride', { width, height, deviceScaleFactor: 1, mobile: true })
+      assert.equal(await extPage.eval('document.documentElement.scrollWidth <= document.documentElement.clientWidth'), true, `7-tab page width ${width}`)
+      assert.equal(await extPage.eval('document.querySelector(".tabs").scrollWidth <= document.querySelector(".tabs").clientWidth'), true, `7-tab bar width ${width}`)
+      const ok = await extPage.eval(`(() => {
+        const tabs = document.querySelector('.tabs').getBoundingClientRect()
+        return [...document.querySelectorAll('.tabs button')].every(b => {
+          const r = b.getBoundingClientRect()
+          return r.height >= 44 && r.right <= tabs.right + 1 && b.scrollWidth <= b.clientWidth + 1
+        })
+      })()`)
+      assert.equal(ok, true, `7-tab touch targets/labels at ${width}px`)
+    }
+    await extPage.cdp('Emulation.setDeviceMetricsOverride', { width: 1280, height: 800, deviceScaleFactor: 1, mobile: false })
+    await extPage.focus('.tabs [data-action=ext-tab][data-id=room]')
+    await extPage.press('Enter')
+    await extPage.waitFor('document.querySelector("#ext-draft")')
+
+    await extPage.eval(`(() => {
+      const input = document.querySelector('#ext-draft')
+      input.__kept = true
+      input.value = 'unsent draft'
+      input.focus()
+    })()`)
+
+    // Trigger a live refresh with a brand-new card (changes badge & workspace state): host DOM & focus survive untouched.
+    await fetch(extApp.root + '/api/cards', {
+      method: 'POST',
+      headers: { 'Content-Type': 'application/json', Authorization: 'Bearer ' + leadToken },
+      body: JSON.stringify({ title: 'Live refresh card' }),
+    })
+    await extPage.eval('window.dispatchEvent(new Event("visibilitychange"))')
+    await extPage.waitFor('document.querySelector(".tabs .tab-badge")?.textContent === "1"')
+    assert.equal(await extPage.eval('document.querySelector("#ext-draft")?.__kept'), true)
+    assert.equal(await extPage.eval('document.querySelector("#ext-draft")?.value'), 'unsent draft')
+    assert.equal(await extPage.eval('document.activeElement?.id'), 'ext-draft')
+
+    // bfcache round-trip (pagehide persisted -> quiet board -> pageshow persisted): host remounts and onTabChange('room', null) fires again.
+    await extPage.eval('window.dispatchEvent(new PageTransitionEvent("pagehide", { persisted: true }))')
+    await extPage.waitFor('!document.querySelector("#ext-draft")')
+    await extPage.eval('window.dispatchEvent(new Event("visibilitychange"))')
+    await new Promise(r => setTimeout(r, 100))
+    await extPage.eval('window.dispatchEvent(new PageTransitionEvent("pageshow", { persisted: true }))')
+    await extPage.waitFor('document.querySelector("#ext-draft")')
+    assert.equal(await extPage.eval('Boolean(document.querySelector("#ext-draft"))'), true)
+
+    // Switching to #demo hides the extension tab and triggers onTabChange(null, 'room').
+    await extPage.goto(extApp.root + '#demo')
+    await extPage.waitFor('document.querySelector(".lanes .card")')
+    assert.equal(await extPage.eval('document.querySelector(".tabs [data-action=ext-tab]")'), null)
+    const log = await extPage.eval('window.__extLog')
+    assert.equal(log.filter(e => e[0] === 'tab' && e[1] === 'room' && e[2] === null).length, 2, JSON.stringify(log))
+    assert.equal(log.filter(e => e[0] === 'tab' && e[1] === null && e[2] === 'room').length, 2, JSON.stringify(log))
   })
 })

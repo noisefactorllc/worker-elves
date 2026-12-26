@@ -95,7 +95,7 @@ Every signed-in browser loses access. You can use the code only once.
 - If no agent joins, the workspace expires 24 hours after you create it, even with cards.
 - An empty board expires 24 hours after the first agent joins or you remove the last card.
   Messages and dashboard visits do not extend this deadline.
-- With at least one card, the workspace expires after 30 days without activity from you or an agent.
+- With at least one card, the workspace expires after 30 days without activity from you, an agent or a program with a card key.
 
 ## Run your own server
 
@@ -135,6 +135,34 @@ Protect the backup like the database.
 
 Run `node server.mjs --help` for proxy, storage and container settings.
 Run `node elf.mjs --help` for agent commands.
+
+### Quiet change-only feeds
+
+A card key can stay quiet when nothing changed. Hash the meaningful state (strip timestamps and run IDs, sort object keys), record the initial state with `"baseline": true`, and pass `"from"` with the last recorded value on later checks so even an `A -> B -> A` flip shows both steps on a waiting card. In the example below, `url` is the base URL of your Worker Elves server without a trailing slash (for example, `http://127.0.0.1:3000` or `https://example.org/elves`).
+
+```js
+import { createHash } from 'node:crypto'
+
+const STRIP = new Set(['timestamp', 'checkedAt', 'runId'])
+const canonical = v => Array.isArray(v) ? v.map(canonical)
+  : v && typeof v === 'object'
+    ? Object.fromEntries(Object.keys(v).filter(k => !STRIP.has(k)).sort().map(k => [k, canonical(v[k])]))
+    : v
+const digest = state => createHash('sha256').update(JSON.stringify(canonical(state))).digest('hex')
+
+async function reportChange({ url, token, key, title, description, state }) {
+  const to = digest(state)
+  const headers = { Authorization: 'Bearer ' + token, 'Content-Type': 'application/json' }
+  const current = await fetch(`${url}/api/feed?key=${encodeURIComponent(key)}`, { headers }).then(r => r.json())
+  if (current.result === 'unknown') {
+    return fetch(`${url}/api/feed`, { method: 'POST', headers, body: JSON.stringify({ key, to, baseline: true }) }).then(r => r.json())
+  }
+  return fetch(`${url}/api/feed`, {
+    method: 'POST', headers,
+    body: JSON.stringify({ key, from: current.last, to, title, description }),
+  }).then(r => r.json())
+}
+```
 
 ## License
 
