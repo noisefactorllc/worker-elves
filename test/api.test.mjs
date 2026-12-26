@@ -4279,6 +4279,7 @@ test('a card key does nothing else, and stops when it is replaced or removed', a
   assert.equal(leadState.feeds, undefined)
   assert.equal(JSON.stringify(leadState).includes(key), false)
   assert.equal(JSON.stringify(leadState).includes('Second'), false)
+  assert.equal(leadState.cards.filter(c => Object.hasOwn(c, 'program')).length, 1)
   assert.equal(leadState.cards.find(c => c.id === own.id).program, 'Intake')
 
   const fresh = (await send('POST', '/feeds/' + id, { ...owner, body: {} })).data.key
