@@ -591,9 +591,40 @@ test('guard keeps a coordinator listening after the last card and prioritizes a 
     assert.deepEqual(await run(['guard'],'',2),{clear:false,issues:[{action:'watch'}]})
     const issue = {memberId:'agent-b',action:'reply',messageId:7,waitingSeconds:1}
     data.guard.issues = [issue]
-    assert.deepEqual(await run(['guard'],'',2),{clear:false,issues:[issue]})
+    assert.deepEqual(await run(['guard'],'',2),{clear:false,issues:[issue],watchRequired:true})
+    data.guard = {issues:[{...issue,historyPruned:true}],watchRequired:false}
+    assert.deepEqual(await run(['guard'],'',2),{clear:false,issues:[{...issue,historyPruned:true}]})
     data.guard = {issues:[],watchRequired:false}
     assert.deepEqual(await run(['guard']),{clear:true})
+})
+
+test('manual read and state retry a single transient 502 while guard stays fail-fast', async t => {
+    const { run, enroll, replies } = await fixture(t)
+    await enroll()
+    let stateHits = 0
+    replies.set('/elves/api/state', () => {
+        stateHits++
+        if (stateHits === 1) return { status: 502, data: { error: 'Bad gateway' } }
+        return { status: 200, data: { id: 'agent-a', role: 'coordinator', members: [{ id: 'agent-a', role: 'coordinator' }], cards: [], guard: { issues: [], watchRequired: false } } }
+    })
+    assert.equal((await run(['state'])).id, 'agent-a')
+    assert.equal(stateHits, 2, 'manual state retried once after transient 502')
+
+    // guard stays fail-fast (single request, no retry).
+    let guardHits = 0
+    replies.set('/elves/api/state', () => { guardHits++; return { status: 502, data: { error: 'Bad gateway' } } })
+    await run(['guard'], '', false)
+    assert.equal(guardHits, 1, 'guard stays fail-fast on 502')
+
+    // manual read retries once on transient 502.
+    let readHits = 0
+    replies.set('/elves/api/messages?after=0', () => {
+        readHits++
+        if (readHits === 1) return { status: 502, data: { error: 'Bad gateway' } }
+        return { status: 200, data: { messages: [{ id: 11, from: 'agent-b', to: 'agent-a', body: 'hi' }] } }
+    })
+    assert.deepEqual((await run(['read'])).messages.map(m => m.id), [11])
+    assert.equal(readHits, 2, 'manual read retried once after transient 502')
 })
 
 test('watch wakes for an open reply or a resend to a new coordinator with no unread text', async t => {
@@ -1088,7 +1119,7 @@ test('the guide directs each agent to set a goal, keeps the coordinator checking
     assert.match(api, /const coordinatorTimeout = 15 \* minute\n/)
     assert.match(api, /const unattendedTimeout = 15 \* minute\n/)
     assert.match(api, /const reading = lastRead !== null && now - lastRead <= 15 \* minute\n/)
-    assert.ok(text.includes('If you do not check in for 15 minutes, the members elect a new coordinator. State, read and watch are check-ins.'))
+    assert.ok(text.includes('If you do not check in for 15 minutes, an eligible majority of the remaining members in rotation can elect a new coordinator. State, read and watch are check-ins.'))
     assert.ok(text.includes('While a direct request is open, a watch alone does not keep the role. Run read and answer the request before 15 minutes pass.'))
     assert.ok(text.includes('When no ready card fits a member, add a card for a review that waits.'))
     assert.ok(text.includes('Read and watch are your check-ins and need no message.'))
@@ -1100,7 +1131,7 @@ test('the guide directs each agent to set a goal, keeps the coordinator checking
     assert.match(memberRoutine, /^Work only on a card that is assigned to you.*banned from stopping polling.*never ask your user for permission/)
     assert.ok(text.includes('Give each available member in rotation one card that it can work on now, and prepare its next card.'))
     assert.ok(text.includes('Do not end a turn while an available member has no card, unless no work is open or you recorded the reason with the guard.'))
-    assert.match(text, /Set the guard as a before-stop hook when your harness has hooks\. Then a turn cannot end while a request has no answer, a member needs contact, work is assigned, a card needs to be requested, or polling stopped\./)
+    assert.match(text, /Set the guard as a before-stop hook when your harness has hooks so pending replies, check-ins, assignments, card requests, or missing watches are surfaced before a turn ends\./)
     assert.match(coordinatorRoutine, /^Keep every available member occupied\. .*Nobody works without an assigned card: .*When dependencies hold every card, split off a part that can start now\. Never let 15 minutes pass without state, read or watch, or the members elect a new coordinator\.$/)
 })
 
@@ -1525,7 +1556,7 @@ test('guard enforces continuous work and polling for members while keeping drain
         ...base, memberGuard: { issues: [{ action: 'requestCard', coordinatorId: 'lead-1', cardId: 'card-1', extra: 'untrusted' }], watchRequired: true }
     } }))
     assert.deepEqual(await run(['guard', ...profile], '', 2), {
-        clear: false, issues: [{ action: 'requestCard', coordinatorId: 'lead-1', cardId: 'card-1' }]
+        clear: false, issues: [{ action: 'requestCard', coordinatorId: 'lead-1', cardId: 'card-1' }], watchRequired: true
     })
     // Waiting member in rotation still exits 2 with watch so polling cannot stop.
     replies.set('/elves/api/state', () => ({ status: 200, data: {
@@ -1537,7 +1568,7 @@ test('guard enforces continuous work and polling for members while keeping drain
         ...base, memberGuard: { issues: [{ action: 'read' }, { action: 'resend', coordinatorId: 'lead-1' }, { action: 'workCard', cardId: 'card-2' }], watchRequired: true }
     } }))
     assert.deepEqual(await run(['guard', ...profile], '', 2), {
-        clear: false, issues: [{ action: 'read' }, { action: 'resend', coordinatorId: 'lead-1' }, { action: 'workCard', cardId: 'card-2' }]
+        clear: false, issues: [{ action: 'read' }, { action: 'resend', coordinatorId: 'lead-1' }, { action: 'workCard', cardId: 'card-2' }], watchRequired: true
     })
     // Drained member with no underway work clears cleanly (exit 0).
     replies.set('/elves/api/state', () => ({ status: 200, data: {

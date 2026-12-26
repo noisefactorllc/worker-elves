@@ -154,8 +154,10 @@ function tokenizeCommand(command) {
   return tokens
 }
 
-export function hasRunningWatch(payload, profile) {
+export function hasRunningWatch(payload, profile, clientPath = null) {
   if (!validProfile(profile) || !isPlainObject(payload) || !Array.isArray(payload.background_tasks)) return false
+  const configuredClient = typeof clientPath === 'string' && isAbsolute(clientPath) &&
+    clientPath.split(/[\\/]/).pop() !== 'elf-hooks.mjs' ? clientPath : null
   for (const task of payload.background_tasks) {
     if (!isPlainObject(task) || task.status !== 'running') continue
     if (task.type !== undefined && task.type !== 'shell' && task.type !== 'monitor') continue
@@ -166,8 +168,10 @@ export function hasRunningWatch(payload, profile) {
     const execBase = tokens[0].split(/[\\/]/).pop()
     const scriptBase = tokens[1].split(/[\\/]/).pop()
     if (execBase !== 'node' && execBase !== 'node.exe') continue
+    if (scriptBase === 'elf-hooks.mjs') continue
     const isClientScript = scriptBase === 'elf.mjs' ||
-      (/^elf-[A-Za-z0-9][A-Za-z0-9_-]*\.mjs$/.test(scriptBase) && scriptBase !== 'elf-hooks.mjs')
+      /^elf-[0-9a-fA-F]{7,64}\.mjs$/.test(scriptBase) ||
+      (configuredClient !== null && tokens[1] === configuredClient)
     if (!isClientScript) continue
     const rest = tokens.slice(2)
     const profileIndices = []
@@ -189,6 +193,7 @@ export function hasRunningWatch(payload, profile) {
 
 export function validateGuardOutput(parsed) {
   if (!isPlainObject(parsed) || parsed.clear !== false) return null
+  if (parsed.watchRequired !== undefined && typeof parsed.watchRequired !== 'boolean') return null
   if (!Array.isArray(parsed.issues) || parsed.issues.length === 0 || parsed.issues.length > MAX_ISSUES) return null
   const validated = []
   for (const item of parsed.issues) {
@@ -197,7 +202,8 @@ export function validateGuardOutput(parsed) {
       case 'reply':
         if (!validId(item.memberId) || !positiveInt(item.messageId)) return null
         if (item.waitingSeconds !== undefined && !nonNegInt(item.waitingSeconds)) return null
-        validated.push({ action: 'reply', memberId: item.memberId, messageId: item.messageId })
+        if (item.historyPruned !== undefined && typeof item.historyPruned !== 'boolean') return null
+        validated.push({ action: 'reply', memberId: item.memberId, messageId: item.messageId, ...(item.historyPruned === true ? { historyPruned: true } : {}) })
         break
       case 'askToResend':
         if (!validId(item.memberId)) return null
@@ -240,14 +246,15 @@ export function validateGuardOutput(parsed) {
   return validated
 }
 
-export function formatReminder(profile, issues, compact = false) {
+export function formatReminder(profile, issues, compact = false, { watchReminder = false } = {}) {
   const ordered = [...issues].sort((a, b) => (ISSUE_PRIORITY[a.action] ?? 99) - (ISSUE_PRIORITY[b.action] ?? 99))
   const shown = ordered.slice(0, MAX_DISPLAYED_ISSUES)
   const omitted = ordered.length - shown.length
   const parts = []
+  let hasWatchInParts = false
   for (const item of shown) {
     switch (item.action) {
-      case 'reply': parts.push(`reply to ${item.memberId} (message ${item.messageId})`); break
+      case 'reply': parts.push(item.historyPruned ? `reply to ${item.memberId} (message ${item.messageId}, earlier messages pruned)` : `reply to ${item.memberId} (message ${item.messageId})`); break
       case 'askToResend': parts.push(`ask ${item.memberId} to resend`); break
       case 'checkIn': parts.push(`check in with ${item.memberId}`); break
       case 'restartWatch': parts.push(`ask ${item.memberId} to restart watch`); break
@@ -256,15 +263,18 @@ export function formatReminder(profile, issues, compact = false) {
       case 'resend': parts.push(`resend unanswered request to coordinator ${item.coordinatorId}`); break
       case 'workCard': parts.push(`continue assigned card ${item.cardId}`); break
       case 'requestCard': parts.push(item.cardId ? `request card ${item.cardId} from coordinator ${item.coordinatorId}` : `request an open card from coordinator ${item.coordinatorId}`); break
-      case 'watch': parts.push('keep watch 300 running'); break
+      case 'watch': parts.push('keep watch 300 running'); hasWatchInParts = true; break
     }
   }
   const prefix = compact
     ? `Worker Elves (${profile}) resumed after compaction.`
     : `Worker Elves guard (${profile}) requires action:`
   const tail = omitted > 0 ? ` (+${omitted} more)` : ''
+  const watchSuffix = watchReminder && !hasWatchInParts
+    ? ` Also verify a workshop watch is running for ${profile} before ending (re-arm "node elf.mjs watch 300 --profile ${profile}" only if absent).`
+    : ''
   return parts.length
-    ? `${prefix} ${parts.join('; ')}${tail}. Run elf.mjs guard --profile ${profile} after resolving.`
+    ? `${prefix} ${parts.join('; ')}${tail}. Run elf.mjs guard --profile ${profile} after resolving.${watchSuffix}`
     : `${prefix} Keep watch running and verify your current card before continuing.`
 }
 
@@ -312,7 +322,7 @@ export function runGuard({ clientPath, profile, timeoutMs = DEFAULT_TIMEOUT_MS, 
       const parsed = JSON.parse(stderr)
       const issues = validateGuardOutput(parsed)
       if (!issues) return { ok: false, kind: 'malformed' }
-      return { ok: true, clear: false, issues }
+      return { ok: true, clear: false, issues, watchRequired: parsed.watchRequired === true }
     } catch {
       return { ok: false, kind: 'malformed' }
     }
@@ -346,7 +356,7 @@ export function handleHook({
       if (payload.stop_hook_active === true) return silent
       const guard = guardRunner({ clientPath, profile, timeoutMs, env })
       if (!guard || !guard.ok || guard.clear) return silent
-      const watchActive = harness === 'claude' && hasRunningWatch(payload, profile)
+      const watchActive = harness === 'claude' && hasRunningWatch(payload, profile, clientPath)
       const actionable = guard.issues.filter(item => item.action !== 'watch')
       if (!actionable.length) {
         if (watchActive || payload.stop_hook_active !== false) return silent
@@ -355,8 +365,10 @@ export function handleHook({
           reason: `Worker Elves guard (${profile}) reports watch required and this Stop payload did not confirm a running workshop watch for ${profile}. Check whether your existing workshop watch for ${profile} is still running; re-arm "node elf.mjs watch 300 --profile ${profile}" only if absent, never start a duplicate watch, and respect an explicit user stop.`,
         }) + '\n'
       }
+      const watchReminder = !watchActive && guard.watchRequired === true &&
+        (harness === 'codex' || payload.stop_hook_active === false)
       const toReport = watchActive ? actionable : guard.issues
-      return JSON.stringify({ decision: 'block', reason: formatReminder(profile, toReport, false) }) + '\n'
+      return JSON.stringify({ decision: 'block', reason: formatReminder(profile, toReport, false, { watchReminder }) }) + '\n'
     }
 
     if (event === 'SessionStart') {
@@ -372,13 +384,13 @@ export function handleHook({
           },
         }) + '\n'
       }
-      const watchActive = harness === 'claude' && hasRunningWatch(payload, profile)
+      const watchActive = harness === 'claude' && hasRunningWatch(payload, profile, clientPath)
       const issues = watchActive ? guard.issues.filter(item => item.action !== 'watch') : guard.issues
       if (!issues.length && !compact) return ''
       return JSON.stringify({
         hookSpecificOutput: {
           hookEventName: 'SessionStart',
-          additionalContext: formatReminder(profile, issues, compact),
+          additionalContext: formatReminder(profile, issues, compact, { watchReminder: !watchActive && guard.watchRequired === true }),
         },
       }) + '\n'
     }

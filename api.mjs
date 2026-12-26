@@ -1204,15 +1204,19 @@ function idleMembers(db, workspace, coordinator, now) {
 
 function coordinatorGuard(db, workspace, coordinator, now, root) {
   const issues = []
-  const members = db.prepare(`SELECT m.id,m.lastWatch,m.lastRead,c.contacted,c.pending,c.opened,
-      msg.id IS NULL AS expired, d.member AS draining
+  const members = db.prepare(`SELECT m.id,m.lastWatch,m.lastRead,c.contacted,c.pending,c.firstId,c.opened,
+      msg.id IS NULL AS expired,
+      (c.firstId IS NOT NULL AND firstMsg.id IS NULL) AS firstPruned,
+      d.member AS draining
     FROM current_members m LEFT JOIN coordination c ON c.member=m.id AND c.coordinator=?
     LEFT JOIN drains d ON d.member=m.id
     LEFT JOIN messages msg ON msg.id=c.pending
+    LEFT JOIN messages firstMsg ON firstMsg.id=c.firstId
     WHERE m.workspace=? AND m.role='member' ORDER BY m.id`).all(coordinator, workspace)
-  for (const {id, lastRead, lastWatch, contacted, pending, opened, expired, draining} of members) {
+  for (const {id, lastRead, lastWatch, contacted, pending, opened, expired, firstPruned, draining} of members) {
     if (pending) issues.push({ memberId:id, action:expired ? 'askToResend' : 'reply',
-      messageId:pending, waitingSeconds:Math.max(0, Math.floor((now - opened) / 1000)) })
+      messageId:pending, waitingSeconds:Math.max(0, Math.floor((now - opened) / 1000)),
+      ...(!expired && firstPruned ? { historyPruned: true } : {}) })
     if (draining) continue
     const watching = lastWatch !== null && now - lastWatch <= 30_000
     const reading = lastRead !== null && now - lastRead <= 15 * minute
@@ -3604,7 +3608,14 @@ export function createApi({ dbPath, origin, basePath, trustProxy = false, client
             WHERE workspace=? AND id>? AND (recipient='all' OR recipient=? OR sender=?)
               AND (expiresAt IS NULL OR expiresAt>?) ${open} ORDER BY id LIMIT 100`)
             .all(currentActor.workspace, Math.max(Number(cursor), currentActor.joinedAfter), currentActor.id, currentActor.id, stamp)
-          for (const message of messages) if (message.from === 'system') message.system = true
+          const prunedPending = review ? new Set(db.prepare(`SELECT c.pending FROM coordination c
+            LEFT JOIN messages firstMsg ON firstMsg.id=c.firstId
+            WHERE c.coordinator=? AND c.pending IS NOT NULL AND c.firstId IS NOT NULL AND firstMsg.id IS NULL`)
+            .all(currentActor.id).map(r => r.pending)) : null
+          for (const message of messages) {
+            if (message.from === 'system') message.system = true
+            if (prunedPending?.has(message.id)) message.historyPruned = true
+          }
           if (isLead && !watchFlag && messages.length) {
             const delivered = messages.filter(m => m.to === currentActor.id).map(m => m.id)
             if (delivered.length) run(`UPDATE coordination SET seen=pending,firstReadAt=coalesce(firstReadAt,?)

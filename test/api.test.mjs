@@ -6444,3 +6444,42 @@ test('8e95d13e: vacancy preserves review/blocked/feed watch_events across step-d
     assert.ok(countBefore >= 1, 'existing watch_events rows must survive migration')
   }
 })
+
+test('042adfcb: partial-history pruning sets historyPruned:true on reply issue and matching latest guard DM, cleared on reply', async t => {
+  const { send, workspace, enroll, dbPath } = await setup(t)
+  const cookie = await workspace()
+  const lead = await enroll(cookie, 'Lead', 'coordinator')
+  const peer = await enroll(cookie, 'Peer', 'member')
+  const other = await enroll(cookie, 'Other', 'member')
+
+  // Peer sends DM A, then filler messages, then DM B; prune DM A while keeping DM B (reproducing 1a252339!).
+  const dmA = (await send('POST', '/messages', { ...peer, body: { to: lead.id, body: 'Request A' } })).data
+  const otherDm = (await send('POST', '/messages', { ...other, body: { to: lead.id, body: 'Other request' } })).data
+  const dmB = (await send('POST', '/messages', { ...peer, body: { to: lead.id, body: 'Follow-up B' } })).data
+  {
+    const db = new DatabaseSync(dbPath)
+    db.prepare('DELETE FROM messages WHERE id=?').run(dmA.id)
+    db.close()
+  }
+
+  // Coordinator /state guard issue for Peer carries historyPruned:true; Other does NOT.
+  const st = (await send('GET', '/state', lead)).data
+  const peerIssue = st.guard.issues.find(i => i.memberId === peer.id && i.action === 'reply')
+  const otherIssue = st.guard.issues.find(i => i.memberId === other.id && i.action === 'reply')
+  assert.equal(peerIssue?.messageId, dmB.id)
+  assert.equal(peerIssue?.historyPruned, true)
+  assert.equal(otherIssue?.messageId, otherDm.id)
+  assert.equal(otherIssue?.historyPruned, undefined)
+
+  // /messages?guard=1 marks ONLY dmB (latest pending with pruned firstId) with historyPruned:true!
+  const guardRead = (await send('GET', '/messages?guard=1&after=0', lead)).data
+  const readB = guardRead.messages.find(m => m.id === dmB.id)
+  const readOther = guardRead.messages.find(m => m.id === otherDm.id)
+  assert.equal(readB?.historyPruned, true)
+  assert.equal(readOther?.historyPruned, undefined)
+
+  // Replying to dmB clears both pending and historyPruned cleanly with zero extra ACK loop.
+  assert.equal((await send('POST', '/messages', { ...lead, body: { to: peer.id, replyTo: dmB.id, body: 'Handled B (saw A pruned)' } })).status, 201)
+  const stAfter = (await send('GET', '/state', lead)).data
+  assert.equal(stAfter.guard.issues.some(i => i.memberId === peer.id && i.action === 'reply'), false)
+})

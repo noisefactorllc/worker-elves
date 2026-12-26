@@ -764,3 +764,85 @@ test('f81a1e14: strict workshop-only watch argv matching and bounded Stop watch 
   assert.match(recovered.reason, /reply to m-1 \(message 99\)/)
   assert.equal(existsSync(join(home, 'river.json.cursor')), false, 'guard hook must never write cursor files')
 })
+
+test('cfd9e07b: watchRequired propagation with actionable issues, >12 truncation preservation, and strict client basename matcher', async t => {
+  const { root, home } = makeEnv(t)
+  const logFile = join(root, 'calls.jsonl')
+  const env = { WORKER_ELVES_HOME: home, WORKER_ELVES_PROFILE: 'river' }
+
+  // Strict matcher: accept elf.mjs, 7-64 hex hash clients, and exact configured clientPath; reject elf-report.mjs / arbitrary words / unconfigured custom paths.
+  assert.equal(hasRunningWatch({ background_tasks: [{ status: 'running', command: 'node /abs/elf-report.mjs watch 300 --profile river' }] }, 'river'), false)
+  assert.equal(hasRunningWatch({ background_tasks: [{ status: 'running', command: 'node /abs/elf-123456.mjs watch 300 --profile river' }] }, 'river'), false)
+  assert.equal(hasRunningWatch({ background_tasks: [{ status: 'running', command: 'node /abs/elf-ABCDEF12.mjs watch 300 --profile river' }] }, 'river'), true)
+  assert.equal(hasRunningWatch({ background_tasks: [{ status: 'running', command: 'node /abs/elf-' + 'a'.repeat(64) + '.mjs watch 300 --profile river' }] }, 'river'), true)
+  assert.equal(hasRunningWatch({ background_tasks: [{ status: 'running', command: 'node /custom/my-client.mjs watch 300 --profile river' }] }, 'river', '/custom/my-client.mjs'), true)
+  assert.equal(hasRunningWatch({ background_tasks: [{ status: 'running', command: 'node /other/my-client.mjs watch 300 --profile river' }] }, 'river', '/custom/my-client.mjs'), false)
+  assert.equal(hasRunningWatch({ background_tasks: [{ status: 'running', command: 'node /abs/elf-hooks.mjs watch 300 --profile river' }] }, 'river', '/abs/elf-hooks.mjs'), false)
+
+  // Real stub subprocess: runGuard preserves watchRequired:true strictly and rejects non-boolean watchRequired.
+  const stubGood = makeStubClient(root, logFile, `
+    process.stderr.write(JSON.stringify({ clear: false, issues: [{ action: 'reply', memberId: 'M1', messageId: 9, historyPruned: true }], watchRequired: true }) + '\\n')
+    process.exit(2)
+  `)
+  const goodRes = runGuard({ clientPath: stubGood, profile: 'river', env })
+  assert.equal(goodRes.ok, true)
+  assert.equal(goodRes.watchRequired, true)
+  assert.equal(goodRes.issues[0].historyPruned, true)
+
+  const badClient = join(root, 'bad-elf.mjs')
+  writeFileSync(badClient, `#!/usr/bin/env node
+process.stderr.write(JSON.stringify({ clear: false, issues: [{ action: 'reply', memberId: 'M1', messageId: 9 }], watchRequired: 'yes' }) + '\\n')
+process.exit(2)
+`, { mode: 0o700 })
+  assert.equal(runGuard({ clientPath: badClient, profile: 'river', env }).kind, 'malformed')
+
+  // First Stop (stop_hook_active:false) with channel-only watch + reply + watchRequired:true -> blocks once with BOTH reply and watch reminder!
+  const mixedStop = JSON.parse(handleHook({
+    event: 'Stop',
+    harness: 'claude',
+    clientPath: stubGood,
+    payload: {
+      stop_hook_active: false,
+      background_tasks: [{ status: 'running', command: 'node /abs/elf.mjs channel watch 300 --profile river' }],
+    },
+    env,
+  }))
+  assert.equal(mixedStop.decision, 'block')
+  assert.match(mixedStop.reason, /reply to M1 \(message 9, earlier messages pruned\)/)
+  assert.match(mixedStop.reason, /verify a workshop watch is running for river/)
+
+  // Confirmed Claude workshop watch suppresses the watch reminder (reply only).
+  const confirmedStop = JSON.parse(handleHook({
+    event: 'Stop',
+    harness: 'claude',
+    clientPath: stubGood,
+    payload: {
+      stop_hook_active: false,
+      background_tasks: [{ status: 'running', command: 'node /abs/elf-39471f3d.mjs watch 300 --profile river' }],
+    },
+    env,
+  }))
+  assert.match(confirmedStop.reason, /reply to M1/)
+  assert.doesNotMatch(confirmedStop.reason, /verify a workshop watch/)
+
+  // >12 issues: watch reminder STILL appears outside the truncated list (and on Codex)!
+  const manyIssues = Array.from({ length: 15 }, (_, i) => ({ action: 'reply', memberId: `M${i}`, messageId: 100 + i }))
+  for (const harness of ['claude', 'codex']) {
+    const out = JSON.parse(handleHook({
+      event: 'Stop',
+      harness,
+      payload: { stop_hook_active: false },
+      env,
+      guardRunner: () => ({ ok: true, clear: false, issues: manyIssues, watchRequired: true }),
+    }))
+    assert.match(out.reason, /\(\+3 more\)/)
+    assert.match(out.reason, /verify a workshop watch is running for river/)
+  }
+
+  // guide.mjs wording alignment (41d256ae)
+  const { guide } = await import('../guide.mjs')
+  const gText = guide('https://example.org/elves')
+  assert.doesNotMatch(gText, /Then a turn cannot end/)
+  assert.match(gText, /Raw CLI guard exits 2/)
+  assert.match(gText, /Keep the role-appropriate guard running/)
+})

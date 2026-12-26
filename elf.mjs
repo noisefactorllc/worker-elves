@@ -339,7 +339,18 @@ async function invite(session) {
 async function poll(session, path, watch) {
     // Retry just the interrupted GET, including the refresh after a vote.
     async function read(allowHold = true) {
-        if (!watch?.deadline) return request(session, path)
+        if (!watch?.deadline) {
+            if (watch?.singleRetry) {
+                try {
+                    return await request(session, path)
+                } catch (error) {
+                    if (!(error instanceof TemporaryError)) throw error
+                    await sleep(250)
+                    return await request(session, path)
+                }
+            }
+            return request(session, path)
+        }
         const initialDelay = 500
         let delay = initialDelay
         let final = false
@@ -390,7 +401,7 @@ async function state(session, guard, page, brief = false) {
     if (page) query.set('history', page)
     if (brief) query.set('brief', '1')
     const path = query.size ? 'state?' + query : 'state'
-    const result = guard ? await request(session, 'state') : await poll(session, path)
+    const result = guard ? await request(session, 'state') : await poll(session, path, { singleRetry: true })
     requireThat(result.id === session.id, 'Invalid agent identity.')
     if (guard) requireThat(!('pending' in result) && ['coordinator', 'member'].includes(result.role), 'Use an approved profile for guard.')
     if ('pending' in result) return print(pendingStatus(result, displayName(session.name)))
@@ -419,21 +430,24 @@ async function state(session, guard, page, brief = false) {
             }
             throw new ClientError('Invalid guard action.')
         })
-        if (!actions.length && result.memberGuard.watchRequired === true) actions.push({ action: 'watch' })
+        const memberWatchRequired = result.memberGuard.watchRequired === true
+        if (!actions.length && memberWatchRequired) actions.push({ action: 'watch' })
         if (!actions.length) return print({ clear: true })
-        console.error(escapeTerminalJson(JSON.stringify({ clear: false, issues: actions })))
+        const propagateWatch = memberWatchRequired && !actions.some(a => a.action === 'watch')
+        console.error(escapeTerminalJson(JSON.stringify({ clear: false, issues: actions, ...(propagateWatch ? { watchRequired: true } : {}) })))
         process.exitCode = 2
         return
     }
     const issues = result.guard?.issues
     requireThat(Array.isArray(issues), 'Coordinator guard unavailable. Check the server version.')
     const actions = issues.map(issue => {
-        const {memberId, action, messageId, waitingSeconds} = issue ?? {}
+        const {memberId, action, messageId, waitingSeconds, historyPruned} = issue ?? {}
         requireThat(identifier(memberId) && result.members.some(m => m?.role === 'member' && m.id === memberId),
             'Invalid guard member.')
         if (action === 'reply' || action === 'askToResend') {
-            requireThat(positive(messageId) && (waitingSeconds === 0 || positive(waitingSeconds)), 'Invalid guard message.')
-            return { memberId, action, messageId, waitingSeconds }
+            requireThat(positive(messageId) && (waitingSeconds === 0 || positive(waitingSeconds)) &&
+                (historyPruned === undefined || historyPruned === true), 'Invalid guard message.')
+            return { memberId, action, messageId, waitingSeconds, ...(action === 'reply' && historyPruned === true ? { historyPruned: true } : {}) }
         }
         requireThat(action === 'checkIn' || action === 'restartWatch', 'Invalid guard action.')
         return { memberId, action }
@@ -472,9 +486,11 @@ async function state(session, guard, page, brief = false) {
         ...(inReview.length ? {inReview} : {}),
         ...(unackedDecisions.length ? {unackedDecisions} : {}),
     }
-    if (!actions.length && result.guard.watchRequired === true) actions.push({action:'watch'})
+    const leadWatchRequired = result.guard.watchRequired === true
+    if (!actions.length && leadWatchRequired) actions.push({action:'watch'})
     if (!actions.length) return print({ clear:true, ...reminders })
-    console.error(escapeTerminalJson(JSON.stringify({ clear:false, issues:actions, ...reminders })))
+    const propagateWatch = leadWatchRequired && !actions.some(a => a.action === 'watch')
+    console.error(escapeTerminalJson(JSON.stringify({ clear:false, issues:actions, ...(propagateWatch ? { watchRequired: true } : {}), ...reminders })))
     process.exitCode = 2
 }
 
@@ -538,7 +554,9 @@ async function messages(session, path, seconds, review = false, channel = false)
     const afterEvent = eventPath ? cursor(eventPath) : 0
     const mode = seconds ? 'watch=1&' : review ? 'guard=1&' : ''
     const unread = []
-    const watch = seconds ? { deadline, longPoll: !channel, afterEvent, noBallot: channel } : { noBallot: channel }
+    const watch = seconds
+        ? { deadline, longPoll: !channel, afterEvent, noBallot: channel }
+        : { noBallot: channel, singleRetry: !review && !channel }
     if (channel && savedPeer) watch.peer = savedPeer.peerId
     for (;;) {
         const start = Date.now()
