@@ -3,7 +3,7 @@ import assert from 'node:assert/strict'
 import { createHash, randomBytes } from 'node:crypto'
 import { createServer } from 'node:http'
 import { once } from 'node:events'
-import { mkdtempSync, readFileSync, rmSync } from 'node:fs'
+import { copyFileSync, mkdtempSync, readFileSync, rmSync } from 'node:fs'
 import { runInNewContext } from 'node:vm'
 import { join } from 'node:path'
 import { tmpdir } from 'node:os'
@@ -14,7 +14,7 @@ const clientHash = 'a'.repeat(64)
 const fresh = () => randomBytes(32).toString('base64url')
 const shortCode = /^[A-HJ-NP-Z2-9]{4}-[A-HJ-NP-Z2-9]{4}$/
 
-async function setup(t, { secure = false, trustProxy = false, cloudFactory } = {}) {
+async function setup(t, { secure = false, trustProxy = false, cloudFactory, maxWatchWaiters, maxMemberWatchWaiters } = {}) {
   const dir = mkdtempSync(join(tmpdir(), 'channel-api-'))
   const dbPath = join(dir, 'store.db')
   const basePath = '/elves'
@@ -24,6 +24,8 @@ async function setup(t, { secure = false, trustProxy = false, cloudFactory } = {
     const path = new URL(req.url, 'http://localhost').pathname.slice(prefix.length)
     return api.handle(req, res, path)
   })
+  // A test that fills the database blocks this process. Keep idle connections through it.
+  server.keepAliveTimeout = 0
   server.listen(0, '127.0.0.1')
   await once(server, 'listening')
   const local = 'http://127.0.0.1:' + server.address().port
@@ -31,7 +33,11 @@ async function setup(t, { secure = false, trustProxy = false, cloudFactory } = {
   function reopen(beforeOpen) {
     api?.close()
     beforeOpen?.()
-    api = createApi({ dbPath, origin, basePath, trustProxy, clientHash, cloudFactory })
+    api = createApi({
+      dbPath, origin, basePath, trustProxy, clientHash, cloudFactory,
+      ...(maxWatchWaiters !== undefined ? { maxWatchWaiters } : {}),
+      ...(maxMemberWatchWaiters !== undefined ? { maxMemberWatchWaiters } : {})
+    })
   }
   reopen()
   t.after(async () => {
@@ -41,7 +47,7 @@ async function setup(t, { secure = false, trustProxy = false, cloudFactory } = {
     api.close()
     rmSync(dir, { recursive: true })
   })
-  async function send(method, path, { body, cookie, token, headers = {}, raw } = {}) {
+  async function send(method, path, { body, cookie, token, headers = {}, raw, signal } = {}) {
     const requestHeaders = { ...headers }
     if (token) requestHeaders.authorization = 'Bearer ' + token
     if (cookie) requestHeaders.cookie = cookie
@@ -49,12 +55,13 @@ async function setup(t, { secure = false, trustProxy = false, cloudFactory } = {
     if (!token && method !== 'GET' && !Object.hasOwn(headers, 'origin')) requestHeaders.origin = origin
     if (!requestHeaders.origin) delete requestHeaders.origin
     const r = await fetch(local + prefix + path, {
-      method, headers: requestHeaders, body: body !== undefined ? JSON.stringify(body) : raw
+      method, headers: requestHeaders, body: body !== undefined ? JSON.stringify(body) : raw, signal
     })
     assert.match(r.headers.get('cache-control'), /no-store/)
     if (r.headers.get('content-type') === 'application/zip') {
-      assert.equal(r.headers.get('content-disposition'), 'attachment; filename="skills.zip"')
-      return { status:r.status, archive:Buffer.from(await r.arrayBuffer()) }
+      const disposition = r.headers.get('content-disposition')
+      assert.match(disposition, /^attachment; filename="(?:skills|workshop-archive)\.zip"$/)
+      return { status:r.status, archive:Buffer.from(await r.arrayBuffer()), disposition }
     }
     const data = await r.json()
     const setCookie = r.headers.get('set-cookie')
@@ -123,7 +130,7 @@ async function setup(t, { secure = false, trustProxy = false, cloudFactory } = {
     return browser
   }
   return { send, workspace, invite, enroll, reopen, dbPath, pairing, request, approve, browserCode, signIn, admit, addBrowser,
-    handle: (...args) => api.handle(...args) }
+    handle: (...args) => api.handle(...args), drain: () => api.drain(), local, prefix }
 }
 const digest = cookie => createHash('sha256').update(cookie.split('=')[1]).digest('hex')
 
@@ -1302,7 +1309,142 @@ test('leader recovery, stale ballots, membership changes and owner choice fence 
   assert.equal((await peek()).election,undefined)
 })
 
-test('an unattended inbox can trigger an election even with a live watch, but reading and writing count', async t => {
+test('a quiet workshop still needs its coordinator until the other members finish draining', async t => {
+  const { send, workspace, enroll } = await setup(t)
+  const cookie = await workspace()
+  const lead = await enroll(cookie,'Lead','coordinator')
+  const guard = async () => (await send('GET','/state',lead)).data.guard
+  assert.equal((await guard()).watchRequired,false)
+  const member = await enroll(cookie,'Member')
+  assert.equal((await guard()).watchRequired,true)
+  const { data:card } = await send('POST','/cards',{...lead,body:{title:'Work',assignee:member.id,status:'working'}})
+  const { workspaceId } = (await send('GET','/state',{cookie})).data
+  const rotate = draining => send('POST','/rotation',{cookie,headers:{'x-cohort-id':workspaceId},body:{memberId:member.id,draining}})
+  assert.equal((await rotate(true)).status,200)
+  assert.equal((await guard()).watchRequired,true)
+  assert.equal((await send('PATCH','/cards/'+card.id,{...member,body:{revision:card.revision,status:'done'}})).status,200)
+  assert.equal((await guard()).watchRequired,false)
+  assert.equal((await rotate(false)).status,200)
+  assert.equal((await guard()).watchRequired,true)
+})
+
+test('an unanswered request wakes the coordinator even after a read advances the cursor', async t => {
+  const { send, workspace, enroll, reopen, dbPath } = await setup(t)
+  const cookie = await workspace()
+  const lead = await enroll(cookie,'Lead','coordinator')
+  const member = await enroll(cookie,'Member')
+  const {data:{id}} = await send('POST','/messages',{...member,body:{to:lead.id,body:'Need a decision'}})
+  reopen(() => {
+    const db = new DatabaseSync(dbPath)
+    try { db.exec('ALTER TABLE coordination DROP COLUMN firstReadAt') } finally { db.close() }
+  })
+  const watch = async actor => (await send('GET','/messages?watch=1&after='+id,actor)).data
+  await send('GET','/messages',lead)
+  reopen()
+  const waiting = await watch(lead)
+  assert.deepEqual(waiting.messages,[])
+  assert.equal(waiting.replyRequired,true)
+  assert.equal((await watch(member)).replyRequired,undefined)
+  assert.equal((await send('POST','/messages',{...lead,body:{to:member.id,replyTo:id,body:'Proceed'}})).status,201)
+  assert.equal((await watch(lead)).replyRequired,undefined)
+})
+
+test('upgrading a read request grants one reply window and answering retires a ballot in flight', async t => {
+  let now = Date.now()
+  t.mock.method(Date,'now',()=>now)
+  const { send, workspace, enroll, reopen, dbPath } = await setup(t)
+  const cookie = await workspace()
+  const lead = await enroll(cookie,'Lead','coordinator')
+  const sender = await enroll(cookie,'Sender')
+  const next = await enroll(cookie,'Next')
+  const {data:{id}} = await send('POST','/messages',{...sender,body:{to:lead.id,body:'Proceed?'}})
+  now += 15 * 60_000
+  await send('GET','/messages',lead)
+  now += 5 * 60_000
+  reopen(() => {
+    const db = new DatabaseSync(dbPath)
+    try { db.exec('ALTER TABLE coordination DROP COLUMN firstReadAt') } finally { db.close() }
+  })
+  const watch = async () => (await send('GET','/messages?watch=1',lead)).data.leadership
+  assert.equal((await watch()).election,undefined)
+  now += 899999
+  reopen()
+  assert.equal((await watch()).election,undefined)
+  now++
+  const { term, election } = await watch()
+  assert.equal(election.reason,'unattended')
+  const vote = who => send('POST','/votes',{...who,body:{term,candidate:next.id}})
+  assert.equal((await vote(next)).status,200)
+  assert.equal((await send('POST','/messages',{...lead,body:{to:sender.id,replyTo:id,body:'Proceed'}})).status,201)
+  assert.equal((await vote(sender)).status,409)
+  assert.deepEqual(await watch(),{term:term+1,coordinatorId:lead.id})
+})
+
+test('upgrading after a follow-up preserves the earlier read without marking the follow-up seen', async t => {
+  let now = Date.now()
+  t.mock.method(Date,'now',()=>now)
+  const { send, workspace, enroll, reopen, dbPath } = await setup(t)
+  const cookie = await workspace()
+  const lead = await enroll(cookie,'Lead','coordinator')
+  const sender = await enroll(cookie,'Sender')
+  const post = async () => (await send('POST','/messages',{...sender,body:{to:lead.id,body:'Proceed?'}})).data.id
+  const watch = async () => (await send('GET','/messages?watch=1',lead)).data.leadership
+  await post()
+  now += 14 * 60_000
+  await send('GET','/messages',lead)
+  now += 2 * 60_000
+  const id = await post()
+  const change = sql => reopen(() => {
+    const db = new DatabaseSync(dbPath)
+    try { db.exec(sql) } finally { db.close() }
+  })
+  now += 60_000
+  change('ALTER TABLE coordination DROP COLUMN firstReadAt')
+  assert.equal((await watch()).election,undefined)
+  const reply = () => send('POST','/messages',{...lead,body:{to:sender.id,replyTo:id,body:'Proceed'}})
+  assert.equal((await reply()).status,409)
+  now += 12 * 60_000 - 1
+  await send('GET','/messages',lead)
+  assert.equal((await watch()).election,undefined)
+  now++
+  assert.equal((await watch()).election.reason,'unattended')
+  // An earlier server can close a request without clearing the new column.
+  change('UPDATE coordination SET pending=NULL,firstId=NULL,opened=NULL,seen=NULL')
+  await post()
+  assert.equal((await watch()).election,undefined)
+})
+
+test('reopening after an older server wrote requests repairs missing and stale delivery times once', async t => {
+  let now = Date.now()
+  t.mock.method(Date,'now',()=>now)
+  const { send, workspace, enroll, reopen, dbPath } = await setup(t)
+  const cookie = await workspace()
+  const lead = await enroll(cookie,'Lead','coordinator')
+  const sender = await enroll(cookie,'Sender')
+  const watch = async () => (await send('GET','/messages?watch=1',lead)).data.leadership
+  const legacy = sql => reopen(() => {
+    const db = new DatabaseSync(dbPath)
+    try { db.exec(sql) } finally { db.close() }
+  })
+  await send('POST','/messages',{...sender,body:{to:lead.id,body:'Proceed?'}})
+  now += 15 * 60_000
+  await send('GET','/messages',lead)
+  now += 60_000
+  legacy('UPDATE coordination SET firstReadAt=NULL')
+  assert.equal((await watch()).election,undefined)
+  now += 899999
+  reopen()
+  assert.equal((await watch()).election,undefined)
+  now++
+  assert.equal((await watch()).election.reason,'unattended')
+  // A new unread request inherited the previous delivery time.
+  legacy(`UPDATE coordination SET seen=NULL,opened=${now}`)
+  assert.equal((await watch()).election,undefined)
+  now += 900000
+  assert.equal((await watch()).election.reason,'unattended')
+})
+
+test('an unattended inbox can trigger an election even with a live watch and unrelated broadcasts', async t => {
   let now = Date.now()
   t.mock.method(Date,'now',()=>now)
   const { send, workspace, enroll } = await setup(t)
@@ -1321,12 +1463,44 @@ test('an unattended inbox can trigger an election even with a live watch, but re
   assert.equal((await send('GET','/messages',lead)).data.leadership.election,undefined)
   now += 900000
   await say(lead,'all')
-  assert.equal((await send('GET','/state',member)).data.leadership.election,undefined)
+  assert.equal((await send('GET','/state',member)).data.leadership.election.reason,'unattended')
   now += 900000
   await watch()
   const { ballot,term } = (await send('GET','/state',member)).data.leadership
   assert.equal((await send('POST','/votes',{...member,body:{term,candidate:ballot}})).status,200)
   assert.equal((await watch()).coordinatorId,member.id)
+})
+
+test('empty reads, repeated reads and unrelated writes cannot keep an unanswered request from a handoff', async t => {
+  let now = Date.now()
+  t.mock.method(Date,'now',()=>now)
+  const { send, workspace, enroll, reopen } = await setup(t)
+  const cookie = await workspace()
+  const lead = await enroll(cookie,'Lead','coordinator')
+  const sender = await enroll(cookie,'Sender')
+  const next = await enroll(cookie,'Next')
+  const state = async who => (await send('GET','/state',who)).data.leadership
+  const post = (from,to) => send('POST','/messages',{...from,body:{to,body:'Question'}})
+  const {data:{id}} = await post(sender,lead.id)
+  now += 900000
+  await send('GET','/messages?after='+id,lead)
+  assert.equal((await state(next)).election.reason,'unattended')
+  await send('GET','/messages',lead)
+  assert.equal((await state(next)).election,undefined)
+  now += 899999
+  await send('GET','/messages?guard=1',lead)
+  reopen()
+  assert.equal((await state(next)).election,undefined)
+  now++
+  const { term, ballot } = await state(next)
+  assert.equal(ballot,next.id)
+  const vote = who => send('POST','/votes',{...who,body:{term,candidate:ballot}})
+  assert.equal((await vote(next)).status,200)
+  await post(lead,'all')
+  assert.equal((await vote(sender)).status,200)
+  assert.equal((await state(sender)).resend,true)
+  assert.equal((await state(sender)).coordinatorId,next.id)
+  assert.ok(!(await send('GET','/messages',next)).data.messages.some(m=>m.id===id))
 })
 
 test('two agents keep their roles while each works for minutes without a check-in, and a long absence still passes the role', async t => {
@@ -1472,6 +1646,72 @@ test('guard checks actual watches and recent readers against direct contact, ign
   assert.deepEqual(await guard(), [])
 })
 
+test('guard names each available member without a card to work on while work is open', async t => {
+  let now = Date.now()
+  t.mock.method(Date, 'now', () => now)
+  const { send, workspace, enroll, reopen } = await setup(t)
+  const cookie = await workspace()
+  const lead = await enroll(cookie, 'River', 'coordinator')
+  const lake = await enroll(cookie, 'Lake')
+  const away = await enroll(cookie, 'Away')
+  const state = async who => (await send('GET', '/state', who)).data
+  // An earlier client reads memberIds and revision, and holds the turn for each ID.
+  const idle = async () => {
+    const { dispatch } = (await state(lead)).guard
+    if (!dispatch) return
+    assert.match(dispatch.revision, /^[a-f0-9]{64}$/)
+    assert.deepEqual(dispatch.memberIds, dispatch.members)
+    return dispatch.members
+  }
+  const present = who => send('GET', '/messages', who)
+  const add = body => send('POST', '/cards', { token:lead.token, body })
+  const edit = async (id, body) => {
+    const { revision } = (await state(lead)).cards.find(c => c.id === id)
+    const result = await send('PATCH', '/cards/' + id, { token:lead.token, body:{ revision, ...body } })
+    assert.equal(result.status, 200)
+  }
+  const excuse = (who, memberId, reason = 'Waiting for the owner') =>
+    send('POST', '/guard/idle', { token:who.token, body:{ memberId, reason } })
+  await present(lake)
+  assert.equal(await idle(), undefined, 'an empty board has no work to give')
+  assert.match((await state(lake)).instruction, /only on a card that is assigned to you/)
+  assert.equal((await state(lead)).instruction, undefined)
+  const first = (await add({ title:'First' })).data.id
+  assert.deepEqual(await idle(), [lake.id], 'an absent member is not listed')
+  await edit(first, { assignee:lake.id })
+  assert.equal(await idle(), undefined, 'a ready card is work')
+  await edit(first, { status:'working' })
+  assert.equal(await idle(), undefined)
+  await edit(first, { status:'review' })
+  assert.deepEqual(await idle(), [lake.id], 'a card in review leaves its author free')
+  const second = (await add({ title:'Second', assignee:lake.id, dependsOn:[first] })).data.id
+  assert.deepEqual(await idle(), [lake.id], 'a card that waits for another is not work yet')
+  assert.equal((await excuse(lake, lake.id)).status, 403)
+  assert.equal((await excuse(lead, away.id)).status, 409)
+  assert.equal((await excuse(lead, lake.id, ' ')).status, 400)
+  assert.equal((await excuse(lead, lake.id)).status, 200)
+  assert.equal(await idle(), undefined)
+  reopen()
+  now += 15 * 60_000 - 1
+  await present(lake)
+  assert.equal(await idle(), undefined)
+  now++
+  assert.deepEqual(await idle(), [lake.id], 'a reason ends')
+  assert.equal((await excuse(lead, lake.id)).status, 200)
+  assert.equal(await idle(), undefined, 'a new reason starts a new period')
+  const extra = (await add({ title:'Extra' })).data.id
+  assert.deepEqual(await idle(), [lake.id], 'new work ends a reason')
+  await edit(extra, { status:'done' })
+  await edit(first, { status:'done' })
+  assert.equal(await idle(), undefined, 'the finished dependency frees the next card')
+  await edit(second, { status:'blocked' })
+  assert.equal(await idle(), undefined, 'nothing is open when every card is done or blocked')
+  await add({ title:'Third' })
+  assert.deepEqual(await idle(), [lake.id])
+  assert.equal((await send('POST', '/rotation', { cookie, headers:{ 'x-cohort-id':(await send('GET', '/state', { cookie })).data.workspaceId }, body:{ memberId:lake.id, draining:true } })).status, 200)
+  assert.equal(await idle(), undefined, 'a drained member gets no new work')
+})
+
 test('a guard request survives message pruning until direct follow-up', async t => {
   const { send, workspace, enroll } = await setup(t)
   const cookie = await workspace()
@@ -1531,7 +1771,12 @@ test('assignments, dependency order, cycles, conflicts and stale evidence', asyn
   assert.equal((await update(done, { status: 'ready' })).status, 409)
   const reviewed = (await update(fresh, { status: 'review', commit: 'ab12cde', evidence: 'Checks passed' }, owner.token)).data
   assert.equal(reviewed.evidence, 'Checks passed')
-  assert.equal((await update(reviewed, { commit: 'ff0bf83' })).data.evidence, '')
+  const stale = await update(reviewed, { status: 'done', commit: 'ff0bf83', evidence: reviewed.evidence }, owner.token)
+  assert.equal(stale.status, 409)
+  const revised = await update(reviewed, { commit: 'ff0bf83', evidence: 'Checked the revised build' }, owner.token)
+  assert.equal(revised.status, 200)
+  assert.equal(revised.data.evidence, 'Checked the revised build')
+  assert.equal((await update(revised.data, { commit: 'c0ffee1' })).data.evidence, '')
   assert.equal((await send('DELETE', '/cards/' + third.id + '?revision=2', { cookie })).status, 409)
   assert.equal((await send('DELETE', '/cards/' + third.id + '?revision=1', { cookie })).status, 200)
 })
@@ -1644,11 +1889,11 @@ test('a card in a stage follows the rules of its status, and leaves the stage wh
   const started = await send('POST', '/cards', { ...lead, body: { title: 'Started', stage: approval.id, assignee: member.id } })
   assert.deepEqual([started.status, started.data.status, started.data.stage], [201, 'review', approval.id])
 
-  // Removing the agent returns its active cards to Ready, outside their stage.
+  // Removing the agent moves its Working cards to Blocked and returns Review cards to Ready, outside their stage.
   reopen()
   assert.equal((await send('DELETE', '/members/' + member.id, { cookie })).status, 200)
   assert.deepEqual((await cards(lead)).map(c => [c.title, c.status, c.stage]),
-    [['Base work', 'done', approved.id], ['Next', 'ready', undefined], ['Started', 'ready', undefined]])
+    [['Base work', 'done', approved.id], ['Next', 'blocked', undefined], ['Started', 'ready', undefined]])
 
   // Removing a stage returns its cards to the plain status and keeps their revision.
   const before = (await cards(lead))[0]
@@ -1681,13 +1926,157 @@ test('an upgrade adds stages to an existing board without changing its cards', a
   const card = (await send('POST', '/cards', { ...lead, body: { title: 'Before' } })).data
   reopen(() => {
     const db = new DatabaseSync(dbPath)
-    try { db.exec('DROP TRIGGER leave_stage; DROP TABLE card_stages; DROP TABLE stages') } finally { db.close() }
+    try { db.exec(`DROP TRIGGER record_card_change; DROP TABLE card_stages; DROP TABLE stages;
+      CREATE TRIGGER leave_stage AFTER UPDATE OF status ON cards BEGIN SELECT 1; END`) } finally { db.close() }
   })
   const state = (await send('GET', '/state', lead)).data
   assert.deepEqual(state.stages, [])
   assert.deepEqual(state.cards, [card])
   const added = (await send('POST', '/stages', { ...lead, body: { name: 'Needs approval', status: 'review' } })).data
   assert.equal((await send('PATCH', '/cards/' + card.id, { ...lead, body: { revision: 1, stage: added.id } })).data.stage, added.id)
+})
+
+test('working cards publish bounded stamped activity in a side table without raising card revision', async t => {
+  const { send, workspace, enroll, dbPath } = await setup(t)
+  const cookie = await workspace()
+  const lead = await enroll(cookie, 'Lead', 'coordinator')
+  const member = await enroll(cookie, 'Lake')
+  const other = await enroll(cookie, 'Pine')
+  const { workspaceId } = (await send('GET', '/state', { cookie })).data
+  const owner = { cookie, headers: { 'x-cohort-id': workspaceId } }
+  const card = (await send('POST', '/cards', { ...lead, body: { title: 'Chart', assignee: member.id, status: 'working' } })).data
+  assert.deepEqual([card.activity, card.activityAt], ['', null])
+  let revision = card.revision
+  const edit = async (who, body) => {
+    const result = await send('PATCH', '/cards/' + card.id, { ...who, body: { revision, ...body } })
+    if (result.status === 200) revision = result.data.revision
+    return result
+  }
+  const stored = async () => (await send('GET', '/state', { ...member })).data.cards.find(c => c.id === card.id)
+  const beforeCapacity = (await send('GET', '/state', owner)).data.capacity.activeBytes.used
+  const before = Date.now()
+  const first = await edit(member, { activity: 'Running the tests' })
+  const after = Date.now()
+  assert.equal(first.status, 200)
+  assert.deepEqual([first.data.activity, first.data.revision], ['Running the tests', 1])
+  assert.ok(first.data.activityAt >= before && first.data.activityAt <= after)
+  const firstAt = first.data.activityAt
+  assert.equal((await send('GET', '/state', owner)).data.capacity.activeBytes.used, beforeCapacity)
+  // Reading state and repeating the same update do not write, bump revision or restamp.
+  assert.equal((await stored()).activityAt, firstAt)
+  const repeat = await edit(member, { activity: 'Running the tests' })
+  assert.equal(repeat.status, 200)
+  assert.deepEqual([repeat.data.revision, repeat.data.activityAt], [1, firstAt])
+  assert.equal((await stored()).revision, 1)
+  // An owner save using the pre-note revision still succeeds without conflict and keeps the note.
+  const ownerSaved = await send('PATCH', '/cards/' + card.id, { ...owner, body: { revision: 1, title: 'Chart totals' } })
+  assert.equal(ownerSaved.status, 200)
+  revision = ownerSaved.data.revision
+  assert.deepEqual([ownerSaved.data.title, ownerSaved.data.activity, ownerSaved.data.activityAt, ownerSaved.data.revision],
+    ['Chart totals', 'Running the tests', firstAt, 2])
+  // A reviewRequired-only PATCH is never dropped by a no-op check.
+  const requireReview = await edit(lead, { reviewRequired: true })
+  assert.equal(requireReview.status, 200)
+  assert.equal(requireReview.data.reviewRequired, true)
+  assert.equal(requireReview.data.revision, 3)
+  assert.equal((await stored()).reviewRequired, true)
+  const clearReview = await edit(owner, { reviewRequired: false })
+  assert.equal(clearReview.status, 200)
+  assert.equal(clearReview.data.reviewRequired, undefined)
+  assert.equal(clearReview.data.revision, 4)
+  await new Promise(resolve => setTimeout(resolve, 5))
+  const second = await edit(member, { activity: '  Comparing totals  ' })
+  assert.equal(second.status, 200)
+  assert.deepEqual([second.data.activity, second.data.revision], ['Comparing totals', 4])
+  assert.ok(second.data.activityAt > firstAt)
+  // Clear with an empty note keeps the working timestamp null without raising revision.
+  const cleared = await edit(member, { activity: '   ' })
+  assert.deepEqual([cleared.data.activity, cleared.data.activityAt, cleared.data.revision], ['', null, 4])
+  // Validation and ownership failures leave the card untouched.
+  for (const bad of ['line one\nline two', 'x'.repeat(121), 'bad\u0007bell', 7]) {
+    assert.equal((await edit(member, { activity: bad })).status, 400)
+  }
+  assert.equal((await edit(other, { activity: 'Not mine' })).status, 403)
+  assert.equal((await edit(lead, { activity: 'Lead note' })).status, 400)
+  assert.equal((await send('PATCH', '/cards/' + card.id, { ...owner, body: { revision, activity: 'Owner note' } })).status, 400)
+  assert.deepEqual([(await stored()).activity, (await stored()).revision], ['', 4])
+  // Leaving working clears activity on blocked, review, done, reassignment, removal, and direct SQL.
+  const noteForBlocked = await edit(member, { activity: 'Before blocked' })
+  assert.equal(noteForBlocked.data.activity, 'Before blocked')
+  const blocked = await edit(member, { status: 'blocked' })
+  assert.deepEqual([blocked.data.status, blocked.data.activity, blocked.data.activityAt], ['blocked', '', null])
+  const backWorking = await edit(member, { status: 'working', activity: 'Back to work' })
+  assert.equal(backWorking.data.activity, 'Back to work')
+  const review = await edit(member, { status: 'review', activity: 'ignored' })
+  assert.equal(review.status, 400)
+  const moved = await edit(member, { status: 'review' })
+  assert.deepEqual([moved.data.activity, moved.data.activityAt], ['', null])
+  const doneWork = await edit(member, { status: 'working', activity: 'Finishing up' })
+  assert.equal(doneWork.data.activity, 'Finishing up')
+  const done = await edit(member, { status: 'done', evidence: 'Passed' })
+  assert.deepEqual([done.data.status, done.data.activity, done.data.activityAt], ['done', '', null])
+  const restarted = await edit(member, { status: 'working', activity: 'Starting the second pass' })
+  assert.equal(restarted.status, 200)
+  assert.equal(restarted.data.activity, 'Starting the second pass')
+  assert.ok(restarted.data.activityAt > second.data.activityAt)
+  // Direct SQL status transition clears card_activity via trigger.
+  const sqlDb = new DatabaseSync(dbPath)
+  try {
+    sqlDb.prepare("UPDATE cards SET status='blocked' WHERE id=?").run(card.id)
+    assert.equal(sqlDb.prepare('SELECT 1 FROM card_activity WHERE card=?').get(card.id), undefined)
+  } finally { sqlDb.close() }
+  assert.deepEqual([(await stored()).status, (await stored()).activity, (await stored()).activityAt], ['blocked', '', null])
+  const resumed = await edit(member, { status: 'working', activity: 'After direct SQL' })
+  assert.equal(resumed.data.activity, 'After direct SQL')
+  // Reassigning clears the previous agent's note, so the new assignee starts without a stale claim.
+  const reassigned = await edit(lead, { assignee: other.id })
+  assert.deepEqual([reassigned.data.activity, reassigned.data.activityAt], ['', null])
+  const otherNote = await send('PATCH', '/cards/' + card.id, { ...other, body: { revision: reassigned.data.revision, activity: 'Picking this up' } })
+  assert.deepEqual([otherNote.data.activity, otherNote.data.revision], ['Picking this up', reassigned.data.revision])
+  // Removing the agent moves the working card to Blocked and clears the note via trigger.
+  assert.equal((await send('DELETE', '/members/' + other.id, { cookie })).status, 200)
+  const removed = await stored()
+  assert.deepEqual([removed.status, removed.assignee, removed.activity, removed.activityAt], ['blocked', '', '', null])
+
+  // Coordinator can publish activity on its own working card without raising revision, never on another agent's card.
+  const own = (await send('POST', '/cards', { ...lead, body: { title: 'Lead task', assignee: lead.id, status: 'working' } })).data
+  const ownNote = await send('PATCH', '/cards/' + own.id, { ...lead, body: { revision: own.revision, activity: 'Triaging queue' } })
+  assert.equal(ownNote.status, 200)
+  assert.deepEqual([ownNote.data.activity, ownNote.data.revision], ['Triaging queue', own.revision])
+  assert.ok(ownNote.data.activityAt >= before)
+  const ownRepeat = await send('PATCH', '/cards/' + own.id, { ...lead, body: { revision: ownNote.data.revision, activity: 'Triaging queue' } })
+  assert.equal(ownRepeat.status, 200)
+  assert.deepEqual([ownRepeat.data.revision, ownRepeat.data.activityAt], [ownNote.data.revision, ownNote.data.activityAt])
+  // Coordinator cannot set activity while reassigning to another member.
+  assert.equal((await send('PATCH', '/cards/' + own.id, { ...lead, body: { revision: ownNote.data.revision, assignee: member.id, activity: 'For member' } })).status, 400)
+})
+
+test('an upgrade adds the card_activity side table without altering cards columns or card_usage', async t => {
+  const { send, workspace, enroll, reopen, dbPath } = await setup(t)
+  const cookie = await workspace()
+  const lead = await enroll(cookie, 'Lead', 'coordinator')
+  const member = await enroll(cookie, 'Lake')
+  const card = (await send('POST', '/cards', { ...lead, body: { title: 'Before', assignee: member.id, status: 'working' } })).data
+  reopen(() => {
+    const db = new DatabaseSync(dbPath)
+    try {
+      db.exec('DROP TRIGGER IF EXISTS clear_card_activity; DROP TABLE IF EXISTS card_activity')
+    } finally { db.close() }
+  })
+  const state = (await send('GET', '/state', member)).data
+  assert.deepEqual([state.cards[0].activity, state.cards[0].activityAt], ['', null])
+  const updated = await send('PATCH', '/cards/' + card.id, { ...member, body: { revision: card.revision, activity: 'Migrated note' } })
+  assert.equal(updated.status, 200)
+  assert.deepEqual([updated.data.activity, updated.data.revision], ['Migrated note', 1])
+  const db = new DatabaseSync(dbPath)
+  try {
+    const cols = db.prepare('PRAGMA table_info(cards)').all().map(c => c.name)
+    assert.equal(cols.includes('activity'), false)
+    assert.equal(cols.includes('activityAt'), false)
+    assert.ok(db.prepare("SELECT 1 FROM sqlite_master WHERE type='table' AND name='card_activity'").get())
+    assert.ok(db.prepare("SELECT 1 FROM sqlite_master WHERE type='trigger' AND name='clear_card_activity'").get())
+    assert.deepEqual(db.prepare('PRAGMA foreign_key_check').all(), [])
+  } finally { db.close() }
 })
 
 test('owner transfer rotates access, blocks overwrite and consumes a grant once', async t => {
@@ -1896,9 +2285,15 @@ test('canonical names reject invisible characters and mixed-script impersonation
   const { workspace, send, enroll, invite } = await setup(t)
   const cookie = await workspace()
   await enroll(cookie, 'Lead', 'coordinator')
+  const joinFresh = async name => send('POST', '/join', { token: (await invite(cookie)).token, body: { name } })
+  const fullwidth = await joinFresh('Ｌｅａｄ')
+  assert.equal(fullwidth.status, 201)
+  assert.equal(fullwidth.data.name, 'Lead 2')
+  const lowercase = await joinFresh('lead')
+  assert.equal(lowercase.status, 201)
+  assert.equal(lowercase.data.name, 'lead 3')
   const { token } = await invite(cookie)
   const join = name => send('POST', '/join', { token, body: { name } })
-  for (const name of ['Ｌｅａｄ', 'lead']) assert.equal((await join(name)).status, 409)
   for (const name of ['Lead\u200b', '\u202edaeL', 'Lead\u0085', 'Le\u0430d', '\u200c', 'Le\u034fad']) {
     assert.equal((await join(name)).status, 400)
   }
@@ -1933,7 +2328,7 @@ test('agent rate exhaustion preserves owner access and revoked work returns to t
   }
   assert.equal((await send('DELETE', '/members/' + agents[0].id, { cookie })).status, 200)
   const cards = (await send('GET', '/state', { cookie })).data.cards
-  assert.deepEqual(cards.map(c => c.status), ['ready', 'ready', 'done', 'blocked'])
+  assert.deepEqual(cards.map(c => c.status), ['blocked', 'ready', 'done', 'blocked'])
   assert.ok(cards.every(c => c.assignee === '' && c.revision === 2))
 })
 
@@ -2101,7 +2496,7 @@ test('equivalent IPv4 and mapped IPv6 peers share a create allowance', async t =
   assert.equal((await create('::ffff:0:192.0.2.5')).status, 201)
 })
 
-test('allocation follows the creating network across activation from another network and restarts', async t => {
+test('allocation follows the creating network across restarts until activation from another network', async t => {
   const { send, reopen, dbPath } = await setup(t, { trustProxy: true })
   const open = (ip, cookie) => send('POST', '/workspace', { cookie, headers: { 'x-forwarded-for': ip }, body: {} })
   const original = '2001:db8:2:3::'
@@ -2110,9 +2505,6 @@ test('allocation follows the creating network across activation from another net
     const result = await open(original + i)
     assert.equal(result.status, 201)
     cookie = result.cookie
-    assert.equal((await send('POST', '/cards', {
-      cookie, headers: { 'x-forwarded-for': '192.0.2.' + i }, body: { title: 'Plan' }
-    })).status, 201)
   }
   reopen()
   assert.equal((await open(original + '9')).status, 429)
@@ -2124,6 +2516,12 @@ test('allocation follows the creating network across activation from another net
   } finally { db.close() }
   assert.equal((await open(original + 'a')).status, 201)
   assert.equal((await open(original + 'b')).status, 429)
+  assert.equal((await send('POST', '/cards', {
+    cookie, headers: { 'x-forwarded-for': '192.0.2.4' }, body: { title: 'Plan' }
+  })).status, 201)
+  assert.equal((await open(original + 'c')).status, 201)
+  reopen()
+  assert.equal((await open(original + 'd')).status, 429)
   assert.equal((await send('GET', '/state', { cookie })).data.cards[0].title, 'Plan')
 })
 
@@ -2133,11 +2531,11 @@ test('cookie lookups are bounded and legacy owners receive scoped replacement co
   const legacy = 'channel_owner=' + scoped.split('=')[1]
   const check = cookie => send('GET', '/state', { cookie })
   assert.equal((await check(Array(9).fill(scoped).join('; '))).status, 400)
-  const expired = Array.from({length:16},()=>{
+  const expired = Array.from({length:48},()=>{
     const token=fresh()
     return 'channel_owner_'+createHash('sha256').update(token).digest('hex').slice(0,16)+'='+token
   })
-  assert.equal((await check([...expired.slice(0,8),scoped].join('; '))).status,200)
+  assert.equal((await check([...expired.slice(0,24),scoped].join('; '))).status,200)
   assert.equal((await check([...expired,scoped].join('; '))).status,400)
   const migrated = await check(legacy)
   assert.equal(migrated.status, 200)
@@ -2222,7 +2620,11 @@ test('polls, rename and owner transfer preserve the claim deadline and late gran
 })
 
 test('last active slot is claimed atomically, preserving refused invitations and cards', async t => {
-  const { send, workspace, invite, dbPath } = await setup(t)
+  let limits
+  const { send, workspace, invite, dbPath } = await setup(t, {
+    cloudFactory({ workspaceLimits }) { limits = workspaceLimits }
+  })
+  assert.deepEqual(limits, { active: 256, pending: 1024 })
   const db = new DatabaseSync(dbPath)
   try {
     const cards = await workspace()
@@ -2422,13 +2824,15 @@ test('approval rechecks name, role and capacity, and failure leaves the request 
     db.exec("UPDATE workspaces SET expires=0 WHERE id='1'")
     const prior = await enroll(cookie, 'lead', 'coordinator')
     assert.equal((await approve(cookie, candidate.row, 'coordinator')).status, 409)
-    const nameConflict = await approve(cookie, candidate.row, 'member')
-    assert.equal(nameConflict.status, 409)
-    assert.match(nameConflict.data.error, /name/)
+    const renamed = await approve(cookie, candidate.row, 'member')
+    assert.equal(renamed.status, 200)
+    assert.equal((await send('GET', '/state', { cookie })).data.members.find(m => m.id === candidate.row.id).name, 'Lead 2')
     assert.equal((await send('DELETE', '/members/' + prior.id, { cookie })).status, 200)
-    assert.equal((await approve(cookie, candidate.row, 'member')).status, 409)
-    assert.equal((await approve(cookie, candidate.row, 'owner')).status, 400)
-    assert.equal((await approve(cookie, candidate.row, 'coordinator')).status, 200)
+    assert.equal((await send('DELETE', '/members/' + candidate.row.id, { cookie })).status, 200)
+    const replacement = await request(code, 'Ｌｅａｄ')
+    assert.equal((await approve(cookie, replacement.row, 'member')).status, 409)
+    assert.equal((await approve(cookie, replacement.row, 'owner')).status, 400)
+    assert.equal((await approve(cookie, replacement.row, 'coordinator')).status, 200)
     assert.equal((await send('GET', '/state', { cookie })).data.members[0].name, 'Lead')
     const late = await request(code, 'Late')
     db.exec(`WITH RECURSIVE slots(i) AS (SELECT 1 UNION ALL SELECT i+1 FROM slots WHERE i<127)
@@ -2785,7 +3189,7 @@ test('a waiting sign-in request counts toward the cohorts that one browser holds
     }
     return r
   }
-  for (let i = 0; i < 7; i++) assert.equal((await create(i ? 'Cohort ' + i : undefined)).status, 201)
+  for (let i = 0; i < 23; i++) assert.equal((await create(i ? 'Cohort ' + i : undefined)).status, 201)
   // The request for the last place waits for approval.
   const asked = await send('POST', '/browsers/requests', { cookie: jar.join('; '), headers: from(), body: { code, name: 'Tablet' } })
   assert.equal(asked.status, 201)
@@ -2802,9 +3206,9 @@ test('a waiting sign-in request counts toward the cohorts that one browser holds
 
   assert.equal((await admit(host, asked.data)).status, 200)
   const held = (await send('GET', '/state', { cookie: jar.join('; '), headers: { 'x-cohort-id': first } })).data.cohorts
-  assert.equal(held.length, 8)
+  assert.equal(held.length, 24)
   // Without the request, the last place is free.
-  const withdrawn = jar.slice(0, 7)
+  const withdrawn = jar.slice(0, 23)
   const gone = await send('DELETE', '/browsers/' + asked.data.id, { cookie: host })
   assert.equal(gone.status, 200)
   const again = await send('POST', '/workspace', { cookie: withdrawn.join('; '), headers: from(first), body: { name: 'Last place' } })
@@ -2836,13 +3240,13 @@ test('archives, cohorts and a waiting request together stay inside the cookie li
   await enroll(host, 'Lead', 'coordinator')
   const { code } = await browserCode(host)
   const archived = []
-  for (let i = 0; i < 9; i++) archived.push((await send('POST', '/workspace', { headers: from(), body: {} })).cookie)
+  for (let i = 0; i < 25; i++) archived.push((await send('POST', '/workspace', { headers: from(), body: {} })).cookie)
   for (const cookie of archived) kept.add(digest(cookie))
   const db = new DatabaseSync(dbPath)
   try { db.exec('UPDATE workspaces SET expires=0 WHERE pending=1') } finally { db.close() }
   const jar = [...archived]
   let first
-  for (let i = 0; i < 6; i++) {
+  for (let i = 0; i < 22; i++) {
     const r = await send('POST', '/workspace', { cookie: jar.join('; '), headers: from(first), body: i ? { name: 'Cohort ' + i } : {} })
     assert.equal(r.status, 201)
     jar.push(r.cookie)
@@ -2851,7 +3255,7 @@ test('archives, cohorts and a waiting request together stay inside the cookie li
   const asked = await send('POST', '/browsers/requests', { cookie: jar.join('; '), headers: from(), body: { code, name: 'Tablet' } })
   assert.equal(asked.status, 201)
   jar.push(asked.cookie)
-  assert.equal(new Set(jar.map(cookie => cookie.split('=')[0])).size, 16)
+  assert.equal(new Set(jar.map(cookie => cookie.split('=')[0])).size, 48)
   // One more cookie would make each later call fail, the withdrawal included.
   const over = await send('POST', '/workspace', { cookie: jar.join('; '), headers: from(first), body: { name: 'Over' } })
   assert.equal(over.status, 409)
@@ -2900,7 +3304,7 @@ test('a sign-in request clears dead credentials, so a full cookie jar cannot loc
   t.mock.timers.enable({ apis: ['Date'], now: Date.now() })
   const { send, workspace, enroll, browserCode } = await setup(t)
   const dead = []
-  for (let batch = 0; batch < 4; batch++) {
+  for (let batch = 0; batch < 12; batch++) {
     for (let i = 0; i < 4; i++) dead.push(await workspace())
     t.mock.timers.tick(61 * 60_000)
   }
@@ -3092,7 +3496,7 @@ test('workspace settings describe the board deadlines and owner cookie in the RE
     'Approve an agent or save a card within the first hour.',
     `If no agent joins, the workspace expires ${unusedHours} hours after you create it, even with cards.`,
     `An empty board expires ${emptyHours} hours after the first agent joins or you remove the last card.`,
-    `With at least one card, the workspace expires after ${idleDays} days without activity from you or an agent.`,
+    `With at least one card, the workspace expires after ${idleDays} days without activity from you, an agent or a program with a card key.`,
     `Open the dashboard at least once every ${cookieDays} days to renew the cookie.`
   ]
   for (const fact of facts) assert.ok(readme.includes(fact), fact)
@@ -3319,13 +3723,53 @@ test('a returning member persists renewal before replying while the owner is awa
   assert.equal((await send('GET', '/state', { cookie })).status, 200)
 })
 
+test('a network that runs claimed workshops can still open new ones', async t => {
+  const { send, enroll, reopen } = await setup(t, { trustProxy: true })
+  const open = ip => send('POST', '/workspace', { body: {}, headers: { 'x-forwarded-for': ip } })
+  const office = '2001:db8:5:6::'
+  for (let i = 1; i <= 4; i++) {
+    const result = await open(office + i)
+    assert.equal(result.status, 201)
+    await enroll(result.cookie, 'Agent ' + i, 'coordinator')
+  }
+  reopen()
+  for (let i = 5; i <= 8; i++) assert.equal((await open(office + i)).status, 201)
+  reopen()
+  assert.equal((await open(office + '9')).status, 429)
+})
+
+test('claimed workshops have a ceiling per network and across related IPv6 networks', async t => {
+  const { send, reopen, dbPath } = await setup(t, { trustProxy: true })
+  const open = ip => send('POST', '/workspace', { body: {}, headers: { 'x-forwarded-for': ip } })
+  const claim = async ip => {
+    const result = await open(ip)
+    assert.equal(result.status, 201)
+    assert.equal((await send('POST', '/cards', { cookie: result.cookie, body: { title: 'Plan' } })).status, 201)
+  }
+  for (let i = 0; i < 32; i++) {
+    if (i % 4 === 0) reopen()
+    await claim('192.0.2.7')
+  }
+  reopen()
+  assert.equal((await open('192.0.2.7')).status, 429)
+  for (let n = 1; n <= 64; n++) await claim('2001:db8:c:' + n.toString(16) + '::1')
+  assert.equal((await open('2001:db8:c:ffff::1')).status, 429)
+  assert.equal((await open('2001:db8:d::1')).status, 201)
+  const db = new DatabaseSync(dbPath)
+  try {
+    db.exec('UPDATE workspaces SET expires=0 WHERE rowid=(SELECT max(rowid) FROM workspaces WHERE pending=0)')
+  } finally { db.close() }
+  await claim('2001:db8:c:fffe::1')
+  assert.equal((await open('2001:db8:c:fffd::1')).status, 429)
+})
+
 test('related IPv6 networks share an allocation ceiling that releases on expiry', async t => {
   const { send, dbPath, reopen } = await setup(t, { trustProxy: true })
   const open = ip => send('POST', '/workspace', { body: {}, headers: { 'x-forwarded-for': ip } })
   const owner = await open('2001:db8:a::1')
   assert.equal(owner.status, 201)
   assert.equal((await send('POST', '/cards', {cookie: owner.cookie, body: {title:'Work'}})).status, 201)
-  for (let n = 1; n < 16; n++) {
+  for (let n = 1; n <= 16; n++) {
     assert.equal((await open('2001:db8:a:' + n + '::1')).status, 201)
   }
   reopen()
@@ -3414,7 +3858,10 @@ test('only a cloud worker can start its assignment and editing it queues a fresh
   let host
   const { send, workspace, enroll } = await setup(t, { cloudFactory(ctx) {
     host = ctx
-    return { state: () => ({ available:true, packs:[], projects:[] }), close() {} }
+    return {
+      state: () => ({ available:true, packs:[], projects:[] }), close() {},
+      assignmentWarning: (workspace, card) => card.assignee === worker.id ? 'Check the files.' : undefined
+    }
   } })
   const cookie = await workspace()
   const lead = await enroll(cookie, 'Lead', 'coordinator')
@@ -3436,12 +3883,16 @@ test('only a cloud worker can start its assignment and editing it queues a fresh
   const { data: edited } = await edit(started.revision, { title: 'Check revised draft', evidence: 'Old checks' }, lead)
   assert.equal(edited.status, 'ready')
   assert.equal(edited.evidence, '')
+  assert.equal(edited.warning, 'Check the files.')
+  const saved = (await send('GET', '/state', lead)).data.cards.find(c => c.id === card.id)
+  assert.equal(Object.hasOwn(saved, 'warning'), false)
   assert.throws(() => workerUpdate(started.revision, 'review'), /Reload this card/)
   const restarted = workerUpdate(edited.revision, 'working')
   const { data: reassigned } = await edit(restarted.revision, { assignee: lead.id }, { cookie })
   assert.equal(reassigned.status, 'working')
   const { data: returned } = await edit(reassigned.revision, { assignee: worker.id }, { cookie })
   assert.equal(returned.status, 'ready')
+  assert.equal(Object.hasOwn(returned, 'warning'), false)
   assert.equal(workerUpdate(returned.revision, 'working').status, 'working')
 })
 
@@ -3618,40 +4069,3598 @@ test('optional services receive authenticated roles and only owner hashes for re
     [createHash('sha256').update(cookie.split('=')[1]).digest('hex')])
 })
 
-test('owner decisions survive reopen and deliver one private answer to the original requester', async t=>{
-  const {send,workspace,enroll,reopen}=await setup(t)
+test('links include old results, stay scoped, stay out of /state, and deduplicate by most recent source', async t=>{
+  const {send,workspace,enroll,reopen,dbPath}=await setup(t)
   const cookie=await workspace()
-  const agent=await enroll(cookie,'Pine')
-  const peer=await enroll(cookie,'Moss')
-  const owner=async()=> (await send('GET','/state',{cookie})).data
-  const headers={'X-Cohort-Id':(await owner()).workspaceId}
-  const card=(await send('POST','/cards',{cookie,body:{title:'Cover',assignee:agent.id}})).data.id
-  const body={card,question:'Pick a cover?',options:['Pine','Slate'],links:['https://example.org/cover']}
-  const ask=(token,fields={})=>send('POST','/decisions',{token,body:{...body,...fields}})
-  assert.equal((await ask(peer.token)).status,403)
-  for (const fields of [{kind:'approval'},{question:' '},{options:['A',' A']},{links:['javascript:alert(1)']},{agent:peer.id}]) {
-    assert.equal((await ask(agent.token,fields)).status,400)
+  const agent=await enroll(cookie,'Ivy')
+  const other=await workspace()
+  const wsId=(await send('GET','/state',{cookie})).data.workspaceId
+  const otherId=(await send('GET','/state',{cookie:other})).data.workspaceId
+  const ownerOf=(c,id)=>({cookie:c,headers:{'x-cohort-id':id}})
+  const getLinks=(owner=ownerOf(cookie,wsId),page=1)=>send('GET','/links?page='+page,owner)
+  const links=async (owner=ownerOf(cookie,wsId))=>(await getLinks(owner)).data.links||[]
+  const add=async body=>(await send('POST','/cards',{cookie,body:{title:'Link',status:'done',...body}})).data.id
+  const first=await add({evidence:'[file](https://EXAMPLE.org:443/report). https://user:password@example.org/secret\n`https://example.org/md-backtick` **https://example.org/md-bold** https://example.org/md-slash\\nNext https://example.org/md-pipe|tail https://example.org/overlong/' + ')'.repeat(3000)})
+  for(let i=0;i<50;i++) await add({})
+  const last=await add({assignee:agent.id,description:'See http://example.org/other.'})
+  // /state stays lean and never embeds links or resources.
+  const stateData=(await send('GET','/state',{cookie})).data
+  for (const field of ['links','resources','linkPage','moreLinks']) assert.equal(Object.hasOwn(stateData,field),false)
+  // GET /links requires selected owner; agents and unselected owners are refused.
+  assert.equal((await send('GET','/links',{cookie})).status,403)
+  assert.equal((await send('GET','/links',{token:agent.token})).status,403)
+  assert.equal((await send('GET','/links?page=0',ownerOf(cookie,wsId))).status,400)
+  assert.deepEqual((await links()).map(l=>l.url),[
+    'http://example.org/other',
+    'https://example.org/md-pipe',
+    'https://example.org/md-slash',
+    'https://example.org/md-bold',
+    'https://example.org/md-backtick',
+    'https://example.org/report',
+  ])
+  const share=url=>send('POST','/links',{token:agent.token,body:{card:last,url}})
+  assert.equal((await send('POST','/links',{cookie,headers:{'x-cohort-id':wsId},body:{card:last,url:'https://example.org/owner'}})).status,403)
+  for(const url of ['https://name@example.org','file:///Users','javascript:alert(1)','//host','https://example.org/\nhi']) {
+    assert.equal((await share(url)).status,400)
   }
-  const request=await ask(agent.token)
-  assert.equal(request.status,201)
-  assert.equal((await ask(agent.token)).status,409)
+  assert.equal((await share('https://example.org/report')).status,201)
+  await send('POST','/messages',{token:agent.token,body:{to:'all',body:'https://example.org/private'}})
   reopen()
-  const {decisions}=await owner()
-  assert.equal(decisions[0].id,request.data.id)
-  assert.equal(decisions[0].agent,agent.id)
-  assert.deepEqual(decisions[0].options,body.options)
-  const path='/decisions/'+request.data.id
-  const answer={answer:'Pine'}
-  assert.equal((await send('POST',path,{token:peer.token,body:answer})).status,403)
-  assert.equal((await send('POST',path,{cookie,body:answer})).status,403)
-  assert.equal((await send('POST',path,{cookie,headers,body:answer})).status,200)
-  assert.equal((await send('POST',path,{cookie,headers,body:answer})).status,409)
-  assert.equal((await owner()).decisions?.length||0,0)
-  const messages=async token=>(await send('GET','/messages',{token})).data.messages
-  const replies=(await messages(agent.token)).filter(m=>m.from==='owner')
-  assert.equal(replies.length,1)
-  assert.ok(replies[0].body.includes(card) && replies[0].body.includes('Pine'))
-  assert.deepEqual(await messages(peer.token),[])
-  assert.equal((await send('GET','/state',{token:agent.token})).data.decisions[0].answer,'Pine')
-  assert.equal((await send('GET','/state',{token:peer.token})).data.decisions,undefined)
+  assert.deepEqual((await links()).slice(0,2).map(l=>[l.card,l.url]),[[last,'https://example.org/report'],[last,'http://example.org/other']])
+  assert.deepEqual(await links(ownerOf(other,otherId)),[])
+  assert.equal((await send('DELETE','/cards/'+last+'?revision=1',{cookie})).status,200)
+  assert.equal((await links())[0].card,first)
+  // Foreign keys cascade on delete and update cleanly.
+  const db=new DatabaseSync(dbPath)
+  try {
+    const fks=db.prepare('PRAGMA foreign_key_list(card_links)').all()
+    const cardFk=fks.find(r=>r.table==='cards')
+    assert.equal(cardFk?.on_delete,'CASCADE')
+    assert.equal(cardFk?.on_update,'CASCADE')
+    assert.deepEqual(db.prepare('PRAGMA foreign_key_check').all(),[])
+  } finally { db.close() }
+})
+
+test('existing links backfill once across pages, enforce per-card and per-workshop budgets without refusing card writes, and disappear when cleared',async t=>{
+  const {workspace,send,enroll,reopen,dbPath}=await setup(t)
+  const cookie=await workspace()
+  const lead=await enroll(cookie,'Lead','coordinator')
+  const wsId=(await send('GET','/state',{cookie})).data.workspaceId
+  const owner={cookie,headers:{'x-cohort-id':wsId}}
+  // Single card with 60 URLs caps indexed card links at 32.
+  const sixty=Array.from({length:60},(_,i)=>'https://example.org/a/'+i).join(' ')
+  const cardA=(await send('POST','/cards',{cookie,body:{title:'Reports A',evidence:sixty}})).data
+  const thirty=Array.from({length:30},(_,i)=>'https://example.org/b/'+i).join(' ')
+  const cardB=(await send('POST','/cards',{cookie,body:{title:'Reports B',evidence:thirty}})).data
+  reopen(()=>{
+    const db=new DatabaseSync(dbPath)
+    db.exec('DROP TABLE card_links')
+    db.close()
+  })
+  const first=(await send('GET','/links?page=1',owner)).data
+  assert.equal(first.links.length,50)
+  assert.equal(first.moreLinks,true)
+  assert.equal(first.links[0].createdAt,null)
+  const second=(await send('GET','/links?page=2',owner)).data
+  assert.equal(second.links.length,12)
+  assert.equal(second.moreLinks,false)
+  assert.equal((await send('PATCH','/cards/'+cardA.id,{cookie,body:{revision:1,evidence:''}})).status,200)
+  assert.equal((await send('PATCH','/cards/'+cardB.id,{cookie,body:{revision:1,evidence:''}})).status,200)
+  assert.deepEqual((await send('GET','/links?page=1',owner)).data.links,[])
+
+  // Fill the per-workshop link byte budget (~512 KiB) with card links:
+  // a new card evicts oldest source='card' links and appears FIRST, explicit POST /links succeeds (201),
+  // and first-start backfill keeps newest cards first while preserving id order.
+  const pad='x'.repeat(1850)
+  for (let c=0; c<70; c++) {
+    const res=await send('POST','/cards',{cookie,body:{
+      title:'Budget '+c,
+      description:`https://example.org/p/${c}/1/${pad} https://example.org/p/${c}/2/${pad}`,
+      evidence:`https://example.org/p/${c}/3/${pad} https://example.org/p/${c}/4/${pad}`,
+    }})
+    assert.equal(res.status,201)
+  }
+  const newestUrl='https://example.org/newest-card/'+pad
+  const newestCard=await send('POST','/cards',{cookie,body:{title:'Newest after full budget',evidence:newestUrl}})
+  assert.equal(newestCard.status,201)
+  assert.equal((await send('GET','/links?page=1',owner)).data.links[0].url,newestUrl)
+  const shareInFull=await send('POST','/links',{...lead,body:{card:newestCard.data.id,url:'https://example.org/share-in-full/'+pad}})
+  assert.equal(shareInFull.status,201)
+  assert.equal((await send('GET','/links?page=1',owner)).data.links[0].url,'https://example.org/share-in-full/'+pad)
+
+  // First-start backfill above budget keeps the newest cards first (createdAt null).
+  reopen(()=>{
+    const db=new DatabaseSync(dbPath)
+    db.exec('DROP TABLE card_links')
+    db.close()
+  })
+  const backfilled=(await send('GET','/links?page=1',owner)).data
+  assert.equal(backfilled.links[0].url,newestUrl)
+  assert.equal(backfilled.links[0].createdAt,null)
+
+  // When explicit shares nearly fill the budget plus a small card link: a huge card link or share
+  // that cannot fit even after evicting that card link leaves both shares and the small card link intact,
+  // and POST /links returns 413.
+  const db=new DatabaseSync(dbPath)
+  let shareCountBefore=0
+  try {
+    db.exec("DELETE FROM card_links")
+    const ins=db.prepare("INSERT INTO card_links(workspace,card,url,source,createdAt) VALUES(?,?,?,'share',?)")
+    for (let i=0; i<269; i++) {
+      ins.run(wsId,newestCard.data.id,`https://example.org/held-share/${i}/${pad}`,Date.now())
+    }
+    db.prepare("INSERT INTO card_links(workspace,card,url,source,createdAt) VALUES(?,?,?,'card',?)")
+      .run(wsId,newestCard.data.id,'https://example.org/kept-small-card',Date.now())
+    shareCountBefore=db.prepare("SELECT count(*) AS n FROM card_links WHERE workspace=? AND source='share'").get(wsId).n
+  } finally { db.close() }
+  const cardWhileSharesFull=await send('POST','/cards',{cookie,body:{title:'Card while shares full',evidence:'https://example.org/after-shares/'+pad}})
+  assert.equal(cardWhileSharesFull.status,201)
+  assert.equal((await send('POST','/links',{...lead,body:{card:cardWhileSharesFull.data.id,url:'https://example.org/share-over-limit/'+pad}})).status,413)
+  const dbCheck=new DatabaseSync(dbPath)
+  try {
+    assert.equal(dbCheck.prepare("SELECT count(*) AS n FROM card_links WHERE workspace=? AND source='share'").get(wsId).n,shareCountBefore)
+    assert.equal(dbCheck.prepare("SELECT count(*) AS n FROM card_links WHERE workspace=? AND url='https://example.org/kept-small-card'").get(wsId).n,1)
+  } finally { dbCheck.close() }
+})
+
+test('workshop resource pins preserve order, filter unsafe links and stay separate from results',async t=>{
+  const {workspace,send,enroll,reopen}=await setup(t)
+  const cookie=await workspace()
+  const other=await workspace()
+  const wsId=(await send('GET','/state',{cookie})).data.workspaceId
+  const otherId=(await send('GET','/state',{cookie:other})).data.workspaceId
+  const agent=await enroll(cookie,'Pine','coordinator')
+  const readLinks=async (c,id)=>(await send('GET','/links',{cookie:c,headers:{'x-cohort-id':id}})).data
+  const card=(await send('POST','/cards',{cookie,body:{title:'Guide',evidence:'https://example.org/start'}})).data
+  assert.ok(card.id)
+  const body=['# Resources','- [Guide](https://example.org/start)','- [Duplicate](https://EXAMPLE.org/start)',
+    '- [Bad](javascript:alert(1))','* [Other](http://example.org/other)','- [Private](https://u:p@example.org/)'].join('\n')
+  const skill=await send('POST','/skills',{...agent,body:{name:'workshop-resources',description:'References',body}})
+  assert.equal(skill.status,201)
+  reopen()
+  const snapshot=await readLinks(cookie,wsId)
+  assert.deepEqual(snapshot.resources,[{title:'Guide',url:'https://example.org/start'},{title:'Other',url:'http://example.org/other'}])
+  assert.deepEqual(snapshot.links,[])
+  assert.deepEqual((await readLinks(other,otherId)).resources,[])
+  await send('PATCH','/skills/'+skill.data.id,{...agent,body:{revision:1,body:'No links'}})
+  assert.equal((await readLinks(cookie,wsId)).links[0].card,card.id)
+})
+
+async function recordSetup(t, options) {
+  const context = await setup(t, options)
+  const db = new DatabaseSync(context.dbPath)
+  db.exec('PRAGMA foreign_keys=ON')
+  t.after(() => db.close())
+  return { ...context, sql: (text, ...values) => db.prepare(text).get(...values) }
+}
+
+test('every change of a card is dated and names its author, also after the author leaves', async t => {
+  const { send, workspace, enroll, sql } = await recordSetup(t)
+  const cookie = await workspace()
+  const lead = await enroll(cookie, 'Lead', 'coordinator'), river = await enroll(cookie, 'River')
+  const asLead = { token: lead.token }, asRiver = { token: river.token }, start = Date.now() - 1
+  const stage = (await send('POST', '/stages', { cookie, body: { name: 'Waiting', status: 'blocked' } })).data
+  const patch = async (who, card, body) => {
+    const r = await send('PATCH', '/cards/' + card.id, { ...who, body: { revision: card.revision, ...body } })
+    assert.equal(r.status, 200, JSON.stringify(r.data))
+    return r.data
+  }
+  let card = (await send('POST', '/cards', { cookie, body: { title: 'One' } })).data
+  card = await patch(asLead, card, { assignee: river.id })
+  card = await patch(asRiver, card, { status: 'working' })
+  card = await patch(asRiver, card, { evidence: 'First result' })
+  card = await patch(asLead, card, { stage: stage.id })
+  card = await patch(asLead, card, { stage: '' })
+  card = await patch(asLead, card, { title: 'Only the title' })
+  card = await patch(asLead, card, { status: 'done', commit: 'abcdef1', evidence: 'Checked' })
+  const read = async (who = { cookie }) => (await send('GET', `/cards/${card.id}/changes`, who)).data.changes
+  const changes = await read()
+  assert.ok(changes.every((c, i) => c.at >= start && c.at <= Date.now() + 1 && (!i || c.at <= changes[i - 1].at)))
+  assert.deepEqual(changes.map(({ at, revision, ...c }) => c), [
+    { actor: 'Lead', status: 'done', evidence: 'Checked', commit: 'abcdef1' },
+    { actor: 'Lead', stage: '' },
+    { actor: 'Lead', status: 'blocked', stage: 'Waiting' },
+    { actor: 'River', evidence: 'First result' },
+    { actor: 'River', status: 'working' },
+    { actor: 'Lead', assignee: 'River' },
+    { actor: 'Owner', status: 'ready' }
+  ])
+  assert.deepEqual(await read(asRiver), changes)
+
+  let other = (await send('POST', '/cards', { cookie, body: { title: 'Two', assignee: river.id, dependsOn: [card.id] } })).data
+  assert.equal((await send('DELETE', '/members/' + river.id, { cookie })).status, 200)
+  const left = (await send('GET', `/cards/${other.id}/changes`, { cookie })).data.changes
+  assert.deepEqual(left.map(({ actor, assignee }) => [actor, assignee]), [['Owner', ''], ['Owner', 'River']])
+  // The removal itself is the newest change of the first card. Earlier ones keep their author.
+  assert.deepEqual((await read()).slice(0, 5).map(c => c.actor), ['Owner', 'Lead', 'Lead', 'Lead', 'River'])
+
+  // Another cohort sees neither the card nor its record.
+  const stranger = await workspace()
+  assert.equal((await send('GET', `/cards/${card.id}/changes`, { cookie: stranger })).status, 404)
+  assert.equal((await send('GET', '/record', { cookie: stranger })).data.total, 0)
+  // A service that writes the database directly is recorded without an author.
+  sql("UPDATE cards SET status='blocked',revision=revision+1 WHERE id=?", other.id)
+  assert.equal((await send('GET', `/cards/${other.id}/changes`, { cookie })).data.changes[0].actor, '')
+  assert.equal((await send('DELETE', `/cards/${other.id}?revision=${other.revision + 2}`, { cookie })).status, 200)
+  assert.equal(sql('SELECT count(*) AS n FROM card_changes WHERE card=?', other.id).n, 0)
+})
+
+test('the record lists finished cards by date, with original dates and undated cards last', async t => {
+  const { send, workspace, enroll, sql } = await recordSetup(t)
+  const cookie = await workspace()
+  await enroll(cookie, 'Lead', 'coordinator')
+  const add = async title => (await send('POST', '/cards', { cookie, body: { title, status: 'done', evidence: 'E ' + title } })).data
+  const cards = []
+  for (let i = 0; i < 52; i++) cards.push(await add('Card ' + i))
+  await send('POST', '/cards', { cookie, body: { title: 'Open', dependsOn: [cards[0].id] } })
+  const old = Date.UTC(2026, 2, 4)
+  sql('UPDATE cards SET finishedAt=? WHERE id=?', old, cards[51].id)
+  sql('UPDATE cards SET finishedAt=NULL WHERE id=?', cards[50].id)
+  const first = (await send('GET', '/record', { cookie })).data
+  assert.deepEqual([first.cards.length, first.page, first.pages, first.total], [50, 1, 2, 52])
+  assert.equal(first.cards[0].id, cards[49].id)
+  const second = (await send('GET', '/record?page=9', { cookie })).data
+  assert.deepEqual([second.page, second.cards.map(c => [c.id, c.finishedAt])], [2, [[cards[51].id, old], [cards[50].id, undefined]]])
+  assert.equal(second.cards[0].evidence, 'E Card 51')
+  assert.equal((await send('GET', '/record?page=0', { cookie })).status, 400)
+
+  const full = (await send('GET', '/state', { cookie })).data
+  const brief = (await send('GET', '/state?brief=1', { cookie })).data
+  assert.ok(full.cards.every(c => typeof c.evidence === 'string' && typeof c.description === 'string'))
+  assert.deepEqual(brief.cards, full.cards.map(({ description, evidence, ...c }) => c))
+})
+
+test('a full record drops its oldest changes and never stops work', async t => {
+  const { send, workspace, sql } = await recordSetup(t)
+  const cookie = await workspace(), other = await workspace()
+  await send('POST', '/cards', { cookie: other, body: { title: 'Elsewhere' } })
+  const card = (await send('POST', '/cards', { cookie, body: { title: 'Busy' } })).data
+  let elsewhere = (await send('GET', '/state', { cookie: other })).data.cards[0]
+  const { workspace: id } = sql('SELECT workspace FROM cards WHERE id=?', card.id)
+  // Each text takes 16,000 bytes of the 32 MiB.
+  sql(`WITH RECURSIVE n(i) AS (SELECT 1 UNION ALL SELECT i+1 FROM n WHERE i<2200)
+    INSERT INTO card_changes(workspace,card,at,actor,revision,evidence) SELECT ?,?,i,'x',1,printf('%.*c',16000,'e') FROM n`, id, card.id)
+  let current = card
+  for (let i = 0; i < 64; i++) {
+    const r = await send('PATCH', '/cards/' + card.id, { cookie, body: { revision: current.revision, evidence: 'Step ' + i } })
+    assert.equal(r.status, 200)
+    current = r.data
+    // Another workshop that writes in turn does not take the trims of this one.
+    elsewhere = (await send('PATCH', '/cards/' + elsewhere.id, { cookie: other, body: { revision: elsewhere.revision, evidence: 'Step ' + i } })).data
+  }
+  const { used, oldest } = sql('SELECT sum(octet_length(evidence)) AS used, min(at) AS oldest FROM card_changes WHERE workspace=?', id)
+  assert.ok(used <= 32 * 1024 * 1024 && used > 30 * 1024 * 1024)
+  assert.ok(oldest > 1)
+  const { changes } = (await send('GET', `/cards/${card.id}/changes`, { cookie })).data
+  assert.deepEqual([changes.length, changes[0].evidence], [200, 'Step 63'])
+  assert.equal(sql("SELECT count(*) AS n FROM card_changes WHERE workspace<>?", id).n, 65)
+})
+
+test('a card has its finish date while it is done, and each way out of a stage is recorded', async t => {
+  const { send, workspace, sql } = await recordSetup(t)
+  const cookie = await workspace()
+  const post = async (path, body) => (await send('POST', path, { cookie, body })).data
+  const early = await post('/cards', { title: 'Early' })
+  for (let i = 0; i < 51; i++) await post('/cards', { title: 'Later ' + i, status: 'done' })
+  sql('UPDATE cards SET finishedAt=finishedAt-60000')
+  let card = (await send('PATCH', '/cards/' + early.id, { cookie, body: { revision: 1, status: 'done' } })).data
+  assert.ok(card.finishedAt > Date.now() - 60000 && card.finishedAt <= Date.now() + 1)
+  // The card that was finished last is on the first page, however old it is.
+  const page = async () => (await send('GET', '/state', { cookie })).data.cards.find(c => c.id === early.id)
+  assert.equal((await page()).finishedAt, card.finishedAt)
+  sql('DELETE FROM card_changes WHERE card=?', early.id)
+  assert.equal((await send('GET', '/record', { cookie })).data.cards[0].id, early.id)
+  card = (await send('PATCH', '/cards/' + early.id, { cookie, body: { revision: card.revision, status: 'review' } })).data
+  assert.equal(Object.hasOwn(card, 'finishedAt'), false)
+  assert.equal(Object.hasOwn(await page(), 'finishedAt'), false)
+
+  const stage = await post('/stages', { name: 'QA', status: 'review' })
+  const newest = async () => {
+    const { at, ...change } = (await send('GET', `/cards/${early.id}/changes`, { cookie })).data.changes[0]
+    return change
+  }
+  card = (await send('PATCH', '/cards/' + early.id, { cookie, body: { revision: card.revision, stage: stage.id } })).data
+  // A service writes the status directly.
+  sql("UPDATE cards SET status='blocked',revision=revision+1 WHERE id=?", early.id)
+  assert.deepEqual(await newest(), { actor: '', revision: 5, status: 'blocked', stage: '' })
+  assert.equal(sql('SELECT count(*) AS n FROM card_stages').n, 0)
+  card = (await send('PATCH', '/cards/' + early.id, { cookie, body: { revision: 5, status: 'review', stage: stage.id } })).data
+  assert.deepEqual(await newest(), { actor: 'Owner', revision: 6, status: 'review', stage: 'QA' })
+  assert.equal((await send('DELETE', '/stages/' + stage.id, { cookie })).status, 200)
+  assert.deepEqual(await newest(), { actor: 'Owner', revision: 6, stage: '' })
+})
+
+test('an older board gets the finish date and the record in place', async t => {
+  const { send, workspace, reopen, sql, dbPath } = await recordSetup(t)
+  const cookie = await workspace()
+  const card = (await send('POST', '/cards', { cookie, body: { title: 'Old', status: 'done' } })).data
+  reopen(() => {
+    const db = new DatabaseSync(dbPath)
+    try {
+      db.exec(`DROP TRIGGER record_new_card; DROP TRIGGER record_card_change; DROP TABLE card_changes;
+        DROP INDEX finished_cards; ALTER TABLE cards DROP COLUMN finishedAt`)
+    } finally { db.close() }
+  })
+  const { data } = await send('GET', '/record', { cookie })
+  assert.deepEqual(data.cards.map(c => [c.id, Object.hasOwn(c, 'finishedAt')]), [[card.id, false]])
+  assert.equal(sql('SELECT count(*) AS n FROM card_changes').n, 0)
+})
+
+async function feedSetup(t, options) {
+  const context = await recordSetup(t, options)
+  const { send, workspace, enroll } = context
+  const cookie = await workspace()
+  const lead = await enroll(cookie, 'Lead', 'coordinator'), river = await enroll(cookie, 'River')
+  const { workspaceId } = (await send('GET', '/state', { cookie })).data
+  const owner = { cookie, headers: { 'x-cohort-id': workspaceId } }
+  const made = await send('POST', '/feeds', { ...owner, body: { name: 'Intake' } })
+  assert.equal(made.status, 201)
+  const feed = async (body, token = made.data.key, headers = {}) => send('POST', '/feed', { token, body, headers })
+  const cards = async () => (await send('GET', '/state', { cookie })).data.cards
+  return { ...context, cookie, owner, lead, river, key: made.data.key, id: made.data.id, feed, cards }
+}
+
+test('a card key merges by name, ignores a repeat, reports a gap and keeps the end of a finished source', async t => {
+  const { send, key, feed, cards, lead, cookie } = await feedSetup(t)
+  const card = { key: 'port:qt', title: 'Port to Qt', description: 'Files: a.glsl' }
+  const added = (await feed({ ...card, from: 'a1', to: 'b2' })).data
+  assert.deepEqual([added.result, added.last, added.card.status, added.card.revision], ['added', 'b2', 'ready', 1])
+  assert.deepEqual((await feed({ ...card, title: 'Other', from: 'a1', to: 'b2' })).data, { ...added, result: 'repeat' })
+  assert.deepEqual((await feed({ ...card, from: 'c3', to: 'd4' })).data, { ...added, result: 'gap' })
+  const merged = (await feed({ ...card, title: 'Port both', description: 'Files: a.glsl b.glsl', from: 'b2', to: 'c3' })).data
+  assert.deepEqual([merged.result, merged.last, merged.card.id, merged.card.title], ['merged', 'c3', added.card.id, 'Port both'])
+  assert.equal((await cards())[0].description, 'Files: a.glsl b.glsl\n\nSource: a1..c3')
+  assert.equal((await send('GET', `/cards/${added.card.id}/changes`, { cookie })).data.changes.at(-1).actor, 'Intake')
+
+  // The coordinator edits the waiting card. Later pushes keep that text and move only the source line.
+  const patch = async body => (await send('PATCH', '/cards/' + added.card.id, { ...lead, body })).data
+  await patch({ revision: 2, description: 'Do a.glsl first.\n\nSource: a1..c3' })
+  for (const [from, to] of [['c3', 'd4'], ['d4', 'e5']]) assert.equal((await feed({ ...card, from, to })).data.result, 'merged')
+  assert.equal((await cards())[0].description, 'Do a.glsl first.\n\nSource: a1..e5')
+  assert.equal((await cards())[0].title, 'Port both')
+
+  // Work starts. The next range becomes a card that waits for this one.
+  await patch({ revision: 5, status: 'working' })
+  const next = (await feed({ ...card, from: 'e5', to: 'f6' })).data
+  assert.equal(next.result, 'added')
+  assert.notEqual(next.card.id, added.card.id)
+  assert.deepEqual((await cards()).find(c => c.id === next.card.id).dependsOn, [added.card.id])
+  await patch({ revision: 6, status: 'done' })
+  await send('PATCH', '/cards/' + next.card.id, { ...lead, body: { revision: 1, status: 'done' } })
+  assert.equal((await feed({ ...card, from: 'e5', to: 'f6' })).data.result, 'repeat')
+  const known = await send('GET', '/feed?key=port:qt', { token: key })
+  assert.deepEqual([known.data.result, known.data.last, known.data.card.status], ['known', 'f6', 'done'])
+  assert.equal((await feed({ ...card, from: 'b2', to: 'c3' })).data.result, 'gap')
+  assert.deepEqual((await feed({ ...card, from: 'f6', to: 'g7' })).data.result, 'added')
+  assert.equal((await send('GET', '/feed?key=nothing', { token: key })).data.result, 'unknown')
+  // Without a start the program says that the source does not continue.
+  assert.equal((await feed({ ...card, to: 'z9' })).data.result, 'merged')
+})
+
+test('Epic 2 Card 1: POST /feed baseline:true seeds quietly, ignores known keys, and preserves A->B->A steps with from', async t => {
+  const { send, key, feed, cards, lead } = await feedSetup(t)
+
+  // Non-boolean baseline is rejected with 400.
+  assert.equal((await feed({ key: 'sweep:dns', to: 'hashA', baseline: 'true' })).status, 400)
+  assert.equal((await feed({ key: 'sweep:dns', to: 'hashA', baseline: 1 })).status, 400)
+
+  // Baseline on a new key saves the value without creating any card or watch event.
+  const base = await feed({ key: 'sweep:dns', to: 'hashA', baseline: true })
+  assert.equal(base.status, 200)
+  assert.deepEqual(base.data, { result: 'baseline', last: 'hashA', card: null })
+  assert.equal((await cards()).length, 0)
+  assert.deepEqual((await send('GET', '/feed?key=sweep:dns', { token: key })).data, { result: 'known', last: 'hashA', card: null })
+
+  // Same value after baseline returns repeat and creates no card.
+  const quiet = await feed({ key: 'sweep:dns', from: 'hashA', to: 'hashA', title: 'DNS changed', description: 'Unchanged' })
+  assert.equal(quiet.status, 200)
+  assert.deepEqual(quiet.data, { result: 'repeat', last: 'hashA', card: null })
+  assert.equal((await cards()).length, 0)
+
+  // Baseline on an already-known key changes nothing.
+  const knownBase = await feed({ key: 'sweep:dns', to: 'hashZ', baseline: true })
+  assert.equal(knownBase.status, 200)
+  assert.deepEqual(knownBase.data, { result: 'baseline', last: 'hashA', card: null })
+  assert.equal((await cards()).length, 0)
+
+  // State moves A -> B: creates exactly one card.
+  const toB = await feed({ key: 'sweep:dns', from: 'hashA', to: 'hashB', title: 'DNS changed', description: 'Moved to B' })
+  assert.equal(toB.status, 200)
+  assert.equal(toB.data.result, 'added')
+  assert.equal(toB.data.last, 'hashB')
+  assert.equal((await cards()).length, 1)
+  assert.equal((await cards())[0].description, 'Moved to B\n\nSource: hashA..hashB')
+
+  // State flips back B -> A while card waits: merges and keeps B visible in the card text!
+  const backToA = await feed({ key: 'sweep:dns', from: 'hashB', to: 'hashA', title: 'DNS returned', description: 'Returned to A' })
+  assert.equal(backToA.status, 200)
+  assert.equal(backToA.data.result, 'merged')
+  assert.equal(backToA.data.last, 'hashA')
+  assert.equal(backToA.data.card.id, toB.data.card.id)
+  assert.equal((await cards())[0].description, 'Returned to A\n\nSource: hashA..hashB..hashA')
+
+  // Human edits the waiting card; subsequent A -> C replaces Source: hashA..hashB..hashA cleanly with Source: hashA..hashC.
+  await send('PATCH', '/cards/' + toB.data.card.id, {
+    ...lead,
+    body: { revision: backToA.data.card.revision, description: 'Investigate DNS flap.\n\nSource: hashA..hashB..hashA' },
+  })
+  const toC = await feed({ key: 'sweep:dns', from: 'hashA', to: 'hashC', title: 'DNS changed again', description: 'Moved to C' })
+  assert.equal(toC.data.result, 'merged')
+  assert.equal((await cards())[0].description, 'Investigate DNS flap.\n\nSource: hashA..hashC')
+})
+
+test('a card key lists its own open cards', async t => {
+  const { send, key, feed, lead, owner } = await feedSetup(t)
+  const one = (await feed({ key: 'one', title: 'One', to: '1' })).data.card
+  const two = (await feed({ key: 'two', title: 'Two', to: '1' })).data.card
+  // The list holds the newest open card of each name of this key and nothing else.
+  const open = async () => (await send('GET', '/feed', { token: key })).data.open
+  await send('POST', '/cards', { ...lead, body: { title: 'By hand' } })
+  const other = await send('POST', '/feeds', { ...owner, body: { name: 'Other' } })
+  await feed({ key: 'one', title: 'Foreign', to: '1' }, other.data.key)
+  assert.deepEqual(await open(), [{ key: 'one', last: '1', card: one }, { key: 'two', last: '1', card: two }])
+  const three = (await feed({ key: 'list', title: 'First', to: '1' })).data.card
+  await send('PATCH', '/cards/' + three.id, { ...lead, body: { revision: 1, status: 'working' } })
+  const four = (await feed({ key: 'list', title: 'Second', to: '2' })).data.card
+  assert.deepEqual((await open()).slice(2), [{ key: 'list', last: '2', card: four }])
+  await send('PATCH', '/cards/' + three.id, { ...lead, body: { revision: 2, status: 'done' } })
+  await send('PATCH', '/cards/' + four.id, { ...lead, body: { revision: 1, status: 'done' } })
+  assert.equal((await open()).length, 2)
+
+  // Two runs read the same list. The second one hears that it changed and adds nothing.
+  const { version } = (await send('GET', '/feed', { token: key })).data
+  const first = (await feed({ key: 'run-1', title: 'Run 1', to: '1', version })).data
+  assert.deepEqual([first.result, first.version === version], ['added', false])
+  const second = (await feed({ key: 'run-2', title: 'Run 2', to: '1', version })).data
+  assert.deepEqual([second.result, second.last, second.card, second.version], ['changed', null, null, first.version])
+  assert.equal((await feed({ key: 'run-1', title: 'Run 1', to: '1', version })).data.result, 'repeat')
+  assert.equal((await feed({ key: 'run-2', title: 'Run 2', to: '1', version: second.version, dependsOn: ['run-1'] })).data.result, 'added')
+
+  // A waiting card takes the next range. When work on it starts, the list changes, and it stays so in Ready.
+  let list = (await send('GET', '/feed', { token: key })).data
+  assert.ok(list.open.every(row => row.card.waiting))
+  const next = { key: 'run-1', title: 'Run 1', to: '2', version: list.version }
+  await send('PATCH', '/cards/' + first.card.id, { ...lead, body: { revision: 1, status: 'working' } })
+  await send('PATCH', '/cards/' + first.card.id, { ...lead, body: { revision: 2, status: 'ready' } })
+  assert.equal((await feed(next)).data.result, 'changed')
+  list = (await send('GET', '/feed', { token: key })).data
+  assert.deepEqual(list.open.filter(row => !row.card.waiting).map(row => row.key), ['run-1'])
+  const third = (await feed({ ...next, version: list.version, dependsOn: ['run-2'] })).data
+  assert.deepEqual([third.result, third.card.waiting], ['added', true])
+  // A long text that a person wrote has no room, so that card does not wait for a range.
+  await send('PATCH', '/cards/' + third.card.id, { ...lead, body: { revision: 1, description: 'x'.repeat(3789) } })
+  assert.equal((await feed({ ...next, to: '3', version: third.version })).data.result, 'changed')
+})
+
+test('a card key withdraws only its own waiting card and names dependencies by its own names', async t => {
+  const { send, key, feed, cards, lead } = await feedSetup(t)
+  const one = (await feed({ key: 'one', title: 'One', to: '1' })).data.card
+  const two = (await feed({ key: 'two', title: 'Two', to: '1', dependsOn: ['one'] })).data.card
+  assert.deepEqual((await cards()).find(c => c.id === two.id).dependsOn, [one.id])
+  for (const dependsOn of [['none'], ['three'], [one.id], 'one']) {
+    assert.equal((await feed({ key: 'three', title: 'Three', to: '1', dependsOn })).status, 400)
+  }
+  const withdraw = name => send('DELETE', '/feed?key=' + name, { token: key })
+  assert.equal((await withdraw('one')).status, 409)
+  const gone = await withdraw('two')
+  assert.deepEqual([gone.status, gone.data], [200, { result: 'withdrawn', last: '1', card: null }])
+  assert.equal((await withdraw('two')).status, 404)
+  assert.equal((await feed({ key: 'two', title: 'Two', to: '1' })).data.result, 'repeat')
+  await send('PATCH', '/cards/' + one.id, { ...lead, body: { revision: 1, status: 'working' } })
+  assert.equal((await withdraw('one')).status, 409)
+  assert.equal((await cards()).length, 1)
+})
+
+test('a card key does nothing else, and stops when it is replaced or removed', async t => {
+  const { send, workspace, key, id, feed, cards, lead, river, owner, cookie, sql } = await feedSetup(t)
+  const own = (await feed({ key: 'one', title: 'One', to: '1' })).data.card
+  const token = { token: key }
+  for (const [method, path, body] of [['GET', '/state'], ['GET', '/messages'], ['POST', '/messages', { to: lead.id, body: 'Hi' }],
+    ['GET', '/record'], ['GET', `/cards/${own.id}/changes`], ['POST', '/cards', { title: 'X' }], ['PATCH', '/cards/' + own.id, { revision: 1, status: 'done' }],
+    ['DELETE', `/cards/${own.id}?revision=1`], ['DELETE', '/members/' + river.id], ['GET', '/skills'], ['POST', '/stages', { name: 'S', status: 'done' }],
+    ['POST', '/feeds', { name: 'Y' }], ['DELETE', '/feeds/' + id], ['POST', '/pairing', {}], ['PATCH', '/workspace', { name: 'Z' }], ['GET', '/channel']]) {
+    assert.equal((await send(method, path, { ...token, body })).status, 401, method + ' ' + path)
+  }
+  // The key cannot set what a person decides, or the fields of another writer.
+  for (const field of [{ status: 'done' }, { assignee: river.id }, { evidence: 'x' }, { stage: '' }, { revision: 1 }]) {
+    assert.equal((await feed({ key: 'one', title: 'One', to: '2', ...field })).status, 400)
+  }
+  // Agents and strangers cannot make or use a key. Another key does not see this one's names.
+  for (const who of [lead, river]) assert.equal((await send('POST', '/feeds', { token: who.token, body: { name: 'Mine' } })).status, 403)
+  assert.equal((await send('GET', '/feed?key=one', { token: lead.token })).status, 401)
+  assert.equal((await send('GET', '/feed?key=one', { cookie })).status, 404)
+  const second = (await send('POST', '/feeds', { ...owner, body: { name: 'Second' } })).data
+  assert.equal((await send('GET', '/feed?key=one', { token: second.key })).data.result, 'unknown')
+  assert.equal((await send('DELETE', '/feed?key=one', { token: second.key })).status, 404)
+  assert.equal((await send('POST', '/feeds', { ...owner, body: { name: 'intake' } })).status, 409)
+  const stranger = await workspace()
+  assert.notEqual((await send('DELETE', '/feeds/' + id, { cookie: stranger })).status, 200)
+  // The key itself is never stored or listed.
+  const state = JSON.stringify((await send('GET', '/state', { cookie })).data)
+  assert.ok(!state.includes(key) && state.includes('"Intake"'))
+  assert.equal(sql('SELECT digest FROM feeds WHERE id=?', id).digest, createHash('sha256').update(key).digest('hex'))
+  const leadState = (await send('GET', '/state', { token: lead.token })).data
+  assert.equal(leadState.feeds, undefined)
+  assert.equal(JSON.stringify(leadState).includes(key), false)
+  assert.equal(JSON.stringify(leadState).includes('Second'), false)
+  assert.equal(leadState.cards.filter(c => Object.hasOwn(c, 'program')).length, 1)
+  assert.equal(leadState.cards.find(c => c.id === own.id).program, 'Intake')
+
+  const fresh = (await send('POST', '/feeds/' + id, { ...owner, body: {} })).data.key
+  assert.equal((await feed({ key: 'one', title: 'One', to: '2' })).status, 401)
+  assert.equal((await feed({ key: 'one', title: 'One', from: '1', to: '2' }, fresh)).data.result, 'merged')
+  assert.equal((await send('DELETE', '/feeds/' + id, owner)).status, 200)
+  assert.equal((await feed({ key: 'one', title: 'One', to: '3' }, fresh)).status, 401)
+  assert.equal(sql('SELECT count(*) AS n FROM recent_keys').n >= 2, true)
+  assert.equal((await cards()).length, 1)
+})
+
+test('a card key has a limit of waiting cards and an allowance of its own', async t => {
+  const { send, feed, key, id, sql, cookie, lead } = await feedSetup(t)
+  await feed({ key: 'first', title: 'First', to: '1' })
+  sql(`WITH RECURSIVE n(i) AS (SELECT 1 UNION ALL SELECT i+1 FROM n WHERE i<499)
+    INSERT INTO cards(id,workspace,title,description,status,assignee,dependsOn,revision,evidence,"commit")
+    SELECT 'f'||i,(SELECT workspace FROM feeds WHERE id=?),'t','','ready','','[]',1,'','' FROM n RETURNING id`, id)
+  sql("INSERT INTO feed_cards(card,feed,name,first,last,text) SELECT id,?,id,'','1','' FROM cards WHERE id LIKE 'f%' AND length(id)<5 RETURNING name", id)
+  assert.equal((await feed({ key: 'more', title: 'More', to: '1' })).status, 409)
+  assert.equal((await feed({ key: 'first', title: 'First', from: '1', to: '2' })).data.result, 'merged')
+  assert.equal((await send('POST', '/cards', { ...lead, body: { title: 'By hand' } })).status, 201)
+  let last
+  for (let i = 0; i < 125 && last !== 429; i++) last = (await send('GET', '/feed?key=first', { token: key })).status
+  assert.equal(last, 429)
+  assert.equal((await send('GET', '/state', { cookie })).status, 200)
+})
+
+test('a card key keeps its board alive, spends no allowance of the members and leaves started work alone', async t => {
+  const { send, feed, key, cookie, lead, river, cards, owner, sql } = await feedSetup(t, { trustProxy: true })
+  const day = 24 * 60 * 60_000, expiry = () => (sql('SELECT max(expires) AS at FROM workspaces').at - Date.now()) / day
+  assert.ok(expiry() <= 1)
+  const one = (await feed({ key: 'a', title: 'A1', to: '1' })).data.card
+  assert.ok(expiry() > 29)
+  assert.equal((await send('DELETE', '/feed?key=a', { token: key })).status, 200)
+  assert.ok(expiry() <= 1)
+  assert.equal((await cards()).length, 0)
+
+  // Work began and went back to Ready. The program can neither withdraw it nor change it.
+  const first = (await feed({ key: 'a', title: 'A1', description: 'Files: a', from: '1', to: '2' })).data.card
+  assert.notEqual(first.id, one.id)
+  const patch = async (id, body) => (await send('PATCH', '/cards/' + id, { ...lead, body })).data
+  await patch(first.id, { revision: 1, status: 'working', evidence: 'Half done' })
+  await patch(first.id, { revision: 2, status: 'ready' })
+  assert.equal((await send('DELETE', '/feed?key=a', { token: key })).status, 409)
+  const second = (await feed({ key: 'a', title: 'A2', from: '2', to: '3' })).data
+  assert.equal(second.result, 'added')
+  // The follow-up leaves. Its name still holds the card that is open.
+  assert.equal((await send('DELETE', '/feed?key=a', { token: key })).data.card.id, first.id)
+  const third = (await feed({ key: 'a', title: 'A3', from: '3', to: '4' })).data.card
+  const b = (await feed({ key: 'b', title: 'B', to: '1', dependsOn: ['a'] })).data.card
+  const depends = async id => (await cards()).find(c => c.id === id).dependsOn
+  assert.deepEqual([await depends(third.id), await depends(b.id)], [[first.id], [third.id]])
+
+  // An assignment is not an edit of the text.
+  await patch(b.id, { revision: 1, assignee: river.id })
+  await feed({ key: 'b', title: 'B two', description: 'Files: a b', from: '1', to: '2' })
+  const merged = (await cards()).find(c => c.id === b.id)
+  assert.deepEqual([merged.title, merged.description, merged.assignee], ['B two', 'Files: a b\n\nSource: 2', river.id])
+  // An edited text that has no room for the source line stays whole.
+  await patch(b.id, { revision: merged.revision, description: 'x'.repeat(4000) })
+  assert.equal((await feed({ key: 'b', title: 'B three', from: '2', to: '3' })).data.result, 'added')
+  assert.equal((await cards()).find(c => c.id === b.id).description.length, 4000)
+
+  // The follow-up can leave. The card that a person edited stays.
+  assert.equal((await send('DELETE', '/feed?key=b', { token: key })).status, 200)
+  assert.equal((await send('DELETE', '/feed?key=b', { token: key })).status, 409)
+
+  // Dependencies that are done make room for new ones.
+  for (let round = 0; round < 2; round++) {
+    const names = Array.from({ length: 20 }, (_, i) => `d${round}-${i}`)
+    for (const name of names) await feed({ key: name, title: name, to: '1' })
+    assert.equal((await feed({ key: 'many', title: 'Many', to: String(round), dependsOn: names })).status, 200)
+    for (const c of await cards()) if (/^d\d/.test(c.title) && c.status !== 'done') {
+      sql("UPDATE cards SET status='done',revision=revision+1 WHERE id=?", c.id)
+    }
+  }
+  // Two busy keys leave the members their own allowance.
+  const other = (await send('POST', '/feeds', { ...owner, body: { name: 'Second' } })).data.key
+  const from = address => ({ 'x-forwarded-for': address })
+  for (let i = 0; i < 121; i++) await Promise.all([[key, '192.0.2.1'], [other, '192.0.2.2']]
+    .map(([token, address]) => feed({ key: 'a', title: 'A', to: '4' }, token, from(address))))
+  assert.equal((await feed({ key: 'a', title: 'A', to: '4' }, other, from('192.0.2.2'))).status, 429)
+  assert.equal((await send('POST', '/cards', { ...lead, body: { title: 'By hand' } })).status, 201)
+  assert.equal((await send('GET', '/state', { cookie })).status, 200)
+})
+
+test('a card for any cloud worker waits as Ready and never belongs to a person', async t => {
+  const { send, workspace, enroll, sql } = await recordSetup(t)
+  const cookie = await workspace()
+  const lead = await enroll(cookie, 'Lead', 'coordinator'), river = await enroll(cookie, 'River')
+  const add = body => send('POST', '/cards', { ...lead, body: { title: 'Any', assignee: 'cloud', ...body } })
+  assert.equal((await add()).status, 409)
+  const { workspaceId } = (await send('GET', '/state', { cookie })).data
+  sql("INSERT INTO members(id,workspace,name,role,lastSeen,digest) VALUES('w1',?,'Ash','cloud',1,'w1') RETURNING id", workspaceId)
+  let card = (await add({ status: 'working' })).data
+  assert.deepEqual([card.status, card.assignee], ['ready', 'cloud'])
+  const patch = async (body, who = lead) => send('PATCH', '/cards/' + card.id, { ...who, body: { revision: card.revision, ...body } })
+  assert.equal((await patch({ status: 'working' }, river)).status, 403)
+  // A card that waits for an approval keeps its address.
+  card = (await patch({ status: 'blocked' })).data
+  assert.equal(card.assignee, 'cloud')
+  card = (await patch({ status: 'done' })).data
+  assert.equal(card.assignee, '')
+  const { changes } = (await send('GET', `/cards/${card.id}/changes`, { cookie })).data
+  assert.deepEqual(changes.map(c => c.assignee), ['', undefined, 'Next free worker'])
+  const waits = (await add()).data
+  sql("DELETE FROM members WHERE id='w1' RETURNING id")
+  assert.equal(sql('SELECT assignee FROM cards WHERE id=?', waits.id).assignee, '')
+})
+
+test('the weekly flow counts every card once in each week and follows it from state to state', async t => {
+  const { send, workspace, sql } = await recordSetup(t)
+  const cookie = await workspace(), other = await workspace()
+  const flow = async (who = cookie) => (await send('GET', '/record/flow', { cookie: who })).data.weeks
+  assert.deepEqual(await flow(), [])
+  const add = async (title, history) => {
+    const { id } = (await send('POST', '/cards', { cookie, body: { title } })).data
+    sql('DELETE FROM card_changes WHERE card=? RETURNING id', id)
+    for (const [days, status] of history) {
+      sql(`INSERT INTO card_changes(workspace,card,at,revision,status) SELECT workspace,id,?,1,? FROM cards WHERE id=? RETURNING id`,
+        Date.now() - days * 86400000, status, id)
+    }
+    sql('DROP TRIGGER IF EXISTS record_card_change')
+    sql('UPDATE cards SET status=? WHERE id=? RETURNING id', history.at(-1)?.[1] ?? 'ready', id)
+    return id
+  }
+  // One week alone.
+  await add('New', [[1, 'ready']])
+  let weeks = await flow()
+  assert.deepEqual(weeks.map(w => [w.cards, w.moves]), [[{ ready: 1 }, []]])
+  assert.ok(Math.abs(weeks[0].until - Date.now()) < 60000)
+
+  await add('Steady', [[20, 'ready'], [13, 'working'], [12, 'blocked'], [10, 'working'], [2, 'done']])
+  await add('Twice', [[17, 'done'], [4, 'done']])
+  // Finished, opened again and finished again in later weeks.
+  await add('Again', [[20, 'done'], [9, 'ready'], [3, 'done']])
+  // Finished before the first week of the chart.
+  await add('Old', [[200, 'ready'], [150, 'done']])
+  // A card without history counts from today.
+  await add('Unknown', [])
+  weeks = await flow()
+  assert.deepEqual(weeks.map(w => w.cards), [
+    { ready: 1, done: 2 }, { working: 1, ready: 1 }, { ready: 2, done: 2 },
+  ])
+  const moves = weeks.map(w => w.moves.map(m => [m.from, m.to, m.cards].join()).sort())
+  assert.deepEqual(moves, [[], ['done,ready,1', 'ready,working,1'], ['ready,done,1', 'working,done,1']])
+  assert.deepEqual(await flow(other), [])
+  assert.equal((await send('GET', '/record/flow')).status, 401)
+})
+
+test('the weekly flow reports intra-week status changes and historyLimitBytes without card titles', async t => {
+  const { send, workspace, enroll, sql } = await recordSetup(t)
+  const cookie = await workspace()
+  const member = await enroll(cookie, 'Scout')
+  const empty = (await send('GET', '/record/flow', member)).data
+  assert.deepEqual(empty, { weeks: [], historyLimitBytes: 32 * 1024 * 1024 })
+
+  const secretTitle = 'UniqueSecretCardTitle991'
+  const { id } = (await send('POST', '/cards', { cookie, body: { title: secretTitle } })).data
+  const patch = async (revision, status) =>
+    assert.equal((await send('PATCH', `/cards/${id}`, { cookie, body: { revision, status } })).status, 200)
+  await patch(1, 'working')
+  await patch(2, 'review')
+  await patch(3, 'working')
+  await patch(4, 'review')
+  await patch(5, 'done')
+  // A repeated status row (such as from an import) must never count as a change.
+  sql(`INSERT INTO card_changes(workspace,card,at,revision,status) SELECT workspace,id,?,6,'done' FROM cards WHERE id=? RETURNING id`,
+    Date.now(), id)
+  // A pre-window transition (>12 weeks ago) must not leak into any week's changes.
+  const { id: oldId } = (await send('POST', '/cards', { cookie, body: { title: 'Ancient' } })).data
+  sql('DELETE FROM card_changes WHERE card=? RETURNING id', oldId)
+  sql(`INSERT INTO card_changes(workspace,card,at,revision,status) SELECT workspace,id,?,1,'ready' FROM cards WHERE id=? RETURNING id`,
+    Date.now() - 200 * 86400000, oldId)
+  sql(`INSERT INTO card_changes(workspace,card,at,revision,status) SELECT workspace,id,?,2,'done' FROM cards WHERE id=? RETURNING id`,
+    Date.now() - 150 * 86400000, oldId)
+  sql('UPDATE cards SET status=? WHERE id=? RETURNING id', 'done', oldId)
+
+  const res = await send('GET', '/record/flow', member)
+  assert.equal(res.status, 200)
+  assert.equal(res.data.historyLimitBytes, 32 * 1024 * 1024)
+  assert.equal(res.data.weeks.length, 1)
+  const week = res.data.weeks[0]
+  assert.deepEqual(week.cards, { done: 1 })
+  assert.deepEqual(week.moves, [])
+  assert.deepEqual(week.changes, {
+    'ready>working': 1,
+    'working>review': 2,
+    'review>working': 1,
+    'review>done': 1,
+  })
+  const raw = JSON.stringify(res.data)
+  assert.ok(!raw.includes(secretTitle), 'flow response must never include card titles')
+  assert.ok(!raw.includes('Ancient'), 'flow response must never include older card titles')
+  for (const [key, count] of Object.entries(week.changes)) {
+    assert.match(key, /^(ready|working|blocked|review|done)>(ready|working|blocked|review|done)$/)
+    assert.ok(Number.isInteger(count) && count > 0)
+  }
+})
+
+test('feed-created cards carry non-spoofable program name across views, edits, key deletion and DB migration while human cards omit it', async t => {
+  const { send, workspace, enroll, reopen, sql, dbPath } = await recordSetup(t)
+  const cookie = await workspace()
+  const lead = await enroll(cookie, 'Lead', 'coordinator')
+  const { workspaceId } = (await send('GET', '/state', { cookie })).data
+  const owner = { cookie, headers: { 'x-cohort-id': workspaceId } }
+
+  // Human and agent cards must strictly omit "program" and reject client-supplied "program".
+  const bad = await send('POST', '/cards', { ...owner, body: { title: 'Spoof', program: 'Fake' } })
+  assert.equal(bad.status, 400)
+  const humanCard = (await send('POST', '/cards', { ...owner, body: { title: 'HumanCardUnique' } })).data
+  assert.equal(Object.hasOwn(humanCard, 'program'), false)
+  const agentCard = (await send('POST', '/cards', { ...lead, body: { title: 'AgentCardUnique' } })).data
+  assert.equal(Object.hasOwn(agentCard, 'program'), false)
+
+  // Card key creates a card carrying "program": NAME across every card view.
+  const feedCreated = (await send('POST', '/feeds', { ...owner, body: { name: 'MonitorBot' } })).data
+  const feedId = feedCreated.id
+  const feedRes = await send('POST', '/feed', {
+    token: feedCreated.key,
+    body: { key: 'health', title: 'FeedCardUnique', description: 'Check sensor', to: 'v1' },
+  })
+  assert.equal(feedRes.status, 200)
+  const feedCardId = feedRes.data.card.id
+
+  const fullState = (await send('GET', '/state', lead)).data.cards
+  const briefState = (await send('GET', '/state?brief=1', lead)).data.cards
+  const singleFeed = (await send('GET', `/cards/${feedCardId}`, lead)).data
+  const singleHuman = (await send('GET', `/cards/${humanCard.id}`, lead)).data
+  assert.equal(fullState.find(c => c.id === feedCardId).program, 'MonitorBot')
+  assert.equal(briefState.find(c => c.id === feedCardId).program, 'MonitorBot')
+  assert.equal(singleFeed.program, 'MonitorBot')
+  assert.equal(Object.hasOwn(fullState.find(c => c.id === humanCard.id), 'program'), false)
+  assert.equal(Object.hasOwn(briefState.find(c => c.id === humanCard.id), 'program'), false)
+  assert.equal(Object.hasOwn(singleHuman, 'program'), false)
+
+  // Search carries "program" on feed cards and omits it on human cards.
+  const searchFeed = (await send('GET', '/search?q=FeedCardUnique&type=cards', lead)).data.results
+  assert.equal(searchFeed[0].program, 'MonitorBot')
+  const searchHuman = (await send('GET', '/search?q=HumanCardUnique&type=cards', lead)).data.results
+  assert.equal(Object.hasOwn(searchHuman[0], 'program'), false)
+
+  // Editing and finishing a feed card preserves "program", and PATCH rejects client-supplied "program".
+  const badPatch = await send('PATCH', `/cards/${humanCard.id}`, { ...owner, body: { revision: 1, program: 'Spoof' } })
+  assert.equal(badPatch.status, 400)
+  const patched = (await send('PATCH', `/cards/${feedCardId}`, { ...owner, body: { revision: 1, status: 'done', title: 'FeedCardEdited' } })).data
+  assert.equal(patched.program, 'MonitorBot')
+  const recordCards = (await send('GET', '/record', lead)).data.cards
+  assert.equal(recordCards.find(c => c.id === feedCardId).program, 'MonitorBot')
+
+  // Legacy migration backfills card_programs from feed_cards JOIN feeds and leaves human cards without program.
+  reopen(() => {
+    const db = new DatabaseSync(dbPath)
+    try {
+      db.exec('DELETE FROM card_programs')
+    } finally { db.close() }
+  })
+  assert.equal((await send('GET', `/cards/${feedCardId}`, lead)).data.program, 'MonitorBot')
+  assert.equal(Object.hasOwn((await send('GET', `/cards/${humanCard.id}`, lead)).data, 'program'), false)
+
+  // Deleting the card key keeps "program" on already-created cards so provenance is never erased.
+  assert.equal((await send('DELETE', `/feeds/${feedId}`, owner)).status, 200)
+  assert.equal((await send('GET', `/cards/${feedCardId}`, lead)).data.program, 'MonitorBot')
+  assert.equal(sql('SELECT name FROM card_programs WHERE card=?', feedCardId).name, 'MonitorBot')
+
+  // Workshop archive frontmatter includes program on feed cards and omits it on human cards.
+  const archRes = await send('GET', '/record/archive.zip', owner)
+  assert.equal(archRes.status, 200)
+  const buf = archRes.archive
+  const entries = new Map()
+  for (let off = 0; off + 30 <= buf.length && buf.readUInt32LE(off) === 0x04034b50; ) {
+    const compSize = buf.readUInt32LE(off + 18)
+    const nameLen = buf.readUInt16LE(off + 26)
+    const extraLen = buf.readUInt16LE(off + 28)
+    const name = buf.subarray(off + 30, off + 30 + nameLen).toString('utf8')
+    const dataStart = off + 30 + nameLen + extraLen
+    entries.set(name, buf.subarray(dataStart, dataStart + compSize).toString('utf8'))
+    off = dataStart + compSize
+  }
+  const feedEntry = [...entries.entries()].find(([k]) => k.includes(feedCardId.slice(0, 8)))?.[1] ?? ''
+  const humanEntry = [...entries.entries()].find(([k]) => k.includes(humanCard.id.slice(0, 8)))?.[1] ?? ''
+  assert.match(feedEntry, /\nprogram: "MonitorBot"\n/)
+  assert.doesNotMatch(humanEntry, /\nprogram: /)
+})
+
+test('a card that is older than its history keeps its place in the past weeks', async t => {
+  const { send, workspace, reopen, sql, dbPath } = await recordSetup(t)
+  const cookie = await workspace()
+  const add = async (title, status) => (await send('POST', '/cards', { cookie, body: { title, status } })).data
+  const still = await add('Still'), moved = await add('Moved'), old = await add('Old', 'done')
+  reopen(() => {
+    const db = new DatabaseSync(dbPath)
+    try {
+      db.exec(`DROP TRIGGER record_new_card; DROP TRIGGER record_card_change; DROP TABLE card_changes;
+        DROP INDEX finished_cards; ALTER TABLE cards DROP COLUMN finishedAt`)
+    } finally { db.close() }
+  })
+  // The history starts with the state of each open card. That entry is not a change.
+  assert.equal(sql('SELECT count(*) AS n FROM card_changes').n, 2)
+  assert.deepEqual((await send('GET', `/cards/${still.id}/changes`, { cookie })).data.changes, [])
+  assert.equal(sql('SELECT count(*) AS n FROM card_changes WHERE card=?', old.id).n, 0)
+  sql('UPDATE card_changes SET at=at-15*86400000 RETURNING id')
+  assert.equal((await send('PATCH', '/cards/' + moved.id, { cookie, body: { revision: 1, status: 'working' } })).status, 200)
+  const flow = async () => (await send('GET', '/record/flow', { cookie })).data.weeks.map(w => w.cards)
+  const weeks = [{ ready: 2 }, { ready: 2 }, { ready: 1, working: 1 }]
+  assert.deepEqual(await flow(), weeks)
+  // A second start adds nothing.
+  reopen()
+  assert.equal(sql('SELECT count(*) AS n FROM card_changes').n, 3)
+  // The limit of the history can remove the entry of a card that does not move.
+  sql('DELETE FROM card_changes WHERE card=? RETURNING id', still.id)
+  assert.deepEqual(await flow(), weeks)
+  reopen()
+  assert.deepEqual(await flow(), weeks)
+})
+
+test('leadership answers with no row, no eligible voters and a retired coordinator', async t => {
+  const { send, workspace, enroll, dbPath, reopen } = await setup(t)
+  const cookie = await workspace()
+  const empty = await workspace()
+  const { workspaceId } = (await send('GET','/state',{cookie:empty})).data
+  reopen(() => {
+    const db = new DatabaseSync(dbPath)
+    try { db.exec(`DELETE FROM leadership WHERE workspace='${workspaceId}'`) } finally { db.close() }
+  })
+  assert.deepEqual((await send('GET','/state',{cookie:empty})).data.leadership,{term:0,coordinatorId:null})
+  const lead = await enroll(cookie,'Lead','coordinator')
+  const a = await enroll(cookie,'A')
+  const b = await enroll(cookie,'B')
+  const state = async who => (await send('GET','/state',who)).data.leadership
+  const owner = { cookie, headers:{ 'x-cohort-id':(await send('GET','/state',{cookie})).data.workspaceId } }
+  for (const who of [a,b]) {
+    assert.equal((await send('POST','/rotation',{...owner,body:{memberId:who.id,draining:true}})).status,200)
+  }
+  const { term } = await state({cookie})
+  assert.equal((await send('POST','/step-down',{...lead,body:{term}})).status,200)
+  const quiet = await state({cookie})
+  assert.equal(quiet.coordinatorId,null)
+  assert.equal(quiet.election,undefined)
+  for (const who of [a,b,lead]) {
+    const view = await state(who)
+    assert.equal(view.election,undefined)
+    assert.equal(view.ballot,undefined)
+  }
+  assert.equal((await send('POST','/rotation',{...owner,body:{memberId:b.id,draining:false}})).status,200)
+  const open = await state(b)
+  assert.equal(open.election.reason,'vacant')
+  assert.equal(open.election.required,1)
+  assert.equal(open.ballot,b.id)
+  assert.equal((await state(a)).ballot,undefined)
+  assert.equal((await state(lead)).ballot,undefined)
+  assert.equal((await send('POST','/votes',{...b,body:{term:open.term,candidate:b.id}})).status,200)
+  assert.equal((await state(b)).coordinatorId,b.id)
+})
+
+test('an exact coordinator timeout opens a ballot that a deadline retires once', async t => {
+  let now = Date.now()
+  t.mock.method(Date,'now',()=>now)
+  const { send, workspace, enroll } = await setup(t)
+  const cookie = await workspace()
+  const lead = await enroll(cookie,'Lead','coordinator')
+  const a = await enroll(cookie,'A')
+  const b = await enroll(cookie,'B')
+  const peek = async who=>(await send('GET','/state',who)).data.leadership
+  const { term } = await peek({cookie})
+  now += 899999
+  assert.equal((await peek({cookie})).election,undefined)
+  now++
+  const offline = await peek({cookie})
+  assert.equal(offline.election.reason,'offline')
+  assert.equal(offline.election.required,2)
+  assert.equal((await peek(a)).ballot,a.id)
+  assert.equal((await send('POST','/votes',{...a,body:{term,candidate:a.id}})).status,200)
+  const open = await peek({cookie})
+  assert.equal(open.election.candidate,a.id)
+  assert.equal(open.election.votes,1)
+  assert.equal(open.term,term)
+  now += 29999
+  assert.equal((await peek(b)).ballot,a.id)
+  assert.equal((await peek({cookie})).term,term)
+  now++
+  const stale = await peek({cookie})
+  assert.equal(stale.term,term+1)
+  assert.equal(stale.election.votes,0)
+  assert.equal(stale.election.candidate,null)
+  assert.equal(stale.election.reason,'offline')
+  assert.equal((await send('POST','/votes',{...b,body:{term,candidate:a.id}})).status,409)
+  assert.equal((await peek(a)).ballot,a.id)
+})
+
+test('resend reaches members only and a retired coordinator re-enters the roster', async t => {
+  const { send, workspace, enroll } = await setup(t)
+  const cookie = await workspace()
+  const lead = await enroll(cookie,'Lead','coordinator')
+  const a = await enroll(cookie,'A')
+  const b = await enroll(cookie,'B')
+  const state = async who => (await send('GET','/state',who)).data.leadership
+  const term = async () => (await state({cookie})).term
+  const vote = (who,candidate) => send('POST','/votes',{...who,body:{term:0,candidate}})
+  const cast = async (who,candidate) => {
+    const current = await state(who)
+    assert.equal(current.ballot,candidate)
+    return send('POST','/votes',{...who,body:{term:current.term,candidate}})
+  }
+  await send('POST','/messages',{...a,body:{to:lead.id,body:'Private request'}})
+  assert.equal((await send('POST','/coordinator',{cookie,body:{memberId:b.id,term:await term()}})).status,200)
+  assert.equal((await state(a)).resend,true)
+  assert.equal((await state({cookie})).resend,undefined)
+  assert.equal((await state(b)).resend,undefined)
+  const stepped = await send('POST','/step-down',{...b,body:{term:await term()}})
+  assert.equal(stepped.status,200)
+  // The step-down names B retired: two members stay eligible, so a majority is two.
+  const vacant = await state(a)
+  assert.equal(vacant.coordinatorId,null)
+  assert.equal(vacant.election.reason,'vacant')
+  assert.equal(vacant.election.required,2)
+  assert.equal(vacant.resend,true)
+  assert.equal(vacant.ballot,a.id)
+  const retired = await state(b)
+  assert.equal(retired.election.required,2)
+  assert.equal(retired.ballot,undefined)
+  assert.equal((await vote(b,a.id)).status,409)
+  assert.equal((await cast(lead,lead.id)).status,200)
+  assert.equal((await cast(a,lead.id)).status,200)
+  assert.equal((await state({cookie})).coordinatorId,lead.id)
+  // A new term retires the ballot and puts B back in the roster.
+  const resigned = await send('POST','/step-down',{...lead,body:{term:await term()}})
+  assert.equal(resigned.status,200)
+  const again = await state(b)
+  assert.equal(again.election.required,2)
+  assert.equal(again.ballot,b.id)
+  assert.equal((await state(a)).ballot,a.id)
+  assert.equal((await cast(b,b.id)).status,200)
+  assert.equal((await cast(a,b.id)).status,200)
+  assert.equal((await state({cookie})).coordinatorId,b.id)
+  assert.equal((await state(a)).resend,true)
+})
+
+test('optional per-card independent review gate enforces non-author verdicts bound to result and criteria', async t => {
+  const { send, workspace, enroll, reopen, dbPath } = await setup(t)
+  const cookie = await workspace()
+  const lead = await enroll(cookie, 'Lead', 'coordinator')
+  const author = await enroll(cookie, 'Author')
+  const reviewer = await enroll(cookie, 'Reviewer')
+  const stranger = await workspace()
+  const owner = { cookie, headers: { 'x-cohort-id': (await send('GET', '/state', { cookie })).data.workspaceId } }
+  const add = (who, body) => send('POST', '/cards', { ...who, body })
+  const edit = (who, card, body) => send('PATCH', '/cards/' + card.id, { ...who, body: { revision: card.revision, ...body } })
+  const review = (who, card, body) => send('POST', '/cards/' + card.id + '/reviews', { ...who, body: { revision: card.revision, ...body } })
+  const reviews = (who, card) => send('GET', '/cards/' + card.id + '/reviews', who)
+
+  // Separate tables leave the cards table columns unchanged for format-1 board export/import compatibility.
+  const db = new DatabaseSync(dbPath, { readOnly: true })
+  const columns = db.prepare('PRAGMA table_info(cards)').all().map(c => c.name)
+  db.close()
+  assert.deepEqual(columns, ['id', 'workspace', 'title', 'description', 'status', 'assignee', 'dependsOn', 'revision', 'evidence', 'commit', 'finishedAt'])
+
+  // Ungated cards keep default solo closure without review metadata.
+  const ungated = (await add(lead, { title: 'Docs', assignee: author.id })).data
+  assert.equal('reviewRequired' in ungated, false)
+  assert.equal('review' in ungated, false)
+  assert.equal((await edit(author, ungated, { status: 'done' })).status, 200)
+
+  // Cannot create a gated card directly in done, and members cannot change reviewRequired.
+  assert.equal((await add(lead, { title: 'Premature', status: 'done', reviewRequired: true })).status, 409)
+  assert.equal((await add(lead, { title: 'Bad policy', reviewRequired: 'yes' })).status, 400)
+  let gated = (await add(lead, { title: 'Ship parser', description: 'V1 criteria', assignee: author.id, reviewRequired: true })).data
+  assert.equal(gated.reviewRequired, true)
+  assert.deepEqual(gated.review, { state: 'pending', count: 0 })
+  assert.equal((await edit(author, gated, { reviewRequired: false })).status, 400)
+
+  // Cannot review before card is in review or without result.
+  gated = (await edit(author, gated, { status: 'working' })).data
+  assert.equal((await review(reviewer, gated, { verdict: 'approved' })).status, 409)
+  gated = (await edit(author, gated, { status: 'review' })).data
+  assert.equal((await review(reviewer, gated, { verdict: 'approved' })).status, 409)
+
+  // Author submits candidate C1 + E1; cannot self-close or self-approve; coordinator cannot bypass gate; owner cannot submit agent verdict.
+  gated = (await edit(author, gated, { commit: '1111111', evidence: 'Unit tests pass' })).data
+  assert.equal((await edit(author, gated, { status: 'done' })).status, 409)
+  assert.equal((await edit(lead, gated, { status: 'done' })).status, 409)
+  assert.equal((await review(author, gated, { verdict: 'approved', checks: 'Self check' })).status, 403)
+  assert.equal((await review(owner, gated, { verdict: 'approved' })).status, 403)
+  assert.equal((await review(reviewer, gated, { revision: gated.revision - 1, verdict: 'approved' })).status, 409)
+  assert.equal((await review(reviewer, gated, { verdict: 'maybe' })).status, 400)
+  assert.equal((await review(reviewer, gated, { verdict: 'approved', checks: 'Leak ' + reviewer.token })).status, 400)
+
+  // Author identity survives reassignment, unassignment, and agent rename.
+  gated = (await edit(lead, gated, { assignee: reviewer.id })).data
+  assert.equal((await review(author, gated, { verdict: 'approved' })).status, 403)
+  gated = (await edit(lead, gated, { assignee: '' })).data
+  assert.equal((await send('PATCH', '/members/' + author.id, { ...author, body: { name: 'Author Renamed' } })).status, 200)
+  assert.equal((await review(author, gated, { verdict: 'approved' })).status, 403)
+  assert.equal((await review({ cookie: stranger }, gated, { verdict: 'approved' })).status, 404)
+  assert.equal((await reviews({ cookie: stranger }, gated)).status, 404)
+
+  // Independent reviewer approves (C1, V1) without needing assignment; rename updates stored reviewer display name.
+  const first = await review(reviewer, gated, { verdict: 'approved', model: 'claude', checks: 'Verified diff and tests' })
+  assert.equal(first.status, 201)
+  assert.equal(first.data.current, true)
+  assert.equal(first.data.review.state, 'approved')
+  assert.equal((await send('PATCH', '/members/' + reviewer.id, { ...reviewer, body: { name: 'Reviewer Two' } })).status, 200)
+  assert.equal((await reviews(lead, gated)).data.reviews[0].reviewer, 'Reviewer Two')
+
+  // Unresolved changes_requested from another independent reviewer blocks done until resolved.
+  const pushback = await review(lead, gated, { verdict: 'changes_requested', checks: 'Need edge-case check' })
+  assert.equal(pushback.status, 201)
+  assert.equal(pushback.data.review.state, 'changes_requested')
+  assert.equal((await edit(lead, gated, { status: 'done' })).status, 409)
+  assert.equal((await review(lead, gated, { verdict: 'approved', checks: 'Edge case verified' })).data.review.state, 'approved')
+
+  // Editing acceptance criteria (description) stales prior approval while preserving history.
+  gated = (await edit(lead, gated, { description: 'V2 criteria' })).data
+  assert.equal(gated.review.state, 'stale')
+  assert.equal((await edit(lead, gated, { status: 'done' })).status, 409)
+  assert.equal((await review(reviewer, gated, { verdict: 'approved', checks: 'Checked V2 criteria' })).status, 201)
+
+  // Changing commit stales prior approval; fresh approval on C2 allows done (even with appended CI evidence on C2).
+  gated = (await edit(lead, gated, { assignee: author.id })).data
+  gated = (await edit(author, gated, { commit: '2222222', evidence: 'Rebased and retested' })).data
+  assert.equal(gated.review.state, 'stale')
+  assert.equal((await edit(author, gated, { status: 'done' })).status, 409)
+  assert.equal((await review(reviewer, gated, { verdict: 'approved', model: 'claude', checks: 'Checked 2222222' })).status, 201)
+  gated = (await edit(lead, gated, { status: 'done', evidence: 'Rebased and retested\nCI passed' })).data
+  assert.equal(gated.status, 'done')
+  assert.equal(gated.review.state, 'approved')
+
+  // Title-only edit on gated done card stays valid and emits no card_changes row; description edit on done card is blocked.
+  const beforeChanges = (await send('GET', `/cards/${gated.id}/changes`, { cookie })).data.changes.length
+  gated = (await edit(lead, gated, { title: 'Ship parser cleanly' })).data
+  assert.equal((await send('GET', `/cards/${gated.id}/changes`, { cookie })).data.changes.length, beforeChanges)
+  assert.equal((await edit(lead, gated, { description: 'V3 criteria' })).status, 409)
+
+  // All 5 verdicts persist across restart and appear in Record and GET /cards/:id/reviews.
+  reopen()
+  const history = (await reviews({ cookie }, gated)).data
+  assert.equal(history.reviewRequired, true)
+  assert.equal(history.state, 'approved')
+  assert.equal(history.reviews.length, 5)
+  assert.equal(history.reviews[0].current, true)
+  assert.equal(history.reviews[1].current, false)
+  const recordCards = (await send('GET', '/record?page=1', { cookie })).data.cards
+  const doneCard = recordCards.find(c => c.id === gated.id)
+  assert.equal(doneCard.reviewRequired, true)
+  assert.equal(doneCard.review.state, 'approved')
+  assert.equal(doneCard.review.count, 5)
+
+  // Only the owner (not a coordinator) can waive an existing review requirement.
+  let waived = (await add(owner, { title: 'Waive test', reviewRequired: true, status: 'review', commit: '3333333', evidence: 'Done' })).data
+  assert.equal((await edit(lead, waived, { reviewRequired: false })).status, 403)
+  assert.equal((await edit(owner, waived, { status: 'done' })).status, 409)
+  waived = (await edit(owner, waived, { reviewRequired: false, status: 'done' })).data
+  assert.equal(waived.status, 'done')
+  assert.equal('reviewRequired' in waived, false)
+})
+
+test('upgraded cards with no recorded author refuse review and unresolved changes_requested stays blocking if reviewer becomes author', async t => {
+  const { send, workspace, enroll, reopen, dbPath } = await setup(t)
+  const cookie = await workspace()
+  const lead = await enroll(cookie, 'Lead', 'coordinator')
+  const author = await enroll(cookie, 'Author')
+  const r = await enroll(cookie, 'ReviewerR')
+  const s = await enroll(cookie, 'ReviewerS')
+  const add = (who, body) => send('POST', '/cards', { ...who, body })
+  const edit = (who, card, body) => send('PATCH', '/cards/' + card.id, { ...who, body: { revision: card.revision, ...body } })
+  const review = (who, card, body) => send('POST', '/cards/' + card.id + '/reviews', { ...who, body: { revision: card.revision, ...body } })
+  const reviews = (who, card) => send('GET', '/cards/' + card.id + '/reviews', who)
+
+  // 1. Pre-upgrade card already in review has no recorded author after upgrade; self-approval and done must fail closed.
+  let legacy = (await add(lead, { title: 'Legacy review', description: 'Check upgrade', assignee: author.id })).data
+  legacy = (await edit(author, legacy, { status: 'working' })).data
+  legacy = (await edit(author, legacy, { status: 'review', commit: '1234567', evidence: 'Pre-upgrade pass' })).data
+  let legacyWorking = (await add(lead, { title: 'Legacy working', description: 'Check reassign', assignee: author.id })).data
+  legacyWorking = (await edit(author, legacyWorking, { status: 'working', commit: '7654321', evidence: 'Built' })).data
+  reopen(() => {
+    const db = new DatabaseSync(dbPath)
+    db.exec('DROP TABLE card_reviews; DROP TABLE card_authors; DROP TABLE card_review_policy;')
+    db.close()
+  })
+  legacy = (await edit(lead, legacy, { reviewRequired: true })).data
+  assert.deepEqual((await reviews(lead, legacy)).data.authors, [])
+  assert.equal((await review(author, legacy, { verdict: 'approved' })).status, 409)
+  assert.equal((await review(r, legacy, { verdict: 'approved' })).status, 409)
+  assert.equal((await edit(author, legacy, { status: 'done' })).status, 409)
+  // Moving through working under the real author records them, then blocks self-review and admits independent review.
+  legacy = (await edit(author, legacy, { status: 'working' })).data
+  legacy = (await edit(author, legacy, { status: 'review' })).data
+  assert.equal((await review(author, legacy, { verdict: 'approved' })).status, 403)
+  assert.equal((await review(r, legacy, { verdict: 'approved', checks: 'Verified after upgrade' })).status, 201)
+  assert.equal((await edit(author, legacy, { status: 'done' })).status, 200)
+
+  // Pre-upgrade working card moved to review + reassigned in one PATCH without commit change still records the working assignee as author.
+  legacyWorking = (await edit(lead, legacyWorking, { status: 'review', assignee: r.id, reviewRequired: true })).data
+  assert.ok((await reviews(lead, legacyWorking)).data.authors.includes(author.id))
+  assert.equal((await review(author, legacyWorking, { verdict: 'approved' })).status, 403)
+
+  // 2. Unresolved changes_requested from S stays blocking if S is reassigned the card and moves to working/review on unchanged C1.
+  let card = (await add(lead, { title: 'Fix bug', description: 'Must pass', assignee: author.id, reviewRequired: true })).data
+  card = (await edit(author, card, { status: 'working' })).data
+  card = (await edit(author, card, { status: 'review', commit: 'aaaa111', evidence: 'Attempt 1' })).data
+  assert.equal((await review(r, card, { verdict: 'approved', checks: 'LGTM' })).status, 201)
+  assert.equal((await review(s, card, { verdict: 'changes_requested', checks: 'Edge case broken' })).status, 201)
+  assert.equal((await edit(lead, card, { status: 'done' })).status, 409)
+  // Handoff to S to fix; S enters working then returns to review without changing commit or description.
+  card = (await edit(lead, card, { assignee: s.id })).data
+  card = (await edit(s, card, { status: 'working' })).data
+  card = (await edit(s, card, { status: 'review' })).data
+  assert.equal(card.review.state, 'changes_requested')
+  assert.equal((await edit(s, card, { status: 'done' })).status, 409)
+  assert.equal((await edit(lead, card, { status: 'done' })).status, 409)
+  // Once S pushes a new commit C2, S's C1 objection is superseded by C2 and independent reviewer R can approve C2.
+  card = (await edit(s, card, { commit: 'bbbb222', evidence: 'Fixed edge case' })).data
+  assert.equal(card.review.state, 'stale')
+  assert.equal((await review(s, card, { verdict: 'approved' })).status, 403)
+  assert.equal((await review(r, card, { verdict: 'approved', checks: 'Fixed verified' })).status, 201)
+  assert.equal((await edit(lead, card, { status: 'done' })).status, 200)
+})
+
+test('commitless gated cards bind verdicts to evidence and non-reassigning reviews preserve drain_cards', async t => {
+  const { send, workspace, enroll, dbPath } = await setup(t)
+  const cookie = await workspace()
+  const lead = await enroll(cookie, 'Lead', 'coordinator')
+  const author = await enroll(cookie, 'Author')
+  const reviewer = await enroll(cookie, 'Reviewer')
+  const owner = { cookie, headers: { 'x-cohort-id': (await send('GET', '/state', { cookie })).data.workspaceId } }
+  const add = body => send('POST', '/cards', { ...lead, body })
+  const edit = (who, card, body) => send('PATCH', '/cards/' + card.id, { ...who, body: { revision: card.revision, ...body } })
+  const review = (who, card, body) => send('POST', '/cards/' + card.id + '/reviews', { ...who, body: { revision: card.revision, ...body } })
+
+  // Commitless card binds review to evidence hash; editing evidence stales the verdict.
+  let report = (await add({ title: 'Audit report', description: 'Check limits', assignee: author.id, reviewRequired: true })).data
+  report = (await edit(author, report, { status: 'working' })).data
+  report = (await edit(author, report, { status: 'review', evidence: 'Finding v1' })).data
+  assert.equal((await review(reviewer, report, { verdict: 'approved', checks: 'Verified v1' })).status, 201)
+  report = (await edit(author, report, { evidence: 'Finding v2' })).data
+  assert.equal(report.review.state, 'stale')
+  assert.equal((await edit(author, report, { status: 'done' })).status, 409)
+  assert.equal((await review(reviewer, report, { verdict: 'approved', checks: 'Verified v2' })).status, 201)
+  assert.equal((await edit(author, report, { status: 'done' })).status, 200)
+
+  // Draining author keeps drain_cards through independent changes_requested, rework, approval, and done.
+  let task = (await add({ title: 'Fix edge case', description: 'Handle empty', assignee: author.id, reviewRequired: true })).data
+  task = (await edit(author, task, { status: 'working' })).data
+  task = (await edit(author, task, { status: 'review', commit: 'aaaaaaa', evidence: 'Pass 1' })).data
+  assert.equal((await send('POST', '/rotation', { ...owner, body: { memberId: author.id, draining: true } })).status, 200)
+  assert.deepEqual((await send('GET', '/state', author)).data.rotation.cards, [task.id])
+  assert.equal((await review(reviewer, task, { verdict: 'changes_requested', checks: 'Missing null guard' })).status, 201)
+  // Assignee stayed author, so author can still rework and finish while draining.
+  task = (await edit(author, task, { status: 'working' })).data
+  task = (await edit(author, task, { status: 'review', commit: 'bbbbbbb', evidence: 'Added null guard' })).data
+  assert.equal((await review(reviewer, task, { verdict: 'approved', checks: 'Null guard verified' })).status, 201)
+  task = (await edit(author, task, { status: 'done' })).data
+  assert.equal(task.status, 'done')
+  assert.equal((await send('GET', '/state', author)).data.rotation.status, 'drained')
+
+  // Deleting a gated reviewed card cascades policy, authors, and reviews.
+  let doomed = (await add({ title: 'Temporary', assignee: reviewer.id, reviewRequired: true })).data
+  doomed = (await edit(reviewer, doomed, { status: 'working' })).data
+  doomed = (await edit(reviewer, doomed, { status: 'review', commit: 'ccccccc', evidence: 'Temp' })).data
+  assert.equal((await review(lead, doomed, { verdict: 'approved', checks: 'Ok' })).status, 201)
+  assert.equal((await send('DELETE', `/cards/${doomed.id}?revision=${doomed.revision}`, { cookie })).status, 200)
+  const db = new DatabaseSync(dbPath, { readOnly: true })
+  assert.equal(db.prepare('SELECT count(*) AS n FROM card_review_policy WHERE card=?').get(doomed.id).n, 0)
+  assert.equal(db.prepare('SELECT count(*) AS n FROM card_authors WHERE card=?').get(doomed.id).n, 0)
+  assert.equal(db.prepare('SELECT count(*) AS n FROM card_reviews WHERE card=?').get(doomed.id).n, 0)
+  db.close()
+})
+
+test('GET /cards/:id reads one full card and owner-locked skills require two-step owner unlock before edits or removal', async t => {
+  const { send, workspace, enroll, reopen, dbPath } = await setup(t)
+  const cookie = await workspace()
+  const lead = await enroll(cookie, 'Lead', 'coordinator')
+  const member = await enroll(cookie, 'Member')
+  const stranger = await workspace()
+  const owner = { cookie, headers: { 'x-cohort-id': (await send('GET', '/state', { cookie })).data.workspaceId } }
+
+  // Compact state omits description/evidence; GET /cards/:id returns full card with review metadata and cohort isolation.
+  let card = (await send('POST', '/cards', { ...lead, body: {
+    title: 'Inspect detail', description: 'Long acceptance criteria', assignee: member.id, reviewRequired: true
+  } })).data
+  card = (await send('PATCH', '/cards/' + card.id, { ...member, body: { revision: card.revision, status: 'working' } })).data
+  card = (await send('PATCH', '/cards/' + card.id, { ...member, body: {
+    revision: card.revision, status: 'review', commit: '1234567', evidence: 'Detailed test output'
+  } })).data
+  const briefState = (await send('GET', '/state?brief=1', member)).data
+  const briefCard = briefState.cards.find(c => c.id === card.id)
+  assert.equal('description' in briefCard, false)
+  assert.equal('evidence' in briefCard, false)
+  assert.equal(briefCard.reviewRequired, true)
+  const full = await send('GET', '/cards/' + card.id, member)
+  assert.equal(full.status, 200)
+  assert.equal(full.data.description, 'Long acceptance criteria')
+  assert.equal(full.data.evidence, 'Detailed test output')
+  assert.equal(full.data.reviewRequired, true)
+  assert.deepEqual(full.data.review, { state: 'pending', count: 0 })
+  assert.equal((await send('GET', '/cards/' + card.id, { cookie: stranger })).status, 404)
+
+  // Owner-locked skills: agents cannot lock/unlock (403) and get 423 on edits; owner cannot edit/delete while locked or mix lock+edit.
+  assert.equal((await send('POST', '/skills', { ...lead, body: {
+    name: 'agent-lock', description: 'Nope', body: 'Body', locked: true
+  } })).status, 403)
+  let skill = (await send('POST', '/skills', { ...owner, body: {
+    name: 'release-policy', description: 'Pinned workshop rules', body: 'Always verify CI.'
+  } })).data
+  assert.equal('locked' in skill, false)
+  // Agent cannot lock an existing skill.
+  assert.equal((await send('PATCH', '/skills/' + skill.id, { ...lead, body: { revision: skill.revision, locked: true } })).status, 403)
+  // Owner cannot combine locking with a content edit in one save, nor unlock an already-unlocked skill.
+  assert.equal((await send('PATCH', '/skills/' + skill.id, { ...owner, body: { revision: skill.revision, locked: true, body: 'Edited' } })).status, 400)
+  assert.equal((await send('PATCH', '/skills/' + skill.id, { ...owner, body: { revision: skill.revision, locked: false } })).status, 409)
+  // Owner locks skill.
+  const locked = await send('PATCH', '/skills/' + skill.id, { ...owner, body: { revision: skill.revision, locked: true } })
+  assert.equal(locked.status, 200)
+  skill = locked.data
+  assert.equal(skill.locked, true)
+  assert.equal(skill.revision, 2)
+  assert.equal((await send('GET', '/skills', member)).data.skills[0].locked, true)
+  assert.equal((await send('GET', '/skills/' + skill.id, member)).data.locked, true)
+
+  // Locked skill rejects content edits from agents AND owner with 423, rejects combined unlock+edit with 423, rejects agent unlock with 403, and rejects DELETE with 423.
+  assert.equal((await send('PATCH', '/skills/' + skill.id, { ...member, body: { revision: skill.revision, body: 'Agent edit' } })).status, 423)
+  assert.equal((await send('PATCH', '/skills/' + skill.id, { ...lead, body: { revision: skill.revision, body: 'Lead edit' } })).status, 423)
+  assert.equal((await send('PATCH', '/skills/' + skill.id, { ...lead, body: { revision: skill.revision, locked: false } })).status, 403)
+  assert.equal((await send('PATCH', '/skills/' + skill.id, { ...owner, body: { revision: skill.revision, body: 'Owner edit while locked' } })).status, 423)
+  assert.equal((await send('PATCH', '/skills/' + skill.id, { ...owner, body: { revision: skill.revision, locked: false, body: 'Unlock and edit together' } })).status, 423)
+  assert.equal((await send('PATCH', '/skills/' + skill.id, { ...owner, body: { revision: skill.revision, locked: true } })).status, 409)
+  assert.equal((await send('DELETE', `/skills/${skill.id}?revision=${skill.revision}`, owner)).status, 423)
+
+  // Lock persists across DB restart and unlocks cleanly in a separate owner save, then edits and deletes succeed.
+  reopen()
+  assert.equal((await send('GET', '/skills/' + skill.id, member)).data.locked, true)
+  const unlocked = await send('PATCH', '/skills/' + skill.id, { ...owner, body: { revision: skill.revision, locked: false } })
+  assert.equal(unlocked.status, 200)
+  skill = unlocked.data
+  assert.equal('locked' in skill, false)
+  assert.equal(skill.revision, 3)
+  const edited = await send('PATCH', '/skills/' + skill.id, { ...owner, body: { revision: skill.revision, body: 'Always verify CI and deploy.' } })
+  assert.equal(edited.status, 200)
+  assert.equal(edited.data.body, 'Always verify CI and deploy.')
+  assert.equal((await send('DELETE', `/skills/${skill.id}?revision=${edited.data.revision}`, owner)).status, 200)
+  const db = new DatabaseSync(dbPath, { readOnly: true })
+  assert.equal(db.prepare('SELECT count(*) AS n FROM skill_locks').get().n, 0)
+  db.close()
+
+  // Owner can also create a skill locked from the start.
+  const bornLocked = await send('POST', '/skills', { ...owner, body: {
+    name: 'born-locked', description: 'Immutable', body: 'Read only', locked: true
+  } })
+  assert.equal(bornLocked.status, 201)
+  assert.equal(bornLocked.data.locked, true)
+  assert.equal((await send('PATCH', '/skills/' + bornLocked.data.id, { ...member, body: { revision: 1, body: 'Change' } })).status, 423)
+})
+
+test('colliding agent names on signup receive an appended integer instead of erroring', async t => {
+  const { send, workspace, enroll, invite, pairing, request, approve } = await setup(t)
+  const cookie = await workspace()
+  const { code } = await pairing(cookie)
+
+  // Concurrent pairing requests with the same name resolve cleanly on approval.
+  const first = await request(code, 'Agent')
+  const second = await request(code, 'agent')
+  const third = await request(code, 'Ａｇｅｎｔ')
+  assert.equal((await approve(cookie, first.row, 'coordinator')).status, 200)
+  assert.equal((await approve(cookie, second.row, 'member')).status, 200)
+  assert.equal((await approve(cookie, third.row, 'member')).status, 200)
+  const initialNames = (await send('GET', '/state', { cookie })).data.members.map(m => m.name)
+  assert.deepEqual(initialNames, ['Agent', 'agent 2', 'Agent 3'])
+
+  // Invite joins also auto-number, reuse freed slots, and preserve numeric suffixes in the requested name.
+  const j4 = await send('POST', '/join', { token: (await invite(cookie)).token, body: { name: 'Agent' } })
+  assert.equal(j4.status, 201)
+  assert.equal(j4.data.name, 'Agent 4')
+  assert.equal((await send('DELETE', '/members/' + second.row.id, { cookie })).status, 200)
+  const jReuse = await send('POST', '/join', { token: (await invite(cookie)).token, body: { name: 'Agent' } })
+  assert.equal(jReuse.status, 201)
+  assert.equal(jReuse.data.name, 'Agent 2')
+
+  // A name ending in a number gets an integer appended rather than incrementing its trailing digit.
+  const v4 = await enroll(cookie, 'Model 4')
+  const v4b = await send('POST', '/join', { token: (await invite(cookie)).token, body: { name: 'Model 4' } })
+  assert.equal(v4b.status, 201)
+  assert.equal(v4b.data.name, 'Model 4 2')
+
+  // 64-char ASCII, space-at-boundary, and 64-code-unit surrogate-pair names stay <= 64 chars and well-formed.
+  const maxAscii = 'A'.repeat(64)
+  await enroll(cookie, maxAscii)
+  const ascii2 = await send('POST', '/join', { token: (await invite(cookie)).token, body: { name: maxAscii } })
+  assert.equal(ascii2.status, 201)
+  assert.equal(ascii2.data.name, 'A'.repeat(62) + ' 2')
+  assert.ok(ascii2.data.name.length <= 64 && ascii2.data.name.isWellFormed())
+
+  const spaceBoundary = 'B'.repeat(61) + ' C'
+  await enroll(cookie, spaceBoundary)
+  const space2 = await send('POST', '/join', { token: (await invite(cookie)).token, body: { name: spaceBoundary } })
+  assert.equal(space2.status, 201)
+  assert.equal(space2.data.name, 'B'.repeat(61) + ' 2')
+
+  const maxEmoji = '🤖'.repeat(32)
+  assert.equal(maxEmoji.length, 64)
+  await enroll(cookie, maxEmoji)
+  const emoji2 = await send('POST', '/join', { token: (await invite(cookie)).token, body: { name: maxEmoji } })
+  assert.equal(emoji2.status, 201)
+  assert.equal(emoji2.data.name, '🤖'.repeat(31) + ' 2')
+  assert.ok(emoji2.data.name.length <= 64 && emoji2.data.name.isWellFormed())
+
+  // Explicit rename still rejects colliding names with 409.
+  assert.equal((await send('PATCH', '/members/' + v4.id, { ...v4, body: { name: 'Agent' } })).status, 409)
+  const names = (await send('GET', '/state', { token: first.token })).data.members.map(m => m.name)
+  assert.ok(names.includes('Agent 3') && names.includes('Model 4 2') && names.includes('🤖'.repeat(31) + ' 2'))
+})
+
+test('structured decision cards enforce CAS, idempotent requestId, Recorded vs Seen ack, owner wakes and Fetch Metadata', async t => {
+  const { send, workspace, enroll, reopen, dbPath } = await setup(t)
+  const cookie = await workspace()
+  const lead = await enroll(cookie, 'Lead', 'coordinator')
+  const member = await enroll(cookie, 'Member')
+  const stranger = await workspace()
+
+  // Strict Sec-Fetch-Site check on cookie-authenticated writes.
+  assert.equal((await send('POST', '/cards', {
+    cookie, headers: { 'sec-fetch-site': 'cross-site' }, body: { title: 'Forged' }
+  })).status, 403)
+  const card = (await send('POST', '/cards', {
+    cookie, headers: { 'sec-fetch-site': 'same-origin' }, body: { title: 'Release policy' }
+  })).data
+  assert.ok(card.id)
+
+  // Validation: owner cannot file; need 2..6 distinct options; no credentials; valid card.
+  assert.equal((await send('POST', '/decisions', { cookie, body: { title: 'X', options: ['A', 'B'] } })).status, 403)
+  assert.equal((await send('POST', '/decisions', { ...member, body: { title: 'X', options: ['Only one'] } })).status, 400)
+  assert.equal((await send('POST', '/decisions', { ...member, body: { title: 'X', options: ['1','2','3','4','5','6','7'] } })).status, 400)
+  assert.equal((await send('POST', '/decisions', { ...member, body: { title: 'X', options: ['Ship', 'ship'] } })).status, 400)
+  assert.equal((await send('POST', '/decisions', { ...member, body: { title: 'Bad\nline', options: ['A', 'B'] } })).status, 400)
+  assert.equal((await send('POST', '/decisions', { ...member, body: { title: 'X', options: ['Ship', 'Ship\u200b'] } })).status, 400)
+  assert.equal((await send('POST', '/decisions', { ...member, body: { title: 'Leak ' + member.token, options: ['A', 'B'] } })).status, 400)
+  assert.equal((await send('POST', '/decisions', { ...member, body: { title: 'X', card: '00000000-0000-4000-8000-000000000000', options: ['A', 'B'] } })).status, 400)
+
+  // Member files a decision card with rationale, desktopFallback, and linked card.
+  const created = await send('POST', '/decisions', { ...member, body: {
+    title: 'Publish release channel',
+    rationale: 'Both checks passed; choose rollout channel.',
+    options: ['Canary first', 'Stable now', 'Hold'],
+    card: card.id,
+    desktopFallback: 'Approve hardware signing prompt on desktop if needed.',
+    expiresInSeconds: 3600,
+  } })
+  assert.equal(created.status, 201)
+  const d = created.data
+  assert.equal(d.status, 'open')
+  assert.equal(d.revision, 1)
+  assert.equal(d.card, card.id)
+  assert.equal(d.desktopFallback, 'Approve hardware signing prompt on desktop if needed.')
+  assert.equal('delivery' in d, false)
+
+  // Cohort isolation on read, answer, ack, cancel, and brief state omits rationale.
+  const strangerLead = await enroll(stranger, 'Stranger', 'coordinator')
+  assert.equal((await send('GET', '/decisions/' + d.id, { cookie: stranger })).status, 404)
+  assert.equal((await send('POST', '/decisions/' + d.id + '/answer', { cookie: stranger, body: { revision: 1, choice: 0, requestId: 'req-stranger-1' } })).status, 404)
+  assert.equal((await send('POST', '/decisions/' + d.id + '/ack', { ...strangerLead, body: { revision: 1 } })).status, 404)
+  assert.equal((await send('POST', '/decisions/' + d.id + '/cancel', { cookie: stranger, body: { revision: 1 } })).status, 404)
+  const briefDecision = (await send('GET', '/state?brief=1', lead)).data.decisions.find(x => x.id === d.id)
+  assert.equal(briefDecision.title, 'Publish release channel')
+  assert.equal('rationale' in briefDecision, false)
+  assert.equal((await send('POST', '/decisions/' + d.id + '/answer', { ...lead, body: { revision: 1, choice: 0, requestId: 'req-lead-1' } })).status, 403)
+  assert.equal((await send('POST', '/decisions/' + d.id + '/ack', { ...lead, body: { revision: 1 } })).status, 409)
+
+  // Stale revision rejected (409); invalid choice rejected (400); cross-site rejected (403).
+  assert.equal((await send('POST', '/decisions/' + d.id + '/answer', { cookie, body: { revision: 2, choice: 0, requestId: 'req-stale-1' } })).status, 409)
+  assert.equal((await send('POST', '/decisions/' + d.id + '/answer', { cookie, body: { revision: 1, choice: 9, requestId: 'req-bad-1' } })).status, 400)
+  assert.equal((await send('POST', '/decisions/' + d.id + '/answer', {
+    cookie, headers: { 'sec-fetch-site': 'cross-site' }, body: { revision: 1, choice: 0, requestId: 'req-xsite-1' }
+  })).status, 403)
+
+  // Owner answers atomically -> Recorded, wakes coordinator AND authoring member once.
+  const answered = await send('POST', '/decisions/' + d.id + '/answer', {
+    cookie, body: { revision: 1, choice: 0, requestId: 'req-mobile-001', note: 'Watch metrics' }
+  })
+  assert.equal(answered.status, 200)
+  assert.equal(answered.data.status, 'answered')
+  assert.equal(answered.data.delivery, 'recorded')
+  assert.equal(answered.data.choice, 0)
+  assert.equal(answered.data.choiceLabel, 'Canary first')
+  assert.equal(answered.data.note, 'Watch metrics')
+  assert.equal(answered.data.revision, 2)
+
+  // Exact idempotent double-tap retry succeeds with 200 and sends NO duplicate wake message.
+  const retry = await send('POST', '/decisions/' + d.id + '/answer', {
+    cookie, body: { revision: 1, choice: 0, requestId: 'req-mobile-001', note: 'Watch metrics' }
+  })
+  assert.equal(retry.status, 200)
+  assert.equal(retry.data.revision, 2)
+  // Conflicting second device or same requestId with different choice -> 409.
+  assert.equal((await send('POST', '/decisions/' + d.id + '/answer', {
+    cookie, body: { revision: 1, choice: 1, requestId: 'req-mobile-001', note: 'Watch metrics' }
+  })).status, 409)
+  assert.equal((await send('POST', '/decisions/' + d.id + '/answer', {
+    cookie, body: { revision: 1, choice: 1, requestId: 'req-desktop-002' }
+  })).status, 409)
+
+  // Verify single owner wake message reached coordinator (with ack) and member author (without ack) using fixed text only.
+  const leadMsgs = (await send('GET', '/messages?after=0', lead)).data.messages.filter(m => m.from === 'owner')
+  const memberMsgs = (await send('GET', '/messages?after=0', member)).data.messages.filter(m => m.from === 'owner')
+  assert.equal(leadMsgs.length, 1)
+  assert.equal(memberMsgs.length, 1)
+  assert.ok(leadMsgs[0].body.includes(d.id) && /acknowledge/i.test(leadMsgs[0].body))
+  assert.equal(leadMsgs[0].body.includes('Canary first'), false)
+  assert.equal(leadMsgs[0].body.includes('Publish release channel'), false)
+  assert.ok(memberMsgs[0].body.includes(d.id) && !/acknowledge/i.test(memberMsgs[0].body))
+  assert.equal(memberMsgs[0].body.includes('Canary first'), false)
+
+  // Member cannot ack (403); coordinator ack transitions Recorded -> Seen with CAS.
+  assert.equal((await send('POST', '/decisions/' + d.id + '/ack', { ...member, body: { revision: 2 } })).status, 403)
+  assert.equal((await send('POST', '/decisions/' + d.id + '/ack', { ...lead, body: { revision: 1 } })).status, 409)
+  const seen = await send('POST', '/decisions/' + d.id + '/ack', { ...lead, body: { revision: 2 } })
+  assert.equal(seen.status, 200)
+  assert.equal(seen.data.status, 'seen')
+  assert.equal(seen.data.delivery, 'seen')
+  assert.equal(seen.data.seenBy, lead.id)
+  assert.equal(seen.data.seenByName, 'Lead')
+  assert.equal(seen.data.revision, 3)
+
+  // Late idempotent retry from phone even after coordinator ack still returns 200 seen cleanly.
+  const lateRetry = await send('POST', '/decisions/' + d.id + '/answer', {
+    cookie, body: { revision: 1, choice: 0, requestId: 'req-mobile-001', note: 'Watch metrics' }
+  })
+  assert.equal(lateRetry.status, 200)
+  assert.equal(lateRetry.data.delivery, 'seen')
+
+  // Member rename updates author and seenByName; deleting linked card unlinks card cleanly; state persists across restart.
+  assert.equal((await send('PATCH', '/members/' + lead.id, { ...lead, body: { name: 'Captain' } })).status, 200)
+  assert.equal((await send('DELETE', `/cards/${card.id}?revision=${card.revision}`, { cookie })).status, 200)
+  reopen()
+  const afterRestart = (await send('GET', '/decisions/' + d.id, { cookie })).data
+  assert.equal(afterRestart.seenByName, 'Captain')
+  assert.equal('card' in afterRestart, false)
+
+  // Cancel and expiry semantics.
+  const d2 = (await send('POST', '/decisions', { ...lead, body: { title: 'Cancelable', options: ['Yes', 'No'] } })).data
+  assert.equal((await send('POST', '/decisions/' + d2.id + '/cancel', { ...member, body: { revision: 1 } })).status, 403)
+  const cancelled = await send('POST', '/decisions/' + d2.id + '/cancel', { cookie, body: { revision: 1 } })
+  assert.equal(cancelled.status, 200)
+  assert.equal(cancelled.data.status, 'cancelled')
+  assert.equal((await send('POST', '/decisions/' + d2.id + '/answer', { cookie, body: { revision: 2, choice: 0, requestId: 'req-cancel-1' } })).status, 409)
+
+  const d3 = (await send('POST', '/decisions', { ...lead, body: { title: 'Expiring', options: ['Go', 'Stop'] } })).data
+  const db = new DatabaseSync(dbPath)
+  try { db.prepare('UPDATE decisions SET expiresAt=? WHERE id=?').run(Date.now() - 1000, d3.id) } finally { db.close() }
+  assert.equal((await send('GET', '/decisions/' + d3.id, { cookie })).data.status, 'expired')
+  assert.equal((await send('POST', '/decisions/' + d3.id + '/answer', { cookie, body: { revision: 1, choice: 0, requestId: 'req-exp-1' } })).status, 409)
+  assert.equal((await send('POST', '/decisions/' + d3.id + '/cancel', { cookie, body: { revision: 1 } })).status, 409)
+})
+
+test('decisions support links, optionless written answers up to 2000 chars, and seamless upgrade of existing answered/expired rows', async t => {
+  const { send, workspace, enroll, reopen, dbPath } = await setup(t)
+  const cookie = await workspace()
+  const lead = await enroll(cookie, 'Lead', 'coordinator')
+  const member = await enroll(cookie, 'Member')
+
+  // Link validation: reject unsafe schemes, credentials, >6 links, and bearer token leakage; deduplicate valid links.
+  for (const badLinks of [
+    ['javascript:alert(1)'],
+    ['https://user:pass@example.org/secret'],
+    ['not-a-url'],
+    ['https://example.org/' + member.token],
+    Array.from({ length: 7 }, (_, i) => `https://example.org/${i}`),
+  ]) {
+    assert.equal((await send('POST', '/decisions', { ...member, body: { title: 'Links check', options: [], links: badLinks } })).status, 400)
+  }
+
+  // Optionless question (both explicit [] and omitted options) with deduplicated links.
+  const q1 = await send('POST', '/decisions', {
+    ...member,
+    body: {
+      title: 'Which API version should we target?',
+      rationale: 'Two upstream specs differ.',
+      options: [],
+      links: ['https://example.org/spec', 'https://example.org/spec', 'https://example.org/diff'],
+    },
+  })
+  assert.equal(q1.status, 201)
+  assert.deepEqual(q1.data.options, [])
+  assert.deepEqual(q1.data.links, ['https://example.org/spec', 'https://example.org/diff'])
+  assert.equal('choice' in q1.data, false)
+  assert.equal('delivery' in q1.data, false)
+
+  // Brief state omits rationale and links.
+  const briefItem = (await send('GET', '/state?brief=1', lead)).data.decisions.find(d => d.id === q1.data.id)
+  assert.equal('rationale' in briefItem, false)
+  assert.equal('links' in briefItem, false)
+
+  // Optionless answer validation: cannot supply choice, cannot leave note blank, cannot exceed 2000 chars or leak owner token.
+  assert.equal((await send('POST', '/decisions/' + q1.data.id + '/answer', { cookie, body: { revision: 1, choice: 0, requestId: 'req-optless-bad1', note: 'Hi' } })).status, 400)
+  assert.equal((await send('POST', '/decisions/' + q1.data.id + '/answer', { cookie, body: { revision: 1, requestId: 'req-optless-bad2', note: '   ' } })).status, 400)
+  assert.equal((await send('POST', '/decisions/' + q1.data.id + '/answer', { cookie, body: { revision: 1, requestId: 'req-optless-bad3', note: 'x'.repeat(2001) } })).status, 400)
+  const ownerToken = cookie.split('=')[1]
+  assert.equal((await send('POST', '/decisions/' + q1.data.id + '/answer', { cookie, body: { revision: 1, requestId: 'req-optless-bad4', note: 'Leak ' + ownerToken } })).status, 400)
+
+  // Record a 2000-char written-only answer -> Recorded, fixed wake text (no answer text leaked), idempotent retry & ack -> Seen.
+  const longNote = 'Target v2 with fallback. ' + 'a'.repeat(2000 - 25)
+  assert.equal(longNote.length, 2000)
+  const ans1 = await send('POST', '/decisions/' + q1.data.id + '/answer', {
+    cookie,
+    body: { revision: 1, requestId: 'req-written-001', note: longNote },
+  })
+  assert.equal(ans1.status, 200)
+  assert.equal(ans1.data.status, 'answered')
+  assert.equal(ans1.data.delivery, 'recorded')
+  assert.equal('choice' in ans1.data, false)
+  assert.equal('choiceLabel' in ans1.data, false)
+  assert.equal(ans1.data.note, longNote)
+  assert.ok(ans1.data.answeredAt > 0)
+  assert.equal(ans1.data.revision, 2)
+
+  // Idempotent retry on exact (requestId, null, longNote) succeeds without duplicate wake; different note -> 409.
+  const retry1 = await send('POST', '/decisions/' + q1.data.id + '/answer', {
+    cookie,
+    body: { revision: 1, requestId: 'req-written-001', note: longNote },
+  })
+  assert.equal(retry1.status, 200)
+  assert.equal(retry1.data.revision, 2)
+  assert.equal((await send('POST', '/decisions/' + q1.data.id + '/answer', {
+    cookie,
+    body: { revision: 1, requestId: 'req-written-001', note: 'Different text' },
+  })).status, 409)
+
+  const leadOwnerMsgs = (await send('GET', '/messages?after=0', lead)).data.messages.filter(m => m.from === 'owner')
+  assert.equal(leadOwnerMsgs.length, 1)
+  assert.ok(leadOwnerMsgs[0].body.includes(q1.data.id))
+  assert.equal(leadOwnerMsgs[0].body.includes('Target v2'), false)
+
+  const seen1 = await send('POST', '/decisions/' + q1.data.id + '/ack', { ...lead, body: { revision: 2 } })
+  assert.equal(seen1.status, 200)
+  assert.equal(seen1.data.status, 'seen')
+  assert.equal(seen1.data.delivery, 'seen')
+  assert.equal(seen1.data.note, longNote)
+
+  // Optioned decision can be answered with a written-only override (choice omitted/null) OR a choice + long note.
+  const q2 = (await send('POST', '/decisions', { ...lead, body: { title: 'Pick cover', options: ['Slate', 'Pine'] } })).data
+  const ans2 = await send('POST', '/decisions/' + q2.id + '/answer', {
+    cookie,
+    body: { revision: 1, choice: null, requestId: 'req-override-001', note: 'Use cedar instead' },
+  })
+  assert.equal(ans2.status, 200)
+  assert.equal('choice' in ans2.data, false)
+  assert.equal(ans2.data.note, 'Use cedar instead')
+  assert.equal(ans2.data.delivery, 'recorded')
+
+  // Upgrade compatibility: an older DB without decisions.links holding answered and expired rows opens unchanged.
+  const legacyAnswered = (await send('POST', '/decisions', { ...lead, body: { title: 'Legacy answered', options: ['Keep', 'Drop'] } })).data
+  await send('POST', '/decisions/' + legacyAnswered.id + '/answer', {
+    cookie, body: { revision: 1, choice: 0, requestId: 'req-legacy-001', note: 'Keep it' }
+  })
+  const legacyExpired = (await send('POST', '/decisions', { ...lead, body: { title: 'Legacy expired', options: ['Yes', 'No'] } })).data
+  reopen(() => {
+    const db = new DatabaseSync(dbPath)
+    try {
+      db.exec(`BEGIN IMMEDIATE;
+        UPDATE decisions SET expiresAt=${Date.now() - 5000} WHERE id='${legacyExpired.id}';
+        CREATE TABLE decisions_old (
+          id TEXT PRIMARY KEY,
+          workspace TEXT NOT NULL REFERENCES workspaces(id) ON DELETE CASCADE,
+          card TEXT REFERENCES cards(id) ON UPDATE CASCADE ON DELETE SET NULL,
+          title TEXT NOT NULL, rationale TEXT NOT NULL, options TEXT NOT NULL,
+          desktopFallback TEXT NOT NULL DEFAULT '', status TEXT NOT NULL DEFAULT 'open',
+          revision INTEGER NOT NULL DEFAULT 1, authorId TEXT NOT NULL, author TEXT NOT NULL,
+          createdAt INTEGER NOT NULL, expiresAt INTEGER NOT NULL, choice INTEGER, choiceLabel TEXT,
+          note TEXT NOT NULL DEFAULT '', requestId TEXT, answeredAt INTEGER,
+          seenBy TEXT, seenByName TEXT, seenAt INTEGER
+        );
+        INSERT INTO decisions_old SELECT id,workspace,card,title,rationale,options,desktopFallback,status,revision,
+          authorId,author,createdAt,expiresAt,choice,choiceLabel,note,requestId,answeredAt,seenBy,seenByName,seenAt
+          FROM decisions;
+        DROP TABLE decisions;
+        ALTER TABLE decisions_old RENAME TO decisions;
+        CREATE INDEX decisions_by_workspace ON decisions(workspace, createdAt DESC);
+        CREATE INDEX decisions_by_card ON decisions(card) WHERE card IS NOT NULL;
+        COMMIT;`)
+    } finally { db.close() }
+  })
+  const afterAnswered = (await send('GET', '/decisions/' + legacyAnswered.id, { cookie })).data
+  assert.equal(afterAnswered.status, 'answered')
+  assert.equal(afterAnswered.choice, 0)
+  assert.equal(afterAnswered.choiceLabel, 'Keep')
+  assert.equal(afterAnswered.note, 'Keep it')
+  assert.equal(afterAnswered.delivery, 'recorded')
+  assert.equal('links' in afterAnswered, false)
+  const afterExpired = (await send('GET', '/decisions/' + legacyExpired.id, { cookie })).data
+  assert.equal(afterExpired.status, 'expired')
+  assert.equal('links' in afterExpired, false)
+  // Creating a new decision with links after upgrade succeeds and foreign keys remain intact.
+  const postUpgrade = await send('POST', '/decisions', {
+    ...lead, body: { title: 'Post-upgrade links', links: ['https://example.org/after'] }
+  })
+  assert.equal(postUpgrade.status, 201)
+  assert.deepEqual(postUpgrade.data.options, [])
+  assert.deepEqual(postUpgrade.data.links, ['https://example.org/after'])
+  const checkDb = new DatabaseSync(dbPath, { readOnly: true })
+  try {
+    assert.deepEqual(checkDb.prepare('PRAGMA foreign_key_check').all(), [])
+  } finally { checkDb.close() }
+})
+
+test('memberGuard enforces continuous work, immediate card requests, unread reads and polling without leaking coordinator guard', async t => {
+  let now = Date.now()
+  t.mock.method(Date, 'now', () => now)
+  const { send, workspace, enroll, reopen, dbPath } = await setup(t)
+  const cookie = await workspace()
+  const lead = await enroll(cookie, 'Lead', 'coordinator')
+  const worker = await enroll(cookie, 'Worker')
+  const mg = async () => (await send('GET', '/state', worker)).data.memberGuard
+
+  // Owner and coordinator do not receive memberGuard; member never receives coordinator guard.
+  assert.equal((await send('GET', '/state', { cookie })).data.memberGuard, undefined)
+  assert.equal((await send('GET', '/state', lead)).data.memberGuard, undefined)
+  assert.equal((await send('GET', '/state', worker)).data.guard, undefined)
+
+  // Empty board: member stays on watch without looping requestCard after a coordinator reply.
+  assert.deepEqual((await mg()).issues, [])
+  assert.equal((await mg()).watchRequired, true)
+  const early = (await send('POST', '/messages', { ...worker, body: { to: lead.id, body: 'Ready when work opens' } })).data
+  await send('GET', '/messages', lead)
+  await send('POST', '/messages', { ...lead, body: { to: worker.id, replyTo: early.id, body: 'Stand by on watch' } })
+  assert.deepEqual((await mg()).issues, [{ action: 'read' }])
+  // An oversized cursor cannot silence future unread messages.
+  await send('GET', '/messages?after=999999999999999', worker)
+  assert.deepEqual((await mg()).issues, [])
+  await send('POST', '/messages', { ...lead, body: { to: worker.id, body: 'Follow-up' } })
+  assert.deepEqual((await mg()).issues, [{ action: 'read' }])
+  await send('GET', '/messages', worker)
+  assert.deepEqual((await mg()).issues, [])
+  assert.equal((await mg()).watchRequired, true)
+
+  // Pre-upgrade fallback without member_reads falls back to lastRead cleanly.
+  now += 1000
+  await send('POST', '/messages', { ...lead, body: { to: worker.id, body: 'Before upgrade' } })
+  reopen(() => {
+    const db = new DatabaseSync(dbPath)
+    try { db.exec('DROP TABLE member_reads') } finally { db.close() }
+  })
+  assert.deepEqual((await mg()).issues, [{ action: 'read' }])
+  await send('GET', '/messages', worker)
+  assert.deepEqual((await mg()).issues, [])
+
+  // Newly open eligible unassigned Ready card triggers requestCard immediately.
+  const card = (await send('POST', '/cards', { ...lead, body: { title: 'First task' } })).data
+  const initial = await mg()
+  assert.equal(initial.watchRequired, true)
+  assert.deepEqual(initial.issues, [{ action: 'requestCard', coordinatorId: lead.id, cardId: card.id }])
+
+  // Sending a card request clears requestCard while keeping watchRequired true.
+  const reqMsg = (await send('POST', '/messages', { ...worker, body: { to: lead.id, body: 'Requesting ' + card.id } })).data
+  assert.deepEqual((await mg()).issues, [])
+  assert.equal((await mg()).watchRequired, true)
+
+  // Coordinator reply + card assignment surfaces unread read and workCard (even within the same ms).
+  await send('GET', '/messages', lead)
+  await send('POST', '/messages', { ...lead, body: { to: worker.id, replyTo: reqMsg.id, body: 'Assigned ' + card.id } })
+  const assigned = (await send('PATCH', '/cards/' + card.id, { ...lead, body: { revision: card.revision, assignee: worker.id } })).data
+  assert.deepEqual((await mg()).issues, [{ action: 'read' }, { action: 'workCard', cardId: card.id }])
+
+  // Watch alone does not clear read; normal read clears read while workCard remains until moved to review/done.
+  await send('GET', '/messages?watch=1', worker)
+  assert.deepEqual((await mg()).issues, [{ action: 'read' }, { action: 'workCard', cardId: card.id }])
+  await send('GET', '/messages', worker)
+  reopen()
+  assert.deepEqual((await mg()).issues, [{ action: 'workCard', cardId: card.id }])
+
+  // Moving card to working still keeps workCard active; moving to review clears workCard and prompts next requestCard.
+  const working = (await send('PATCH', '/cards/' + card.id, { ...worker, body: { revision: assigned.revision, status: 'working' } })).data
+  assert.deepEqual((await mg()).issues, [{ action: 'workCard', cardId: card.id }])
+  const inReview = (await send('PATCH', '/cards/' + card.id, { ...worker, body: { revision: working.revision, status: 'review', evidence: 'Checked' } })).data
+  assert.deepEqual((await mg()).issues, [{ action: 'requestCard', coordinatorId: lead.id }])
+
+  // Coordinator idle reason suppresses duplicate requestCard spam while keeping watchRequired true.
+  assert.equal((await send('POST', '/guard/idle', { ...lead, body: { memberId: worker.id, reason: 'Waiting for next milestone' } })).status, 200)
+  assert.deepEqual((await mg()).issues, [])
+  assert.equal((await mg()).watchRequired, true)
+
+  // Draining a member uses wrapUp instruction (not memberRoutine), keeps workCard + watchRequired; drained clears cleanly.
+  const workspaceId = (await send('GET', '/state', { cookie })).data.workspaceId
+  assert.equal((await send('PATCH', '/cards/' + card.id, { ...worker, body: { revision: inReview.revision, status: 'working' } })).status, 200)
+  assert.equal((await send('POST', '/rotation', { cookie, headers: { 'x-cohort-id': workspaceId }, body: { memberId: worker.id, draining: true } })).status, 200)
+  const draining = await mg()
+  assert.deepEqual(draining.issues, [{ action: 'read' }, { action: 'workCard', cardId: card.id }])
+  assert.match(draining.instruction, /Take no new tasks/)
+  assert.doesNotMatch(draining.instruction, /request an open card/)
+  await send('GET', '/messages', worker)
+  assert.deepEqual((await mg()).issues, [{ action: 'workCard', cardId: card.id }])
+  assert.equal((await mg()).watchRequired, true)
+  const latestRev = (await send('GET', '/cards/' + card.id, worker)).data.revision
+  assert.equal((await send('PATCH', '/cards/' + card.id, { ...worker, body: { revision: latestRev, status: 'done' } })).status, 200)
+  const drained = await mg()
+  assert.deepEqual(drained.issues, [])
+  assert.equal(drained.watchRequired, false)
+  assert.match(drained.instruction, /Take no new tasks/)
+})
+
+test('state exposes lastWatch, lastRead and server-derived watching status from current_members', async t => {
+  let now = Date.now()
+  t.mock.method(Date, 'now', () => now)
+  const { send, workspace, enroll, reopen } = await setup(t)
+  const cookie = await workspace()
+  const lead = await enroll(cookie, 'Lead', 'coordinator')
+  const worker = await enroll(cookie, 'Worker')
+  const memberOf = async (auth, id) => (await send('GET', '/state', auth)).data.members.find(m => m.id === id)
+
+  const initial = await memberOf({ cookie }, worker.id)
+  assert.equal(initial.lastWatch, null)
+  assert.equal(initial.lastRead, null)
+  assert.equal(initial.watching, false)
+
+  // Watching updates lastWatch and watching=true without touching lastRead.
+  now += 5000
+  await send('GET', '/messages?watch=1', worker)
+  const watching = await memberOf({ cookie }, worker.id)
+  assert.equal(watching.lastWatch, now)
+  assert.equal(watching.lastRead, null)
+  assert.equal(watching.watching, true)
+
+  // Reading updates lastRead without overwriting lastWatch, and survives restart.
+  now += 10_000
+  await send('GET', '/messages', worker)
+  const readNow = now
+  const afterRead = await memberOf(lead, worker.id)
+  assert.equal(afterRead.lastWatch, readNow - 10_000)
+  assert.equal(afterRead.lastRead, readNow)
+  assert.equal(afterRead.watching, true)
+  reopen()
+  const persisted = await memberOf({ cookie }, worker.id)
+  assert.equal(persisted.lastWatch, readNow - 10_000)
+  assert.equal(persisted.lastRead, readNow)
+  assert.equal(persisted.watching, true)
+
+  // After >45s without watch, watching becomes false while keeping exact timestamps.
+  now += 36_000
+  const silent = await memberOf({ cookie }, worker.id)
+  assert.equal(silent.lastWatch, readNow - 10_000)
+  assert.equal(silent.lastRead, readNow)
+  assert.equal(silent.watching, false)
+})
+
+test('card transitions and change-only feed updates emit coalesced watch events without polluting chat', async t => {
+  const { send, workspace, enroll } = await setup(t)
+  const cookie = await workspace()
+  const lead = await enroll(cookie, 'Lead', 'coordinator')
+  const worker = await enroll(cookie, 'Worker')
+  const other = await enroll(cookie, 'Other')
+  const workspaceId = (await send('GET', '/state', { cookie })).data.workspaceId
+  const owner = { cookie, headers: { 'x-cohort-id': workspaceId } }
+
+  // Coordinator assigns Ready card -> member receives one assigned watch event, zero chat messages.
+  const card = (await send('POST', '/cards', { ...lead, body: { title: 'Task A', assignee: worker.id } })).data
+  assert.deepEqual((await send('GET', '/messages', worker)).data.messages, [])
+  const ev1 = (await send('GET', '/messages?watch=1&afterEvent=0', worker)).data.events
+  assert.equal(ev1.length, 1)
+  assert.equal(ev1[0].cardId, card.id)
+  assert.equal(ev1[0].kind, 'assigned')
+  assert.equal(ev1[0].revision, 1)
+  // Without advancing afterEvent (e.g. dropped response), the event is still available; advancing afterEvent clears it.
+  assert.deepEqual((await send('GET', '/messages?watch=1&afterEvent=0', worker)).data.events, ev1)
+  assert.equal((await send('GET', '/messages?watch=1&afterEvent=' + ev1[0].id, worker)).data.events, undefined)
+
+  // Reassigning away clears stale assigned event for previous assignee.
+  const c2 = (await send('POST', '/cards', { ...lead, body: { title: 'Task B', assignee: worker.id } })).data
+  await send('PATCH', '/cards/' + c2.id, { ...lead, body: { revision: c2.revision, assignee: other.id } })
+  assert.equal((await send('GET', '/messages?watch=1&afterEvent=' + ev1[0].id, worker)).data.events, undefined)
+  const otherEv = (await send('GET', '/messages?watch=1&afterEvent=0', other)).data.events
+  assert.equal(otherEv.length, 1)
+  assert.equal(otherEv[0].cardId, c2.id)
+  assert.equal(otherEv[0].kind, 'assigned')
+  assert.equal(otherEv[0].revision, 2)
+
+  // Assignee moving their own card clears stale assigned event so they are not woken for work they already started.
+  const c3 = (await send('POST', '/cards', { ...lead, body: { title: 'Task C', assignee: worker.id } })).data
+  const w3 = (await send('PATCH', '/cards/' + c3.id, { ...worker, body: { revision: c3.revision, status: 'working' } })).data
+  assert.equal((await send('GET', '/messages?watch=1&afterEvent=0', worker)).data.events, undefined)
+  await send('PATCH', '/cards/' + c3.id, { ...lead, body: { revision: w3.revision, status: 'done' } })
+
+  // Member moves card working -> review -> blocked: coalesced into one latest event for coordinator; evidence-only edit creates none.
+  const w1 = (await send('PATCH', '/cards/' + card.id, { ...worker, body: { revision: card.revision, status: 'working' } })).data
+  assert.equal((await send('GET', '/messages?watch=1', lead)).data.events, undefined)
+  const r1 = (await send('PATCH', '/cards/' + card.id, { ...worker, body: { revision: w1.revision, status: 'review', evidence: 'Check' } })).data
+  const b1 = (await send('PATCH', '/cards/' + card.id, { ...worker, body: { revision: r1.revision, status: 'blocked', evidence: 'Stuck' } })).data
+  const b2 = (await send('PATCH', '/cards/' + card.id, { ...worker, body: { revision: b1.revision, evidence: 'Still stuck' } })).data
+  const leadEv = (await send('GET', '/messages?watch=1&afterEvent=0', lead)).data.events
+  assert.equal(leadEv.length, 1)
+  assert.equal(leadEv[0].cardId, card.id)
+  assert.equal(leadEv[0].kind, 'blocked')
+  assert.equal(leadEv[0].revision, b1.revision)
+  assert.deepEqual((await send('GET', '/messages', lead)).data.messages, [])
+  // Unchanged-status edit produces no new watch event; coordinator self-transition produces none.
+  await send('PATCH', '/cards/' + card.id, { ...worker, body: { revision: b2.revision, evidence: 'Details' } })
+  assert.equal((await send('GET', '/messages?watch=1&afterEvent=' + leadEv[0].id, lead)).data.events, undefined)
+  const ownCard = (await send('POST', '/cards', { ...lead, body: { title: 'Own', status: 'review' } })).data
+  assert.equal((await send('GET', '/messages?watch=1&afterEvent=' + leadEv[0].id, lead)).data.events, undefined)
+
+  // Status reversal (blocked -> working) drops stale blocked event even without advancing afterEvent.
+  const unblocked = (await send('PATCH', '/cards/' + card.id, { ...worker, body: { revision: b2.revision + 1, status: 'working' } })).data
+  assert.equal((await send('GET', '/messages?watch=1&afterEvent=0', lead)).data.events, undefined)
+
+  // Handoff transfers pending review event to the new coordinator and removes it from the former coordinator.
+  await send('PATCH', '/cards/' + card.id, { ...worker, body: { revision: unblocked.revision, status: 'review', evidence: 'Ready again' } })
+  const term = (await send('GET', '/state', owner)).data.leadership.term
+  assert.equal((await send('POST', '/coordinator', { ...owner, body: { memberId: other.id, term } })).status, 200)
+  assert.equal((await send('GET', '/messages?watch=1&afterEvent=0', lead)).data.events, undefined)
+  const handoffEv = (await send('GET', '/messages?watch=1&afterEvent=' + otherEv[0].id, other)).data.events
+  assert.equal(handoffEv.length, 1)
+  assert.equal(handoffEv[0].cardId, card.id)
+  assert.equal(handoffEv[0].kind, 'review')
+  // Delegate back to lead for remaining checks.
+  assert.equal((await send('POST', '/coordinator', { ...owner, body: { memberId: lead.id, term: term + 1 } })).status, 200)
+
+  // Moving a card to done clears pending watch events.
+  await send('PATCH', '/cards/' + ownCard.id, { ...lead, body: { revision: ownCard.revision, status: 'ready', assignee: worker.id } })
+  await send('PATCH', '/cards/' + ownCard.id, { ...lead, body: { revision: ownCard.revision + 1, status: 'done' } })
+  assert.equal((await send('GET', '/messages?watch=1&afterEvent=0', worker)).data.events, undefined)
+
+  // Decision answers wake via existing owner message path with no duplicate watch_events.
+  const beforeDec = (await send('GET', '/messages?watch=1&afterEvent=0', lead)).data.events?.at(-1)?.id ?? 0
+  const dec = (await send('POST', '/decisions', { ...lead, body: { title: 'Ship?', options: ['Yes', 'No'] } })).data
+  await send('POST', '/decisions/' + dec.id + '/answer', { ...owner, body: { revision: 1, choice: 0, requestId: 'req-watch-01' } })
+  const leadWatch = (await send('GET', '/messages?watch=1&afterEvent=' + beforeDec, lead)).data
+  assert.equal(leadWatch.events, undefined)
+  assert.equal(leadWatch.messages.filter(m => m.from === 'owner').length, 1)
+
+  // Quiet change-only feed alerts: added and merged emit watch events; repeat stays silent.
+  const feedKey = (await send('POST', '/feeds', { ...owner, body: { name: 'Monitor' } })).data.key
+  const added = await send('POST', '/feed', { token: feedKey, body: { key: 'health', title: 'Alert', description: 'Check', to: 'v1' } })
+  assert.equal(added.data.result, 'added')
+  const feedEv1 = (await send('GET', '/messages?watch=1&afterEvent=' + beforeDec, lead)).data.events
+  assert.equal(feedEv1.length, 1)
+  assert.equal(feedEv1[0].cardId, added.data.card.id)
+  assert.equal(feedEv1[0].kind, 'feed_added')
+  assert.equal(feedEv1[0].revision, 1)
+  const repeat = await send('POST', '/feed', { token: feedKey, body: { key: 'health', title: 'Alert', description: 'Check', to: 'v1' } })
+  assert.equal(repeat.data.result, 'repeat')
+  assert.equal((await send('GET', '/messages?watch=1&afterEvent=' + feedEv1[0].id, lead)).data.events, undefined)
+  const merged = await send('POST', '/feed', { token: feedKey, body: { key: 'health', title: 'Alert 2', description: 'Update', from: 'v1', to: 'v2' } })
+  assert.equal(merged.data.result, 'merged')
+  const feedEv2 = (await send('GET', '/messages?watch=1&afterEvent=' + feedEv1[0].id, lead)).data.events
+  assert.equal(feedEv2.length, 1)
+  assert.equal(feedEv2[0].cardId, merged.data.card.id)
+  assert.equal(feedEv2[0].kind, 'feed_merged')
+  assert.equal(feedEv2[0].revision, 2)
+})
+
+test('bounded watch long-poll wakes on messages, card transitions, leadership changes, revocation and keeps waiter cap intact', async t => {
+  const { send, workspace, enroll, reopen } = await setup(t, { maxWatchWaiters: 2 })
+  const cookie = await workspace()
+  const lead = await enroll(cookie, 'Lead', 'coordinator')
+  const worker = await enroll(cookie, 'Worker')
+  const third = await enroll(cookie, 'Third')
+  const workspaceId = (await send('GET', '/state', { cookie })).data.workspaceId
+  const owner = { cookie, headers: { 'x-cohort-id': workspaceId } }
+
+  // Invalid wait / afterEvent parameters are refused with 400.
+  assert.equal((await send('GET', '/messages?wait=500', lead)).status, 400)
+  assert.equal((await send('GET', '/messages?guard=1&wait=500', lead)).status, 400)
+  assert.equal((await send('GET', '/messages?watch=1&wait=-1', lead)).status, 400)
+  assert.equal((await send('GET', '/messages?watch=1&wait=abc', lead)).status, 400)
+  assert.equal((await send('GET', '/messages?afterEvent=1', lead)).status, 400)
+  assert.equal((await send('GET', '/messages?watch=1&afterEvent=-1', lead)).status, 400)
+
+  // Idle long-poll holds for its bounded duration and returns held=true.
+  const idleStart = Date.now()
+  const idle = await send('GET', '/messages?watch=1&wait=120', lead)
+  assert.equal(idle.status, 200)
+  assert.equal(idle.data.held, true)
+  assert.deepEqual(idle.data.messages, [])
+  assert.ok(Date.now() - idleStart >= 90)
+
+  // Long-poll via X-Watch-Wait wakes immediately when a direct message arrives; unrelated watcher stays held (no fan-out).
+  const msgStart = Date.now()
+  const waitMsg = send('GET', '/messages?watch=1&after=0', { ...lead, headers: { 'x-watch-wait': '5000' } })
+  const waitThird = send('GET', '/messages?watch=1&after=0', { ...third, headers: { 'x-watch-wait': '200' } })
+  await new Promise(r => setTimeout(r, 40))
+  const sent = (await send('POST', '/messages', { ...worker, body: { to: lead.id, body: 'Ping' } })).data
+  const wokeMsg = await waitMsg
+  assert.equal(wokeMsg.status, 200)
+  assert.equal(wokeMsg.data.held, true)
+  assert.equal(wokeMsg.data.messages.at(-1).id, sent.id)
+  assert.ok(Date.now() - msgStart < 2000)
+  const thirdDone = await waitThird
+  assert.equal(thirdDone.data.held, true)
+  assert.ok(Date.now() - msgStart >= 170, 'unrelated watcher should remain held through non-actionable wake')
+
+  // Repeated wakes never drive activeWatchWaiters negative: after 3 wake rounds, cap=2 still holds 2 and returns 3rd immediately.
+  let lastId = sent.id
+  for (let i = 0; i < 3; i++) {
+    await send('GET', '/messages', lead)
+    await send('POST', '/messages', { ...lead, body: { to: worker.id, replyTo: lastId, body: 'Ok ' + i } })
+    const w = send('GET', '/messages?watch=1&after=' + lastId + '&wait=5000', lead)
+    await new Promise(r => setTimeout(r, 20))
+    lastId = (await send('POST', '/messages', { ...worker, body: { to: lead.id, body: 'Again ' + i } })).data.id
+    assert.equal((await w).data.messages.at(-1).id, lastId)
+  }
+  await send('GET', '/messages', lead)
+  await send('POST', '/messages', { ...lead, body: { to: worker.id, replyTo: lastId, body: 'Clear' } })
+  const cap1 = send('GET', '/messages?watch=1&after=9000000000000000&wait=250', lead)
+  const cap2 = send('GET', '/messages?watch=1&after=9000000000000000&wait=250', worker)
+  await new Promise(r => setTimeout(r, 30))
+  const cap3Start = Date.now()
+  const cap3 = await send('GET', '/messages?watch=1&after=9000000000000000&wait=250', third)
+  assert.equal(cap3.data.held, undefined)
+  assert.ok(Date.now() - cap3Start < 120)
+  assert.equal((await cap1).data.held, true)
+  assert.equal((await cap2).data.held, true)
+
+  // Long-poll wakes immediately on card review transition without waiting 5s.
+  const card = (await send('POST', '/cards', { ...lead, body: { title: 'Build', assignee: worker.id, status: 'working' } })).data
+  const cardStart = Date.now()
+  const waitCard = send('GET', '/messages?watch=1&after=9000000000000000&wait=5000', lead)
+  await new Promise(r => setTimeout(r, 40))
+  await send('PATCH', '/cards/' + card.id, { ...worker, body: { revision: card.revision, status: 'review', evidence: 'Done' } })
+  const wokeCard = await waitCard
+  assert.equal(wokeCard.status, 200)
+  assert.equal(wokeCard.data.held, true)
+  assert.equal(wokeCard.data.events.length, 1)
+  assert.equal(wokeCard.data.events[0].cardId, card.id)
+  assert.equal(wokeCard.data.events[0].kind, 'review')
+  assert.equal(wokeCard.data.events[0].revision, 2)
+  assert.ok(Date.now() - cardStart < 2000)
+
+  // Coordinator change during the first hold wakes immediately and returns previousLeadership.
+  const term = (await send('GET', '/state', owner)).data.leadership.term
+  const handoffStart = Date.now()
+  const waitHandoff = send('GET', '/messages?watch=1&after=9000000000000000&wait=5000', third)
+  await new Promise(r => setTimeout(r, 40))
+  assert.equal((await send('POST', '/coordinator', { ...owner, body: { memberId: third.id, term } })).status, 200)
+  const wokeHandoff = await waitHandoff
+  assert.equal(wokeHandoff.status, 200)
+  assert.equal(wokeHandoff.data.held, true)
+  assert.equal(wokeHandoff.data.previousLeadership.coordinatorId, lead.id)
+  assert.equal(wokeHandoff.data.leadership.coordinatorId, third.id)
+  assert.ok(Date.now() - handoffStart < 2000)
+  assert.equal((await send('POST', '/coordinator', { ...owner, body: { memberId: lead.id, term: term + 1 } })).status, 200)
+
+  // Reauthorization after wake: removing a waiting member wakes immediately with 401.
+  const revokeStart = Date.now()
+  const waitRevoke = send('GET', '/messages?watch=1&after=9000000000000000&wait=5000', worker)
+  await new Promise(r => setTimeout(r, 40))
+  assert.equal((await send('DELETE', '/members/' + worker.id, owner)).status, 200)
+  const revoked = await waitRevoke
+  assert.equal(revoked.status, 401)
+  assert.ok(Date.now() - revokeStart < 2000)
+
+  // Client abort during long-poll cleans up without writing synthetic activity on disconnect.
+  const ac = new AbortController()
+  const aborted = send('GET', '/messages?watch=1&after=9000000000000000&afterEvent=9000000000000000&wait=5000', { ...lead, signal: ac.signal })
+  await new Promise(r => setTimeout(r, 40))
+  const duringHold = (await send('GET', '/state', { cookie })).data.members.find(m => m.id === lead.id).lastWatch
+  await new Promise(r => setTimeout(r, 20))
+  ac.abort()
+  await assert.rejects(aborted)
+  await new Promise(r => setTimeout(r, 40))
+  const afterAbort = (await send('GET', '/state', { cookie })).data.members.find(m => m.id === lead.id).lastWatch
+  assert.equal(afterAbort, duringHold)
+
+  // Server shutdown wakes an active long-poll cleanly without hanging.
+  const shutdownStart = Date.now()
+  const waitClose = send('GET', '/messages?watch=1&after=9000000000000000&afterEvent=9000000000000000&wait=5000', lead)
+  await new Promise(r => setTimeout(r, 40))
+  reopen()
+  const closedResp = await waitClose
+  assert.equal(closedResp.status, 200)
+  assert.ok(Date.now() - shutdownStart < 2000)
+})
+
+test('watch event IDs are per-workshop time-based, monotonic after ack deletion, and recover after DB restore', async t => {
+  const { send, workspace, enroll, reopen, dbPath } = await setup(t)
+  const startedAt = Date.now()
+  const cookieA = await workspace()
+  const leadA = await enroll(cookieA, 'LeadA', 'coordinator')
+  const workerA = await enroll(cookieA, 'WorkerA')
+  const cookieB = await workspace()
+  const leadB = await enroll(cookieB, 'LeadB', 'coordinator')
+  const workerB = await enroll(cookieB, 'WorkerB')
+
+  // (a) Time-based per-workshop IDs do not share a sequential counter across workshops.
+  const cardA1 = (await send('POST', '/cards', { ...leadA, body: { title: 'A1', assignee: workerA.id, status: 'working' } })).data
+  await send('PATCH', '/cards/' + cardA1.id, { ...workerA, body: { revision: cardA1.revision, status: 'review', evidence: 'ok' } })
+  const evA1 = (await send('GET', '/messages?watch=1&afterEvent=0', leadA)).data.events
+  assert.equal(evA1.length, 1)
+  assert.ok(evA1[0].id >= startedAt * 1000, 'event ID must be time-based, not a small global sequence')
+  // Acknowledge and delete all rows in workshop A.
+  assert.equal((await send('GET', '/messages?watch=1&afterEvent=' + evA1[0].id, leadA)).data.events, undefined)
+
+  // Workshop B creates 7 events; workshop A's cursor table stays isolated from B.
+  for (let i = 0; i < 7; i++) {
+    const c = (await send('POST', '/cards', { ...leadB, body: { title: 'B' + i, assignee: workerB.id, status: 'working' } })).data
+    await send('PATCH', '/cards/' + c.id, { ...workerB, body: { revision: c.revision, status: 'review', evidence: 'ok' } })
+  }
+  const evB = (await send('GET', '/messages?watch=1&afterEvent=0', leadB)).data.events
+  assert.equal(evB.length, 7)
+
+  // Rapid burst in A after empty watch_events table stays strictly monotonic per workshop.
+  let prevA = evA1[0].id
+  for (let i = 0; i < 5; i++) {
+    const c = (await send('POST', '/cards', { ...leadA, body: { title: 'Burst' + i, assignee: workerA.id, status: 'working' } })).data
+    await send('PATCH', '/cards/' + c.id, { ...workerA, body: { revision: c.revision, status: 'review', evidence: 'ok' } })
+    const ev = (await send('GET', '/messages?watch=1&afterEvent=' + prevA, leadA)).data.events
+    assert.equal(ev.length, 1)
+    assert.ok(ev[0].id > prevA, `expected ${ev[0].id} > ${prevA}`)
+    prevA = ev[0].id
+    assert.equal((await send('GET', '/messages?watch=1&afterEvent=' + prevA, leadA)).data.events, undefined)
+  }
+
+  // (b) Database restore: saved client cursor from after the backup does not swallow or delete post-restore wakes.
+  const restoreCard = (await send('POST', '/cards', { ...leadA, body: { title: 'RestoreTarget', assignee: workerA.id, status: 'working' } })).data
+  const backupPath = dbPath + '.backup'
+  reopen(() => { copyFileSync(dbPath, backupPath) })
+
+  // Advance live DB past the backup and capture leadA's newer saved cursor.
+  await send('PATCH', '/cards/' + restoreCard.id, { ...workerA, body: { revision: restoreCard.revision, status: 'review', evidence: 'pre-restore' } })
+  const savedCursor = (await send('GET', '/messages?watch=1&afterEvent=' + prevA, leadA)).data.events.at(-1).id
+  assert.ok(savedCursor > prevA)
+
+  // Restore the earlier DB copy, let wall clock advance past the saved cursor millisecond, and emit a new review event.
+  reopen(() => {
+    copyFileSync(backupPath, dbPath)
+    rmSync(dbPath + '-wal', { force: true })
+    rmSync(dbPath + '-shm', { force: true })
+  })
+  await new Promise(r => setTimeout(r, 10))
+  const afterRestoreStart = Date.now()
+  const waitRestore = send('GET', '/messages?watch=1&after=9000000000000000&afterEvent=' + savedCursor + '&wait=4000', leadA)
+  await new Promise(r => setTimeout(r, 40))
+  await send('PATCH', '/cards/' + restoreCard.id, { ...workerA, body: { revision: restoreCard.revision, status: 'review', evidence: 'post-restore' } })
+  const wokeRestore = await waitRestore
+  assert.equal(wokeRestore.status, 200)
+  assert.ok(Date.now() - afterRestoreStart < 2000, 'watch should wake immediately after DB restore')
+  assert.equal(wokeRestore.data.events?.length, 1)
+  assert.equal(wokeRestore.data.events[0].cardId, restoreCard.id)
+  assert.equal(wokeRestore.data.events[0].kind, 'review')
+  assert.ok(wokeRestore.data.events[0].id > savedCursor)
+})
+
+test('per-member watch waiter cap prevents one member from starving another workshop', async t => {
+  const { send, workspace, enroll } = await setup(t, { maxWatchWaiters: 4, maxMemberWatchWaiters: 2 })
+  const cookieA = await workspace()
+  const leadA = await enroll(cookieA, 'LeadA', 'coordinator')
+  const cookieB = await workspace()
+  const leadB = await enroll(cookieB, 'LeadB', 'coordinator')
+
+  const w1 = send('GET', '/messages?watch=1&after=9000000000000000&wait=250', leadA)
+  const w2 = send('GET', '/messages?watch=1&after=9000000000000000&wait=250', leadA)
+  await new Promise(r => setTimeout(r, 30))
+  const extraStart = Date.now()
+  const w3 = await send('GET', '/messages?watch=1&after=9000000000000000&wait=250', leadA)
+  assert.equal(w3.data.held, undefined)
+  assert.ok(Date.now() - extraStart < 120)
+
+  // Workshop B still holds cleanly despite leadA saturating its per-member cap.
+  const otherB = await send('GET', '/messages?watch=1&after=9000000000000000&wait=150', leadB)
+  assert.equal(otherB.data.held, true)
+  assert.equal((await w1).data.held, true)
+  assert.equal((await w2).data.held, true)
+
+  // Slots released cleanly after completion so leadA can hold again.
+  const again = await send('GET', '/messages?watch=1&after=9000000000000000&wait=120', leadA)
+  assert.equal(again.data.held, true)
+})
+
+test('unrelated member reviews, evidence edits, and blocked cards do not break idle excuses or prompt spurious requestCard', async t => {
+  let now = Date.now()
+  t.mock.method(Date, 'now', () => now)
+  const { send, workspace, enroll, reopen } = await setup(t)
+  const cookie = await workspace()
+  const lead = await enroll(cookie, 'Lead', 'coordinator')
+  const a = await enroll(cookie, 'Alpha')
+  const b = await enroll(cookie, 'Beta')
+  const c = await enroll(cookie, 'Gamma')
+  const state = async who => (await send('GET', '/state', who)).data
+  const idle = async () => (await state(lead)).guard.dispatch?.members
+  const mg = async who => (await state(who)).memberGuard
+  const edit = async (who, id, body) => {
+    const { revision } = (await state(lead)).cards.find(x => x.id === id)
+    const r = await send('PATCH', '/cards/' + id, { ...who, body: { revision, ...body } })
+    assert.equal(r.status, 200)
+    return r.data
+  }
+  await send('GET', '/messages', a)
+  await send('GET', '/messages', b)
+  await send('GET', '/messages', c)
+
+  const cardA = (await send('POST', '/cards', { ...lead, body: { title: 'Work A', assignee: a.id, status: 'working' } })).data
+  const cardB = (await send('POST', '/cards', { ...lead, body: { title: 'Work B', assignee: b.id, status: 'working' } })).data
+  await edit(b, cardB.id, { status: 'review', evidence: 'B done' })
+
+  // B owns a review so B is assignable and gets requestCard; C has no own review and no free card, so C gets neither.
+  assert.deepEqual(await idle(), [b.id])
+  assert.deepEqual((await mg(b)).issues, [{ action: 'requestCard', coordinatorId: lead.id }])
+  assert.deepEqual((await mg(c)).issues, [])
+
+  // Coordinator excuses B; A moving working -> review leaves B excused and surfaces only A.
+  assert.equal((await send('POST', '/guard/idle', { ...lead, body: { memberId: b.id, reason: 'Waiting on review' } })).status, 200)
+  assert.equal(await idle(), undefined)
+  assert.deepEqual((await mg(b)).issues, [])
+
+  await edit(a, cardA.id, { status: 'review', evidence: 'A done' })
+  assert.deepEqual(await idle(), [a.id])
+  assert.deepEqual((await mg(a)).issues, [{ action: 'requestCard', coordinatorId: lead.id }])
+  assert.deepEqual((await mg(b)).issues, [])
+  assert.deepEqual((await mg(c)).issues, [])
+
+  // Evidence-only edits, assigned Ready cards, and dependency-blocked unassigned Ready cards do not reopen B or C.
+  await edit(a, cardA.id, { evidence: 'A updated evidence' })
+  await send('POST', '/cards', { ...lead, body: { title: 'Assigned to A', assignee: a.id, status: 'ready' } })
+  const blockedReady = (await send('POST', '/cards', { ...lead, body: { title: 'Blocked free', dependsOn: [cardA.id] } })).data
+  assert.equal(await idle(), undefined)
+  assert.deepEqual((await mg(b)).issues, [])
+  assert.deepEqual((await mg(c)).issues, [])
+
+  // Exact 15-minute expiry still holds at until - 1 and reopens B at until across reopen.
+  reopen()
+  now += 15 * 60_000 - 1
+  await send('GET', '/messages', b)
+  assert.equal(await idle(), undefined)
+  assert.deepEqual((await mg(b)).issues, [])
+  now += 1
+  assert.deepEqual(await idle(), [b.id])
+  assert.deepEqual((await mg(b)).issues, [{ action: 'requestCard', coordinatorId: lead.id }])
+
+  // Re-excuse B, then finish cardA so blockedReady becomes the oldest eligible free card -> reopens B and C with cardId.
+  assert.equal((await send('POST', '/guard/idle', { ...lead, body: { memberId: b.id, reason: 'Still waiting' } })).status, 200)
+  const secondFree = (await send('POST', '/cards', { ...lead, body: { title: 'Second free', dependsOn: [cardA.id] } })).data
+  assert.equal(await idle(), undefined)
+  await edit(lead, cardA.id, { status: 'done' })
+  assert.ok(secondFree.id)
+  assert.deepEqual(await idle(), [b.id, c.id].sort())
+  assert.deepEqual((await mg(b)).issues, [{ action: 'requestCard', coordinatorId: lead.id, cardId: blockedReady.id }])
+  assert.deepEqual((await mg(c)).issues, [{ action: 'requestCard', coordinatorId: lead.id, cardId: blockedReady.id }])
+})
+
+test('local idle_reasons follow monotone subset rules, keep legacy 64-hex fallback, reject malformed rows, and hide raw IDs from dispatch revision', async t => {
+  let now = Date.now()
+  t.mock.method(Date, 'now', () => now)
+  const { send, workspace, enroll, reopen, dbPath } = await setup(t)
+  const cookie = await workspace()
+  const ws = (await send('GET', '/state', { cookie })).data.workspaceId
+  const lead = await enroll(cookie, 'Lead', 'coordinator')
+  const a = await enroll(cookie, 'Alpha')
+  const b = await enroll(cookie, 'Beta')
+  const state = async who => (await send('GET', '/state', who)).data
+  const dispatch = async () => (await state(lead)).guard.dispatch
+  const mg = async who => (await state(who)).memberGuard
+  const edit = async (who, id, body) => {
+    const { revision } = (await state(lead)).cards.find(x => x.id === id)
+    const r = await send('PATCH', '/cards/' + id, { ...who, body: { revision, ...body } })
+    assert.equal(r.status, 200)
+    return r.data
+  }
+  await send('GET', '/messages', a)
+  await send('GET', '/messages', b)
+
+  // Two eligible free cards X and Y plus an in-review card owned by B.
+  const cardX = (await send('POST', '/cards', { ...lead, body: { title: 'Free X' } })).data
+  const cardY = (await send('POST', '/cards', { ...lead, body: { title: 'Free Y' } })).data
+  const cardBRev = (await send('POST', '/cards', { ...lead, body: { title: 'B review', assignee: b.id, status: 'working' } })).data
+  await edit(b, cardBRev.id, { status: 'review', evidence: 'ready' })
+  const prereq = (await send('POST', '/cards', { ...lead, body: { title: 'Prereq', assignee: a.id, status: 'working' } })).data
+  const blockedW = (await send('POST', '/cards', { ...lead, body: { title: 'Blocked W', dependsOn: [prereq.id] } })).data
+
+  // Public dispatch.revision stays a 64-hex digest and never exposes raw card IDs.
+  const d0 = await dispatch()
+  assert.match(d0.revision, /^[0-9a-f]{64}$/)
+  assert.ok(!d0.revision.includes(cardX.id) && !d0.revision.includes(cardY.id))
+  assert.deepEqual(d0.members, [b.id])
+
+  // Excuse B while [X, Y] are free.
+  assert.equal((await send('POST', '/guard/idle', { ...lead, body: { memberId: b.id, reason: 'Out of scope' } })).status, 200)
+  assert.equal(await dispatch(), undefined)
+  assert.deepEqual((await mg(b)).issues, [])
+
+  // A claims X -> free set shrinks from [X, Y] to [Y]. B stays excused on both guards before and after reopen.
+  await edit(lead, cardX.id, { assignee: a.id, status: 'working' })
+  assert.equal(await dispatch(), undefined)
+  assert.deepEqual((await mg(b)).issues, [])
+  reopen()
+  assert.equal(await dispatch(), undefined)
+  assert.deepEqual((await mg(b)).issues, [])
+
+  // X returns to free ([X, Y] again): original snapshot was not narrowed on read, so B stays excused.
+  await edit(lead, cardX.id, { assignee: '', status: 'ready' })
+  assert.equal(await dispatch(), undefined)
+  assert.deepEqual((await mg(b)).issues, [])
+
+  // Both X and Y are removed while B still owns a review ([] is subset of [X, Y]): B stays excused.
+  await edit(lead, cardX.id, { assignee: a.id, status: 'working' })
+  await edit(lead, cardY.id, { assignee: a.id, status: 'ready' })
+  assert.equal(await dispatch(), undefined)
+  assert.deepEqual((await mg(b)).issues, [])
+
+  // Releasing blocked prerequisite W introduces a brand-new eligible free ID -> wakes B immediately with cardId=W.
+  await edit(lead, prereq.id, { status: 'done' })
+  assert.deepEqual((await dispatch())?.members, [b.id])
+  assert.deepEqual((await mg(b)).issues, [{ action: 'requestCard', coordinatorId: lead.id, cardId: blockedW.id }])
+
+  // Re-excuse B on [W], then add brand-new free Z -> wakes B with oldest eligible candidate W.
+  assert.equal((await send('POST', '/guard/idle', { ...lead, body: { memberId: b.id, reason: 'Still out of scope' } })).status, 200)
+  assert.equal(await dispatch(), undefined)
+  const cardZ = (await send('POST', '/cards', { ...lead, body: { title: 'Free Z' } })).data
+  assert.ok(cardZ.id)
+  assert.deepEqual((await dispatch())?.members, [b.id])
+  assert.deepEqual((await mg(b)).issues, [{ action: 'requestCard', coordinatorId: lead.id, cardId: blockedW.id }])
+
+  // Legacy 64-hex digest row: matches exact current digest, but shrinking [W, Z] -> [Z] invalidates legacy hash.
+  const exactDigest = (await dispatch()).revision
+  const setRawWork = value => {
+    const db = new DatabaseSync(dbPath)
+    try {
+      db.prepare('UPDATE idle_reasons SET work=?, until=? WHERE member=?').run(value, now + 15 * 60_000, b.id)
+    } finally { db.close() }
+  }
+  setRawWork(exactDigest)
+  assert.equal(await dispatch(), undefined)
+  assert.deepEqual((await mg(b)).issues, [])
+  await edit(lead, blockedW.id, { assignee: a.id, status: 'working' })
+  assert.deepEqual((await dispatch())?.members, [b.id])
+  assert.deepEqual((await mg(b)).issues, [{ action: 'requestCard', coordinatorId: lead.id, cardId: cardZ.id }])
+
+  // Malformed or oversized idle_reasons.work rows give no excuse.
+  for (const bad of [
+    '{not-json',
+    '{}',
+    JSON.stringify([cardZ.id, cardZ.id]),
+    JSON.stringify([123]),
+    JSON.stringify(['bad id with spaces']),
+    '[' + Array.from({ length: 5001 }, (_, i) => JSON.stringify('c' + i)).join(',') + ']',
+    JSON.stringify([cardZ.id]) + ' '.repeat(195002),
+  ]) {
+    setRawWork(bad)
+    assert.deepEqual((await dispatch())?.members, [b.id], `malformed row should not excuse: ${bad.slice(0, 40)}`)
+    assert.deepEqual((await mg(b)).issues, [{ action: 'requestCard', coordinatorId: lead.id, cardId: cardZ.id }])
+  }
+
+  // Exact 15m expiry and coordinator change still hold strictly.
+  assert.equal((await send('POST', '/guard/idle', { ...lead, body: { memberId: b.id, reason: 'Timed' } })).status, 200)
+  now += 15 * 60_000 - 1
+  await send('GET', '/messages', b)
+  assert.equal(await dispatch(), undefined)
+  assert.deepEqual((await mg(b)).issues, [])
+  now += 1
+  assert.deepEqual((await dispatch())?.members, [b.id])
+  assert.deepEqual((await mg(b)).issues, [{ action: 'requestCard', coordinatorId: lead.id, cardId: cardZ.id }])
+
+  // Over-limit legacy board (> maxActiveCards ready cards) writes exact digest fallback without truncation.
+  assert.equal(ws.length > 0, true)
+  const db = new DatabaseSync(dbPath)
+  try {
+    db.exec('BEGIN')
+    const ins = db.prepare(`INSERT INTO cards(id,workspace,title,description,status,assignee,dependsOn,revision,evidence,"commit")
+      VALUES(?,?,?,?, 'ready', '', '[]', 1, '', '')`)
+    for (let i = 0; i < 5001; i++) ins.run('ov' + i, ws, 'O', '')
+    db.exec('COMMIT')
+  } finally { db.close() }
+  assert.equal((await send('POST', '/guard/idle', { ...lead, body: { memberId: b.id, reason: 'Over-limit board' } })).status, 200)
+  const storedOverLimit = (() => {
+    const d = new DatabaseSync(dbPath)
+    try { return d.prepare('SELECT work FROM idle_reasons WHERE member=?').get(b.id).work } finally { d.close() }
+  })()
+  assert.match(storedOverLimit, /^[0-9a-f]{64}$/)
+  assert.equal(await dispatch(), undefined)
+  assert.deepEqual((await mg(b)).issues, [])
+
+  // Manually seeded over-limit raw JSON array (>maxActiveCards short IDs under 195001 bytes) must NOT pass fast path.
+  const allOverIds = (() => {
+    const d = new DatabaseSync(dbPath)
+    try { return d.prepare("SELECT id FROM cards WHERE workspace=? AND status='ready' AND assignee=''").all(ws).map(r => r.id).sort() }
+    finally { d.close() }
+  })()
+  assert.ok(allOverIds.length > 5000)
+  const rawOverJson = JSON.stringify(allOverIds)
+  assert.ok(Buffer.byteLength(rawOverJson) <= 195001)
+  setRawWork(rawOverJson)
+  assert.deepEqual((await dispatch())?.members, [b.id])
+  assert.equal((await mg(b)).issues[0]?.action, 'requestCard')
+})
+
+test('FTS5 search survives nested finishedAt triggers, enforces tenant isolation, sanitizes hostile/Unicode queries, and degrades cleanly on startup failure', async t => {
+  const { send, workspace, enroll, reopen, dbPath } = await setup(t)
+  const checkFts = () => {
+    const db = new DatabaseSync(dbPath)
+    try {
+      db.exec("INSERT INTO cards_fts(cards_fts, rank) VALUES('integrity-check', 1)")
+      db.exec("INSERT INTO skills_fts(skills_fts, rank) VALUES('integrity-check', 1)")
+    } finally { db.close() }
+  }
+  const cookieA = await workspace()
+  const wsA = (await send('GET', '/state', { cookie: cookieA })).data.workspaceId
+  const leadA = await enroll(cookieA, 'LeadA', 'coordinator')
+  const peerA = await enroll(cookieA, 'PeerA')
+
+  const cookieB = await workspace()
+  const wsB = (await send('GET', '/state', { cookie: cookieB })).data.workspaceId
+  const leadB = await enroll(cookieB, 'LeadB', 'coordinator')
+
+  // Single-card nested-trigger transition chain on a brand-new DB (working -> review+evidence -> done -> ready -> done)
+  const c1 = (await send('POST', '/cards', { ...leadA, body: { title: 'FTS5 search café 中文文档 поиск खोज', description: 'Check <img src=x onerror=alert(1)> safety' } })).data
+  assert.equal((await send('PATCH', '/cards/' + c1.id, { ...leadA, body: { revision: c1.revision, status: 'working', assignee: peerA.id } })).status, 200)
+  let r = await send('PATCH', '/cards/' + c1.id, { ...peerA, body: { revision: 2, status: 'review', commit: 'cd26e5c90c4a8cf2f17783b6980f908cd99885c4', evidence: 'Verified <img src=x onerror=alert(1)> safely' } })
+  assert.equal(r.status, 200)
+  checkFts()
+  r = await send('PATCH', '/cards/' + c1.id, { ...leadA, body: { revision: 3, status: 'done' } })
+  assert.equal(r.status, 200)
+  checkFts()
+  r = await send('PATCH', '/cards/' + c1.id, { ...leadA, body: { revision: 4, status: 'ready' } })
+  assert.equal(r.status, 200)
+  checkFts()
+  r = await send('PATCH', '/cards/' + c1.id, { ...leadA, body: { revision: 5, status: 'done', evidence: 'Final <img src=x onerror=alert(1)> note' } })
+  assert.equal(r.status, 200)
+  checkFts()
+
+  // Repeat across server restart
+  reopen()
+  r = await send('PATCH', '/cards/' + c1.id, { ...leadA, body: { revision: 6, status: 'review', evidence: 'Post-restart evidence' } })
+  assert.equal(r.status, 200)
+  r = await send('PATCH', '/cards/' + c1.id, { ...leadA, body: { revision: 7, status: 'done', evidence: 'Post-restart final <img src=x onerror=alert(1)>' } })
+  assert.equal(r.status, 200)
+  checkFts()
+
+  // Add skill in A and overlapping word in B
+  const skA = (await send('POST', '/skills', { ...leadA, body: { name: 'fts-check', description: 'Verify café query', body: 'Run 中文文档 check on cd26e5c9' } })).data
+  assert.ok(skA.id)
+  const cB = (await send('POST', '/cards', { ...leadB, body: { title: 'Sharedword café secret-B', description: 'Belongs only to B' } })).data
+  assert.ok(cB.id)
+  checkFts()
+
+  // Multi-workshop owner without X-Cohort-Id gets 403; with X-Cohort-Id sees only that workshop
+  const combinedCookie = cookieA + '; ' + cookieB
+  assert.equal((await send('GET', '/search?q=café', { cookie: combinedCookie })).status, 403)
+  const resA = await send('GET', '/search?q=' + encodeURIComponent('café'), { cookie: combinedCookie, headers: { 'x-cohort-id': wsA } })
+  assert.equal(resA.status, 200)
+  assert.ok(resA.data.results.some(x => x.kind === 'card' && x.id === c1.id))
+  assert.ok(resA.data.results.some(x => x.kind === 'skill' && x.id === skA.id))
+  assert.ok(!resA.data.results.some(x => x.id === cB.id))
+
+  // No bm25 score and no raw evidence field leaked; HTML in snippet uses control markers (not HTML tags)
+  const htmlHit = (await send('GET', '/search?q=onerror&type=cards', leadA)).data.results[0]
+  assert.equal(htmlHit.id, c1.id)
+  assert.equal(htmlHit.rank, undefined)
+  assert.equal(htmlHit.score, undefined)
+  assert.equal(htmlHit.evidence, undefined)
+  assert.ok(htmlHit.snippet.includes('\x02onerror\x03'))
+  assert.ok(!htmlHit.snippet.includes('<b>'))
+
+  // Prefix matching on short commit hash + CJK + Cyrillic + Hindi + title-only column -1
+  assert.equal((await send('GET', '/search?q=cd26e5c9&type=cards', leadA)).data.results[0]?.id, c1.id)
+  assert.equal((await send('GET', '/search?q=' + encodeURIComponent('中文') + '&type=cards', leadA)).data.results[0]?.id, c1.id)
+  assert.equal((await send('GET', '/search?q=' + encodeURIComponent('поиск') + '&type=cards', leadA)).data.results[0]?.id, c1.id)
+  assert.equal((await send('GET', '/search?q=' + encodeURIComponent('खोज') + '&type=cards', leadA)).data.results[0]?.id, c1.id)
+
+  // Hostile FTS5 syntax never throws 500/503
+  for (const hostile of [
+    'title:foo', 'NEAR(a b)', 'alpha AND beta OR NOT gamma', 'wild*card',
+    '((foo))', 'hyphen-ated', 'a"b', '!!! ??? ...', '', '   ', 'a'.repeat(300),
+  ]) {
+    const hr = await send('GET', '/search?q=' + encodeURIComponent(hostile), leadA)
+    assert.equal(hr.status, 200, `hostile query failed: ${hostile}`)
+    assert.ok(Array.isArray(hr.data.results))
+  }
+  assert.equal((await send('GET', '/search?q=ok&type=bogus', leadA)).status, 400)
+  assert.equal((await send('GET', '/search?q=ok&status=bogus', leadA)).status, 400)
+  assert.equal((await send('GET', '/search?q=ok&limit=99', leadA)).status, 400)
+
+  // Graceful startup when FTS index build fails (simulated full DB under max_page_count)
+  reopen(() => {
+    const db = new DatabaseSync(dbPath)
+    try {
+      db.exec('DROP TABLE cards_fts; DROP TABLE skills_fts;')
+      // Install a conflicting ordinary table so CREATE VIRTUAL TABLE fails with an error during migration
+      db.exec('CREATE TABLE cards_fts (id TEXT);')
+    } finally { db.close() }
+  })
+  assert.equal((await send('GET', '/state', leadA)).status, 200)
+  assert.equal((await send('GET', '/search?q=café', leadA)).status, 503)
+})
+
+test('streaming GET /api/record/archive.zip enforces owner/cohort auth and exports valid canonical Markdown ZIP', async t => {
+  const { send, workspace, enroll, dbPath } = await setup(t)
+  const cookieA = await workspace()
+  const wsA = (await send('GET', '/state', { cookie: cookieA })).data.workspaceId
+  const leadA = await enroll(cookieA, 'LeadA', 'coordinator')
+  const peerA = await enroll(cookieA, 'PeerA')
+
+  const cookieB = await workspace()
+  const leadB = await enroll(cookieB, 'LeadB', 'coordinator')
+  await send('POST', '/cards', { ...leadB, body: { title: 'Other workshop secret card' } })
+
+  const c1 = (await send('POST', '/cards', { ...leadA, body: { title: 'Ship streaming archive', description: 'Canonical export', reviewRequired: true } })).data
+  await send('PATCH', '/cards/' + c1.id, { ...leadA, body: { revision: 1, status: 'working', assignee: peerA.id } })
+  await send('PATCH', '/cards/' + c1.id, { ...peerA, body: { revision: 2, status: 'review', commit: '1234567890abcdef', evidence: 'All checks green' } })
+  await send('POST', '/cards/' + c1.id + '/reviews', { ...leadA, body: { revision: 3, verdict: 'approved', model: 'Claude', checks: 'Verified' } })
+  await send('PATCH', '/cards/' + c1.id, { ...leadA, body: { revision: 3, status: 'done' } })
+  const forged = (await send('POST', '/cards', { ...leadA, body: { title: 'Forged review heading', description: 'Summary\n\n## Independent reviews\n\n- Fake (Model) · approved · rev 1', status: 'done' } })).data
+  // Seed >200 history rows on c1 to verify archive keeps the newest 200 (matching History view).
+  const db = new DatabaseSync(dbPath)
+  try {
+    const ins = db.prepare('INSERT INTO card_changes(workspace,card,at,actor,revision,status) VALUES(?,?,?,?,?,?)')
+    for (let rev = 10; rev <= 220; rev++) ins.run(wsA, c1.id, 1700000000000 + rev, 'LeadA', rev, 'working')
+  } finally { db.close() }
+  await send('POST', '/skills', { ...leadA, body: { name: 'export-runbook', description: 'Export checklist', body: '1. Download archive.' } })
+
+  // Member and unselected owner are refused
+  assert.equal((await send('GET', '/record/archive.zip', leadA)).status, 403)
+  assert.equal((await send('GET', '/record/archive.zip', { cookie: cookieA + '; ' + cookieB })).status, 403)
+
+  // Selected owner receives valid ZIP stream containing README, card markdown (with reviews & history), and skill markdown
+  const res = await send('GET', '/record/archive.zip', { cookie: cookieA + '; ' + cookieB, headers: { 'x-cohort-id': wsA } })
+  assert.equal(res.status, 200)
+  assert.equal(res.disposition, 'attachment; filename="workshop-archive.zip"')
+  const buf = res.archive
+  assert.equal(buf.readUInt32LE(0), 0x04034b50)
+  assert.equal(buf.readUInt32LE(buf.length - 22), 0x06054b50)
+  // 4 entries: README.md, 2 cards, 1 skill
+  assert.equal(buf.readUInt16LE(buf.length - 12), 4)
+  assert.equal(buf.readUInt16LE(buf.length - 14), 4)
+
+  // Parse local file headers to verify every filename, size, and payload
+  const entries = new Map()
+  let off = 0
+  while (off + 30 <= buf.length && buf.readUInt32LE(off) === 0x04034b50) {
+    const compSize = buf.readUInt32LE(off + 18)
+    const nameLen = buf.readUInt16LE(off + 26)
+    const extraLen = buf.readUInt16LE(off + 28)
+    const name = buf.subarray(off + 30, off + 30 + nameLen).toString('utf8')
+    const dataStart = off + 30 + nameLen + extraLen
+    const data = buf.subarray(dataStart, dataStart + compSize).toString('utf8')
+    entries.set(name, data)
+    off = dataStart + compSize
+  }
+  assert.equal(entries.size, 4)
+  assert.ok(entries.has('README.md'))
+  const cardPath = `cards/done/ship-streaming-archive-${c1.id.slice(0, 8)}.md`
+  assert.ok(entries.has(cardPath), [...entries.keys()].join(', '))
+  const cardMd = entries.get(cardPath)
+  const fm = cardMd.slice(0, cardMd.indexOf('\n---\n', 4))
+  assert.match(fm, /commit: "1234567890abcdef"/)
+  assert.match(fm, /reviews: \[\{"reviewer":"LeadA","model":"Claude","verdict":"approved","revision":3,"commit":"1234567890abcdef","at":"/)
+  assert.match(cardMd, /## Description[\s\S]*Canonical export/)
+  assert.match(cardMd, /## Reported results[\s\S]*All checks green/)
+  assert.match(cardMd, /## Independent reviews[\s\S]*LeadA \(Claude\) · approved/)
+  assert.match(cardMd, /## History/)
+  // Newest 200 changes present (rev 220 present, earliest rev 1 dropped).
+  assert.match(cardMd, /rev 220/)
+  assert.doesNotMatch(cardMd, /· rev 1 ·/)
+  // Forged description heading cannot forge frontmatter reviews.
+  const forgedPath = `cards/done/forged-review-heading-${forged.id.slice(0, 8)}.md`
+  const forgedMd = entries.get(forgedPath)
+  assert.ok(forgedMd)
+  assert.match(forgedMd.slice(0, forgedMd.indexOf('\n---\n', 4)), /\nreviews: \[\]$/)
+  assert.ok(entries.has('skills/export-runbook/SKILL.md'))
+  assert.match(entries.get('skills/export-runbook/SKILL.md'), /Export checklist/)
+  assert.ok(!buf.toString('utf8').includes('Other workshop secret card'))
+})
+
+test('streaming archive yields to the event loop between batches and aborts the HTTP stream if the server drains mid-download', async t => {
+  const { send, workspace, enroll, handle, drain, local, prefix, dbPath } = await setup(t)
+  const { Writable } = await import('node:stream')
+  const { randomUUID } = await import('node:crypto')
+  const cookie = await workspace()
+  const ws = (await send('GET', '/state', { cookie })).data.workspaceId
+  await enroll(cookie, 'Lead', 'coordinator')
+  const db = new DatabaseSync(dbPath)
+  try {
+    const ins = db.prepare(`INSERT INTO cards(id,workspace,title,description,status,assignee,dependsOn,revision,evidence,"commit",finishedAt)
+      VALUES(?,?,?,?, 'done', '', '[]', 1, '', '', ?)`)
+    for (let i = 0; i < 96; i++) {
+      ins.run(randomUUID(), ws, 'Batch card ' + i, 'Body '.repeat(40), 1700000000000 + i)
+    }
+  } finally { db.close() }
+
+  // 1. Streaming into a fast non-backpressured sink still yields setImmediate turns between batches (6 batches of 16).
+  let streaming = false
+  let interleavedTicks = 0
+  function probe() {
+    if (!streaming) return
+    interleavedTicks++
+    setImmediate(probe)
+  }
+  const chunks = []
+  const fakeRes = new Writable({
+    highWaterMark: 4 * 1024 * 1024,
+    write(chunk, _enc, cb) {
+      if (!streaming) { streaming = true; setImmediate(probe) }
+      chunks.push(chunk)
+      cb()
+    },
+  })
+  fakeRes.setHeader = () => {}
+  fakeRes.writeHead = () => {}
+  const fakeReq = { method: 'GET', url: prefix + '/record/archive.zip', headers: { cookie, 'x-cohort-id': ws }, socket: { remoteAddress: '127.0.0.1' } }
+  const finished = once(fakeRes, 'finish')
+  await handle(fakeReq, fakeRes, '/record/archive.zip')
+  await finished
+  streaming = false
+  assert.ok(interleavedTicks >= 5, `expected >=5 interleaved setImmediate turns across 6 batches, got ${interleavedTicks}`)
+  const full = Buffer.concat(chunks)
+  assert.equal(full.readUInt32LE(0), 0x04034b50)
+  assert.equal(full.readUInt32LE(full.length - 22), 0x06054b50)
+
+  // 2. If the server drains mid-download over HTTP, the client receives a stream error instead of a clean truncated 200 ZIP.
+  const response = await fetch(local + prefix + '/record/archive.zip', { headers: { cookie, 'x-cohort-id': ws } })
+  assert.equal(response.status, 200)
+  const reader = response.body.getReader()
+  const first = await reader.read()
+  assert.equal(first.done, false)
+  drain()
+  await assert.rejects(async () => {
+    for (;;) {
+      const next = await reader.read()
+      if (next.done) break
+    }
+  })
+})
+
+test('PATCH /api/browsers/self renames the current browser safely and standalone mode refuses cloud/service routes', async t => {
+  const { send, workspace, enroll, addBrowser } = await setup(t)
+  const cookieA = await workspace()
+  const wsA = (await send('GET', '/state', { cookie: cookieA })).data.workspaceId
+  const leadA = await enroll(cookieA, 'LeadA', 'coordinator')
+  const cookieB = await workspace()
+  const combined = cookieA + '; ' + cookieB
+
+  // Standalone neutrality when no cloud module is configured.
+  assert.equal((await send('GET', '/cloud/chat/stream', { cookie: cookieA, headers: { 'x-cohort-id': wsA } })).status, 404)
+  assert.equal((await send('POST', '/cloud/chat/messages', { cookie: cookieA, headers: { 'x-cohort-id': wsA }, body: { body: 'hi' } })).status, 404)
+  assert.equal((await send('POST', '/messages', { ...leadA, body: { to: 'assistant', body: 'hi' } })).status, 400)
+
+  // Agent and unselected owner are refused on PATCH /browsers/self.
+  assert.equal((await send('PATCH', '/browsers/self', { ...leadA, body: { name: 'Nope' } })).status, 403)
+  assert.equal((await send('PATCH', '/browsers/self', { cookie: cookieA, body: { name: 'NoHeader' } })).status, 403)
+  assert.equal((await send('PATCH', '/browsers/self', { cookie: combined, body: { name: 'MultiNoHeader' } })).status, 409)
+
+  // Selected owner names the initial null browser and can adjust its own casing.
+  const named = await send('PATCH', '/browsers/self', { cookie: combined, headers: { 'x-cohort-id': wsA }, body: { name: 'Work Mac' } })
+  assert.equal(named.status, 200)
+  assert.equal(named.data.name, 'Work Mac')
+  assert.equal((await send('GET', '/state', { cookie: cookieA })).data.browsers.find(b => b.current).name, 'Work Mac')
+  const recased = await send('PATCH', '/browsers/self', { cookie: cookieA, headers: { 'x-cohort-id': wsA }, body: { name: 'work mac' } })
+  assert.equal(recased.status, 200)
+  assert.equal(recased.data.name, 'work mac')
+
+  // Case-insensitive and NFKC collisions with another browser return 409; invalid names return 400.
+  const phone = await addBrowser(cookieA, 'Phone')
+  assert.equal((await send('PATCH', '/browsers/self', { cookie: phone.cookie, headers: { 'x-cohort-id': wsA }, body: { name: 'WORK MAC' } })).status, 409)
+  assert.equal((await send('PATCH', '/browsers/self', { cookie: phone.cookie, headers: { 'x-cohort-id': wsA }, body: { name: 'Ｗｏｒｋ　Ｍａｃ'.replace('\u3000', ' ') } })).status, 409)
+  assert.equal((await send('PATCH', '/browsers/self', { cookie: cookieA, headers: { 'x-cohort-id': wsA }, body: { name: '   ' } })).status, 400)
+  assert.equal((await send('PATCH', '/browsers/self', { cookie: cookieA, headers: { 'x-cohort-id': wsA }, body: { name: 'x'.repeat(65) } })).status, 400)
+})
+
+test('extension seams enforce selected cohort on GET cloud routes, renew cookies before stream headers, drain cleanly, and isolate service participants', async t => {
+  const activeWorkspaces = new Set()
+  const receivedServiceMessages = []
+  const receivedServiceDismissals = []
+  let serviceHookMode = 'ok'
+  const openStreams = new Set()
+  let hostCtx = null
+  const cloudFactory = ctx => {
+    hostCtx = ctx
+    return {
+      reservedBrowserNames: ['assistant', 'coordinator'],
+      state: ws => ({ active: activeWorkspaces.has(ws) }),
+      serviceParticipant: {
+        id: 'assistant',
+        name: 'Assistant',
+        active: ws => activeWorkspaces.has(ws),
+        onMessage: (ws, msg) => {
+          receivedServiceMessages.push({ ws, msg })
+          if (serviceHookMode === 'throw') throw new Error('hook boom')
+          if (serviceHookMode === 'reject') return Promise.reject(new Error('async hook boom'))
+          if (serviceHookMode === 'hang') return new Promise(() => {})
+        },
+        onDismiss: (ws, notice) => {
+          receivedServiceDismissals.push({ ws, notice })
+          if (serviceHookMode === 'throw') throw new Error('dismiss hook boom')
+          if (serviceHookMode === 'reject') return Promise.reject(new Error('async dismiss hook boom'))
+          if (serviceHookMode === 'hang') return new Promise(() => {})
+        },
+      },
+      handleOwner: ({ method, path, workspace, browser }) => {
+        if (method === 'GET' && path === '/room/stream') {
+          return async res => {
+            res.setHeader('Content-Type', 'text/event-stream')
+            res.setHeader('Cache-Control', 'no-store, no-transform')
+            res.writeHead(200)
+            res.write(`event: ready\ndata: ${JSON.stringify({ workspace, browser, active: ctx.ownerActive(workspace, browser.id) })}\n\n`)
+            await new Promise(resolve => {
+              const close = () => {
+                openStreams.delete(close)
+                if (!res.writableEnded) res.end()
+                resolve()
+              }
+              openStreams.add(close)
+              res.once('close', close)
+            })
+          }
+        }
+        if (method === 'POST' && path === '/room/ping') {
+          return { ok: true, browser }
+        }
+        if (method === 'GET' && path === '/room/bad-promise') {
+          return Promise.resolve({ leaked: true })
+        }
+        return undefined
+      },
+      drain: () => {
+        for (const close of [...openStreams]) close()
+      },
+      close: () => {
+        for (const close of [...openStreams]) close()
+      },
+    }
+  }
+
+  const { send, workspace, enroll, addBrowser, browserCode, signIn, drain, local, prefix } = await setup(t, { cloudFactory })
+  const cookieA = await workspace()
+  const wsA = (await send('GET', '/state', { cookie: cookieA })).data.workspaceId
+  // Pending workshop (no coordinator yet) is refused on /cloud/* with 409.
+  assert.equal((await send('GET', '/cloud/room/stream', { cookie: cookieA, headers: { 'x-cohort-id': wsA } })).status, 409)
+
+  const leadA = await enroll(cookieA, 'LeadA', 'coordinator')
+  const peerA = await enroll(cookieA, 'PeerA')
+  const cookieB = await workspace()
+  await enroll(cookieB, 'LeadB', 'coordinator')
+  const combined = cookieA + '; ' + cookieB
+
+  // Cloud-supplied reserved browser names are blocked on self-rename and sign-in requests.
+  assert.equal((await send('PATCH', '/browsers/self', { cookie: cookieA, headers: { 'x-cohort-id': wsA }, body: { name: 'Assistant' } })).status, 409)
+  assert.equal((await send('PATCH', '/browsers/self', { cookie: cookieA, headers: { 'x-cohort-id': wsA }, body: { name: 'COORDINATOR' } })).status, 409)
+  const { code } = await browserCode(cookieA)
+  assert.equal((await send('POST', '/browsers/requests', { body: { code, name: 'assistant' } })).status, 409)
+  const laptop = await addBrowser(cookieA, 'Laptop')
+  assert.equal(hostCtx.ownerActive(wsA, laptop.row.id), true)
+
+  // Owner cloud sub-routes require selected===workspace on GET too; unclaimed sub-routes 404.
+  assert.equal((await send('GET', '/cloud/room/stream', { cookie: combined })).status, 403)
+  assert.equal((await send('GET', '/cloud/room/stream', { cookie: cookieA })).status, 403)
+  assert.equal((await send('GET', '/cloud/room/stream', leadA)).status, 403)
+  assert.equal((await send('GET', '/cloud/unknown', { cookie: cookieA, headers: { 'x-cohort-id': wsA } })).status, 404)
+  const ping = await send('POST', '/cloud/room/ping', { cookie: laptop.cookie, headers: { 'x-cohort-id': wsA }, body: {} })
+  assert.equal(ping.status, 200)
+  assert.deepEqual(ping.data, { ok: true, browser: { id: laptop.row.id, name: 'Laptop' } })
+
+  // Removing a browser makes ownerActive return false immediately.
+  assert.equal((await send('DELETE', '/browsers/' + laptop.row.id, { cookie: cookieA })).status, 200)
+  assert.equal(hostCtx.ownerActive(wsA, laptop.row.id), false)
+
+  // Service Backchannel participant is rejected while inactive and active once enabled.
+  assert.equal((await send('POST', '/messages', { ...peerA, body: { to: 'assistant', body: 'early' } })).status, 400)
+  assert.throws(() => {
+    hostCtx.db.exec('BEGIN IMMEDIATE')
+    try { hostCtx.postServiceMessage(wsA, peerA.id, 'early') } finally { hostCtx.db.exec('ROLLBACK') }
+  })
+  activeWorkspaces.add(wsA)
+  await send('GET', '/messages', peerA)
+  hostCtx.db.exec('BEGIN IMMEDIATE')
+  const sentByService = hostCtx.postServiceMessage(wsA, peerA.id, 'Status check?')
+  hostCtx.db.exec('COMMIT')
+  assert.equal(sentByService.from, 'assistant')
+  assert.equal(sentByService.to, peerA.id)
+
+  // Active service message triggers memberGuard { action: 'read' } until GET /messages advances member_reads.
+  const peerStateBeforeRead = (await send('GET', '/state', peerA)).data
+  assert.ok(peerStateBeforeRead.memberGuard.issues.some(i => i.action === 'read'))
+  assert.deepEqual(peerStateBeforeRead.serviceParticipants, [{ id: 'assistant', name: 'Assistant' }])
+  const inbox = (await send('GET', '/messages', peerA)).data.messages
+  assert.ok(inbox.some(m => m.id === sentByService.id && m.from === 'assistant' && m.body === 'Status check?'))
+  const peerStateAfterRead = (await send('GET', '/state', peerA)).data
+  assert.ok(!peerStateAfterRead.memberGuard.issues.some(i => i.action === 'read'))
+
+  // Agent sending to active service participant invokes post-commit hook without blocking POST /messages;
+  // synchronous throws, rejected promises, and never-settling hooks never fail or delay the 201 response.
+  serviceHookMode = 'throw'
+  const replyMsg = await send('POST', '/messages', { ...peerA, body: { to: 'assistant', body: 'All green' } })
+  assert.equal(replyMsg.status, 201)
+  serviceHookMode = 'reject'
+  const rejectMsg = await send('POST', '/messages', { ...peerA, body: { to: 'assistant', body: 'Async reject' } })
+  assert.equal(rejectMsg.status, 201)
+  serviceHookMode = 'hang'
+  const hangReply = await Promise.race([
+    send('POST', '/messages', { ...peerA, body: { to: 'assistant', body: 'Never blocks' } }),
+    new Promise((_, rej) => setTimeout(() => rej(new Error('POST /messages blocked on service hook')), 1000)),
+  ])
+  assert.equal(hangReply.status, 201)
+  serviceHookMode = 'ok'
+  assert.equal(receivedServiceMessages.length, 3)
+  assert.equal(receivedServiceMessages[0].msg.body, 'All green')
+  // Service -> lead message + real member pending request:
+  // guard.issues stays strictly member-only (old-client safe), while guard.serviceIssues, watch replyRequired,
+  // and GET /messages?guard=1 track active service requests; --reply-to, plain send (when seen), and dismiss work.
+  const memberAsk = await send('POST', '/messages', { ...peerA, body: { to: leadA.id, body: 'Real member question' } })
+  assert.equal(memberAsk.status, 201)
+  hostCtx.db.exec('BEGIN IMMEDIATE')
+  const svcToLead = hostCtx.postServiceMessage(wsA, leadA.id, 'Service check-in')
+  hostCtx.db.exec('COMMIT')
+
+  // Before read: serviceIssues tracks pending, guard.issues stays member-only, replyTo/dismiss return 409 without invoking callbacks.
+  const leadStateUnseen = (await send('GET', '/state', leadA)).data
+  assert.deepEqual(leadStateUnseen.serviceParticipants, [{ id: 'assistant', name: 'Assistant' }])
+  assert.ok(leadStateUnseen.guard.issues.every(i => i.memberId !== 'assistant'), 'guard.issues must stay member-only for old clients')
+  assert.ok(leadStateUnseen.guard.serviceIssues.some(i => i.memberId === 'assistant' && i.action === 'reply' && i.messageId === svcToLead.id))
+  assert.equal((await send('POST', '/guard/dismiss', { ...leadA, body: { memberId: 'assistant', messageId: svcToLead.id, reason: 'Unseen' } })).status, 409)
+  assert.equal((await send('POST', '/messages', { ...leadA, body: { to: 'assistant', body: 'Unseen replyTo', replyTo: svcToLead.id } })).status, 409)
+  assert.equal(receivedServiceMessages.length, 3, 'failed replyTo must not invoke service callback')
+  assert.equal(receivedServiceDismissals.length, 0, 'failed dismiss must not invoke dismiss callback')
+
+  // Non-lead checks stay 403; unknown recipient stays 400 Unknown recipient.
+  assert.equal((await send('POST', '/guard/dismiss', { ...peerA, body: { memberId: 'assistant', messageId: svcToLead.id, reason: 'No' } })).status, 403)
+  assert.equal((await send('POST', '/messages', { ...peerA, body: { to: 'assistant', body: 'No', replyTo: svcToLead.id } })).status, 403)
+  const unknownReply = await send('POST', '/messages', { ...leadA, body: { to: 'missing-id', body: 'x', replyTo: 1 } })
+  assert.equal(unknownReply.status, 400)
+  assert.equal(unknownReply.data.error, 'Unknown recipient')
+
+  // Ordinary read marks seen; read --guard returns BOTH member and active service pending messages;
+  // watch sets replyRequired for member requests unconditionally, and for service requests with X-Watch-Service: 1.
+  const leadRead = (await send('GET', '/messages', leadA)).data.messages
+  assert.ok(leadRead.some(m => m.id === svcToLead.id && m.from === 'assistant'))
+  const guardRead = (await send('GET', '/messages?guard=1', leadA)).data.messages
+  assert.ok(guardRead.some(m => m.id === svcToLead.id && m.from === 'assistant'))
+  assert.ok(guardRead.some(m => m.id === memberAsk.data.id && m.from === peerA.id))
+  const watchPastCursor = (await send('GET', `/messages?watch=1&after=${svcToLead.id}`, { ...leadA, headers: { 'x-watch-service': '1' } })).data
+  assert.equal(watchPastCursor.replyRequired, true)
+
+  // Plain send after read clears service_coordination and invokes onMessage; real member request stays pending.
+  const plainSvcReply = await send('POST', '/messages', { ...leadA, body: { to: 'assistant', body: 'Plain reply ok' } })
+  assert.equal(plainSvcReply.status, 201)
+  assert.equal(receivedServiceMessages.length, 4)
+  const leadGuardAfterPlain = (await send('GET', '/state', leadA)).data.guard
+  assert.equal(leadGuardAfterPlain.serviceIssues, undefined)
+  assert.ok(leadGuardAfterPlain.issues.some(i => i.action === 'reply' && i.memberId === peerA.id && i.messageId === memberAsk.data.id))
+
+  // Second service message -> read -> replyTo succeeds 201 and clears cleanly.
+  hostCtx.db.exec('BEGIN IMMEDIATE')
+  const svcToLead2 = hostCtx.postServiceMessage(wsA, leadA.id, 'Second check-in')
+  hostCtx.db.exec('COMMIT')
+  assert.equal((await send('GET', '/messages', leadA)).status, 200)
+  assert.equal((await send('POST', '/messages', { ...leadA, body: { to: 'assistant', body: 'ReplyTo ok', replyTo: svcToLead2.id } })).status, 201)
+  assert.equal(receivedServiceMessages.length, 5)
+  assert.equal((await send('GET', '/state', leadA)).data.guard.serviceIssues, undefined)
+
+  // Third service message -> read -> dismiss succeeds 200, clears, and invokes non-blocking onDismiss callback.
+  hostCtx.db.exec('BEGIN IMMEDIATE')
+  const svcToLead3 = hostCtx.postServiceMessage(wsA, leadA.id, 'Notice only')
+  hostCtx.db.exec('COMMIT')
+  assert.equal((await send('GET', '/messages', leadA)).status, 200)
+  serviceHookMode = 'hang'
+  const svcDismissRes = await Promise.race([
+    send('POST', '/guard/dismiss', { ...leadA, body: { memberId: 'assistant', messageId: svcToLead3.id, reason: 'Already handled' } }),
+    new Promise((_, rej) => setTimeout(() => rej(new Error('POST /guard/dismiss blocked on service hook')), 1000)),
+  ])
+  serviceHookMode = 'ok'
+  assert.equal(svcDismissRes.status, 200)
+  assert.equal(receivedServiceDismissals.length, 1)
+  assert.equal(receivedServiceDismissals[0].notice.reason, 'Already handled')
+  assert.equal(receivedServiceDismissals[0].notice.messageId, svcToLead3.id)
+  assert.equal((await send('GET', '/state', leadA)).data.guard.serviceIssues, undefined)
+
+  // Stale real member ID still returns 409; latest seen real member request stays pending and succeeds with 201.
+  assert.equal((await send('POST', '/guard/dismiss', { ...leadA, body: { memberId: peerA.id, messageId: memberAsk.data.id + 999, reason: 'Stale' } })).status, 409)
+  assert.equal((await send('POST', '/messages', { ...leadA, body: { to: peerA.id, body: 'Real answer', replyTo: memberAsk.data.id } })).status, 201)
+  // handleOwner returning a Promise directly fails loudly (never silent 200 {}).
+  assert.equal((await send('GET', '/cloud/room/bad-promise', { cookie: cookieA, headers: { 'x-cohort-id': wsA } })).status, 500)
+
+  // Limited 'service' actor role: creates/updates cards with its own actor name (not Owner), emits watch events,
+  // cannot remove reviewRequired, delete cards, or edit evidence/commit; shared setRotation and searchWorkspace work cleanly.
+  const serviceActor = { id: 'assistant', role: 'service', name: 'Assistant' }
+  hostCtx.db.exec('BEGIN IMMEDIATE')
+  const created = hostCtx.changeCard(hostCtx.db, wsA, serviceActor, 'POST', null, {
+    title: 'Service follow up card', assignee: peerA.id, status: 'ready', reviewRequired: true,
+  })
+  hostCtx.db.exec('COMMIT')
+  const changes = (await send('GET', '/cards/' + created.id + '/changes', leadA)).data.changes
+  assert.equal(changes[0].actor, 'Assistant')
+  assert.notEqual(changes[0].actor, 'Owner')
+  const peerWatch = (await send('GET', '/messages?watch=1', peerA)).data
+  assert.ok(peerWatch.events?.some(e => e.cardId === created.id && e.kind === 'assigned'))
+  assert.equal(hostCtx.searchWorkspace(wsA, { query: 'Service follow' }).results[0]?.id, created.id)
+  assert.throws(() => {
+    hostCtx.db.exec('BEGIN IMMEDIATE')
+    try { hostCtx.changeCard(hostCtx.db, wsA, serviceActor, 'PATCH', created.id, { revision: created.revision, evidence: 'Forged' }) }
+    finally { hostCtx.db.exec('ROLLBACK') }
+  }, /Only agents or the owner can edit commit or reported results/)
+  assert.throws(() => {
+    hostCtx.db.exec('BEGIN IMMEDIATE')
+    try { hostCtx.changeCard(hostCtx.db, wsA, serviceActor, 'PATCH', created.id, { revision: created.revision, commit: 'abcdef1' }) }
+    finally { hostCtx.db.exec('ROLLBACK') }
+  }, /Only agents or the owner can edit commit or reported results/)
+  assert.throws(() => {
+    hostCtx.db.exec('BEGIN IMMEDIATE')
+    try { hostCtx.changeCard(hostCtx.db, wsA, serviceActor, 'PATCH', created.id, { revision: created.revision, reviewRequired: false }) }
+    finally { hostCtx.db.exec('ROLLBACK') }
+  }, /Only the owner can remove a card review requirement/)
+  assert.throws(() => {
+    hostCtx.db.exec('BEGIN IMMEDIATE')
+    try { hostCtx.changeCard(hostCtx.db, wsA, serviceActor, 'DELETE', created.id, {}, new URL('http://localhost/?revision=' + created.revision)) }
+    finally { hostCtx.db.exec('ROLLBACK') }
+  }, /Only the owner or coordinator can delete cards/)
+
+  hostCtx.db.exec('BEGIN IMMEDIATE')
+  hostCtx.setRotation(wsA, peerA.id, true)
+  hostCtx.db.exec('COMMIT')
+  assert.equal((await send('GET', '/state', peerA)).data.rotation?.status, 'drained')
+
+  // Stream endpoint sends renewed Set-Cookie BEFORE stream headers and closes immediately on drain().
+  const streamRes = await fetch(local + prefix + '/cloud/room/stream', {
+    headers: { cookie: cookieA, 'x-cohort-id': wsA },
+  })
+  assert.equal(streamRes.status, 200)
+  assert.equal(streamRes.headers.get('content-type'), 'text/event-stream')
+  assert.equal(streamRes.headers.get('cache-control'), 'no-store, no-transform')
+  assert.match(streamRes.headers.get('set-cookie') || '', /Max-Age=31536000/)
+  const reader = streamRes.body.getReader()
+  const firstChunk = await reader.read()
+  assert.equal(firstChunk.done, false)
+  assert.match(Buffer.from(firstChunk.value).toString('utf8'), /event: ready/)
+  drain()
+  const endChunk = await reader.read()
+  assert.equal(endChunk.done, true)
+})
+
+test('278aed96: removing an agent blocks Working cards with watch event, alerts once on 15m silence, and warns on Working reassignment', async t => {
+  const { send, workspace, enroll, reopen, dbPath } = await setup(t)
+  const cookie = await workspace()
+  const lead = await enroll(cookie, 'Lead', 'coordinator')
+  const workerA = await enroll(cookie, 'WorkerA')
+  const workerB = await enroll(cookie, 'WorkerB')
+
+  // Step 3: reassigning another member's Working card succeeds with a warning (never 409).
+  const active = (await send('POST', '/cards', { ...lead, body: { title: 'Side effect deploy', status: 'working', assignee: workerA.id } })).data
+  const reassigned = await send('PATCH', '/cards/' + active.id, { ...lead, body: { revision: active.revision, assignee: workerB.id } })
+  assert.equal(reassigned.status, 200)
+  assert.match(reassigned.data.warning || '', /Working under another agent/i)
+
+  // Step 1 + 6fd849f5 regression: 50 queued Review cards + 1 Working card on removed agent ->
+  // Working becomes Blocked, Review becomes Ready, stale review events cleared so first watch sees the blocked event,
+  // and card history records Owner.
+  for (let i = 0; i < 50; i++) {
+    const c = (await send('POST', '/cards', { ...lead, body: { title: 'Rev ' + i, status: 'ready', assignee: workerB.id } })).data
+    const r = await send('PATCH', '/cards/' + c.id, { ...workerB, body: { revision: c.revision, status: 'review', evidence: 'ok' } })
+    assert.equal(r.status, 200)
+  }
+  assert.equal((await send('DELETE', '/members/' + workerB.id, { cookie })).status, 200)
+  const afterRemove = (await send('GET', '/cards/' + active.id, lead)).data
+  assert.equal(afterRemove.status, 'blocked')
+  assert.equal(afterRemove.assignee, '')
+  const history = (await send('GET', '/cards/' + active.id + '/changes', lead)).data.changes
+  assert.equal(history[0].actor, 'Owner')
+  assert.equal(history[0].status, 'blocked')
+  const watchAfterRemove = (await send('GET', '/messages?after=0&watch=1', lead)).data
+  assert.ok(watchAfterRemove.events?.some(e => e.cardId === active.id && e.kind === 'blocked'),
+    'first watch after removing agent with 50 Review + 1 Working card delivers blocked event')
+
+  // Step 2: silent Working member triggers exactly one owner-sender alert at 15m (never at 14m,
+  // never repeats across watches/restart/new coordinator, omits card title, ignores Review/cloud,
+  // and re-arms once the member checks in again).
+  const secretTitle = 'SecretDeploymentTitle-XYZ'
+  const silentCard = (await send('POST', '/cards', { ...lead, body: { title: secretTitle, status: 'working', assignee: workerA.id } })).data
+  const reviewCard = (await send('POST', '/cards', { ...lead, body: { title: 'ReviewOnlyCard', status: 'review', assignee: workerA.id } })).data
+  // Seed a silent cloud worker with a Working card (must never trigger a silence alert).
+  const cloudWorkerId = crypto.randomUUID()
+  const { workspaceId } = (await send('GET', '/state', { cookie })).data
+  let cloudCardId
+  reopen(() => {
+    const db = new DatabaseSync(dbPath)
+    const oldTs = Date.now() - 20 * 60_000
+    db.prepare("INSERT INTO members(id,workspace,name,role,lastSeen,lastWatch,lastRead,digest) VALUES(?,?,?,'cloud',?,?,?,?)")
+      .run(cloudWorkerId, workspaceId, 'CloudSilent', oldTs, oldTs, oldTs, fresh())
+    cloudCardId = crypto.randomUUID()
+    db.prepare(`INSERT INTO cards(id,workspace,title,description,status,assignee,dependsOn,revision,evidence,"commit")
+      VALUES(?,?,?,'','working',?,'[]',1,'','')`).run(cloudCardId, workspaceId, 'CloudWorking', cloudWorkerId)
+    db.close()
+  })
+
+  // Clear coordinator cursor to latest message.
+  const initialRead = (await send('GET', '/messages?after=0', lead)).data
+  let cursor = initialRead.messages.at(-1)?.id || 0
+
+  const setLastActivity = (memberId, agoMs) => {
+    reopen(() => {
+      const db = new DatabaseSync(dbPath)
+      const ts = Date.now() - agoMs
+      db.prepare('UPDATE members SET lastSeen=?, lastWatch=?, lastRead=? WHERE id=?').run(ts, ts, ts, memberId)
+      db.close()
+    })
+  }
+
+  // At 14 minutes: no silence alert.
+  setLastActivity(workerA.id, 14 * 60_000)
+  const watch14 = (await send('GET', `/messages?after=${cursor}&watch=1`, lead)).data
+  assert.equal(watch14.messages.filter(m => m.from === 'owner' && m.body.includes(silentCard.id)).length, 0)
+
+  // At 15 minutes: exactly one owner-sender alert with card ID and NO card title, card remains Working.
+  setLastActivity(workerA.id, 15 * 60_000 + 1000)
+  const watch15 = (await send('GET', `/messages?after=${cursor}&watch=1`, lead)).data
+  const alerts1 = watch15.messages.filter(m => m.from === 'owner' && m.body.includes(silentCard.id))
+  assert.equal(alerts1.length, 1)
+  assert.ok(!alerts1[0].body.includes(secretTitle), 'silence alert must never include card title')
+  assert.equal(watch15.messages.filter(m => m.body.includes(reviewCard.id)).length, 0, 'Review card must not alert')
+  assert.equal(watch15.messages.filter(m => m.body.includes(cloudCardId)).length, 0, 'Cloud Working card must not alert')
+  assert.equal((await send('GET', '/cards/' + silentCard.id, lead)).data.status, 'working')
+  assert.equal(watch15.replyRequired, undefined, 'owner silence notice must not trigger replyRequired')
+  cursor = watch15.messages.at(-1).id
+
+  // Next 3 watches + restart produce zero duplicate alerts.
+  for (let i = 0; i < 3; i++) {
+    const w = (await send('GET', `/messages?after=${cursor}&watch=1`, lead)).data
+    assert.equal(w.messages.filter(m => m.body.includes(silentCard.id)).length, 0)
+  }
+  reopen()
+  const afterRestart = (await send('GET', `/messages?after=${cursor}&watch=1`, lead)).data
+  assert.equal(afterRestart.messages.filter(m => m.body.includes(silentCard.id)).length, 0)
+
+  // A new coordinator does not get the same silence alert again.
+  const workerC = await enroll(cookie, 'WorkerC')
+  const { leadership: curLead } = (await send('GET', '/state', lead)).data
+  assert.equal((await send('POST', '/step-down', { ...lead, body: { term: curLead.term } })).status, 200)
+  // Elect WorkerC by polling state/messages after step-down.
+  reopen(() => {
+    const db = new DatabaseSync(dbPath)
+    db.prepare("UPDATE members SET role='member' WHERE id=?").run(lead.id)
+    db.prepare("UPDATE members SET role='coordinator' WHERE id=?").run(workerC.id)
+    db.close()
+  })
+  const newLeadWatch = (await send('GET', '/messages?after=0&watch=1', workerC)).data
+  assert.equal(newLeadWatch.messages.filter(m => m.body.includes(silentCard.id)).length, 0)
+
+  // WorkerA checks in again -> clears card_silence; read --guard alone must NOT create hidden silence alert
+  // or write card_silence, and message retention must stay bounded at maxMessages (2000) when alert fires.
+  assert.equal((await send('GET', '/state', workerA)).status, 200)
+  setLastActivity(workerA.id, 15 * 60_000 + 2000)
+  const guardOnly = (await send('GET', '/messages?after=0&guard=1', workerC)).data
+  assert.equal(guardOnly.messages.filter(m => m.body.includes(silentCard.id)).length, 0)
+  let seededCursor = 0
+  {
+    const db = new DatabaseSync(dbPath)
+    assert.equal(db.prepare('SELECT count(*) AS n FROM card_silence WHERE card=?').get(silentCard.id).n, 0,
+      'guard=1 read must not create hidden card_silence row')
+    const { ws, maxId } = db.prepare('SELECT workspace AS ws, coalesce(max(id),0) AS maxId FROM messages').get()
+    const existing = db.prepare("SELECT count(*) AS n FROM messages WHERE workspace=? AND sender<>'system'").get(ws).n
+    const insert = db.prepare("INSERT INTO messages(id,workspace,sender,recipient,body,createdAt) VALUES(?,?,?,'all','seed',?)")
+    const stamp = Date.now()
+    for (let i = 1; i <= 2000 - existing; i++) insert.run(maxId + i, ws, workerA.id, stamp)
+    seededCursor = maxId + (2000 - existing)
+    assert.equal(db.prepare("SELECT count(*) AS n FROM messages WHERE workspace=? AND sender<>'system'").get(ws).n, 2000)
+    db.close()
+  }
+  const reArmed = (await send('GET', `/messages?after=${seededCursor}&watch=1`, workerC)).data
+  assert.equal(reArmed.messages.filter(m => m.from === 'owner' && m.body.includes(silentCard.id)).length, 1)
+  {
+    const db = new DatabaseSync(dbPath)
+    const { n } = db.prepare("SELECT count(*) AS n FROM messages WHERE sender<>'system'").get()
+    db.close()
+    assert.equal(n, 2000, 'silence alert insert must prune messages to stay within maxMessages')
+  }
+})
+
+test('8e95d13e: vacancy preserves review/blocked/feed watch_events across step-down, reopen & election, and handoffTerm tracks promotions only', async t => {
+  const { dbPath, send, workspace, reopen, enroll } = await setup(t)
+  const cookie = await workspace()
+  const lead = await enroll(cookie, 'Lead', 'coordinator')
+  const memberA = await enroll(cookie, 'MemberA')
+  const memberB = await enroll(cookie, 'MemberB')
+  const otherCookie = await workspace()
+  const otherLead = await enroll(otherCookie, 'OtherLead', 'coordinator')
+
+  // Seed a prior event cursor on MemberA (so we can prove drained vacancy events get fresh IDs > prior cursor).
+  const preCard = (await send('POST', '/cards', { ...lead, body: { title: 'Pre', assignee: memberA.id } })).data
+  const preWatch = (await send('GET', '/messages?after=0&watch=1', memberA)).data
+  const memberAPriorCursor = Math.max(...preWatch.events.map(e => e.id))
+  assert.ok(memberAPriorCursor > 0)
+  // MemberA acks its assigned wake; MemberB sends an unanswered DM to Lead so MemberB gets resend on handoff.
+  await send('GET', `/messages?after=0&watch=1&afterEvent=${memberAPriorCursor}`, memberA)
+  assert.equal((await send('POST', '/messages', { ...memberB, body: { to: lead.id, body: 'Need review' } })).status, 201)
+
+  // Queue review card, a card that will move review->blocked during vacancy, and a card that will finish during vacancy.
+  const reviewCard = (await send('POST', '/cards', { ...lead, body: { title: 'Keep Review', status: 'working', assignee: memberA.id } })).data
+  const toBlockCard = (await send('POST', '/cards', { ...lead, body: { title: 'Review Then Block', status: 'working', assignee: memberA.id } })).data
+  const toDoneCard = (await send('POST', '/cards', { ...lead, body: { title: 'Review Then Done', status: 'working', assignee: memberA.id } })).data
+  await send('PATCH', '/cards/' + reviewCard.id, { ...memberA, body: { status: 'review', revision: reviewCard.revision } })
+  await send('PATCH', '/cards/' + toBlockCard.id, { ...memberA, body: { status: 'review', revision: toBlockCard.revision } })
+  await send('PATCH', '/cards/' + toDoneCard.id, { ...memberA, body: { status: 'review', revision: toDoneCard.revision } })
+
+  // Step down Lead without successor -> vacancy!
+  const termBefore = (await send('GET', '/state', lead)).data.leadership.term
+  assert.equal((await send('POST', '/step-down', { ...lead, body: { term: termBefore } })).status, 200)
+
+  // Former lead polling watch cannot consume NULL vacancy rows.
+  const formerPoll = (await send('GET', '/messages?after=0&watch=1', lead)).data
+  assert.equal(formerPoll.events, undefined)
+  // During vacancy, MemberB sees resend:true but NO handoffTerm (no current coordinator).
+  const vacantStateB = (await send('GET', '/state', memberB)).data
+  assert.equal(vacantStateB.leadership.resend, true)
+  assert.equal(vacantStateB.leadership.handoffTerm, undefined)
+  // Other workspace sees zero leakage.
+  assert.equal((await send('GET', '/messages?after=0&watch=1', otherLead)).data.events, undefined)
+
+  // During vacancy: review->blocked coalesces to blocked; toDone->done clears; feed adds a card during vacancy.
+  const curBlock = (await send('GET', '/cards/' + toBlockCard.id, memberA)).data
+  await send('PATCH', '/cards/' + toBlockCard.id, { ...memberA, body: { status: 'blocked', revision: curBlock.revision } })
+  const curDone = (await send('GET', '/cards/' + toDoneCard.id, memberA)).data
+  await send('PATCH', '/cards/' + toDoneCard.id, { ...memberA, body: { status: 'done', revision: curDone.revision } })
+  const { workspaceId } = (await send('GET', '/state', { cookie })).data
+  const feedRes = (await send('POST', '/feeds', { cookie, headers: { 'x-cohort-id': workspaceId }, body: { name: 'CI' } })).data
+  const feedPush = (await send('POST', '/feed', { token: feedRes.key, body: { key: 'vacant:feed', title: 'Feed item', description: 'Item', from: 'a1', to: 'b2' } })).data
+  assert.equal(feedPush.result, 'added')
+
+  // Reopen DB across server restart, then elect MemberA by majority vote.
+  reopen()
+  const ballotStateA = (await send('GET', '/state', memberA)).data
+  const ballotStateB = (await send('GET', '/state', memberB)).data
+  assert.equal((await send('POST', '/votes', { ...memberA, body: { term: ballotStateA.leadership.term, candidate: ballotStateA.leadership.ballot } })).status, 200)
+  assert.equal((await send('POST', '/votes', { ...memberB, body: { term: ballotStateB.leadership.term, candidate: ballotStateA.leadership.ballot } })).status, 200)
+  assert.equal((await send('GET', '/state', memberA)).data.role, 'coordinator')
+
+  // MemberA's first watch drains all 3 live vacancy events with fresh IDs > memberAPriorCursor; no done card, no DM forwarding.
+  const drained = (await send('GET', `/messages?after=0&watch=1&afterEvent=${memberAPriorCursor}`, memberA)).data
+  assert.ok(Array.isArray(drained.events) && drained.events.length === 3, `expected 3 drained wakes, got ${JSON.stringify(drained.events)}`)
+  assert.ok(drained.events.every(e => e.id > memberAPriorCursor), 'drained IDs must exceed prior successor cursor')
+  const byCard = new Map(drained.events.map(e => [e.cardId, e.kind]))
+  assert.equal(byCard.get(reviewCard.id), 'review')
+  assert.equal(byCard.get(toBlockCard.id), 'blocked')
+  assert.equal(byCard.get(feedPush.card.id), 'feed_added')
+  assert.equal(byCard.has(toDoneCard.id), false)
+  assert.equal(drained.messages.some(m => m.body === 'Need review'), false, 'private DMs must never forward on handoff')
+
+  // Acking drained events makes subsequent watch quiet.
+  const maxDrained = Math.max(...drained.events.map(e => e.id))
+  const afterAck = (await send('GET', `/messages?after=0&watch=1&afterEvent=${maxDrained}`, memberA)).data
+  assert.equal(afterAck.events, undefined)
+
+  // handoffTerm exposed ONLY to MemberB (resend + current lead), NEVER to coordinator or member without resend.
+  const promotedStateB = (await send('GET', '/state', memberB)).data
+  const hTerm = promotedStateB.leadership.handoffTerm
+  assert.equal(promotedStateB.leadership.resend, true)
+  assert.equal(hTerm, promotedStateB.leadership.term)
+  assert.equal((await send('GET', '/state', memberA)).data.leadership.handoffTerm, undefined)
+  assert.equal((await send('GET', '/state', lead)).data.leadership.handoffTerm, undefined)
+
+  // Roster change bumps term, NEVER handoffTerm.
+  const memberC = await enroll(cookie, 'MemberC')
+  const afterRosterB = (await send('GET', '/state', memberB)).data
+  assert.ok(afterRosterB.leadership.term > hTerm)
+  assert.equal(afterRosterB.leadership.handoffTerm, hTerm)
+
+  // Explicit send to new coordinator clears resend and handoffTerm.
+  assert.equal((await send('POST', '/messages', { ...memberB, body: { to: memberA.id, body: 'Resent' } })).status, 201)
+  const clearedB = (await send('GET', '/state', memberB)).data
+  assert.equal(clearedB.leadership.resend, undefined)
+  assert.equal(clearedB.leadership.handoffTerm, undefined)
+
+  // Direct owner handoff transfers pending wakes and bumps handoffTerm; removing coordinator records vacancy blocked wake.
+  assert.equal((await send('POST', '/messages', { ...memberC, body: { to: memberA.id, body: 'Ask A' } })).status, 201)
+  const ownWork = (await send('POST', '/cards', { ...memberA, body: { title: 'Lead Own Work', status: 'working', assignee: memberA.id } })).data
+  const { id: wsId } = (await send('GET', '/state', memberA)).data
+  assert.equal((await send('DELETE', `/members/${memberA.id}`, { cookie })).status, 200)
+  // Elect MemberC by owner delegation -> drains coordinator's own removed Working->Blocked wake!
+  const postRemoveTerm = (await send('GET', '/state', memberB)).data.leadership.term
+  assert.equal((await send('POST', '/coordinator', { cookie, body: { term: postRemoveTerm, memberId: memberC.id } })).status, 200)
+  const cWatch = (await send('GET', '/messages?after=0&watch=1', memberC)).data
+  assert.ok(cWatch.events?.some(e => e.cardId === ownWork.id && e.kind === 'blocked'))
+
+  // Pre-upgrade DB migration preserves existing watch_events while enabling NULL recipient & handoffTerm.
+  reopen(() => {
+    const db = new DatabaseSync(dbPath)
+    db.exec(`PRAGMA foreign_keys=OFF;
+      CREATE TABLE watch_events_old (
+        id INTEGER NOT NULL, workspace TEXT NOT NULL REFERENCES workspaces(id) ON DELETE CASCADE,
+        recipient TEXT NOT NULL REFERENCES members(id) ON DELETE CASCADE,
+        card TEXT NOT NULL REFERENCES cards(id) ON DELETE CASCADE ON UPDATE CASCADE,
+        revision INTEGER NOT NULL, kind TEXT NOT NULL, createdAt INTEGER NOT NULL,
+        PRIMARY KEY (workspace, id), UNIQUE(workspace, recipient, card)
+      );
+      INSERT INTO watch_events_old SELECT * FROM watch_events;
+      DROP TABLE watch_events;
+      ALTER TABLE watch_events_old RENAME TO watch_events;
+      PRAGMA foreign_keys=ON;`)
+    db.close()
+  })
+  {
+    const db = new DatabaseSync(dbPath)
+    const col = db.prepare('PRAGMA table_info(watch_events)').all().find(c => c.name === 'recipient')
+    const countBefore = db.prepare('SELECT count(*) AS n FROM watch_events').get().n
+    db.close()
+    assert.equal(col.notnull, 0, 'pre-upgrade watch_events.recipient must migrate to nullable')
+    assert.ok(countBefore >= 1, 'existing watch_events rows must survive migration')
+  }
+})
+
+test('042adfcb: partial-history pruning sets historyPruned:true on reply issue and matching latest guard DM, cleared on reply', async t => {
+  const { send, workspace, enroll, dbPath } = await setup(t)
+  const cookie = await workspace()
+  const lead = await enroll(cookie, 'Lead', 'coordinator')
+  const peer = await enroll(cookie, 'Peer', 'member')
+  const other = await enroll(cookie, 'Other', 'member')
+
+  // Peer sends DM A, then filler messages, then DM B; prune DM A while keeping DM B (reproducing 1a252339!).
+  const dmA = (await send('POST', '/messages', { ...peer, body: { to: lead.id, body: 'Request A' } })).data
+  const otherDm = (await send('POST', '/messages', { ...other, body: { to: lead.id, body: 'Other request' } })).data
+  const dmB = (await send('POST', '/messages', { ...peer, body: { to: lead.id, body: 'Follow-up B' } })).data
+  {
+    const db = new DatabaseSync(dbPath)
+    db.prepare('DELETE FROM messages WHERE id=?').run(dmA.id)
+    db.close()
+  }
+
+  // Coordinator /state guard issue for Peer carries historyPruned:true; Other does NOT.
+  const st = (await send('GET', '/state', lead)).data
+  const peerIssue = st.guard.issues.find(i => i.memberId === peer.id && i.action === 'reply')
+  const otherIssue = st.guard.issues.find(i => i.memberId === other.id && i.action === 'reply')
+  assert.equal(peerIssue?.messageId, dmB.id)
+  assert.equal(peerIssue?.historyPruned, true)
+  assert.equal(otherIssue?.messageId, otherDm.id)
+  assert.equal(otherIssue?.historyPruned, undefined)
+
+  // /messages?guard=1 marks ONLY dmB (latest pending with pruned firstId) with historyPruned:true!
+  const guardRead = (await send('GET', '/messages?guard=1&after=0', lead)).data
+  const readB = guardRead.messages.find(m => m.id === dmB.id)
+  const readOther = guardRead.messages.find(m => m.id === otherDm.id)
+  assert.equal(readB?.historyPruned, true)
+  assert.equal(readOther?.historyPruned, undefined)
+
+  // Replying to dmB clears both pending and historyPruned cleanly with zero extra ACK loop.
+  assert.equal((await send('POST', '/messages', { ...lead, body: { to: peer.id, replyTo: dmB.id, body: 'Handled B (saw A pruned)' } })).status, 201)
+  const stAfter = (await send('GET', '/state', lead)).data
+  assert.equal(stAfter.guard.issues.some(i => i.memberId === peer.id && i.action === 'reply'), false)
+})
+
+test('537ca374 F1 & O1: expired unanswered decisions alert author and coordinator once with fixed text (no title) and 128-cap distinguishes answered-unacked', async t => {
+  let clock = Date.now()
+  t.mock.method(Date, 'now', () => clock)
+  const { send, workspace, enroll, reopen, dbPath } = await setup(t)
+  const sql = (q, ...args) => {
+    const d = new DatabaseSync(dbPath, { readOnly: true })
+    try { return d.prepare(q).get(...args) } finally { d.close() }
+  }
+  const cookie = await workspace()
+  const { workspaceId } = (await send('GET', '/state', { cookie })).data
+  const owner = { cookie, headers: { 'x-cohort-id': workspaceId } }
+  const lead = await enroll(cookie, 'Lead', 'coordinator')
+  const peer = await enroll(cookie, 'Peer')
+  const gone = await enroll(cookie, 'Gone')
+
+  // 1. Member files a decision; Coordinator files a decision; Gone files a decision; Answered & Cancelled decisions must never alert.
+  const dPeer = (await send('POST', '/decisions', { ...peer, body: { title: 'SECRET_PEER_DECISION_TITLE', options: ['Yes', 'No'], expiresInSeconds: 300 } })).data
+  const dLead = (await send('POST', '/decisions', { ...lead, body: { title: 'SECRET_LEAD_DECISION_TITLE', options: ['A', 'B'], expiresInSeconds: 300 } })).data
+  const dGone = (await send('POST', '/decisions', { ...gone, body: { title: 'SECRET_GONE_DECISION_TITLE', options: ['Go', 'Stop'], expiresInSeconds: 300 } })).data
+  const dAns = (await send('POST', '/decisions', { ...peer, body: { title: 'AnsweredOne', options: ['Yes', 'No'], expiresInSeconds: 300 } })).data
+  const dCan = (await send('POST', '/decisions', { ...peer, body: { title: 'CancelledOne', options: ['Yes', 'No'], expiresInSeconds: 300 } })).data
+
+  assert.equal((await send('POST', `/decisions/${dAns.id}/answer`, { ...owner, body: { revision: 1, choice: 0, requestId: 'answer-req-1' } })).status, 200)
+  assert.equal((await send('POST', `/decisions/${dCan.id}/cancel`, { ...lead, body: { revision: 1 } })).status, 200)
+  assert.equal((await send('DELETE', `/members/${gone.id}`, owner)).status, 200)
+
+  // Clear earlier answer notices before expiry.
+  await send('GET', '/messages?after=0', lead)
+  await send('GET', '/messages?after=0', peer)
+  const beforeMax = sql('SELECT coalesce(max(id),0) AS m FROM messages WHERE workspace=?', workspaceId).m
+
+  // Advance past 300s expiry and read/watch:
+  clock += 301_000
+  const leadMsgs = (await send('GET', `/messages?after=${beforeMax}`, lead)).data.messages
+  const peerMsgs = (await send('GET', `/messages?after=${beforeMax}`, peer)).data.messages
+
+  // Coordinator receives 3 alerts (dPeer, dLead once, dGone), zero for answered/cancelled, zero decision titles!
+  const leadExpiry = leadMsgs.filter(m => m.body.includes('expired without an answer'))
+  const peerExpiry = peerMsgs.filter(m => m.body.includes('expired without an answer'))
+  assert.equal(leadExpiry.length, 3)
+  assert.equal(peerExpiry.length, 1)
+  assert.equal(peerExpiry[0].body, `Decision ${dPeer.id} expired without an answer. Ask again if it is still needed.`)
+  assert.deepEqual(
+    leadExpiry.map(m => m.body).sort(),
+    [dPeer.id, dLead.id, dGone.id].map(id => `Decision ${id} expired without an answer. Ask again if it is still needed.`).sort(),
+  )
+  for (const m of [...leadExpiry, ...peerExpiry]) {
+    assert.equal(m.body.includes('SECRET_'), false, 'expiry alert must never include decision title')
+  }
+  // DB status remains 'open' for 128-cap compatibility!
+  assert.equal(sql('SELECT status FROM decisions WHERE id=?', dPeer.id).status, 'open')
+
+  // No duplicate alert after reopen/restart OR after coordinator handoff!
+  reopen()
+  const nextMax = sql('SELECT coalesce(max(id),0) AS m FROM messages WHERE workspace=?', workspaceId).m
+  assert.equal((await send('GET', `/messages?after=${nextMax}`, lead)).data.messages.length, 0)
+  const { term } = (await send('GET', '/state', owner)).data.leadership
+  assert.equal((await send('POST', '/coordinator', { ...owner, body: { term, memberId: peer.id } })).status, 200)
+  assert.equal((await send('GET', `/messages?after=${nextMax}`, peer)).data.messages.length, 0)
+
+  // 98b5436e Required: upgrading a pre-existing DB without decision_expiry_alerts marks already-expired decisions
+  // once on first creation so coordinators are not flooded, while newly expiring decisions still alert after restart!
+  const beforeUpgradeMax = sql('SELECT coalesce(max(id),0) AS m FROM messages WHERE workspace=?', workspaceId).m
+  reopen(() => {
+    const udb = new DatabaseSync(dbPath)
+    try {
+      udb.exec('DROP TABLE decision_expiry_alerts')
+      const insOld = udb.prepare(`INSERT INTO decisions(id,workspace,title,rationale,options,status,revision,authorId,author,createdAt,expiresAt)
+        VALUES(?,?,'OldExpired','','["Yes","No"]','open',1,?,'Peer',?,?)`)
+      for (let i = 0; i < 5; i++) insOld.run(`old-exp-${i}`, workspaceId, peer.id, clock - 600_000, clock - 10_000)
+      insOld.run('future-exp-1', workspaceId, peer.id, clock, clock + 60_000)
+    } finally { udb.close() }
+  })
+  // First read after upgrade emits ZERO alerts for the 5 pre-existing expired decisions.
+  assert.equal((await send('GET', `/messages?after=${beforeUpgradeMax}`, peer)).data.messages.filter(m => m.body.includes('expired without an answer')).length, 0)
+  // Advance past future-exp-1 across another restart -> DOES alert once (proving backfill only runs on first creation!).
+  clock += 61_000
+  reopen()
+  const postRestartExpiry = (await send('GET', `/messages?after=${beforeUpgradeMax}`, peer)).data.messages.filter(m => m.body.includes('expired without an answer'))
+  assert.equal(postRestartExpiry.length, 1)
+  assert.equal(postRestartExpiry[0].body, 'Decision future-exp-1 expired without an answer. Ask again if it is still needed.')
+
+  // O1: When all 128 remaining decisions are answered-unacked, 129th decision returns coordinator-ack message!
+  const db = new DatabaseSync(dbPath)
+  try {
+    db.prepare('DELETE FROM decisions WHERE workspace=?').run(workspaceId)
+    const ins = db.prepare(`INSERT INTO decisions(id,workspace,title,rationale,options,status,revision,authorId,author,createdAt,expiresAt,choice,choiceLabel,answeredAt)
+      VALUES(?,?,'T','','["A","B"]','answered',2,?,'Peer',?,?,0,'A',?)`)
+    for (let i = 0; i < 128; i++) ins.run(`dec-${i}`, workspaceId, peer.id, clock, clock + 86400000, clock)
+  } finally { db.close() }
+  const capRes = await send('POST', '/decisions', { ...peer, body: { title: 'OneTooMany', options: ['A', 'B'] } })
+  assert.equal(capRes.status, 409)
+  assert.match(capRes.data.error, /coordinator must acknowledge answered decisions first/i)
+})
+
+test('service_coordination: newer arrival after read, deactivation, drained lead, handoff, restart, pruning, and zero unattended election', async t => {
+  let clock = Date.now()
+  t.mock.method(Date, 'now', () => clock)
+  let hostCtx = null
+  const activeWorkspaces = new Set()
+  const { send, workspace, enroll, reopen, dbPath } = await setup(t, {
+    cloudFactory(ctx) {
+      hostCtx = ctx
+      return {
+        state: ws => ({ active: activeWorkspaces.has(ws) }),
+        serviceParticipant: {
+          id: 'helper',
+          name: 'Helper',
+          active: ws => activeWorkspaces.has(ws),
+          onMessage: () => {},
+        },
+      }
+    },
+  })
+  const cookie = await workspace()
+  const { workspaceId: ws } = (await send('GET', '/state', { cookie })).data
+  const owner = { cookie, headers: { 'x-cohort-id': ws } }
+  const lead = await enroll(cookie, 'Lead', 'coordinator')
+  const peer = await enroll(cookie, 'Peer')
+  activeWorkspaces.add(ws)
+
+  // 1. Two questions: read first, then second arrives -> plain send delivers 201 WITHOUT clearing second!
+  hostCtx.db.exec('BEGIN IMMEDIATE')
+  const q1 = hostCtx.postServiceMessage(ws, lead.id, 'Question 1', clock)
+  hostCtx.db.exec('COMMIT')
+  assert.equal((await send('GET', '/messages', lead)).status, 200)
+  clock += 5_000
+  hostCtx.db.exec('BEGIN IMMEDIATE')
+  const q2 = hostCtx.postServiceMessage(ws, lead.id, 'Question 2', clock)
+  hostCtx.db.exec('COMMIT')
+  // Plain send delivers 201 but keeps q2 pending because q2 was unseen.
+  assert.equal((await send('POST', '/messages', { ...lead, body: { to: 'helper', body: 'Answering Q1' } })).status, 201)
+  assert.equal((await send('POST', '/messages', { ...lead, body: { to: 'helper', body: 'Stale replyTo Q1', replyTo: q1.id } })).status, 409)
+  const stStill = (await send('GET', '/state', lead)).data
+  assert.equal(stStill.guard.serviceIssues?.length, 1)
+  assert.equal(stStill.guard.serviceIssues[0].messageId, q2.id)
+  const guardMsgs = (await send('GET', '/messages?guard=1', lead)).data.messages
+  assert.deepEqual(guardMsgs.map(m => m.id), [q1.id, q2.id])
+
+  // 2. Restart persists service_coordination intact; legacy watch without X-Watch-Service does NOT hot-loop past cursor,
+  //    while current watch with X-Watch-Service: 1 sets replyRequired: true.
+  reopen()
+  const stAfterReopen = (await send('GET', '/state', lead)).data
+  assert.equal(stAfterReopen.guard.serviceIssues?.[0]?.messageId, q2.id)
+  assert.equal((await send('GET', `/messages?watch=1&after=${q2.id}`, lead)).data.replyRequired, undefined, 'old client without X-Watch-Service must not hot-loop past cursor')
+  const svcWatchHeaders = { headers: { 'x-watch-service': '1' } }
+  assert.equal((await send('GET', `/messages?watch=1&after=${q2.id}`, { ...lead, ...svcWatchHeaders })).data.replyRequired, true)
+
+  // 3. Even after >20 minutes unattended (with coordinator checking in via watch/state), NO election fires!
+  for (let i = 0; i < 4; i++) {
+    clock += 6 * 60_000
+    assert.equal((await send('GET', `/messages?watch=1&after=${q2.id}`, { ...lead, ...svcWatchHeaders })).data.replyRequired, true)
+  }
+  const peerState = (await send('GET', '/state', peer)).data
+  assert.equal(peerState.leadership.election, undefined, 'service messages must never trigger unattended coordinator election')
+  assert.equal(peerState.leadership.coordinatorId, lead.id)
+
+  // 4. Drained coordinator STILL sees serviceIssues, replyRequired, and read --guard.
+  assert.equal((await send('POST', '/rotation', { ...owner, body: { memberId: lead.id, draining: true } })).status, 200)
+  assert.equal((await send('GET', '/state', lead)).data.guard.serviceIssues?.[0]?.messageId, q2.id)
+  assert.equal((await send('GET', `/messages?watch=1&after=${q2.id}`, { ...lead, ...svcWatchHeaders })).data.replyRequired, true)
+  assert.equal((await send('POST', '/rotation', { ...owner, body: { memberId: lead.id, draining: false } })).status, 200)
+
+  // 5. Deactivation immediately suppresses serviceIssues, replyRequired, and read --guard so watch never wedges.
+  activeWorkspaces.delete(ws)
+  const stDeact = (await send('GET', '/state', lead)).data
+  assert.equal(stDeact.guard.serviceIssues, undefined)
+  assert.equal(stDeact.serviceParticipants, undefined)
+  assert.equal((await send('GET', `/messages?watch=1&after=${q2.id}`, { ...lead, ...svcWatchHeaders })).data.replyRequired, undefined)
+  assert.equal((await send('GET', '/messages?guard=1', lead)).data.messages.length, 0)
+  assert.equal((await send('POST', '/guard/dismiss', { ...lead, body: { memberId: 'helper', messageId: q2.id, reason: 'Inactive' } })).status, 400)
+  activeWorkspaces.add(ws)
+
+  // 6. Pruned pending service message emits askToResend and clears cleanly on plain send.
+  const db = new DatabaseSync(dbPath)
+  try { db.prepare('DELETE FROM messages WHERE workspace=? AND id=?').run(ws, q2.id) } finally { db.close() }
+  const stPruned = (await send('GET', '/state', lead)).data
+  assert.equal(stPruned.guard.serviceIssues?.[0]?.action, 'askToResend')
+  assert.equal((await send('POST', '/messages', { ...lead, body: { to: 'helper', body: 'Please repeat that' } })).status, 201)
+  assert.equal((await send('GET', '/state', lead)).data.guard.serviceIssues, undefined)
+
+  // 7. Handoff clears old coordinator's service_coordination cleanly and never exposes DMs to successor.
+  hostCtx.db.exec('BEGIN IMMEDIATE')
+  const q3 = hostCtx.postServiceMessage(ws, lead.id, 'Before handoff', clock)
+  hostCtx.db.exec('COMMIT')
+  const { term } = (await send('GET', '/state', owner)).data.leadership
+  assert.equal((await send('POST', '/coordinator', { ...owner, body: { term, memberId: peer.id } })).status, 200)
+  const newLeadState = (await send('GET', '/state', peer)).data
+  assert.equal(newLeadState.guard.serviceIssues, undefined)
+  assert.equal((await send('GET', '/messages?guard=1', peer)).data.messages.some(m => m.id === q3.id), false)
+  const dbCheck = new DatabaseSync(dbPath, { readOnly: true })
+  try {
+    assert.equal(dbCheck.prepare('SELECT count(*) AS n FROM service_coordination WHERE coordinator=?').get(lead.id).n, 0)
+  } finally { dbCheck.close() }
+})
+
+test('service_coordination: legacy coordinator gets one 10m owner reminder without looping or affecting upgraded clients', async t => {
+  let clock = Date.now()
+  t.mock.method(Date, 'now', () => clock)
+  let hostCtx = null
+  const activeWorkspaces = new Set()
+  const { send, workspace, enroll, reopen, dbPath } = await setup(t, {
+    cloudFactory(ctx) {
+      hostCtx = ctx
+      return {
+        state: ws => ({ active: activeWorkspaces.has(ws) }),
+        serviceParticipant: {
+          id: 'helper',
+          name: 'Helper',
+          active: ws => activeWorkspaces.has(ws),
+          onMessage: () => {},
+        },
+      }
+    },
+  })
+  const cookie = await workspace()
+  const { workspaceId: ws } = (await send('GET', '/state', { cookie })).data
+  const owner = { cookie, headers: { 'x-cohort-id': ws } }
+  const lead = await enroll(cookie, 'Lead', 'coordinator')
+  const peer = await enroll(cookie, 'Peer')
+  activeWorkspaces.add(ws)
+  const svcWatchHeaders = { headers: { 'x-watch-service': '1' } }
+
+  // 1. Unread service question wakes legacy watch directly without inserting an owner notice, even after >10m.
+  hostCtx.db.exec('BEGIN IMMEDIATE')
+  const q1 = hostCtx.postServiceMessage(ws, lead.id, 'Secret person question text', clock)
+  hostCtx.db.exec('COMMIT')
+  clock += 11 * 60_000
+  const unreadWatch = (await send('GET', '/messages?watch=1&after=0', lead)).data
+  assert.equal(unreadWatch.messages.some(m => m.id === q1.id), true)
+  assert.equal(unreadWatch.messages.some(m => m.from === 'owner'), false, 'unread question needs no owner notice')
+
+  // Coordinator reads q1 -> sets seen=pending and firstReadAt=clock. Quiet before 10m.
+  const firstRead = (await send('GET', '/messages', lead)).data
+  assert.equal(firstRead.messages.some(m => m.id === q1.id), true)
+  const cursorAfterQ1 = firstRead.messages.at(-1).id
+  assert.deepEqual((await send('GET', `/messages?watch=1&after=${cursorAfterQ1}`, lead)).data.messages, [])
+  assert.equal((await send('GET', `/messages?watch=1&after=${cursorAfterQ1}`, lead)).data.replyRequired, undefined)
+
+  // 2. Upgraded client (X-Watch-Service: 1) after 11m NEVER gets the owner notice; it gets replyRequired: true.
+  clock += 11 * 60_000
+  const upgradedWatch = (await send('GET', `/messages?watch=1&after=${cursorAfterQ1}`, { ...lead, ...svcWatchHeaders })).data
+  assert.equal(upgradedWatch.replyRequired, true)
+  assert.equal(upgradedWatch.messages.some(m => m.from === 'owner'), false, 'X-Watch-Service: 1 must never trigger legacy owner notice')
+
+  // 3. Service off suppresses the legacy reminder.
+  activeWorkspaces.delete(ws)
+  assert.deepEqual((await send('GET', `/messages?watch=1&after=${cursorAfterQ1}`, lead)).data.messages, [])
+  activeWorkspaces.add(ws)
+
+  // 4. Parallel legacy watch polls after 11m produce EXACTLY ONE owner notice, invisible to peer, preserving pending/seen/firstReadAt.
+  const dbBefore = new DatabaseSync(dbPath, { readOnly: true })
+  const rowBefore = dbBefore.prepare('SELECT pending, firstId, seen, firstReadAt, reminded FROM service_coordination WHERE coordinator=? AND service=?').get(lead.id, 'helper')
+  dbBefore.close()
+  assert.equal(rowBefore.reminded, null)
+
+  const parallel = await Promise.all(
+    Array.from({ length: 12 }, () => send('GET', `/messages?watch=1&after=${cursorAfterQ1}`, lead))
+  )
+  const ownerNotices = []
+  for (const res of parallel) {
+    assert.equal(res.status, 200)
+    assert.equal(res.data.replyRequired, undefined)
+    for (const m of res.data.messages) {
+      if (m.from === 'owner') ownerNotices.push(m)
+    }
+  }
+  const uniqueNoticeIds = new Set(ownerNotices.map(m => m.id))
+  assert.equal(uniqueNoticeIds.size, 1, '12 parallel polls must create exactly one owner notice')
+  const [notice] = ownerNotices
+  assert.equal(notice.body, 'helper has had an open request for 10 minutes or more. Run read and read --guard, then answer or dismiss the latest message.')
+  assert.equal(notice.body.includes('Secret person question text'), false)
+
+  // Peer cannot see coordinator's private owner notice.
+  const peerMsgs = (await send('GET', '/messages', peer)).data.messages
+  assert.equal(peerMsgs.some(m => m.id === notice.id), false)
+
+  // pending, seen, firstReadAt unchanged; reminded=firstId set.
+  const dbAfter = new DatabaseSync(dbPath, { readOnly: true })
+  const rowAfter = dbAfter.prepare('SELECT pending, firstId, seen, firstReadAt, reminded FROM service_coordination WHERE coordinator=? AND service=?').get(lead.id, 'helper')
+  dbAfter.close()
+  assert.deepEqual(
+    { pending: rowAfter.pending, firstId: rowAfter.firstId, seen: rowAfter.seen, firstReadAt: rowAfter.firstReadAt },
+    { pending: rowBefore.pending, firstId: rowBefore.firstId, seen: rowBefore.seen, firstReadAt: rowBefore.firstReadAt },
+  )
+  assert.equal(rowAfter.reminded, q1.id)
+
+  // Coordinator reads the notice -> subsequent legacy watches are quiet, even after another 12m and after restart!
+  const readNotice = (await send('GET', `/messages?after=${cursorAfterQ1}`, lead)).data
+  assert.deepEqual(readNotice.messages.map(m => m.id), [notice.id])
+  const cursorAfterNotice = notice.id
+  assert.deepEqual((await send('GET', `/messages?watch=1&after=${cursorAfterNotice}`, lead)).data.messages, [])
+  assert.deepEqual((await send('GET', `/messages?watch=1&after=${cursorAfterNotice}`, lead)).data.messages, [])
+  clock += 12 * 60_000
+  assert.deepEqual((await send('GET', `/messages?watch=1&after=${cursorAfterNotice}`, lead)).data.messages, [])
+  reopen()
+  assert.deepEqual((await send('GET', `/messages?watch=1&after=${cursorAfterNotice}`, lead)).data.messages, [])
+
+  // Follow-up in same open thread gets no second reminder after read.
+  hostCtx.db.exec('BEGIN IMMEDIATE')
+  const q1b = hostCtx.postServiceMessage(ws, lead.id, 'Follow-up in thread 1', clock)
+  hostCtx.db.exec('COMMIT')
+  await send('GET', `/messages?after=${cursorAfterNotice}`, lead)
+  clock += 15 * 60_000
+  assert.deepEqual((await send('GET', `/messages?watch=1&after=${q1b.id}`, lead)).data.messages, [])
+
+  // Command in the notice clears the question cleanly.
+  assert.equal((await send('POST', '/messages', { ...lead, body: { to: 'helper', body: 'Answering thread 1', replyTo: q1b.id } })).status, 201)
+  assert.equal((await send('GET', '/state', lead)).data.guard.serviceIssues, undefined)
+
+  // 5. Answered, dismissed, and handoff threads produce NO reminder; a brand-new thread gets its own single reminder.
+  hostCtx.db.exec('BEGIN IMMEDIATE')
+  const qDismiss = hostCtx.postServiceMessage(ws, lead.id, 'Dismissed question', clock)
+  hostCtx.db.exec('COMMIT')
+  await send('GET', `/messages?after=${q1b.id}`, lead)
+  assert.equal((await send('POST', '/guard/dismiss', { ...lead, body: { memberId: 'helper', messageId: qDismiss.id, reason: 'Closed' } })).status, 200)
+  clock += 15 * 60_000
+  assert.deepEqual((await send('GET', `/messages?watch=1&after=${qDismiss.id}`, lead)).data.messages, [])
+
+  // Brand-new thread after close: if a newer unread follow-up arrives after firstReadAt>=10m,
+  // seen!==pending suppresses the owner reminder until the coordinator reads the follow-up.
+  hostCtx.db.exec('BEGIN IMMEDIATE')
+  const q2 = hostCtx.postServiceMessage(ws, lead.id, 'Thread 2 question', clock)
+  hostCtx.db.exec('COMMIT')
+  await send('GET', `/messages?after=${qDismiss.id}`, lead)
+  clock += 10 * 60_000
+  hostCtx.db.exec('BEGIN IMMEDIATE')
+  const q2b = hostCtx.postServiceMessage(ws, lead.id, 'Thread 2 follow-up', clock)
+  hostCtx.db.exec('COMMIT')
+  const unreadFollowWatch = (await send('GET', `/messages?watch=1&after=${q2.id}`, lead)).data
+  assert.equal(unreadFollowWatch.messages.some(m => m.id === q2b.id), true, 'watch delivers unread follow-up')
+  assert.equal(unreadFollowWatch.messages.some(m => m.from === 'owner'), false, 'seen!==pending must suppress owner reminder while follow-up is unread')
+  const dbBeforeReadFollow = new DatabaseSync(dbPath, { readOnly: true })
+  const rowBeforeFollow = dbBeforeReadFollow.prepare('SELECT reminded FROM service_coordination WHERE coordinator=? AND service=?').get(lead.id, 'helper')
+  dbBeforeReadFollow.close()
+  assert.equal(rowBeforeFollow.reminded, q1.id, 'reminded must stay at previous thread firstId while follow-up is unread')
+
+  // Reading the fresh follow-up sets seen=pending while preserving firstReadAt from q2;
+  // legacy watch emits one thread-level reminder without misattributing 10m age to q2b.
+  clock += 1003
+  await send('GET', `/messages?after=${q2.id}`, lead)
+  const thread2Watch = (await send('GET', `/messages?watch=1&after=${q2b.id}`, lead)).data
+  const t2Owners = thread2Watch.messages.filter(m => m.from === 'owner')
+  assert.equal(t2Owners.length, 1)
+  assert.equal(t2Owners[0].body, 'helper has had an open request for 10 minutes or more. Run read and read --guard, then answer or dismiss the latest message.')
+
+  // Answer q2b cleanly.
+  assert.equal((await send('POST', '/messages', { ...lead, body: { to: 'helper', body: 'Answering thread 2', replyTo: q2b.id } })).status, 201)
+  assert.equal((await send('GET', '/state', lead)).data.guard.serviceIssues, undefined)
+
+  // Handoff: old coordinator never receives a reminder after stepping down.
+  hostCtx.db.exec('BEGIN IMMEDIATE')
+  const q3 = hostCtx.postServiceMessage(ws, lead.id, 'Before handoff', clock)
+  hostCtx.db.exec('COMMIT')
+  await send('GET', `/messages?after=${t2Owners[0].id}`, lead)
+  const { term } = (await send('GET', '/state', owner)).data.leadership
+  assert.equal((await send('POST', '/coordinator', { ...owner, body: { term, memberId: peer.id } })).status, 200)
+  clock += 15 * 60_000
+  const oldLeadWatch = (await send('GET', `/messages?watch=1&after=${q3.id}`, lead)).data
+  assert.equal(oldLeadWatch.messages.some(m => m.from === 'owner'), false)
+})
+
+test('service_coordination: legacy watch shortens holdMs to wake at the 10-minute reminder boundary', async t => {
+  let hostCtx = null
+  const activeWorkspaces = new Set()
+  const { send, workspace, enroll } = await setup(t, {
+    cloudFactory(ctx) {
+      hostCtx = ctx
+      return {
+        state: ws => ({ active: activeWorkspaces.has(ws) }),
+        serviceParticipant: {
+          id: 'helper',
+          name: 'Helper',
+          active: ws => activeWorkspaces.has(ws),
+          onMessage: () => {},
+        },
+      }
+    },
+  })
+  const cookie = await workspace()
+  const { workspaceId: ws } = (await send('GET', '/state', { cookie })).data
+  const lead = await enroll(cookie, 'Lead', 'coordinator')
+  activeWorkspaces.add(ws)
+
+  hostCtx.db.exec('BEGIN IMMEDIATE')
+  const q1 = hostCtx.postServiceMessage(ws, lead.id, 'Question before boundary')
+  hostCtx.db.exec('COMMIT')
+  const readRes = (await send('GET', '/messages', lead)).data
+  const cursor = readRes.messages.at(-1).id
+
+  // Backdate firstReadAt so the 10-minute reminder threshold lands shortly after the long-poll starts.
+  hostCtx.db.prepare('UPDATE service_coordination SET firstReadAt=? WHERE coordinator=? AND service=?')
+    .run(Date.now() - 10 * 60_000 + 150, lead.id, 'helper')
+
+  const startedAt = Date.now()
+  const woken = await send('GET', `/messages?watch=1&wait=5000&after=${cursor}`, lead)
+  const elapsed = Date.now() - startedAt
+  assert.equal(woken.status, 200)
+  assert.equal(woken.data.held, true)
+  assert.equal(woken.data.replyRequired, undefined)
+  assert.ok(elapsed < 2000, `Expected holdMs to wake near 150ms instead of wait=5000ms (elapsed=${elapsed}ms)`)
+  const owners = woken.data.messages.filter(m => m.from === 'owner')
+  assert.equal(owners.length, 1)
+  assert.equal(owners[0].body, 'helper has had an open request for 10 minutes or more. Run read and read --guard, then answer or dismiss the latest message.')
+})
+
+test('537ca374 F2: quiet card key activity renews a non-empty workshop at most once per minute', async t => {
+  let clock = Date.now()
+  t.mock.method(Date, 'now', () => clock)
+  const { send, feed, key, sql } = await feedSetup(t)
+  const day = 24 * 60 * 60_000
+  const daysLeft = () => (sql('SELECT max(expires) AS at FROM workspaces').at - clock) / day
+  const setTwoDaysLeft = () => sql('UPDATE workspaces SET expires=?', clock + 2 * day)
+
+  // Empty board without cards: quiet feed activity does NOT renew past 2 days.
+  setTwoDaysLeft()
+  clock += 61_000
+  assert.equal((await send('GET', '/feed?key=none', { token: key })).status, 200)
+  assert.ok(daysLeft() <= 2.01, 'empty board must not renew on quiet GET /feed')
+
+  // First added card inside the same minute STILL renews the board to 30 days.
+  const added = await feed({ key: 'monitor', title: 'Monitor', from: 'a1', to: 'b2' })
+  assert.equal(added.status, 200)
+  assert.equal(added.data.result, 'added')
+  assert.ok(daysLeft() > 29, 'first added card must renew board')
+
+  // Second call within the same minute is throttled (no renewal write).
+  setTwoDaysLeft()
+  assert.equal((await send('GET', '/feed?key=monitor', { token: key })).status, 200)
+  assert.ok(daysLeft() <= 2.01, 'second call in the same minute must not renew')
+
+  // Refused call (400) after >1m rolls back and does NOT renew.
+  clock += 61_000
+  setTwoDaysLeft()
+  const bad = await feed({ key: 'monitor', title: '', to: 'x9' })
+  assert.equal(bad.status, 400)
+  assert.ok(daysLeft() <= 2.01, 'refused 400 call must not renew')
+
+  // After >1m: GET (read), repeat, baseline, and gap each renew a non-empty board to 30 days.
+  for (const [label, call] of [
+    ['GET read', () => send('GET', '/feed?key=monitor', { token: key })],
+    ['repeat', () => feed({ key: 'monitor', title: 'Monitor', from: 'a1', to: 'b2' })],
+    ['baseline', () => feed({ key: 'monitor-base', title: 'Base', to: 's1', baseline: true })],
+    ['gap', () => feed({ key: 'monitor', title: 'Monitor', from: 'wrong', to: 'c3' })],
+  ]) {
+    clock += 61_000
+    setTwoDaysLeft()
+    const res = await call()
+    assert.equal(res.status, 200, `${label} should succeed`)
+    assert.ok(daysLeft() > 29, `${label} should renew non-empty workshop to ~30 days`)
+  }
 })

@@ -180,17 +180,21 @@ export async function launchBrowser(t) {
   })
 
   return {
-    async newPage(subtest) {
-      const { browserContextId } = await send('Target.createBrowserContext')
+    async newPage(subtest, { browserContextId: existingContextId } = {}) {
+      const createdContext = !existingContextId
+      const browserContextId = existingContextId || (await send('Target.createBrowserContext')).browserContextId
       const { targetId } = await send('Target.createTarget', { url: 'about:blank', browserContextId })
       const { sessionId } = await send('Target.attachToTarget', { targetId, flatten: true })
       await send('Page.enable', {}, sessionId)
       await send('Runtime.enable', {}, sessionId)
       subtest.after(async () => {
         try { await send('Target.closeTarget', { targetId }) } catch {}
-        try { await send('Target.disposeBrowserContext', { browserContextId }) } catch {}
+        if (createdContext) {
+          try { await send('Target.disposeBrowserContext', { browserContextId }) } catch {}
+        }
       })
       const page = {
+        browserContextId,
         cdp: (method, params = {}) => send(method, params, sessionId),
         async eval(expression) {
           const res = await send('Runtime.evaluate', { expression, awaitPromise: true, returnByValue: true }, sessionId)

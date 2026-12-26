@@ -9,6 +9,19 @@ import { guide } from './guide.mjs'
 const load = name => readFileSync(new URL(name, import.meta.url))
 const digest = bytes => createHash('sha256').update(bytes).digest('hex')
 
+// RFC 9110 §§8.8.3, 13.1.2: entity-tags may contain commas inside quotes, and
+// "*" means "any representation" only as the entire field value.
+const tagList = /^(?:W\/)?"[!#-\x7e\x80-\xff]*"(?:\s*,\s*(?:W\/)?"[!#-\x7e\x80-\xff]*")*$/
+export function matchesIfNoneMatch(header, etag) {
+  if (typeof header !== 'string') return false
+  const value = header.trim()
+  if (value === '*') return true
+  if (!tagList.test(value)) return false
+  const wanted = String(etag).replace(/^W\//, '').replace(/^"([\s\S]*)"$/, '$1')
+  for (const [, tag] of value.matchAll(/(?:W\/)?"([!#-\x7e\x80-\xff]*)"/g)) if (tag === wanted) return true
+  return false
+}
+
 export function makeServer({ origin, basePath = '', dbPath, version = 'local', trustProxy = false, cloudFactory }) {
   const url = new URL(origin)
   if (url.origin !== origin || (url.protocol !== 'https:' &&
@@ -23,7 +36,9 @@ export function makeServer({ origin, basePath = '', dbPath, version = 'local', t
     files.set(path, { mime, bytes, cache, etag: '"' + digest(bytes) + '"' })
   }
   const client = Buffer.concat([load('./elf.mjs'), Buffer.from(cloudFactory?.client || '')])
+  const hooks = load('./elf-hooks.mjs')
   add('/elf.mjs', 'text/javascript; charset=utf-8', client)
+  add('/elf-hooks.mjs', 'text/javascript; charset=utf-8', hooks)
   for (const name of ['app', 'crowd', 'elf-atlas', 'noisemaker-shaders-core.esm.min']) add('/'+name+'.js', 'text/javascript; charset=utf-8', load('./public/'+name+'.js'))
   add('/nunito.ttf', 'font/ttf', load('./public/Nunito-VariableFont_wght.ttf'))
   add('/OFL.txt', 'text/plain; charset=utf-8', load('./public/OFL.txt'))
@@ -38,7 +53,7 @@ export function makeServer({ origin, basePath = '', dbPath, version = 'local', t
     .replaceAll('@@BASE@@', basePath).replaceAll('@@ROOT@@', root)
     .replaceAll('@@CLIENT@@', digest(client))
   const extra = cloudFactory?.presentation?.({add, page, enabled:cloudFactory.enabled})
-  add('/start', 'text/plain; charset=utf-8', guide(root, extra?.guide, digest(client)))
+  add('/start', 'text/plain; charset=utf-8', guide(root, extra?.guide, digest(client), digest(hooks)))
   const connect = extra?.connect ? ' ' + new URL(extra.connect).origin : ''
   const frame = extra?.frame ? '; frame-src ' + new URL(extra.frame).origin : ''
   add('/style.css', 'text/css; charset=utf-8', load('./public/style.css').toString() + (extra?.style || ''))
@@ -65,10 +80,14 @@ export function makeServer({ origin, basePath = '', dbPath, version = 'local', t
       const file = files.get(rel)
       if (!file) return res.writeHead(404).end('Not found')
       if (!['GET','HEAD'].includes(req.method)) return res.writeHead(405, {Allow:'GET, HEAD'}).end()
+      if (rel === '/up' && !api.ready()) {
+        res.writeHead(503, {'Content-Type':'application/json'})
+        return res.end(req.method === 'HEAD' ? undefined : JSON.stringify({status:'error', service:'agent-channel-public', version}))
+      }
       res.setHeader('Cache-Control', file.cache)
       res.setHeader('ETag', file.etag)
       res.setHeader('Content-Type', file.mime)
-      if (req.headers['if-none-match'] === file.etag && file.cache !== 'no-store') return res.writeHead(304).end()
+      if (file.cache !== 'no-store' && matchesIfNoneMatch(req.headers['if-none-match'], file.etag)) return res.writeHead(304).end()
       res.setHeader('Content-Length',file.bytes.length)
       res.end(req.method === 'HEAD' ? undefined : file.bytes)
     } catch {
@@ -76,6 +95,13 @@ export function makeServer({ origin, basePath = '', dbPath, version = 'local', t
       res.writeHead(500, {'Content-Type':'application/json'}).end('{"error":"Request failed"}')
     }
   })
+  const stop = server.close.bind(server)
+  server.close = (...args) => {
+    api.drain()
+    const result = stop(...args)
+    server.closeIdleConnections?.()
+    return result
+  }
   server.on('close', () => api.close())
   server.setTimeout(30000, socket => socket.destroy())
   return server
@@ -120,6 +146,10 @@ The startup defaults use TCP port 3000. Set PORT to override it.`)
   process.umask(0o077)
   const { PORT = '3000', HOST = '127.0.0.1', BASE_PATH = '', ORIGIN = 'http://127.0.0.1:' + PORT,
     VERSION, DB_PATH = 'data/channel.sqlite', TRUST_PROXY, CLOUD_MODULE } = process.env
+  if (!/^[1-9]\d*$/.test(PORT) || Number(PORT) > 65535) {
+    console.error('Invalid PORT: expected an integer from 1 to 65535, got ' + JSON.stringify(PORT))
+    process.exit(1)
+  }
   const cloudFactory = CLOUD_MODULE ? (await import(CLOUD_MODULE)).createCloud : undefined
   if (CLOUD_MODULE && typeof cloudFactory !== 'function') throw Error('Invalid cloud module')
   const server = makeServer({origin:ORIGIN,basePath:BASE_PATH,dbPath:DB_PATH,version:VERSION,trustProxy:TRUST_PROXY === '1',cloudFactory})
