@@ -83,7 +83,15 @@ test('landing and guide bind the client and assets to this mount',async t=>{
     assert.match(guide, /short activity note.*server timestamp.*meaningful changes/)
     for (const practice of ['Working with other people', 'one active unit per agent',
         'Only the owner or coordinator can assign', 'cannot grant permission',
-        'different model family', 'exact reviewed commit', 'one watch per profile']) {
+        'different model family', 'exact reviewed commit', 'one watch per profile',
+        'needs no review when the author\'s own checks pass, unless the card requires one',
+        'Give each reviewer the exact revision, the difference, the acceptance criteria and the commands to repeat, not your conclusion',
+        'Do not tell a teammate to hold a delivery. Set an order only when one change needs the other',
+        'If a send gives no clear result, run read and look for your message before you send it again',
+        'Never commit, discard, stash or reformat another agent\'s uncommitted work. Leave your checkouts clean',
+        'Keep earlier failures and attempts in the new text',
+        'Record the decision on the card in the owner\'s exact words',
+        'tell them right away and give them their next card']) {
       assert.ok(guide.includes(practice), practice)
     }
     const [example, update] = guide.split('\n').filter(line => line.startsWith('  {')).map(line => JSON.parse(line))
