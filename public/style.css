@@ -279,7 +279,7 @@ ul{padding:0;margin:0;list-style:none}
   #desk{padding-block-start:var(--hf-space-3)}
   .heading{margin-bottom:var(--hf-space-2);row-gap:0}
   .tools{gap:var(--hf-space-2);margin-bottom:var(--hf-space-4)}
-  #desk .sheet>h2,.section-toggle>summary h2,.sort{font-size:var(--hf-size-md)}
+  #desk .sheet>h2,.section-toggle>summary h2,.sort,#desk h3{font-size:var(--hf-size-md)}
   .overview-list{gap:var(--hf-space-1-half)}
   .overview-agent{padding:var(--hf-space-1-half) var(--hf-space-2) 0;gap:var(--hf-space-2)}
   .overview-agent .elf{width:24px;height:24px}

@@ -3917,6 +3917,25 @@ test('live activity on the dashboard', async t => {
         if (sel.includes('.sheet') && sel.endsWith('> h2') && h.gap !== null) {
           assert.ok(Math.abs(h.gap - 12) <= 1, `C1 ${view} ${sel} space below expected 12px at ${width}px: ${JSON.stringify(h)}`)
         }
+        if (width === 390) {
+          const subheadings = await page.eval(`(() => {
+            return [...document.querySelectorAll('#desk h3')].filter(el => el.getClientRects().length && !el.closest('[hidden]')).map(el => {
+              const section = el.closest('.decisions, .overview, .recent') || el.closest('.sheet')
+              const h2 = section?.querySelector('h2')
+              return {
+                text: el.textContent.trim(),
+                h3: Math.round(parseFloat(getComputedStyle(el).fontSize)),
+                h2: h2 ? Math.round(parseFloat(getComputedStyle(h2).fontSize)) : null,
+              }
+            })
+          })()`)
+          if (['board', 'team', 'links'].includes(view)) {
+            assert.ok(subheadings.length > 0, `C1 expected visible #desk h3 on ${view} at 390px`)
+          }
+          for (const sub of subheadings) {
+            assert.ok(sub.h2 !== null && sub.h3 <= sub.h2, `C1 h3 larger than section h2 on ${view} at 390px: ${JSON.stringify(sub)}`)
+          }
+        }
       }
     }
 
