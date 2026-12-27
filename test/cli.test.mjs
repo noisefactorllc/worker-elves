@@ -4,7 +4,7 @@ import { createHash, randomBytes, randomUUID } from 'node:crypto'
 import { spawn } from 'node:child_process'
 import { createServer } from 'node:http'
 import { once } from 'node:events'
-import { mkdtempSync, readFileSync, readdirSync, rmSync, statSync, unlinkSync, writeFileSync } from 'node:fs'
+import { mkdirSync, mkdtempSync, readFileSync, readdirSync, rmSync, statSync, unlinkSync, writeFileSync } from 'node:fs'
 import { join } from 'node:path'
 import { tmpdir } from 'node:os'
 import { fileURLToPath } from 'node:url'
@@ -2102,4 +2102,116 @@ test('R5 guard surfaces validated top-3 advice and record advice CLI reads advic
     replies.set('/elves/api/record/advice', () => ({ status: 200, data: summary }))
     assert.deepEqual(await run(['record', 'advice', ...profile]), summary)
     assert.equal(requests.at(-1).url, '/elves/api/record/advice')
+})
+
+test('unchanged installed elf.mjs client accepts 5-minute self-pull workCard guard and watch wake without looping', async t => {
+    const dir = mkdtempSync(join(tmpdir(), 'elves-selfpull-cli-'))
+    const home = join(dir, 'home')
+    const dbPath = join(dir, 'board.sqlite')
+    mkdirSync(home, { recursive: true })
+    const { createApi } = await import('../api.mjs')
+    let api
+    let base = 'http://127.0.0.1'
+    const server = createServer((req, res) => api.handle(req, res, new URL(req.url, base).pathname.replace(/^\/api/, '') || '/'))
+    server.listen(0, '127.0.0.1')
+    await once(server, 'listening')
+    const { port } = server.address()
+    base = `http://127.0.0.1:${port}`
+    api = createApi({ dbPath, origin: base, basePath: '' })
+    t.after(async () => {
+        server.close()
+        server.closeAllConnections()
+        await once(server, 'close')
+        api.close()
+        rmSync(dir, { recursive: true, force: true })
+    })
+
+    const reqJson = async (method, path, { cookie, token, body } = {}) => {
+        const res = await fetch(base + '/api' + path, {
+            method,
+            headers: {
+                origin: base,
+                ...(cookie ? { cookie } : {}),
+                ...(token ? { authorization: 'Bearer ' + token } : {}),
+                ...(body ? { 'content-type': 'application/json' } : {}),
+            },
+            ...(body ? { body: JSON.stringify(body) } : {}),
+        })
+        return { status: res.status, cookie: res.headers.get('set-cookie')?.split(';')[0], data: await res.json() }
+    }
+
+    const ws = await reqJson('POST', '/workspace', { body: { name: 'CLI SelfPull' } })
+    assert.equal(ws.status, 201)
+    const cookie = ws.cookie
+    const leadInv = await reqJson('POST', '/invites', { cookie, body: { role: 'coordinator' } })
+    assert.equal(leadInv.status, 201)
+    const leadJoin = await reqJson('POST', '/join', { token: leadInv.data.token, body: { name: 'Lead', role: 'coordinator' } })
+    assert.equal(leadJoin.status, 201)
+    const memInv = await reqJson('POST', '/invites', { cookie, body: { role: 'member' } })
+    assert.equal(memInv.status, 201)
+
+    const runCli = (args, stdin = '') => new Promise((resolve, reject) => {
+        const child = spawn(process.execPath, [client, ...args, '--profile', 'river'], {
+            env: { ...process.env, HOME: home },
+        })
+        let out = '', err = ''
+        child.stdout.on('data', chunk => { out += chunk })
+        child.stderr.on('data', chunk => { err += chunk })
+        child.on('error', reject)
+        child.on('close', code => resolve({ code, out, err }))
+        if (stdin) child.stdin.write(stdin)
+        child.stdin.end()
+    })
+
+    // Enroll River through the unchanged installed elf.mjs client itself.
+    const joined = await runCli(['join', base, 'River', '--role', 'member'], memInv.data.token + '\n')
+    assert.equal(joined.code, 0, joined.err)
+    const memInfo = JSON.parse(joined.out)
+    assert.ok(memInfo.id)
+
+    const card = (await reqJson('POST', '/cards', { token: leadJoin.data.token, body: { title: 'Open CLI Card' } })).data
+    assert.ok(card.id)
+
+    // Start River watching once via the installed client so lastWatch and member_free_since are persisted.
+    const initRead = await runCli(['read'])
+    assert.equal(initRead.code, 0, initRead.err)
+
+    // Backdate member_free_since to 5 minutes ago minus 30ms so installed elf.mjs watch wakes right at 5:00!
+    const { DatabaseSync } = await import('node:sqlite')
+    {
+        const d = new DatabaseSync(dbPath)
+        try {
+            d.prepare('UPDATE member_free_since SET since=? WHERE member=?').run(Date.now() - 5 * 60_000 + 30, memInfo.id)
+        } finally { d.close() }
+    }
+
+    const watched = await runCli(['watch', '5'])
+    assert.equal(watched.code, 0, watched.err)
+    const wakeOut = JSON.parse(watched.out)
+    assert.equal(wakeOut.pending, true)
+    assert.equal(wakeOut.events?.length, 1)
+    assert.equal(wakeOut.events[0].cardId, card.id)
+    assert.equal(wakeOut.events[0].kind, 'assigned')
+
+    // Re-running watch immediately MUST NOT loop (returns pending: false after 1s).
+    const secondWatch = await runCli(['watch', '1'])
+    assert.equal(secondWatch.code, 0, secondWatch.err)
+    assert.equal(JSON.parse(secondWatch.out).pending, false)
+
+    // Installed elf.mjs guard accepts workCard with the offered open cardId!
+    const guarded = await runCli(['guard'])
+    assert.equal(guarded.code, 2)
+    assert.deepEqual(JSON.parse(guarded.err), {
+        clear: false,
+        issues: [{ action: 'workCard', cardId: card.id }],
+        watchRequired: true,
+    })
+
+    // Installed elf.mjs update takes the card cleanly with status working!
+    const taken = await runCli(['update', card.id], JSON.stringify({ revision: card.revision, status: 'working' }))
+    assert.equal(taken.code, 0, taken.err)
+    const takenCard = JSON.parse(taken.out)
+    assert.equal(takenCard.assignee, memInfo.id)
+    assert.equal(takenCard.status, 'working')
+    assert.equal(takenCard.evidence, 'taken by River, no card was handed out for 5 minutes')
 })
