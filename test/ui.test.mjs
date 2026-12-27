@@ -3486,4 +3486,63 @@ test('live activity on the dashboard', async t => {
     await page.waitFor(`document.querySelector('[data-action="model"][data-id="${lead.id}"]')?.textContent === "Set model"`)
     assert.doesNotMatch(await page.eval('document.querySelector("li.person.agent .meta").textContent'), /Model <Alpha>/)
   })
+
+  await t.test('dashboard keeps header edge, tab width, scrollbar gutter, and single-line tools stable across all tabs', async st => {
+    const { root } = await startApp(st)
+    const page = await browser.newPage(st)
+    const code = await createLiveWorkspace(page, root)
+    const lead = await submitJoinRequest(root, code, 'Lead')
+    await page.eval('window.dispatchEvent(new Event("visibilitychange"))')
+    await page.waitFor(`document.querySelector('[data-action="approve"][data-id="${lead.id}"]')`)
+    await page.eval(`document.querySelector('[data-action="approve"][data-id="${lead.id}"]').click()`)
+    await page.waitFor('!document.querySelector(".requests")')
+
+    // Populate Board (tall scrolling content) and Record (finished card -> shows Download archive + Copy join prompt).
+    for (let i = 1; i <= 8; i++) {
+      await page.eval(`fetch('${root}/api/cards',{method:'POST',headers:{'Content-Type':'application/json'},body:${JSON.stringify(JSON.stringify({ title: `Task ${i}`, status: i === 1 ? 'done' : 'ready', evidence: i === 1 ? 'Checked.' : '' }))}})`)
+    }
+    await page.eval('window.dispatchEvent(new Event("visibilitychange"))')
+    await page.waitFor('document.querySelectorAll(".card").length >= 7')
+
+    assert.equal(await page.eval('getComputedStyle(document.documentElement).scrollbarGutter'), 'stable')
+
+    const tabs = ['board', 'list', 'record', 'skills', 'links', 'team']
+    for (const [width, height] of [[1920, 1080], [1440, 900], [1280, 800], [768, 900], [390, 844], [320, 568]]) {
+      await page.cdp('Emulation.setDeviceMetricsOverride', { width, height, deviceScaleFactor: 1, mobile: width < 1000 })
+      const snapshots = []
+      for (const view of tabs) {
+        await page.eval(`document.querySelector('[data-action=${view}]').click()`)
+        await page.waitFor(`document.querySelector('[data-action=${view}][aria-pressed="true"]')`)
+        const m = await page.eval(`(() => {
+          const brand = document.querySelector('.mast .brand').getBoundingClientRect()
+          const h1 = document.querySelector('#desk h1').getBoundingClientRect()
+          const tabsEl = document.querySelector('.tabs').getBoundingClientRect()
+          const tools = document.querySelector('.tools')
+          const toolChildren = [...tools.children].filter(el => el.getClientRects().length > 0).map(el => el.getBoundingClientRect())
+          const singleLineTools = toolChildren.length <= 1 || toolChildren.every(r => Math.abs((r.top + r.height / 2) - (toolChildren[0].top + toolChildren[0].height / 2)) <= 8)
+          const overflow = document.documentElement.scrollWidth > document.documentElement.clientWidth
+          return {
+            brandLeft: Math.round(brand.left * 10) / 10,
+            h1Left: Math.round(h1.left * 10) / 10,
+            tabsLeft: Math.round(tabsEl.left * 10) / 10,
+            singleLineTools,
+            overflow,
+          }
+        })()`)
+        assert.equal(m.overflow, false, `horizontal overflow on ${view} at ${width}px`)
+        assert.ok(Math.abs(m.brandLeft - m.h1Left) <= 1, `header/title mismatch on ${view} at ${width}px: ${JSON.stringify(m)}`)
+        assert.ok(Math.abs(m.h1Left - m.tabsLeft) <= 1, `title/tabs mismatch on ${view} at ${width}px: ${JSON.stringify(m)}`)
+        if (width >= 1280) {
+          assert.equal(m.singleLineTools, true, `.tools wrapped on ${view} at ${width}px: ${JSON.stringify(m)}`)
+        }
+        snapshots.push({ view, ...m })
+      }
+      // Zero horizontal shift across all tabs (including scrolling Board vs short Skills/Links).
+      const base = snapshots[0]
+      for (const s of snapshots.slice(1)) {
+        assert.ok(Math.abs(s.h1Left - base.h1Left) <= 0.5, `h1 shifted between ${base.view} and ${s.view} at ${width}px: ${base.h1Left} vs ${s.h1Left}`)
+        assert.ok(Math.abs(s.tabsLeft - base.tabsLeft) <= 0.5, `tabs shifted between ${base.view} and ${s.view} at ${width}px: ${base.tabsLeft} vs ${s.tabsLeft}`)
+      }
+    }
+  })
 })
