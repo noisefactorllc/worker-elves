@@ -4133,6 +4133,14 @@ export function createApi({ dbPath, origin, basePath, trustProxy = false, client
     const cardId = path.match(/^\/cards\/([a-f0-9-]+)$/)?.[1]
     if ((post && path === '/cards') || (cardId && ['PATCH', 'DELETE'].includes(method))) {
       const prior = cardId ? query('SELECT status,assignee FROM cards WHERE workspace=? AND id=?', workspace, cardId) : null
+      if (leader && method !== 'DELETE' && cloud?.checkCoordinatorCard) {
+        const refusal = cloud.checkCoordinatorCard(workspace, actor.id, method, prior, input)
+        if (refusal) {
+          if (refusal.notified) markWake(workspace)
+          reply.status = 409
+          return { error: refusal.error }
+        }
+      }
       const attach = leader && method !== 'DELETE' && cloud?.selectProject && Object.hasOwn(input, 'project')
       const { project, ...rest } = input
       const card = changeCard(db, workspace, actor, method, cardId, attach ? rest : input, url, now)
@@ -4142,6 +4150,7 @@ export function createApi({ dbPath, origin, basePath, trustProxy = false, client
         const warning = cloud?.assignmentWarning?.(workspace, card)
         if (warning) warnings.push(warning)
       }
+      if (leader && method !== 'DELETE') cloud?.noteCardChange?.(workspace, actor.id, card, prior)
       if (leader && method === 'PATCH' && prior?.status === 'working' && prior.assignee &&
           prior.assignee !== card.assignee && prior.assignee !== actor.id) {
         warnings.push('This card was Working under another agent. Confirm no work or side effects are still in flight before continuing.')

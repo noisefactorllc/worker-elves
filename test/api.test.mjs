@@ -8042,3 +8042,56 @@ test('owner can set, edit, and clear an optional model label on a member while a
   } finally { db.close() }
   assert.ok(wsA)
 })
+
+test('cloud checkCoordinatorCard hook refuses coordinator with 409 without rolling back side effects and skips owner/members', async t => {
+  let block = true
+  const noted = []
+  let hookDb
+  const { send, workspace, enroll, dbPath } = await recordSetup(t, {
+    cloudFactory: ({ db }) => {
+      hookDb = db
+      return {
+        state: () => ({}),
+        close() {},
+        selectProject() {},
+        checkCoordinatorCard(ws, coordinator, method, prior, input) {
+          if (!block) return null
+          // Write a real notice inside the same SQLite transaction to prove 409 commits without rollback.
+          db.prepare('INSERT INTO messages(workspace,sender,recipient,body,createdAt) VALUES(?,?,?,?,?)')
+            .run(ws, coordinator, coordinator, 'Idle cloud block notice', Date.now())
+          return { error: 'Give idle cloud workers a card first.', notified: true }
+        },
+        noteCardChange(ws, coordinator, card, prior) {
+          noted.push({ ws, coordinator, id: card.id, status: card.status, priorStatus: prior?.status ?? null })
+        },
+      }
+    },
+  })
+  const cookie = await workspace('Hook Workshop')
+  const wsId = (await send('GET', '/state', { cookie })).data.workspaceId
+  const lead = await enroll(cookie, 'Lead', 'coordinator')
+  const member = await enroll(cookie, 'Member', 'member')
+
+  // Coordinator POST /cards is refused with 409, creates no card, and commits the notice written by the hook.
+  const refused = await send('POST', '/cards', { ...lead, body: { title: 'Blocked own card', assignee: lead.id } })
+  assert.equal(refused.status, 409)
+  assert.match(refused.data.error, /Give idle cloud workers/)
+  assert.equal((await send('GET', '/state', { cookie })).data.cards.length, 0)
+  assert.equal(hookDb.prepare("SELECT count(*) n FROM messages WHERE workspace=? AND body='Idle cloud block notice'").get(wsId).n, 1)
+
+  // Owner in browser and regular members are never blocked by checkCoordinatorCard.
+  const ownerCard = await send('POST', '/cards', { cookie, headers: { 'X-Cohort-Id': wsId }, body: { title: 'Owner card', assignee: member.id } })
+  assert.equal(ownerCard.status, 201)
+  const memberPatch = await send('PATCH', `/cards/${ownerCard.data.id}`, { ...member, body: { revision: ownerCard.data.revision, status: 'working' } })
+  assert.equal(memberPatch.status, 200)
+  assert.equal(noted.length, 0)
+
+  // Unblocking lets coordinator add/update cards and invokes noteCardChange after card mutation.
+  block = false
+  const allowed = await send('POST', '/cards', { ...lead, body: { title: 'Allowed card', assignee: lead.id } })
+  assert.equal(allowed.status, 201)
+  assert.equal(noted.length, 1)
+  assert.equal(noted[0].id, allowed.data.id)
+  assert.equal(noted[0].priorStatus, null)
+  assert.ok(dbPath)
+})
