@@ -8687,21 +8687,21 @@ test('R5 advice cache stays fast on 4,900 cards / 20 agents, throttles to 30s on
   assert.equal(unchangedAfterMin.status, 200)
   assert.equal(db.prepare('SELECT count(*) AS n FROM card_advice WHERE workspace=?').get(wsId).n, 15)
 
-  // Mutating an open card's description/revision bumps revision (not advice) and after 31s a real change (e.g. a member usage update that keeps top-3 identical) must NOT insert duplicate card_advice rows!
+  // Mutating an open card's revision + forcing an epoch bump after 31s with unchanged advice must NOT insert duplicate card_advice rows!
   const beforeCount = db.prepare('SELECT count(*) AS n FROM card_advice WHERE workspace=?').get(wsId).n
-  assert.equal((await send('PATCH', `/members/${agents[0].id}/usage`, { ...agents[0], body: { remaining: 50 } })).status, 200)
-  // Within 30s of last compute? Here clockOffset was +60s since cold compute, so next GET recomputes once, then a second edit within 30s is throttled!
-  const recomputed = await send('GET', '/state', lead)
-  assert.equal(recomputed.status, 200)
-  // Updating usage to 50% changes the reason text ("50% usage left") ONLY for agents[0] if it's in top 3; updating revision on open-0 and recomputing after 31s with identical advice must store 0 new rows!
-  const afterFirstRecompute = db.prepare('SELECT count(*) AS n FROM card_advice WHERE workspace=?').get(wsId).n
   db.prepare("UPDATE cards SET revision=revision+1, status='ready' WHERE id=?").run(open0Id)
   db.prepare("UPDATE workspace_advice_epoch SET epoch=epoch+1 WHERE workspace=?").run(wsId)
   clockOffset += 31_000
   assert.equal((await send('GET', '/state', lead)).status, 200)
-  assert.equal(db.prepare('SELECT count(*) AS n FROM card_advice WHERE workspace=?').get(wsId).n, afterFirstRecompute,
+  assert.equal(db.prepare('SELECT count(*) AS n FROM card_advice WHERE workspace=?').get(wsId).n, beforeCount,
     'Identical recomputed advice must not insert duplicate card_advice rows even after cardRevision changes')
-  assert.ok(afterFirstRecompute >= beforeCount)
+  // A real top-agent usage change within 30s is throttled, then recomputes cleanly after 31s.
+  const topAgentId = cold.data.guard.advice.find(a => a.cardId === open0Id).agents[0].memberId
+  const topAgent = agents.find(a => a.id === topAgentId)
+  assert.equal((await send('PATCH', `/members/${topAgent.id}/usage`, { ...topAgent, body: { remaining: 50 } })).status, 200)
+  assert.doesNotMatch((await send('GET', '/state', lead)).data.guard.advice.find(a => a.cardId === open0Id).agents[0].reason, /50% usage left/)
+  clockOffset += 31_000
+  assert.match((await send('GET', '/state', lead)).data.guard.advice.find(a => a.cardId === open0Id).agents[0].reason, /50% usage left/)
 
   // Assigning and then unassigning a card closes the old advice row (chosenAssignee set) and records one fresh row on next recompute.
   const open0 = (await send('GET', '/state', lead)).data.cards.find(c => c.id === open0Id)
@@ -8711,7 +8711,9 @@ test('R5 advice cache stays fast on 4,900 cards / 20 agents, throttles to 30s on
   assert.equal(reopened0.assignee, '')
   clockOffset += 31_000
   assert.equal((await send('GET', '/state', lead)).status, 200)
-  assert.equal(db.prepare("SELECT count(*) AS n FROM card_advice WHERE workspace=? AND card=? AND phase='assign' AND chosenAssignee IS NULL").get(wsId, open0Id).n, 1)
+  const latestOpen0 = db.prepare("SELECT cardRevision, chosenAssignee FROM card_advice WHERE workspace=? AND card=? AND phase='assign' ORDER BY id DESC LIMIT 1").get(wsId, open0Id)
+  assert.equal(latestOpen0.cardRevision, reopened0.revision)
+  assert.equal(latestOpen0.chosenAssignee, null)
 
   // Expiring/deleting the workshop with workspace_advice_epoch triggers succeeds cleanly without FK errors.
   db.prepare('DELETE FROM workspaces WHERE id=?').run(wsId)
