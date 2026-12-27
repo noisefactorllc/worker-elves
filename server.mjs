@@ -61,7 +61,7 @@ export function makeServer({ origin, basePath = '', dbPath, version = 'local', t
   const hooks = load('./elf-hooks.mjs')
   add('/elf.mjs', 'text/javascript; charset=utf-8', client)
   add('/elf-hooks.mjs', 'text/javascript; charset=utf-8', hooks)
-  for (const name of ['app', 'crowd', 'elf-atlas', 'noisemaker-shaders-core.esm.min']) add('/'+name+'.js', 'text/javascript; charset=utf-8', load('./public/'+name+'.js'))
+  for (const name of ['app', 'crowd', 'elf-atlas', 'qr', 'noisemaker-shaders-core.esm.min']) add('/'+name+'.js', 'text/javascript; charset=utf-8', load('./public/'+name+'.js'))
   add('/nunito.ttf', 'font/ttf', load('./public/Nunito-VariableFont_wght.ttf'))
   add('/OFL.txt', 'text/plain; charset=utf-8', load('./public/OFL.txt'))
   add('/worker-elves.png', 'image/png', load('./public/worker-elves.png'))

@@ -1,8 +1,10 @@
 import { assemble, portrait } from './crowd.js'
+import { qrSvg } from './qr.js'
 
 const $ = selector => document.querySelector(selector)
 const {base} = document.documentElement.dataset
 const root = location.origin + base
+const SIGN_IN_CODE = /^[ABCDEFGHJKLMNPQRSTUVWXYZ23456789]{4}-[ABCDEFGHJKLMNPQRSTUVWXYZ23456789]{4}$/
 // Prompts name an HTTPS site without its scheme. Other addresses stay whole.
 const site = root.replace(/^https:\/\//,'')
 const escape = value => String(value ?? '').replace(/[&<>"']/g, c =>
@@ -1384,10 +1386,44 @@ function cohorts(list=workspace.cohorts) {
       ${c.id===selected?'<span>Current</span>':''}</button></li>`).join('')
   const menu=`<ul class="cohorts">${choices}</ul>`
   if (desk.hidden) return show('Choose a workshop to copy its prompt',menu,copyButton)
+  const cohortId = workspace.workspaceId
+  const cohortName = workspace.name
+  const version = generation
   show('Switch workshop',menu+`
-    <div class="form-end"><button class="primary" data-action="create">New workshop</button>
-      <button class="link" data-action="recover">Use a transfer code</button>
-      <button class="link" data-action="sign-in">Sign in with a code</button></div>`)
+    <div class="switch-actions">
+      <button class="primary" data-action="create">New workshop</button>
+      <div class="switch-links">
+        <button class="link" data-action="sign-in">Sign in with a code</button>
+        <button class="link" data-action="recover">Use a transfer code</button>
+      </div>
+    </div>
+    <div id="switch-qr" class="switch-qr" hidden>
+      <p class="meta">Scan with a phone to sign in to <bdi><strong>${escape(cohortName)}</strong></bdi>.</p>
+      <div class="switch-qr-code"></div>
+    </div>
+    <div id="dialog-requests" class="requests dialog-requests" hidden></div>`)
+  renderDialogRequests(workspace.browserRequests)
+  if (window.matchMedia?.('(max-width: 640px)').matches) return
+  const qrBox = $('#switch-qr')
+  const qrSlot = qrBox?.querySelector('.switch-qr-code')
+  const loadQr = async () => {
+    const {code,expiresAt} = await api('browsers/code','POST',{},cohortId)
+    if (version !== generation || selected !== cohortId || shade.hidden || !qrBox?.isConnected) return null
+    qrSlot.innerHTML = qrSvg(root + '#sign-in=' + code, 'Sign-in QR code for ' + cohortName)
+    qrBox.hidden = false
+    return expiresAt
+  }
+  loadQr().then(expiresAt => {
+    if (!expiresAt || version !== generation || selected !== cohortId || shade.hidden || !qrBox?.isConnected) return
+    watchBrowserRequests(cohortId, version, {
+      expiresAt,
+      onExpire: async () => {
+        const nextExpires = await loadQr().catch(() => null)
+        if (!nextExpires && qrBox.isConnected) qrBox.hidden = true
+        return nextExpires
+      },
+    })
+  }).catch(() => {})
 }
 async function switchTo(id) {
   selectCohort(id)
@@ -1578,6 +1614,72 @@ function renderDialogRequests(list) {
       <div class="flex"><button type="button" class="primary" data-action="approve-browser" data-id="${escape(r.id)}" data-verification="${escape(r.verification)}">Approve browser</button>
       <button type="button" class="link danger" data-action="deny-browser" data-id="${escape(r.id)}">Deny</button></div>
     </li>`).join('')}</ul>`
+}
+function watchBrowserRequests(cohortId, version, { expiresAt = Infinity, onExpire = null } = {}) {
+  stopWatchingBrowsers()
+  renderDialogRequests(workspace.browserRequests)
+  const watch = { cohortId, shown: JSON.stringify(workspace.browserRequests || []), expiresAt, refreshing: false, timer: null }
+  const poll = async () => {
+    if (version !== generation || selected !== cohortId || shade.hidden || browserWatch !== watch) {
+      if (browserWatch === watch) stopWatchingBrowsers()
+      return
+    }
+    if (Date.now() >= watch.expiresAt) {
+      if (!onExpire) {
+        if (browserWatch === watch) stopWatchingBrowsers()
+        return
+      }
+      if (watch.refreshing || document.visibilityState !== 'visible') return
+      watch.refreshing = true
+      try {
+        const nextExpires = await onExpire()
+        if (browserWatch !== watch) return
+        if (nextExpires) watch.expiresAt = nextExpires
+        else stopWatchingBrowsers()
+      } finally {
+        watch.refreshing = false
+      }
+      return
+    }
+    if (busy || document.visibilityState !== 'visible') return
+    const next = await api('state','GET',undefined,cohortId)
+    if (version !== generation || selected !== cohortId || shade.hidden || browserWatch !== watch) return
+    workspace = next
+    if (previous !== view()) render()
+    const serialized = JSON.stringify(next.browserRequests || [])
+    if (serialized !== watch.shown) {
+      watch.shown = serialized
+      const active = document.activeElement
+      const inside = $('#dialog-requests')?.contains(active)
+      const activeId = active?.dataset?.id
+      const activeAction = active?.dataset?.action
+      const activeRowId = active?.dataset?.requestId
+      renderDialogRequests(next.browserRequests)
+      if (inside) {
+        const same = activeId && activeAction
+          ? $('#dialog-requests')?.querySelector(`[data-action="${activeAction}"][data-id="${CSS.escape(activeId)}"]`)
+          : activeRowId
+            ? $('#dialog-requests')?.querySelector(`li[data-request-id="${CSS.escape(activeRowId)}"]`)
+            : null
+        ;(same || $('#dialog-requests li') || contents.querySelector('[data-action="cancel"], [data-action="create"]') || $('.x'))?.focus({preventScroll:true})
+      }
+    }
+  }
+  watch.timer = setInterval(() => poll().catch(() => {}), 3000)
+  browserWatch = watch
+}
+function openSignIn({ code = '', defaultName = '' } = {}) {
+  const suggestedName = workspace?.browsers?.find(b=>b.current)?.name || lastBrowserName || defaultName
+  form('Sign in with a code',`<p>In a signed-in browser, open <strong>Workshop → Browsers</strong> and select “Add a browser” to get a code.${workspace?' Your other workshops stay in this browser.':''}</p>
+    <label>Sign-in code<input required name="code" class="code-entry" placeholder="XXXX-XXXX" value="${escape(code)}" autocomplete="off" autocapitalize="characters" spellcheck="false" maxlength="32"></label>
+    <label>Name for this browser<input required name="name" autocomplete="off" maxlength="64" value="${escape(suggestedName)}" placeholder="e.g. Work laptop"></label>`,
+    'Request access',async data=>{
+      const name = data.get('name').trim()
+      const normalized = data.get('code').trim().toUpperCase().replace(/^([A-Z0-9]{4})[\s-]*([A-Z0-9]{4})$/,'$1-$2')
+      const request = await api('browsers/requests','POST',{code:normalized,name},null)
+      lastBrowserName = name
+      awaitApproval(request,name)
+    })
 }
 const copyTimers = new WeakMap()
 let lastCopyMessage = ''
@@ -1780,7 +1882,7 @@ async function decide(button) {
         const remaining = list()
         const same = !ok && [...container.querySelectorAll('.requests button')].find(item => item.dataset.id===id && item.dataset.action===action)
         const row = remaining.length ? remaining[Math.min(Math.max(rowIndex, 0), remaining.length - 1)] : null
-        const next = same || row || contents.querySelector('[data-action="cancel"]')
+        const next = same || row || contents.querySelector('[data-action="cancel"], [data-action="create"]') || $('.x')
         next?.focus()
       } else if (version===generation && shade.hidden && !desk.hidden && workspace) {
         const remaining = list()
@@ -2049,53 +2151,11 @@ async function action(button) {
         <button data-action="cancel" class="primary">Done</button>`)
       const input = $('#sign-in-code')
       input.value = code
-      renderDialogRequests(workspace.browserRequests)
-      const watch = {cohortId, shown:JSON.stringify(workspace.browserRequests || []), timer:null}
-      const poll = async () => {
-        if (version !== generation || selected !== cohortId || shade.hidden || browserWatch !== watch || Date.now() >= expiresAt) {
-          if (browserWatch === watch) stopWatchingBrowsers()
-          return
-        }
-        if (busy || document.visibilityState !== 'visible') return
-        const next = await api('state','GET',undefined,cohortId)
-        if (version !== generation || selected !== cohortId || shade.hidden || browserWatch !== watch) return
-        workspace = next
-        if (previous !== view()) render()
-        const serialized = JSON.stringify(next.browserRequests || [])
-        if (serialized !== watch.shown) {
-          watch.shown = serialized
-          const active = document.activeElement
-          const inside = $('#dialog-requests')?.contains(active)
-          const activeId = active?.dataset?.id
-          const activeAction = active?.dataset?.action
-          const activeRowId = active?.dataset?.requestId
-          renderDialogRequests(next.browserRequests)
-          if (inside) {
-            const same = activeId && activeAction
-              ? $('#dialog-requests')?.querySelector(`[data-action="${activeAction}"][data-id="${CSS.escape(activeId)}"]`)
-              : activeRowId
-                ? $('#dialog-requests')?.querySelector(`li[data-request-id="${CSS.escape(activeRowId)}"]`)
-                : null
-            ;(same || $('#dialog-requests li') || contents.querySelector('[data-action="cancel"]'))?.focus({preventScroll:true})
-          }
-        }
-      }
-      watch.timer = setInterval(() => poll().catch(() => {}), 3000)
-      browserWatch = watch
+      watchBrowserRequests(cohortId, version, { expiresAt })
       break
     }
     case 'sign-in': {
-      const suggestedName = workspace?.browsers?.find(b=>b.current)?.name || lastBrowserName
-      form('Sign in with a code',`<p>In a signed-in browser, open <strong>Workshop → Browsers</strong> and select “Add a browser” to get a code.${workspace?' Your other workshops stay in this browser.':''}</p>
-        <label>Sign-in code<input required name="code" class="code-entry" placeholder="XXXX-XXXX" autocomplete="off" autocapitalize="characters" spellcheck="false" maxlength="32"></label>
-        <label>Name for this browser<input required name="name" autocomplete="off" maxlength="64" value="${escape(suggestedName)}" placeholder="e.g. Work laptop"></label>`,
-        'Request access',async data=>{
-          const name = data.get('name').trim()
-          const code = data.get('code').trim().toUpperCase().replace(/^([A-Z0-9]{4})[\s-]*([A-Z0-9]{4})$/,'$1-$2')
-          const request = await api('browsers/requests','POST',{code,name},null)
-          lastBrowserName = name
-          awaitApproval(request,name)
-        })
+      openSignIn()
       break
     }
     case 'remove-browser': {
@@ -2370,6 +2430,11 @@ function startPolling() {
   },12000)
 }
 async function route() {
+  let pendingSignIn = null
+  if (location.hash.startsWith('#sign-in=')) {
+    pendingSignIn = location.hash.slice('#sign-in='.length)
+    history.replaceState(null, '', (location.pathname || '/') + '#dashboard')
+  }
   const version=++generation
   requestId++
   clearInterval(polling)
@@ -2395,7 +2460,13 @@ async function route() {
   if (demo) {workspace=sampleWorkspace ??= sample();render();return}
   desk.innerHTML='<p>Opening your dashboard…</p>'
   startPolling()
-  try {await refresh()}
+  try {
+    await refresh()
+    if (version===generation && !desk.hidden && pendingSignIn !== null) {
+      if (SIGN_IN_CODE.test(pendingSignIn)) openSignIn({ code: pendingSignIn, defaultName: 'Phone' })
+      else notice('Invalid sign-in code.')
+    }
+  }
   catch {
     if (version===generation) desk.innerHTML='<p>Couldn’t reach your dashboard. <button data-action="retry" class="under">Try again</button></p>'
   }

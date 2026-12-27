@@ -1,6 +1,7 @@
 import assert from 'node:assert/strict'
 import test from 'node:test'
 import { randomBytes } from 'node:crypto'
+import { qrSvg } from '../public/qr.js'
 import { startApp, launchBrowser, createLiveWorkspace, submitJoinRequest } from './browser.mjs'
 
 test('dashboard views, focus restoration and small-screen dialog error visibility', async t => {
@@ -3250,5 +3251,171 @@ test('live activity on the dashboard', async t => {
         if (!isOpen) await page.eval(`document.querySelector('summary[data-section="${s}"]').click()`)
       }
     }
+  })
+
+  await t.test('Switch workshop dialog aligns links across viewports and provides a phone sign-in QR flow', async st => {
+    const { root } = await startApp(st)
+    const owner = await browser.newPage(st)
+    const phone = await browser.newPage(st)
+    const guest = await browser.newPage(st)
+    await owner.cdp('Emulation.setDeviceMetricsOverride', { width: 1280, height: 800, deviceScaleFactor: 1, mobile: false })
+    await phone.cdp('Emulation.setDeviceMetricsOverride', { width: 390, height: 844, deviceScaleFactor: 1, mobile: true })
+
+    // 1. Before coordinator is approved: no QR code and no error notice.
+    const pairCode = await createLiveWorkspace(owner, root)
+    await owner.eval('document.querySelector("#desk [data-action=cohorts]").click()')
+    await owner.waitFor('document.querySelector("#contents [data-action=sign-in]")')
+    await new Promise(r => setTimeout(r, 200))
+    assert.equal(await owner.eval('document.querySelector("#switch-qr").hidden'), true)
+    assert.equal(await owner.eval('document.querySelector("#switch-qr svg")'), null)
+    assert.equal(await owner.eval('document.querySelector("#notice").hidden'), true)
+    await owner.press('Escape')
+    await owner.waitFor('document.querySelector("#shade").hidden')
+
+    // Approve first agent (coordinator) so browser sign-in codes are available.
+    const lead = await submitJoinRequest(root, pairCode, 'Lead')
+    await owner.eval('window.dispatchEvent(new Event("visibilitychange"))')
+    await owner.waitFor(`document.querySelector('[data-action="approve"][data-id="${lead.id}"]')`)
+    await owner.eval(`document.querySelector('[data-action="approve"][data-id="${lead.id}"]').click()`)
+    await owner.waitFor('!document.querySelector(".requests")')
+
+    // 2. Desktop (1280px): verify link alignment, exact QR SVG for #sign-in=XXXX-XXXX (never transfer code), and workshop label.
+    await owner.eval('document.querySelector("#desk [data-action=cohorts]").click()')
+    await owner.waitFor('!document.querySelector("#switch-qr").hidden && document.querySelector("#switch-qr svg")')
+    const desktopLayout = await owner.eval(`(() => {
+      const c = document.querySelector('#contents .switch-actions [data-action="create"]').getBoundingClientRect()
+      const s = document.querySelector('#contents .switch-links [data-action="sign-in"]').getBoundingClientRect()
+      const r = document.querySelector('#contents .switch-links [data-action="recover"]').getBoundingClientRect()
+      const q = document.querySelector('#switch-qr').getBoundingClientRect()
+      const svg = document.querySelector('#switch-qr svg')
+      return {
+        c: { left: c.left, top: c.top, right: c.right, bottom: c.bottom },
+        s: { left: s.left, top: s.top, right: s.right, bottom: s.bottom, height: s.height },
+        r: { left: r.left, top: r.top, right: r.right, bottom: r.bottom, height: r.height },
+        qrTop: q.top, qrWidth: q.width, qrHeight: q.height,
+        qrText: document.querySelector('#switch-qr p').textContent,
+        svgHtml: svg.outerHTML,
+        svgRole: svg.getAttribute('role'),
+        svgLabel: svg.getAttribute('aria-label'),
+        fits: document.querySelector('#dialog').scrollWidth <= document.querySelector('#dialog').clientWidth + 1,
+      }
+    })()`)
+    assert.ok(desktopLayout.fits, 'dialog must not overflow horizontally at 1280px')
+    assert.ok(desktopLayout.c.bottom <= desktopLayout.s.top + 1, 'New workshop must be on its own line above Sign in')
+    assert.ok(desktopLayout.c.bottom <= desktopLayout.r.top + 1, 'New workshop must be on its own line above Transfer')
+    assert.ok(Math.abs(desktopLayout.s.top - desktopLayout.r.top) <= 2, `links must share one baseline at 1280px: ${JSON.stringify(desktopLayout)}`)
+    assert.ok(desktopLayout.r.left - desktopLayout.s.right >= 12, `links must have a clear gap: ${JSON.stringify(desktopLayout)}`)
+    assert.ok(Math.abs(desktopLayout.s.left - desktopLayout.c.left) <= 2, 'links must align with New workshop left edge')
+    assert.ok(desktopLayout.qrTop >= desktopLayout.s.bottom, 'QR section sits below links')
+    assert.ok(desktopLayout.qrWidth > 100 && desktopLayout.qrHeight > 100, 'QR visible on desktop')
+    assert.equal(desktopLayout.svgRole, 'img')
+    assert.match(desktopLayout.svgLabel, /Sign-in QR code for My workshop/)
+    assert.match(desktopLayout.qrText, /My workshop/)
+    assert.doesNotMatch(desktopLayout.svgHtml, /data:/)
+
+    // Verify QR encodes the EXACT active sign-in code (#sign-in=XXXX-XXXX) and never a transfer code.
+    const activeCode = await owner.eval(`fetch(${JSON.stringify(root + '/api/browsers/code')}, { method: 'POST', headers: { 'Content-Type': 'application/json' }, body: '{}' }).then(r => r.json()).then(d => d.code)`)
+    assert.match(activeCode, /^[ABCDEFGHJKLMNPQRSTUVWXYZ23456789]{4}-[ABCDEFGHJKLMNPQRSTUVWXYZ23456789]{4}$/)
+    const expectedSvg = qrSvg(root + '#sign-in=' + activeCode, 'Sign-in QR code for My workshop')
+    const actualPath = await owner.eval('document.querySelector("#switch-qr svg path").getAttribute("d")')
+    const expectedPath = expectedSvg.match(/d="([^"]+)"/)[1]
+    assert.equal(actualPath, expectedPath, 'QR SVG path must exactly match root + #sign-in=activeCode')
+
+    // 3. Phone navigates to #sign-in=CODE: URL fragment stripped immediately, form prefilled with code + "Phone", NOT auto-submitted.
+    await phone.goto(root + '#sign-in=' + activeCode)
+    await phone.waitFor('document.querySelector("#dialog-title")?.textContent === "Sign in with a code"')
+    assert.equal(await phone.eval('location.hash'), '#dashboard', 'sign-in code must be stripped from URL immediately')
+    assert.ok(!(await phone.eval('location.href')).includes(activeCode), 'sign-in code must not remain in location.href')
+    assert.equal(await phone.eval('document.querySelector("#contents input[name=code]").value'), activeCode)
+    assert.equal(await phone.eval('document.querySelector("#contents input[name=name]").value'), 'Phone')
+    // Must never auto-submit.
+    await new Promise(r => setTimeout(r, 200))
+    assert.equal(await phone.eval('document.querySelector("#dialog-title").textContent'), 'Sign in with a code')
+
+    // Phone taps Request access -> Waiting for approval -> computer's already-open Switch workshop dialog approves in place!
+    await phone.eval('document.querySelector("#contents form").requestSubmit()')
+    await phone.waitFor('document.querySelector("#dialog-title")?.textContent === "Waiting for approval"')
+    const pairing = await phone.eval('document.querySelector("#contents .pairing-code strong").textContent')
+    await owner.waitFor('document.querySelector("#dialog-requests [data-action=approve-browser]")', 10000)
+    assert.equal(await owner.eval('document.querySelector("#dialog-requests strong").textContent'), pairing)
+    assert.match(await owner.eval('document.querySelector("#dialog-requests").textContent'), /Phone/)
+    await owner.eval('document.querySelector("#dialog-requests [data-action=approve-browser]").click()')
+    await owner.waitFor('document.querySelector("#dialog-requests")?.hidden && document.querySelector("#notice").textContent === "Phone approved."')
+    await phone.waitFor('document.querySelector("#shade").hidden && document.querySelector("#desk h1")?.textContent === "My workshop"', 15000)
+    await owner.press('Escape')
+    await owner.waitFor('document.querySelector("#shade").hidden')
+
+    // 4. Small viewports (390px and 320px): NO QR rendered/visible, and links stay cleanly aligned (same baseline or same left edge).
+    for (const width of [390, 320]) {
+      await owner.cdp('Emulation.setDeviceMetricsOverride', { width, height: 844, deviceScaleFactor: 1, mobile: true })
+      await owner.eval('document.querySelector("#desk [data-action=cohorts]").click()')
+      await owner.waitFor('document.querySelector("#contents .switch-links [data-action=sign-in]")')
+      await new Promise(r => setTimeout(r, 150))
+      const m = await owner.eval(`(() => {
+        const box = el => { const b = el.getBoundingClientRect(); return { left: b.left, top: b.top, right: b.right, bottom: b.bottom } }
+        const c = box(document.querySelector('#contents .switch-actions [data-action="create"]'))
+        const s = box(document.querySelector('#contents .switch-links [data-action="sign-in"]'))
+        const r = box(document.querySelector('#contents .switch-links [data-action="recover"]'))
+        const q = document.querySelector('#switch-qr')
+        return {
+          c, s, r,
+          qrHidden: q.hidden || getComputedStyle(q).display === 'none',
+          qrHasSvg: Boolean(q.querySelector('svg')),
+          fits: document.querySelector('#dialog').scrollWidth <= document.querySelector('#dialog').clientWidth + 1,
+        }
+      })()`)
+      assert.equal(m.fits, true, `dialog must fit at ${width}px`)
+      assert.equal(m.qrHidden, true, `QR must be hidden at ${width}px`)
+      assert.equal(m.qrHasSvg, false, `QR SVG must not be rendered at ${width}px`)
+      assert.ok(m.c.bottom <= m.s.top + 1, `New workshop above Sign in at ${width}px`)
+      const sameRow = Math.abs(m.s.top - m.r.top) <= 2
+      if (sameRow) {
+        assert.ok(m.r.left - m.s.right >= 12, `links must have clear gap when on one line at ${width}px`)
+      } else {
+        assert.ok(Math.abs(m.s.left - m.r.left) <= 1, `wrapped links must share exact left edge at ${width}px: ${JSON.stringify(m)}`)
+        assert.ok(m.r.top >= m.s.bottom, `wrapped links must not overlap at ${width}px`)
+      }
+      assert.ok(Math.abs(m.s.left - m.c.left) <= 2, `Sign in left edge must match New workshop at ${width}px`)
+      await owner.press('Escape')
+      await owner.waitFor('document.querySelector("#shade").hidden')
+    }
+
+    // 5. Code expiry refresh while Switch workshop dialog stays open: when expiresAt elapses, requests and renders fresh QR.
+    await owner.cdp('Emulation.setDeviceMetricsOverride', { width: 1280, height: 800, deviceScaleFactor: 1, mobile: false })
+    await owner.eval(`(() => {
+      const orig = window.fetch.bind(window)
+      let calls = 0
+      window.__origFetch = orig
+      window.fetch = async (url, init) => {
+        if (String(url).endsWith('/api/browsers/code') && ++calls === 1) {
+          return new Response(JSON.stringify({ code: 'AAAA-BBBB', expiresAt: Date.now() + 400 }), {
+            status: 200, headers: { 'Content-Type': 'application/json' },
+          })
+        }
+        return orig(url, init)
+      }
+    })()`)
+    await owner.eval('document.querySelector("#desk [data-action=cohorts]").click()')
+    const stubPath = qrSvg(root + '#sign-in=AAAA-BBBB', 'Sign-in QR code for My workshop').match(/d="([^"]+)"/)[1]
+    await owner.waitFor(`document.querySelector("#switch-qr svg path")?.getAttribute("d") === ${JSON.stringify(stubPath)}`)
+    await owner.waitFor(`document.querySelector("#switch-qr svg path")?.getAttribute("d") === ${JSON.stringify(expectedPath)}`, 8000)
+    await owner.eval('window.fetch = window.__origFetch; delete window.__origFetch')
+    await owner.press('Escape')
+    await owner.waitFor('document.querySelector("#shade").hidden')
+
+    // 6. Invalid and expired #sign-in= fragments strip cleanly and never auto-submit.
+    await guest.cdp('Emulation.setDeviceMetricsOverride', { width: 390, height: 844, deviceScaleFactor: 1, mobile: true })
+    await guest.goto(root + '#sign-in=not-a-valid-transfer-token-1234567890')
+    await guest.waitFor('document.querySelector("#notice")?.textContent === "Invalid sign-in code."')
+    assert.equal(await guest.eval('location.hash'), '#dashboard')
+    assert.equal(await guest.eval('document.querySelector("#shade").hidden'), true)
+
+    await guest.goto(root + '#sign-in=BBBB-CCCC')
+    await guest.waitFor('document.querySelector("#dialog-title")?.textContent === "Sign in with a code"')
+    assert.equal(await guest.eval('location.hash'), '#dashboard')
+    assert.equal(await guest.eval('document.querySelector("#contents input[name=code]").value'), 'BBBB-CCCC')
+    await guest.eval('document.querySelector("#contents form").requestSubmit()')
+    await guest.waitFor('!document.querySelector("#error").hidden')
+    assert.match(await guest.eval('document.querySelector("#error").textContent'), /Invalid sign-in code or request/)
   })
 })
