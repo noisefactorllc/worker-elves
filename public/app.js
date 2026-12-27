@@ -1272,8 +1272,8 @@ function render() {
 function options(values,current) {
   return Object.entries(values).map(([id,label])=>`<option value="${escape(id)}" ${id===current?'selected':''}>${escape(label)}</option>`).join('')
 }
-function form(title,fields,submit,action,other='') {
-  show(title,`<form>${fields}<div class="form-end"><button class="primary">${submit}</button>${other}</div></form>`)
+function form(title,fields,submit,action,other='',{danger=false}={}) {
+  show(title,`<form>${fields}<div class="form-end"><button class="primary${danger?' danger':''}">${submit}</button>${other}</div></form>`)
   const el = contents.querySelector('form')
   el.onsubmit = async event => {
     event.preventDefault()
@@ -1288,7 +1288,7 @@ function form(title,fields,submit,action,other='') {
   }
 }
 function confirmRemoval(title,detail,remove) {
-  form(title,'<p>'+escape(detail)+'</p>','Remove',remove,'<button type="button" class="link" data-action="cancel">Cancel</button>')
+  form(title,'<p>'+escape(detail)+'</p>','Remove',remove,'<button type="button" class="link" data-action="cancel">Cancel</button>',{danger:true})
 }
 function editSkill(skill) {
   const cohort = workspace.workspaceId
@@ -1959,7 +1959,7 @@ async function action(button) {
           if (data.get('name')!==name) throw Error('Enter the exact workshop name.')
           await api('workspace/delete','POST',{name},workspaceId)
           if (selected===workspaceId) await switchTo(null)
-        },'<button type="button" class="link" data-action="cancel">Cancel</button>')
+        },'<button type="button" class="link" data-action="cancel">Cancel</button>',{danger:true})
       break
     }
     case 'channel-invite': await invite(button);break

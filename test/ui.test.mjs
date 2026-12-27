@@ -3595,4 +3595,232 @@ test('live activity on the dashboard', async t => {
       assert.ok(Math.abs(after.navRight - before.navRight) <= 0.5, `header nav shifted on modal close (${view}): ${JSON.stringify({ before, after })}`)
     }
   })
+
+  await t.test('alignment, vertical rhythm, tap targets, and danger confirmation buttons meet Group B+D1+D2 specs', async st => {
+    const { root } = await startApp(st)
+    const page = await browser.newPage(st)
+    const code = await createLiveWorkspace(page, root)
+    const leadToken = randomBytes(32).toString('base64url')
+    const peerToken = randomBytes(32).toString('base64url')
+    const lead = await submitJoinRequest(root, code, 'Lead', leadToken)
+    const peer = await submitJoinRequest(root, code, 'Peer', peerToken)
+    await page.eval('window.dispatchEvent(new Event("visibilitychange"))')
+    await page.waitFor(`document.querySelector('[data-action="approve"][data-id="${lead.id}"]')`)
+    await page.eval(`document.querySelector('[data-action="approve"][data-id="${lead.id}"]').click()`)
+    await page.waitFor(`!document.querySelector('[data-action="approve"][data-id="${lead.id}"]')`)
+    await page.waitFor(`document.querySelector('[data-action="approve"][data-id="${peer.id}"]')`)
+    await page.eval(`document.querySelector('[data-action="approve"][data-id="${peer.id}"]').click()`)
+    await page.waitFor('!document.querySelector(".requests")')
+
+    const call = (path, body, method = 'POST', headers = {}) => page.eval(`(async () => {
+      const r = await fetch(${JSON.stringify(root + '/api/' + path)}, {
+        method: ${JSON.stringify(method)},
+        headers: ${JSON.stringify({ 'Content-Type': 'application/json', ...headers })},
+        body: ${JSON.stringify(JSON.stringify(body))}
+      })
+      if (!r.ok) throw Error(await r.text())
+      return r.json()
+    })()`)
+
+    // Seed active card with activity (for Agent status task-link), finished card (for Record), skill, and open decision.
+    const workingCard = await call('cards', { title: 'Audit target sizing', assignee: peer.id, status: 'working' })
+    const actRes = await fetch(`${root}/api/cards/${workingCard.id}`, {
+      method: 'PATCH',
+      headers: { Authorization: 'Bearer ' + peerToken, 'Content-Type': 'application/json' },
+      body: JSON.stringify({ revision: workingCard.revision, activity: 'Checking layout alignment' }),
+    })
+    assert.equal(actRes.status, 200)
+    await call('cards', { title: 'Finished audit baseline', assignee: lead.id, status: 'done', evidence: 'Verified.' })
+    const skillRes = await fetch(`${root}/api/skills`, {
+      method: 'POST',
+      headers: { Authorization: 'Bearer ' + leadToken, 'Content-Type': 'application/json' },
+      body: JSON.stringify({ name: 'check-layout', description: 'Verify alignment and targets', body: 'Run browser checks.' }),
+    })
+    assert.equal(skillRes.status, 201)
+    const decRes = await fetch(`${root}/api/decisions`, {
+      method: 'POST',
+      headers: { Authorization: 'Bearer ' + leadToken, 'Content-Type': 'application/json' },
+      body: JSON.stringify({
+        title: 'Choose release cadence',
+        rationale: 'Pick one option for verification.',
+        options: ['Ship now', 'Hold'],
+      }),
+    })
+    assert.equal(decRes.status, 201)
+
+    await page.eval('window.dispatchEvent(new Event("visibilitychange"))')
+    await page.waitFor('document.querySelector(".decisions .decision-options .primary") && document.querySelector(".overview .task-link")')
+
+    // B1: Decision primary and secondary buttons are 48px high on both 1440px and 390px.
+    for (const [width, height] of [[1440, 900], [390, 844]]) {
+      await page.cdp('Emulation.setDeviceMetricsOverride', { width, height, deviceScaleFactor: 1, mobile: width < 640 })
+      const decHeights = await page.eval(`(() => {
+        const btns = [...document.querySelectorAll('.decisions .decision-options :is(.primary,.pill)')]
+        return btns.map(b => ({ text: b.textContent.trim(), h: Math.round(b.getBoundingClientRect().height) }))
+      })()`)
+      assert.equal(decHeights.length, 3, JSON.stringify(decHeights))
+      for (const b of decHeights) {
+        assert.equal(b.h, 48, `B1 decision button height at ${width}px: ${JSON.stringify(b)}`)
+      }
+    }
+
+    // B6: Answer dialog fieldset legend aligns at 0px with radio option labels.
+    await page.cdp('Emulation.setDeviceMetricsOverride', { width: 1440, height: 900, deviceScaleFactor: 1, mobile: false })
+    await page.eval('document.querySelector("[data-action=write-decision]").click()')
+    await page.waitFor('document.querySelector(".decision-choices legend")')
+    const legendOffset = await page.eval(`(() => {
+      const leg = document.querySelector('.decision-choices legend').getBoundingClientRect()
+      const opt = document.querySelector('.decision-choices label').getBoundingClientRect()
+      return Math.round((leg.left - opt.left) * 10) / 10
+    })()`)
+    assert.ok(Math.abs(legendOffset) <= 0.5, `B6 legend left offset expected 0px, got ${legendOffset}`)
+    await page.press('Escape')
+    await page.waitFor('document.querySelector("#shade").hidden')
+
+    // B2 & B4: Row lists start at 0px relative to box heading across List, Workshop (Agents), Record, Skills;
+    // Record search input has 16px gap to first row (matching Skills).
+    for (const [width, height] of [[1440, 900], [390, 844]]) {
+      await page.cdp('Emulation.setDeviceMetricsOverride', { width, height, deviceScaleFactor: 1, mobile: width < 640 })
+      const checks = [
+        ['list', '.sheet.board .sort', '.sheet.board .row'],
+        ['team', '.sheet h2', 'li.person.agent > div'],
+        ['record', '.sheet.record h2', '.sheet.record .row'],
+        ['skills', '.sheet.skills h2', '.sheet.skills .row'],
+      ]
+      for (const [view, headSel, rowSel] of checks) {
+        await page.eval(`document.querySelector('[data-action=${view}]').click()`)
+        await page.waitFor(`document.querySelector(${JSON.stringify(rowSel)})`)
+        const inset = await page.eval(`(() => {
+          const h = document.querySelector(${JSON.stringify(headSel)}).getBoundingClientRect()
+          const r = document.querySelector(${JSON.stringify(rowSel)}).getBoundingClientRect()
+          return Math.round((r.left - h.left) * 10) / 10
+        })()`)
+        assert.ok(Math.abs(inset) <= 1, `B2 ${view} row inset expected 0px at ${width}px, got ${inset}`)
+      }
+      await page.eval('document.querySelector("[data-action=record]").click()')
+      await page.waitFor('document.querySelector("#record-search") && document.querySelector(".sheet.record ul")')
+      const recordGap = await page.eval(`(() => {
+        const s = document.querySelector('#record-search').getBoundingClientRect()
+        const u = document.querySelector('.sheet.record ul').getBoundingClientRect()
+        return Math.round(u.top - s.bottom)
+      })()`)
+      assert.ok(Math.abs(recordGap - 16) <= 1, `B4 Record search gap expected 16px at ${width}px, got ${recordGap}`)
+    }
+
+    // B5: 390px vertical rhythm — 8px below section headers, 24px between boxes across tabs.
+    await page.cdp('Emulation.setDeviceMetricsOverride', { width: 390, height: 844, deviceScaleFactor: 1, mobile: true })
+    await page.eval('document.querySelector("[data-action=board]").click()')
+    await page.waitFor('document.querySelector(".decisions ul.sheet") && document.querySelector(".overview")')
+    const boardRhythm = await page.eval(`(() => {
+      const decSum = document.querySelector('.decisions summary').getBoundingClientRect()
+      const decBox = document.querySelector('.decisions ul.sheet').getBoundingClientRect()
+      const ovSec = document.querySelector('.overview').getBoundingClientRect()
+      const ovSum = document.querySelector('.overview summary').getBoundingClientRect()
+      const ovList = document.querySelector('.overview .overview-list').getBoundingClientRect()
+      return {
+        decHeaderGap: Math.round(decBox.top - decSum.bottom),
+        decToOverview: Math.round(ovSec.top - decBox.bottom),
+        ovHeaderGap: Math.round(ovList.top - ovSum.bottom),
+      }
+    })()`)
+    assert.ok(Math.abs(boardRhythm.decHeaderGap - 8) <= 1, `B5 Decisions header gap at 390px: ${JSON.stringify(boardRhythm)}`)
+    assert.ok(Math.abs(boardRhythm.ovHeaderGap - 8) <= 1, `B5 Overview header gap at 390px: ${JSON.stringify(boardRhythm)}`)
+    assert.ok(Math.abs(boardRhythm.decToOverview - 24) <= 1, `B5 Decisions->Overview box gap at 390px: ${JSON.stringify(boardRhythm)}`)
+
+    await page.eval('document.querySelector("[data-action=team]").click()')
+    await page.waitFor('document.querySelector("li.person.agent")')
+    const teamRhythm = await page.eval(`(() => {
+      const decBox = document.querySelector('.decisions ul.sheet').getBoundingClientRect()
+      const agents = [...document.querySelectorAll('#desk > section.sheet')]
+      const boxGaps = agents.slice(1).map((el, i) => Math.round(el.getBoundingClientRect().top - agents[i].getBoundingClientRect().bottom))
+      return {
+        decToAgents: Math.round(agents[0].getBoundingClientRect().top - decBox.bottom),
+        boxGaps,
+      }
+    })()`)
+    assert.ok(Math.abs(teamRhythm.decToAgents - 24) <= 1, `B5 Decisions->Agents gap at 390px: ${JSON.stringify(teamRhythm)}`)
+    for (const g of teamRhythm.boxGaps) {
+      assert.ok(Math.abs(g - 24) <= 1, `B5 Workshop box gap expected 24px at 390px: ${JSON.stringify(teamRhythm)}`)
+    }
+
+    // D1: Tap targets >=24px at 1440px and >=44px at 390px (padded, without inflating font size) and no overflow at 390/320px.
+    for (const [width, height, minH] of [[1440, 900, 24], [390, 844, 44], [320, 568, 44]]) {
+      await page.cdp('Emulation.setDeviceMetricsOverride', { width, height, deviceScaleFactor: 1, mobile: width < 640 })
+      for (const view of ['board', 'team', 'record']) {
+        await page.eval(`document.querySelector('[data-action=${view}]').click()`)
+        await page.waitFor(`document.querySelector('[data-action=${view}][aria-pressed="true"]')`)
+        const report = await page.eval(`(() => {
+          const sels = '.link, .task-link, .under, .plain, .weekly summary'
+          const items = [...document.querySelectorAll(sels)]
+            .filter(el => el.getClientRects().length > 0 && !el.closest('[hidden]'))
+            .map(el => ({
+              text: el.textContent.trim().slice(0, 28),
+              cls: el.className,
+              h: Math.round(el.getBoundingClientRect().height * 10) / 10,
+              fontSize: parseFloat(getComputedStyle(el).fontSize),
+            }))
+          return {
+            overflow: document.documentElement.scrollWidth > document.documentElement.clientWidth,
+            items,
+          }
+        })()`)
+        assert.equal(report.overflow, false, `D1 overflow on ${view} at ${width}px`)
+        assert.ok(report.items.length > 0, `D1 expected interactive targets on ${view} at ${width}px`)
+        for (const item of report.items) {
+          assert.ok(item.h >= minH - 0.5, `D1 target too small on ${view} at ${width}px (min ${minH}): ${JSON.stringify(item)}`)
+          if (item.cls.includes('link')) {
+            assert.ok(item.fontSize <= 15.5, `D1 link font size inflated at ${width}px: ${JSON.stringify(item)}`)
+          }
+        }
+      }
+    }
+
+    // D2: Destructive confirmation dialogs use Handfish danger button style; constructive forms keep yellow primary.
+    await page.cdp('Emulation.setDeviceMetricsOverride', { width: 1440, height: 900, deviceScaleFactor: 1, mobile: false })
+    await page.eval('document.querySelector("[data-action=board]").click()')
+    await page.waitFor('document.querySelector("[data-action=new]")')
+    await page.eval('document.querySelector("[data-action=new]").click()')
+    await page.waitFor('document.querySelector("#contents form .primary")')
+    const constructive = await page.eval(`(() => {
+      const b = document.querySelector('#contents form .primary')
+      const s = getComputedStyle(b)
+      return { danger: b.classList.contains('danger'), bg: s.backgroundColor, color: s.color }
+    })()`)
+    assert.equal(constructive.danger, false)
+    assert.equal(constructive.bg, 'rgb(255, 196, 68)')
+    await page.press('Escape')
+    await page.waitFor('document.querySelector("#shade").hidden')
+
+    await page.eval('document.querySelector("[data-action=team]").click()')
+    await page.waitFor(`document.querySelector('[data-action="remove"][data-id="${peer.id}"]')`)
+    await page.eval(`document.querySelector('[data-action="remove"][data-id="${peer.id}"]').click()`)
+    await page.waitFor('document.querySelector("#contents form .primary")')
+    const removeBtn = await page.eval(`(() => {
+      const b = document.querySelector('#contents form .primary')
+      const s = getComputedStyle(b)
+      return { text: b.textContent.trim(), danger: b.classList.contains('danger'), bg: s.backgroundColor, color: s.color }
+    })()`)
+    assert.equal(removeBtn.text, 'Remove')
+    assert.equal(removeBtn.danger, true)
+    assert.equal(removeBtn.bg, 'rgb(163, 41, 37)')
+    assert.equal(removeBtn.color, 'rgb(255, 253, 246)')
+    await page.press('Escape')
+    await page.waitFor('document.querySelector("#shade").hidden')
+
+    await page.eval('document.querySelector("[data-action=settings]").click()')
+    await page.waitFor('document.querySelector("[data-action=delete-cohort]")')
+    await page.eval('document.querySelector("[data-action=delete-cohort]").click()')
+    await page.waitFor('document.querySelector("#contents form .primary.danger")')
+    const deleteBtn = await page.eval(`(() => {
+      const b = document.querySelector('#contents form .primary')
+      const s = getComputedStyle(b)
+      return { text: b.textContent.trim(), danger: b.classList.contains('danger'), bg: s.backgroundColor, color: s.color }
+    })()`)
+    assert.equal(deleteBtn.text, 'Delete workshop')
+    assert.equal(deleteBtn.danger, true)
+    assert.equal(deleteBtn.bg, 'rgb(163, 41, 37)')
+    assert.equal(deleteBtn.color, 'rgb(255, 253, 246)')
+    await page.press('Escape')
+    await page.waitFor('document.querySelector("#shade").hidden')
+  })
 })
