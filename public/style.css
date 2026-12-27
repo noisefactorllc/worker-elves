@@ -48,6 +48,7 @@
   --hf-desk-max:1600px;
   --hf-desk-pad:clamp(var(--hf-space-5-half),5vw,calc(var(--hf-space-1) * 22.5));
   --hf-desk-gutter:max(var(--hf-desk-pad),calc((100% - var(--hf-desk-max)) / 2));
+  --hf-sb:0px;
   font:100%/var(--hf-leading-normal) var(--hf-font-family);color:var(--hf-text-normal);
   background:var(--hf-bg-surface);font-synthesis:none;accent-color:var(--hf-accent);
 }
