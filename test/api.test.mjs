@@ -8162,3 +8162,61 @@ test('cloud checkCoordinatorCard hook refuses coordinator with 409 without rolli
   assert.equal(noted[0].priorStatus, null)
   assert.ok(dbPath)
 })
+
+test('cloud beforeCardChange hook enforces 409 for coordinator/member, rewrites input with warning, skips owner, and passes actor+hookResult to noteCardChange', async t => {
+  const noted = []
+  const { send, workspace, enroll } = await recordSetup(t, {
+    cloudFactory: () => ({
+      state: () => ({}),
+      close() {},
+      selectProject() {},
+      beforeCardChange(ws, actor, method, prior, input) {
+        if (actor.role === 'owner') return null
+        if (input?.status === 'blocked') {
+          const ev = Object.hasOwn(input, 'evidence') ? input.evidence : (prior?.evidence ?? '')
+          if (!/^Needs hardware:\s*\S+/im.test(ev)) {
+            return { status: 409, error: "Only missing hardware blocks a card. Add 'Needs hardware: ...' or keep the card Ready." }
+          }
+          return {
+            input: { ...input, status: 'ready' },
+            hardwareCheck: { claimant: actor.id, claim: ev.trim() },
+            warning: 'Hardware claim queued for independent cloud verification; card stays Ready until confirmed.',
+          }
+        }
+        return null
+      },
+      noteCardChange(ws, actor, card, prior, hookResult) {
+        noted.push({ role: actor.role, id: card.id, status: card.status, priorStatus: prior?.status ?? null, hw: hookResult?.hardwareCheck ?? null })
+      },
+    }),
+  })
+  const cookie = await workspace('Hardware Hook Workshop')
+  const wsId = (await send('GET', '/state', { cookie })).data.workspaceId
+  const lead = await enroll(cookie, 'Lead', 'coordinator')
+  const member = await enroll(cookie, 'Member', 'member')
+
+  const created = await send('POST', '/cards', { ...lead, body: { title: 'Task A', assignee: member.id } })
+  assert.equal(created.status, 201)
+
+  // Coordinator and member blocked without Needs hardware get 409.
+  assert.equal((await send('PATCH', `/cards/${created.data.id}`, { ...lead, body: { revision: created.data.revision, status: 'blocked', evidence: 'stuck' } })).status, 409)
+  assert.equal((await send('PATCH', `/cards/${created.data.id}`, { ...member, body: { revision: created.data.revision, status: 'blocked', evidence: 'stuck' } })).status, 409)
+
+  // Member blocked WITH Needs hardware is intercepted to status='ready' with warning and hookResult passed to noteCardChange.
+  const intercepted = await send('PATCH', `/cards/${created.data.id}`, { ...member, body: { revision: created.data.revision, status: 'blocked', evidence: 'Needs hardware: Metal GPU' } })
+  assert.equal(intercepted.status, 200)
+  assert.equal(intercepted.data.status, 'ready')
+  assert.match(intercepted.data.warning, /Hardware claim queued/)
+  const lastNoted = noted[noted.length - 1]
+  assert.equal(lastNoted.role, 'member')
+  assert.equal(lastNoted.status, 'ready')
+  assert.deepEqual(lastNoted.hw, { claimant: member.id, claim: 'Needs hardware: Metal GPU' })
+
+  // Owner in browser is never refused blocking without Needs hardware.
+  const ownerBlock = await send('PATCH', `/cards/${created.data.id}`, {
+    cookie, headers: { 'X-Cohort-Id': wsId },
+    body: { revision: intercepted.data.revision, status: 'blocked', evidence: 'Owner paused' },
+  })
+  assert.equal(ownerBlock.status, 200)
+  assert.equal(ownerBlock.data.status, 'blocked')
+})

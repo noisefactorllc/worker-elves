@@ -4158,8 +4158,18 @@ export function createApi({ dbPath, origin, basePath, trustProxy = false, client
     }
     const cardId = path.match(/^\/cards\/([a-f0-9-]+)$/)?.[1]
     if ((post && path === '/cards') || (cardId && ['PATCH', 'DELETE'].includes(method))) {
-      const prior = cardId ? query('SELECT status,assignee FROM cards WHERE workspace=? AND id=?', workspace, cardId) : null
-      if (leader && method !== 'DELETE' && cloud?.checkCoordinatorCard) {
+      const prior = cardId ? query('SELECT id,status,assignee,evidence FROM cards WHERE workspace=? AND id=?', workspace, cardId) : null
+      let cardInput = input
+      let hookResult = null
+      if (method !== 'DELETE' && cloud?.beforeCardChange) {
+        hookResult = cloud.beforeCardChange(workspace, actor, method, prior, input)
+        if (hookResult?.error) {
+          if (hookResult.notified) markWake(workspace)
+          reply.status = hookResult.status || 409
+          return { error: hookResult.error }
+        }
+        if (hookResult?.input) cardInput = hookResult.input
+      } else if (leader && method !== 'DELETE' && cloud?.checkCoordinatorCard) {
         const refusal = cloud.checkCoordinatorCard(workspace, actor.id, method, prior, input)
         if (refusal) {
           if (refusal.notified) markWake(workspace)
@@ -4167,16 +4177,20 @@ export function createApi({ dbPath, origin, basePath, trustProxy = false, client
           return { error: refusal.error }
         }
       }
-      const attach = leader && method !== 'DELETE' && cloud?.selectProject && Object.hasOwn(input, 'project')
-      const { project, ...rest } = input
-      const card = changeCard(db, workspace, actor, method, cardId, attach ? rest : input, url, now)
+      const attach = leader && method !== 'DELETE' && cloud?.selectProject && Object.hasOwn(cardInput, 'project')
+      const { project, ...rest } = cardInput
+      const card = changeCard(db, workspace, actor, method, cardId, attach ? rest : cardInput, url, now)
       const warnings = []
+      if (hookResult?.warning) warnings.push(hookResult.warning)
       if (attach) cloud.selectProject(workspace, card, project)
       else if (leader && method === 'PATCH' && card.status === 'ready') {
         const warning = cloud?.assignmentWarning?.(workspace, card)
         if (warning) warnings.push(warning)
       }
-      if (leader && method !== 'DELETE') cloud?.noteCardChange?.(workspace, actor.id, card, prior)
+      if (method !== 'DELETE') {
+        if (cloud?.beforeCardChange) cloud?.noteCardChange?.(workspace, actor, card, prior, hookResult)
+        else if (leader) cloud?.noteCardChange?.(workspace, actor.id, card, prior)
+      }
       if (leader && method === 'PATCH' && prior?.status === 'working' && prior.assignee &&
           prior.assignee !== card.assignee && prior.assignee !== actor.id) {
         warnings.push('This card was Working under another agent. Confirm no work or side effects are still in flight before continuing.')
