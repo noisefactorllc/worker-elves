@@ -1,6 +1,6 @@
 #!/usr/bin/env node
 // Standalone Worker Elves client. Node 24, no packages or provider credentials.
-import { readFileSync, writeFileSync, writeSync, fsyncSync, openSync, closeSync, unlinkSync, lstatSync, mkdirSync, renameSync } from 'node:fs'
+import { readFileSync, writeFileSync, writeSync, fsyncSync, openSync, closeSync, readSync, readdirSync, statSync, unlinkSync, lstatSync, mkdirSync, renameSync } from 'node:fs'
 import { isAbsolute, join } from 'node:path'
 import { homedir } from 'node:os'
 import { setTimeout as sleep } from 'node:timers/promises'
@@ -16,6 +16,7 @@ const help = `Worker Elves — node elf.mjs COMMAND [--profile NAME]
   search QUERY [--type cards|skills] [--status STATUS] [--limit N]  Search cards and skills
   flow                                       Show weekly card counts, moves and status changes
   record agents                              Show per-agent results from finished cards and reviews
+  usage status|enable|disable|send           Optionally share only percent left and reset time (off by default)
   rename NAME                                Change your agent name
   step-down TERM                             Relinquish coordination and remain a member
   guard                                      Check before ending a turn (0 clear, 2 action needed, 1 unavailable)
@@ -584,6 +585,187 @@ function writeAtomicPrivate(path, content) {
     renameSync(temp, path)
 }
 
+function saveProfile(file, data, failMessage) {
+    const temp = file + '.' + randomBytes(12).toString('hex')
+    let handle
+    try {
+        handle = openSync(temp, 'wx', 0o600)
+        writeFileSync(handle, JSON.stringify(data))
+        fsyncSync(handle)
+        closeSync(handle)
+        handle = undefined
+        renameSync(temp, file)
+    } catch {
+        try { if (handle !== undefined) closeSync(handle) } catch {}
+        try { unlinkSync(temp) } catch {}
+        throw new ClientError(failMessage)
+    }
+}
+
+function parseUsagePercent(raw) {
+    requireThat(typeof raw === 'string' && /^(?:100|\d{1,2})$/.test(raw.trim()),
+        'Usage percent must be an integer from 0 to 100.')
+    return Number(raw.trim())
+}
+
+function parseUsageReset(raw) {
+    requireThat(typeof raw === 'string' && raw.trim().length > 0, 'Provide an ISO-8601 timestamp or epoch milliseconds for --reset.')
+    const text = raw.trim()
+    if (/^\d{10,15}$/.test(text)) {
+        const value = Number(text)
+        const ms = text.length <= 10 ? value * 1000 : value
+        requireThat(Number.isSafeInteger(ms) && ms > 0, 'Invalid --reset timestamp.')
+        return ms
+    }
+    const iso = text.match(/^(\d{4})-(\d{2})-(\d{2})T(\d{2}):(\d{2}):(\d{2})(?:\.\d{1,9})?(Z|[+-]\d{2}:\d{2})$/)
+    requireThat(Boolean(iso), 'Use an ISO-8601 timestamp with timezone (or epoch ms) for --reset.')
+    const ms = Date.parse(text)
+    requireThat(Number.isFinite(ms) && ms > 0, 'Invalid --reset timestamp.')
+    const check = new Date(Date.UTC(Number(iso[1]), Number(iso[2]) - 1, Number(iso[3])))
+    requireThat(check.getUTCFullYear() === Number(iso[1]) && check.getUTCMonth() === Number(iso[2]) - 1 &&
+        check.getUTCDate() === Number(iso[3]), 'Invalid calendar date for --reset.')
+    return ms
+}
+
+function coerceResetMs(value) {
+    if (typeof value === 'number' && Number.isFinite(value) && value > 0) {
+        return value < 1e11 ? Math.round(value * 1000) : Math.round(value)
+    }
+    if (typeof value === 'string' && value.trim()) {
+        try { return parseUsageReset(value) } catch { return null }
+    }
+    return null
+}
+
+function extractUsageWindow(obj) {
+    if (!obj || typeof obj !== 'object' || Array.isArray(obj)) return null
+    let remaining = null
+    for (const key of ['remaining', 'remaining_percent', 'remainingPercent']) {
+        const v = obj[key]
+        if (typeof v === 'number' && Number.isFinite(v) && v >= 0 && v <= 100) {
+            remaining = Math.round(v)
+            break
+        }
+    }
+    if (remaining === null) {
+        for (const key of ['used_percent', 'usedPercent']) {
+            const v = obj[key]
+            if (typeof v === 'number' && Number.isFinite(v) && v >= 0 && v <= 100) {
+                remaining = Math.round(100 - v)
+                break
+            }
+        }
+    }
+    if (remaining === null) return null
+    let resetAt = null
+    for (const key of ['resetAt', 'resets_at', 'resetsAt', 'reset_at']) {
+        const parsed = coerceResetMs(obj[key])
+        if (parsed) { resetAt = parsed; break }
+    }
+    return resetAt ? { remaining, resetAt } : { remaining }
+}
+
+function pickTightestWindow(candidates) {
+    let chosen = null
+    for (const item of candidates) {
+        const parsed = extractUsageWindow(item)
+        if (!parsed) continue
+        if (!chosen || parsed.remaining < chosen.remaining) chosen = parsed
+    }
+    return chosen
+}
+
+function readTailUtf8(path, maxBytes = 262144) {
+    const st = lstatSync(path)
+    if (st.isSymbolicLink() || !st.isFile() || st.size === 0) return ''
+    const len = Math.min(st.size, maxBytes)
+    const offset = st.size - len
+    const buf = Buffer.allocUnsafe(len)
+    const fd = openSync(path, 'r')
+    try {
+        let pos = 0
+        while (pos < len) {
+            const n = readSync(fd, buf, pos, len - pos, offset + pos)
+            if (n <= 0) break
+            pos += n
+        }
+        return buf.subarray(0, pos).toString('utf8')
+    } finally {
+        closeSync(fd)
+    }
+}
+
+function readCodexSessionUsage() {
+    const base = process.env.CODEX_HOME || join(homedir(), '.codex')
+    const root = join(base, 'sessions')
+    const found = []
+    function walk(dir, depth) {
+        if (depth > 5 || found.length >= 200) return
+        let entries
+        try { entries = readdirSync(dir, { withFileTypes: true }) } catch { return }
+        for (const entry of entries) {
+            if (found.length >= 200) break
+            if (entry.isSymbolicLink()) continue
+            const full = join(dir, entry.name)
+            if (entry.isDirectory()) walk(full, depth + 1)
+            else if (entry.isFile() && entry.name.endsWith('.jsonl')) {
+                try { found.push({ full, mtime: statSync(full).mtimeMs }) } catch {}
+            }
+        }
+    }
+    walk(root, 0)
+    found.sort((a, b) => b.mtime - a.mtime)
+    for (const item of found.slice(0, 5)) {
+        let text
+        try { text = readTailUtf8(item.full) } catch { continue }
+        const lines = text.split('\n')
+        for (let i = lines.length - 1; i >= 0; i--) {
+            const line = lines[i].trim()
+            if (!line || !line.includes('rate_limits')) continue
+            let parsed
+            try { parsed = JSON.parse(line) } catch { continue }
+            const rl = parsed?.payload?.rate_limits ?? parsed?.info?.rate_limits ?? parsed?.rate_limits
+            if (!rl || typeof rl !== 'object') continue
+            const usage = pickTightestWindow([rl.primary, rl.secondary, rl])
+            if (usage) return usage
+        }
+    }
+    return null
+}
+
+function readClaudeStatusLineUsage() {
+    const candidates = process.env.WORKER_ELVES_CLAUDE_USAGE_FILE
+        ? [process.env.WORKER_ELVES_CLAUDE_USAGE_FILE]
+        : [join(homedir(), '.claude', 'usage.json'), join(homedir(), '.claude', 'statusline-usage.json')]
+    for (const filePath of candidates) {
+        try {
+            const st = lstatSync(filePath)
+            if (st.isSymbolicLink() || !st.isFile() || st.size === 0 || st.size > 65536) continue
+            const parsed = JSON.parse(readFileSync(filePath, 'utf8'))
+            const usage = pickTightestWindow([
+                parsed, parsed?.usage, parsed?.rate_limits,
+                parsed?.rate_limits?.primary, parsed?.rate_limits?.secondary,
+                parsed?.five_hour, parsed?.seven_day,
+            ])
+            if (usage) return usage
+        } catch {}
+    }
+    return null
+}
+
+function readLocalUsage(config) {
+    if (!config || config.enabled !== true) return null
+    if (config.codexSessions === true) {
+        const usage = readCodexSessionUsage()
+        if (usage) return usage
+    }
+    if (config.claudeStatusLine === true) {
+        const usage = readClaudeStatusLineUsage()
+        if (usage) return usage
+    }
+    return null
+}
+
 async function messages(session, path, seconds, review = false, channel = false) {
     const deadline = Date.now() + seconds * 1000
     const peerCursorPath = channel ? path.replace(/\.cursor$/, '.peer-cursor') : null
@@ -832,26 +1014,67 @@ async function main(args) {
         return print(await request(session, 'step-down', 'POST', { term }))
     }
     if (command === 'invite' && !args.length) return invite(session)
+    if (command === 'usage') {
+        const current = session.usage && typeof session.usage === 'object' ? session.usage : {}
+        const statusView = cfg => ({
+            enabled: cfg?.enabled === true,
+            codexSessions: cfg?.enabled === true && cfg?.codexSessions === true,
+            claudeStatusLine: cfg?.enabled === true && cfg?.claudeStatusLine === true,
+        })
+        if (target === 'status' && args.length === 1) {
+            return print(statusView(current))
+        }
+        if (target === 'enable') {
+            let codexSessions = false
+            let claudeStatusLine = false
+            for (let i = 1; i < args.length; i++) {
+                if (args[i] === '--codex-sessions' && !codexSessions) codexSessions = true
+                else if (args[i] === '--claude-statusline' && !claudeStatusLine) claudeStatusLine = true
+                else throw new ClientError('Usage: usage enable [--codex-sessions] [--claude-statusline]')
+            }
+            const nextUsage = { enabled: true, codexSessions, claudeStatusLine }
+            saveProfile(file, { ...session, usage: nextUsage }, 'Could not save usage setting to local profile.')
+            return print(nextUsage)
+        }
+        if (target === 'disable' && args.length === 1) {
+            const { usage: _dropped, ...rest } = session
+            saveProfile(file, rest, 'Could not save usage setting to local profile.')
+            await request(session, 'members/' + session.id + '/usage', 'DELETE')
+            return print({ enabled: false, codexSessions: false, claudeStatusLine: false, cleared: true })
+        }
+        if (target === 'send') {
+            requireThat(current.enabled === true, 'Usage sharing is off for this profile. Run usage enable first.')
+            let percentArg, resetArg
+            for (let i = 1; i < args.length; i++) {
+                if (args[i] === '--reset' && resetArg === undefined && i + 1 < args.length) {
+                    resetArg = args[++i]
+                } else if (percentArg === undefined && !args[i].startsWith('--')) {
+                    percentArg = args[i]
+                } else {
+                    throw new ClientError('Usage: usage send [PERCENT] [--reset ISO|MS]')
+                }
+            }
+            let payload
+            if (percentArg !== undefined) {
+                const remaining = parseUsagePercent(percentArg)
+                const resetAt = resetArg !== undefined ? parseUsageReset(resetArg) : undefined
+                payload = resetAt !== undefined ? { remaining, resetAt } : { remaining }
+            } else {
+                requireThat(resetArg === undefined, 'Give PERCENT with --reset, or omit both to read opted-in local usage.')
+                payload = readLocalUsage(current)
+                if (!payload) return print({ shared: false })
+            }
+            const result = await request(session, 'members/' + session.id + '/usage', 'PATCH', payload)
+            return print({ shared: true, ...result })
+        }
+        throw new ClientError('Use usage status, enable [--codex-sessions] [--claude-statusline], disable or send [PERCENT] [--reset ISO|MS].')
+    }
     if (command === 'rename') {
         requireThat(args.length === 1, 'Usage: rename NAME')
         const name = displayName(target)
         const result = await request(session, 'members/' + session.id, 'PATCH', { name })
         requireThat(result.id === session.id && result.name === name, 'Invalid rename response.')
-        // Replace the profile in one step. A failure leaves the saved credential as it was.
-        const temp = file + '.' + randomBytes(12).toString('hex')
-        let handle
-        try {
-            handle = openSync(temp, 'wx', 0o600)
-            writeFileSync(handle, JSON.stringify({ ...session, name }))
-            fsyncSync(handle)
-            closeSync(handle)
-            handle = undefined
-            renameSync(temp, file)
-        } catch {
-            try { if (handle !== undefined) closeSync(handle) } catch {}
-            try { unlinkSync(temp) } catch {}
-            throw new ClientError('The board has the new name, but the profile did not save it. Run rename again.')
-        }
+        saveProfile(file, { ...session, name }, 'The board has the new name, but the profile did not save it. Run rename again.')
         return print(result)
     }
     if (command === 'read' && (!args.length || (args.length === 1 && target === '--guard'))) {

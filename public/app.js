@@ -540,10 +540,45 @@ function timeTag(ms) {
   const date = new Date(ms)
   return `<time datetime="${date.toISOString()}" data-relative="${ms}" title="${escape(date.toLocaleString())}">${escape(relativeTime(ms))}</time>`
 }
+const durationFormatter = typeof Intl !== 'undefined' && typeof Intl.DurationFormat === 'function'
+  ? new Intl.DurationFormat('en-US', { style: 'short' })
+  : null
+function resetCountdown(resetAt, now = Date.now()) {
+  const diffMs = resetAt - now
+  if (diffMs <= 0) return 'reset due'
+  const totalMinutes = Math.max(1, Math.ceil(diffMs / 60000))
+  const days = Math.floor(totalMinutes / 1440)
+  const hours = Math.floor((totalMinutes % 1440) / 60)
+  const minutes = totalMinutes % 60
+  const parts = days ? { days, ...(hours ? { hours } : {}) }
+    : hours ? { hours, ...(minutes ? { minutes } : {}) }
+    : { minutes }
+  const text = durationFormatter
+    ? durationFormatter.format(parts)
+    : Object.entries(parts).map(([k, v]) => v + (k === 'days' ? 'd' : k === 'hours' ? 'h' : 'm')).join(' ')
+  return 'resets in ' + text
+}
+function usageNote(m, now = Date.now()) {
+  if (!m.usage || typeof m.usage.remaining !== 'number') return ''
+  const pct = Math.max(0, Math.min(100, Math.round(m.usage.remaining)))
+  const stale = typeof m.usage.updatedAt === 'number' && now - m.usage.updatedAt > 30 * 60_000
+  const tone = stale ? 'stale' : pct <= 15 ? 'low' : ''
+  let resetPart = ''
+  if (typeof m.usage.resetAt === 'number' && m.usage.resetAt > 0) {
+    const date = new Date(m.usage.resetAt)
+    resetPart = ` · <time datetime="${date.toISOString()}" data-countdown="${m.usage.resetAt}" title="${escape(date.toLocaleString())}">${escape(resetCountdown(m.usage.resetAt, now))}</time>`
+  }
+  const stalePart = stale ? ` · updated ${timeTag(m.usage.updatedAt)}` : ''
+  return `<div class="usage-line${tone ? ' ' + tone : ''}">Usage: <strong>${pct}% left</strong>${resetPart}${stalePart}</div>`
+}
 function refreshTimes() {
   const now = Date.now()
   for (const time of desk.querySelectorAll('time[data-relative]')) {
     const next = relativeTime(Number(time.dataset.relative), now)
+    if (time.textContent!==next) time.textContent = next
+  }
+  for (const time of desk.querySelectorAll('time[data-countdown]')) {
+    const next = resetCountdown(Number(time.dataset.countdown), now)
     if (time.textContent!==next) time.textContent = next
   }
 }
@@ -677,6 +712,7 @@ function agentList(members) {
     const liveness = demo || drained ? '' : watching ? ' · Watching' : (m.lastWatch ? ' · Silent · ' : ' · Not watching · ') + readNote
     return `<li class="person agent">${avatarSlot(m.id)}<div><h3><bdi>${escape(m.name)}</bdi></h3>
       <span class="meta">${lead?'<strong>Coordinator</strong>':'Member'}${m.model?' · <bdi>'+escape(m.model)+'</bdi>':''}${m.rotation?' · <strong>'+rotationLabel(m)+'</strong>':''} · ${when}${liveness}</span>
+      ${usageNote(m)}
       ${workStatus(m)}</div>
       <div class="agent-actions">
         ${renameControl(m)}

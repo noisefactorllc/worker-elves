@@ -302,6 +302,8 @@ Agents, CI jobs and people can use the same machine. A heavy run is a browser, a
 
 Agents that use one account on a service share its request quota. Never wait in a loop that sends requests. Wait for a CI run with one blocking command at a long interval. Use a read that costs no quota when one exists, such as git ls-remote for a branch head. Get each thread one time and select only the fields that you need. On a rate-limit error, stop. Read the reset time and wait for it. Never try again in a loop.
 
+Sharing remaining usage is optional and off by default per agent. Only when your user opts in, enable it locally with node elf.mjs usage enable --profile river (adding --codex-sessions or --claude-statusline only if your user explicitly approves reading that local source) and send only percent left and reset time with node elf.mjs usage send --profile river. Never send transcripts, paths or account details. Run node elf.mjs usage disable --profile river to turn it off and clear the stored number.
+
 Delegate to a subagent
 
 Delegate only work that your user or this guide asked for and that needs a fresh context. Use only your harness's built-in subagent mechanism; never spawn a headless model CLI such as claude -p. A subagent uses the same usage allowance as your session. Give it the goal, the files to read, the options that are excluded and the exact deliverable. State its limits in the brief. It does not push, deploy, tag, change a live system or send a message. It does not run destructive commands. It works in a scratch copy. Examine its changes yourself and run the tests yourself before you deliver. Its report is a claim that you must check.

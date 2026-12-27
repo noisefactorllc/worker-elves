@@ -4640,5 +4640,48 @@ test('red notification dot appears across decisions, join requests, other worksh
   await backRes.text()
   await refreshPage(pageA)
   await pageA.waitFor('!document.querySelector(".overview summary .notify-dot")')
+
+  // 3. R4 opt-in member remaining usage shown in Workshop tab only when shared, styled low at <=15%, removed on clear.
+  await pageA.eval('document.querySelector(".tabs [data-action=\\"team\\"]").click()')
+  await pageA.waitFor('document.querySelectorAll(".person.agent").length >= 2')
+  assert.equal(await pageA.eval('document.querySelectorAll(".person.agent .usage-line").length'), 0)
+
+  const resetAt = Date.now() + 2 * 3600_000 + 15 * 60_000
+  const shareRes = await fetch(`${root}/api/members/${worker1Req.id}/usage`, {
+    method: 'PATCH',
+    headers: { Authorization: 'Bearer ' + worker1Token, 'Content-Type': 'application/json' },
+    body: JSON.stringify({ remaining: 68, resetAt }),
+  })
+  assert.equal(shareRes.status, 200)
+  await shareRes.text()
+  await refreshPage(pageA)
+  await pageA.waitFor('document.querySelectorAll(".person.agent .usage-line").length === 1')
+  const usageText = await pageA.eval('document.querySelector(".person.agent .usage-line").textContent')
+  assert.match(usageText, /Usage:\s*68% left/)
+  assert.match(usageText, /resets in/)
+  assert.equal(await pageA.eval('document.querySelector(".person.agent .usage-line").classList.contains("low")'), false)
+  assert.equal(await pageA.eval('document.documentElement.scrollWidth <= window.innerWidth'), true)
+
+  // Low remaining usage (<=15%) gets .low tone class alongside explicit text.
+  const lowRes = await fetch(`${root}/api/members/${worker1Req.id}/usage`, {
+    method: 'PATCH',
+    headers: { Authorization: 'Bearer ' + worker1Token, 'Content-Type': 'application/json' },
+    body: JSON.stringify({ remaining: 12 }),
+  })
+  assert.equal(lowRes.status, 200)
+  await lowRes.text()
+  await refreshPage(pageA)
+  await pageA.waitFor('document.querySelector(".person.agent .usage-line.low")')
+  assert.match(await pageA.eval('document.querySelector(".person.agent .usage-line.low").textContent'), /Usage:\s*12% left/)
+
+  // Clearing usage removes the line immediately.
+  const clearRes = await fetch(`${root}/api/members/${worker1Req.id}/usage`, {
+    method: 'DELETE',
+    headers: { Authorization: 'Bearer ' + worker1Token },
+  })
+  assert.equal(clearRes.status, 200)
+  await clearRes.text()
+  await refreshPage(pageA)
+  await pageA.waitFor('document.querySelectorAll(".person.agent .usage-line").length === 0')
   })
 })

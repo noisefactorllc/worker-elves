@@ -266,6 +266,13 @@ const schema = `
     member TEXT PRIMARY KEY REFERENCES members(id) ON DELETE CASCADE,
     model TEXT NOT NULL
   );
+  -- Optional member-shared remaining usage (percent left + optional reset time); off by default.
+  CREATE TABLE IF NOT EXISTS member_usage (
+    member TEXT PRIMARY KEY REFERENCES members(id) ON DELETE CASCADE,
+    remaining INTEGER NOT NULL,
+    resetAt INTEGER,
+    updatedAt INTEGER NOT NULL
+  );
   CREATE TABLE IF NOT EXISTS cards (
     id TEXT PRIMARY KEY, workspace TEXT NOT NULL REFERENCES workspaces(id),
     title TEXT NOT NULL, description TEXT NOT NULL, status TEXT NOT NULL, assignee TEXT NOT NULL,
@@ -2964,11 +2971,23 @@ export function createApi({ dbPath, origin, basePath, trustProxy = false, client
   }
   function inspect(workspace, actor, now, historyPage = 1) {
     const { name } = db.prepare('SELECT name FROM workspaces WHERE id=?').get(workspace)
-    const members = db.prepare(`SELECT m.id,m.name,m.role,m.lastSeen,m.lastWatch,m.lastRead,coalesce(ml.model,'') AS model
+    const members = db.prepare(`SELECT m.id,m.name,m.role,m.lastSeen,m.lastWatch,m.lastRead,coalesce(ml.model,'') AS model,
+      mu.remaining AS usageRemaining,mu.resetAt AS usageResetAt,mu.updatedAt AS usageUpdatedAt
       FROM current_members m LEFT JOIN member_labels ml ON ml.member=m.id
+      LEFT JOIN member_usage mu ON mu.member=m.id
       WHERE m.workspace=? ORDER BY m.role,m.name`).all(workspace)
     for (const member of members) {
       if (!member.model) delete member.model
+      if (member.usageRemaining !== null && member.usageRemaining !== undefined) {
+        member.usage = {
+          remaining: member.usageRemaining,
+          ...(member.usageResetAt ? { resetAt: member.usageResetAt } : {}),
+          updatedAt: member.usageUpdatedAt,
+        }
+      }
+      delete member.usageRemaining
+      delete member.usageResetAt
+      delete member.usageUpdatedAt
       member.rotation = rotation(member.id)
       if (member.role !== 'cloud') member.watching = member.lastWatch !== null && now - member.lastWatch <= 45_000
     }
@@ -4061,6 +4080,28 @@ export function createApi({ dbPath, origin, basePath, trustProxy = false, client
       const deleted = run('DELETE FROM invites WHERE workspace=? AND id=? AND (? OR issuer=?)', workspace, inviteId, +isOwner, actor.id)
       check(deleted.changes, 404, 'Invitation not found')
       return { ok: true }
+    }
+    const usageMemberId = path.match(/^\/members\/([a-f0-9-]+)\/usage$/)?.[1]
+    if ((method === 'PATCH' || method === 'DELETE') && usageMemberId) {
+      const self = actor.id === usageMemberId && ['coordinator', 'member'].includes(actor.role)
+      check(query('SELECT 1 FROM members WHERE workspace=? AND id=? AND role<>?', workspace, usageMemberId, 'cloud'), 404, 'Agent not found')
+      if (method === 'PATCH') {
+        check(self, 403, 'Only the agent can share its own usage')
+        fields(input, ['remaining', 'resetAt'])
+        const { remaining, resetAt } = input
+        check(Number.isInteger(remaining) && remaining >= 0 && remaining <= 100, 400, 'Remaining usage must be an integer from 0 to 100')
+        let parsedReset = null
+        if (resetAt !== undefined && resetAt !== null) {
+          check(Number.isSafeInteger(resetAt) && resetAt > 0 && resetAt <= now + 366 * 86_400_000, 400, 'Invalid usage reset time')
+          parsedReset = resetAt
+        }
+        run('INSERT OR REPLACE INTO member_usage(member,remaining,resetAt,updatedAt) VALUES(?,?,?,?)',
+          usageMemberId, remaining, parsedReset, now)
+        return { id: usageMemberId, usage: { remaining, ...(parsedReset ? { resetAt: parsedReset } : {}), updatedAt: now } }
+      }
+      check(self || (isOwner && selected === workspace), 403, 'Only the agent or owner can clear shared usage')
+      run('DELETE FROM member_usage WHERE member=?', usageMemberId)
+      return { id: usageMemberId, usage: null }
     }
     const memberId = path.match(/^\/members\/([a-f0-9-]+)$/)?.[1]
     if (method === 'PATCH' && memberId) {

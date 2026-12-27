@@ -8433,3 +8433,63 @@ test('owner putting a card on blocked holds it for review: agents get 409 on sta
   assert.equal(leadAfter.data.status, 'review')
   assert.equal(leadAfter.data.title, 'Shader refactor v2')
 })
+
+test('opt-in member remaining usage stores only percent left and reset time and is off by default', async t => {
+  const { send, workspace, enroll } = await recordSetup(t)
+  const cookie = await workspace()
+  const lead = await enroll(cookie, 'Lead', 'coordinator')
+  const river = await enroll(cookie, 'River')
+  const stateOf = async who => (await send('GET', '/state', who)).data
+
+  // Off by default: neither member has a usage field in state.
+  let st = await stateOf({ cookie })
+  const owner = { cookie, headers: { 'X-Cohort-Id': st.workspaceId } }
+  assert.equal(st.members.find(m => m.id === lead.id).usage, undefined)
+  assert.equal(st.members.find(m => m.id === river.id).usage, undefined)
+
+  // Only the agent itself can write its usage; coordinator, teammate, and owner are refused (403).
+  const futureReset = Date.now() + 3 * 3600_000
+  assert.equal((await send('PATCH', `/members/${river.id}/usage`, { ...lead, body: { remaining: 60 } })).status, 403)
+  assert.equal((await send('PATCH', `/members/${river.id}/usage`, { ...owner, body: { remaining: 60 } })).status, 403)
+  assert.equal((await send('PATCH', `/members/${lead.id}/usage`, { ...river, body: { remaining: 60 } })).status, 403)
+
+  // Reject invalid values and any extra fields (paths, transcripts, account, program).
+  for (const bad of [
+    { remaining: -1 },
+    { remaining: 101 },
+    { remaining: 50.5 },
+    { remaining: '50' },
+    { remaining: 50, resetAt: 0 },
+    { remaining: 50, resetAt: '2027-01-01T00:00:00Z' },
+    { remaining: 50, resetAt: Date.now() + 400 * 86_400_000 },
+    { remaining: 50, path: '/home/user/.codex' },
+    { remaining: 50, transcript: 'secret' },
+    { remaining: 50, account: 'user@example.com' },
+  ]) {
+    assert.equal((await send('PATCH', `/members/${river.id}/usage`, { ...river, body: bad })).status, 400, JSON.stringify(bad))
+  }
+
+  // Agent writes its own percent left + resetAt -> visible in owner & coordinator state; lead remains omitted.
+  const put = await send('PATCH', `/members/${river.id}/usage`, { ...river, body: { remaining: 68, resetAt: futureReset } })
+  assert.equal(put.status, 200)
+  assert.equal(put.data.id, river.id)
+  assert.equal(put.data.usage.remaining, 68)
+  assert.equal(put.data.usage.resetAt, futureReset)
+  assert.ok(Number.isSafeInteger(put.data.usage.updatedAt))
+
+  st = await stateOf(owner)
+  assert.deepEqual(st.members.find(m => m.id === river.id).usage, put.data.usage)
+  assert.equal(st.members.find(m => m.id === lead.id).usage, undefined)
+
+  // Another agent cannot clear teammate's usage (403); agent itself can clear (200).
+  assert.equal((await send('DELETE', `/members/${river.id}/usage`, lead)).status, 403)
+  const delSelf = await send('DELETE', `/members/${river.id}/usage`, river)
+  assert.equal(delSelf.status, 200)
+  assert.equal(delSelf.data.usage, null)
+  assert.equal((await stateOf(owner)).members.find(m => m.id === river.id).usage, undefined)
+
+  // Owner can also clear a member's shared usage.
+  assert.equal((await send('PATCH', `/members/${river.id}/usage`, { ...river, body: { remaining: 12 } })).status, 200)
+  assert.equal((await send('DELETE', `/members/${river.id}/usage`, owner)).status, 200)
+  assert.equal((await stateOf(owner)).members.find(m => m.id === river.id).usage, undefined)
+})
