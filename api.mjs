@@ -292,6 +292,10 @@ const schema = `
   CREATE TABLE IF NOT EXISTS card_review_policy (
     card TEXT PRIMARY KEY REFERENCES cards(id) ON DELETE CASCADE ON UPDATE CASCADE
   );
+  CREATE TABLE IF NOT EXISTS card_holds (
+    card TEXT PRIMARY KEY REFERENCES cards(id) ON DELETE CASCADE ON UPDATE CASCADE,
+    at INTEGER NOT NULL
+  );
   CREATE TABLE IF NOT EXISTS card_authors (
     card TEXT NOT NULL REFERENCES cards(id) ON DELETE CASCADE ON UPDATE CASCADE,
     actor TEXT NOT NULL,
@@ -1572,6 +1576,22 @@ function changeCard(db, workspace, actor, method, id, input, url, now = Date.now
   const dependents = () => db.prepare(`SELECT DISTINCT c.status FROM cards c, json_each(c.dependsOn) d
     WHERE c.workspace=? AND d.value=?`).all(workspace, id)
   const patch = method === 'PATCH'
+  const holdError = 'The owner keeps this card blocked for review.'
+  const existingHeld = Boolean(existing && db.prepare('SELECT 1 FROM card_holds WHERE card=?').get(existing.id))
+  if (existingHeld && actor.role !== 'owner') {
+    if (method === 'DELETE') throw new Problem(409, holdError)
+    if (patch) {
+      const stageChangesStatus = Object.hasOwn(input, 'stage') && typeof input.stage === 'string' && input.stage &&
+        db.prepare('SELECT status FROM stages WHERE workspace=? AND id=?').get(workspace, input.stage)?.status !== existing.status
+      if ((Object.hasOwn(input, 'status') && input.status !== existing.status) ||
+          stageChangesStatus ||
+          (Object.hasOwn(input, 'assignee') && input.assignee !== existing.assignee) ||
+          (Object.hasOwn(input, 'title') && typeof input.title === 'string' && input.title.trim() !== existing.title) ||
+          (Object.hasOwn(input, 'description') && typeof input.description === 'string' && input.description.trim() !== existing.description)) {
+        throw new Problem(409, holdError)
+      }
+    }
+  }
   let taken = false
   if (actor.role === 'member' || actor.role === 'cloud') {
     // A cloud worker takes a Ready card of the group. One transaction gives it to one worker.
@@ -1686,6 +1706,11 @@ function changeCard(db, workspace, actor, method, id, input, url, now = Date.now
   card.description = text(card.description, 'description', 4000)
   card.evidence = text(card.evidence, 'evidence', 4000)
   card.activity = text(card.activity, 'activity', 120)
+  if (existingHeld && actor.role !== 'owner' &&
+      (card.status !== existing.status || card.assignee !== existing.assignee ||
+       card.title !== existing.title || card.description !== existing.description)) {
+    throw new Problem(409, holdError)
+  }
   check(!/[\p{Cc}\p{Zl}\p{Zp}]/u.test(card.activity), 400, 'Invalid activity')
   check(typeof card.commit === 'string' && /^(?:[a-f0-9]{7,64})?$/i.test(card.commit), 400, 'Invalid commit')
   if (existing && existing.commit !== card.commit) {
@@ -1797,6 +1822,13 @@ function changeCard(db, workspace, actor, method, id, input, url, now = Date.now
   } else {
     db.prepare('INSERT INTO cards (title,description,assignee,dependsOn,status,"commit",evidence,revision,workspace,id) VALUES (?,?,?,?,?,?,?,?,?,?)').run(...data)
     if (program) db.prepare('INSERT OR REPLACE INTO card_programs(card,name) VALUES(?,?)').run(card.id, program)
+  }
+  if (actor.role === 'owner') {
+    if (card.status === 'blocked' && (!existing || existing.status !== 'blocked')) {
+      db.prepare('INSERT OR REPLACE INTO card_holds(card,at) VALUES(?,?)').run(card.id, now)
+    } else if (card.status !== 'blocked') {
+      db.prepare('DELETE FROM card_holds WHERE card=?').run(card.id)
+    }
   }
   if (card.status === 'working' && card.activity) {
     if (!continuingWork || card.activity !== existing.activity) {

@@ -8327,3 +8327,109 @@ test('cohorts list reports boolean needsDecision only for the owner’s own work
   } finally { db2.close() }
   assert.equal((await getOwnerACohorts()).find(c => c.id === ws2).needsDecision, false)
 })
+
+test('owner putting a card on blocked holds it for review: agents get 409 on status/assignee/title/description while evidence and messages stay allowed until owner moves it out of blocked', async t => {
+  let hookDb, hookChangeCard
+  const { send, workspace, enroll, dbPath } = await recordSetup(t, {
+    cloudFactory: ({ db, changeCard }) => {
+      hookDb = db
+      hookChangeCard = changeCard
+      return { state: () => ({}), close: () => {} }
+    },
+  })
+  const cookie = await workspace('Hold Test')
+  const ws = (await send('GET', '/state', { cookie })).data.workspaceId
+  const lead = await enroll(cookie, 'Lead', 'coordinator')
+  const worker = await enroll(cookie, 'Worker', 'member')
+  const other = await enroll(cookie, 'Other', 'member')
+  const owner = { cookie, headers: { 'X-Cohort-Id': ws } }
+
+  // Create a card and assign it to worker.
+  const created = await send('POST', '/cards', { ...lead, body: { title: 'Shader refactor', description: 'Original spec', status: 'ready', assignee: worker.id } })
+  assert.equal(created.status, 201)
+  let card = created.data
+
+  // Agent blocking a card does NOT hold it: coordinator can still move it back to Ready.
+  const agentBlocked = await send('PATCH', `/cards/${card.id}`, { ...worker, body: { revision: card.revision, status: 'blocked', evidence: 'Waiting' } })
+  assert.equal(agentBlocked.status, 200)
+  const reopened = await send('PATCH', `/cards/${card.id}`, { ...lead, body: { revision: agentBlocked.data.revision, status: 'ready' } })
+  assert.equal(reopened.status, 200)
+  card = reopened.data
+
+  // Owner puts the card on Blocked -> held in card_holds.
+  const ownerBlocked = await send('PATCH', `/cards/${card.id}`, { ...owner, body: { revision: card.revision, status: 'blocked' } })
+  assert.equal(ownerBlocked.status, 200)
+  card = ownerBlocked.data
+  assert.equal(card.status, 'blocked')
+  const checkHoldRow = () => {
+    const db = new DatabaseSync(dbPath)
+    try { return Boolean(db.prepare('SELECT 1 FROM card_holds WHERE card=?').get(card.id)) } finally { db.close() }
+  }
+  assert.equal(checkHoldRow(), true)
+
+  // Add a stage in Ready to verify agents cannot bypass hold via stage moves either.
+  const readyStage = (await send('POST', '/stages', { ...owner, body: { name: 'Queued', status: 'ready' } })).data
+
+  // Test coordinator, assigned member, unassigned member, cloud worker, and service against status/assignee/title/description/stage/DELETE.
+  const cloudId = 'cloud-hold-1'
+  hookDb.prepare("INSERT INTO members(id,workspace,name,role,lastSeen,digest) VALUES(?,?,?,'cloud',?,'d-cloud-hold')")
+    .run(cloudId, ws, 'Ash', Date.now())
+
+  const holdMsg = 'The owner keeps this card blocked for review.'
+  for (const [label, actor, body] of [
+    ['coordinator status', lead, { revision: card.revision, status: 'review' }],
+    ['coordinator ready', lead, { revision: card.revision, status: 'ready' }],
+    ['coordinator stage', lead, { revision: card.revision, stage: readyStage.id }],
+    ['coordinator assignee', lead, { revision: card.revision, assignee: other.id }],
+    ['coordinator title', lead, { revision: card.revision, title: 'Renamed' }],
+    ['coordinator description', lead, { revision: card.revision, description: 'Changed spec' }],
+    ['assigned member status', worker, { revision: card.revision, status: 'working' }],
+    ['unassigned member status', other, { revision: card.revision, status: 'working' }],
+  ]) {
+    const res = await send('PATCH', `/cards/${card.id}`, { ...actor, body })
+    assert.equal(res.status, 409, `${label} expected 409, got ${res.status}: ${JSON.stringify(res.data)}`)
+    assert.equal(res.data.error, holdMsg, `${label} error message mismatch`)
+  }
+  // Cloud worker and service actors calling changeCard also get exact 409 hold refusal.
+  for (const [label, actor, body] of [
+    ['cloud status', { id: cloudId, role: 'cloud', name: 'Ash' }, { revision: card.revision, status: 'working' }],
+    ['service status', { id: 'service', role: 'service', name: 'Service' }, { revision: card.revision, status: 'ready' }],
+    ['service assignee', { id: 'service', role: 'service', name: 'Service' }, { revision: card.revision, assignee: '' }],
+    ['service title', { id: 'service', role: 'service', name: 'Service' }, { revision: card.revision, title: 'Changed' }],
+    ['service description', { id: 'service', role: 'service', name: 'Service' }, { revision: card.revision, description: 'Changed' }],
+  ]) {
+    assert.throws(
+      () => hookChangeCard(hookDb, ws, actor, 'PATCH', card.id, body, new URL('http://local/cards/' + card.id)),
+      err => err.status === 409 && err.message === holdMsg,
+      `${label} should throw 409 hold refusal`,
+    )
+  }
+  // Coordinator cannot delete a held card either.
+  const delRes = await send('DELETE', `/cards/${card.id}?revision=${card.revision}`, lead)
+  assert.equal(delRes.status, 409)
+  assert.equal(delRes.data.error, holdMsg)
+
+  // Evidence updates by coordinator and assigned member STAY ALLOWED, and messages STAY ALLOWED!
+  const ev1 = await send('PATCH', `/cards/${card.id}`, { ...worker, body: { revision: card.revision, evidence: 'Worker added follow-up note' } })
+  assert.equal(ev1.status, 200)
+  assert.equal(ev1.data.status, 'blocked')
+  assert.equal(ev1.data.evidence, 'Worker added follow-up note')
+  assert.equal(checkHoldRow(), true)
+
+  const ev2 = await send('PATCH', `/cards/${card.id}`, { ...lead, body: { revision: ev1.data.revision, status: 'blocked', assignee: worker.id, title: 'Shader refactor', description: 'Original spec', evidence: 'Coordinator added review context' } })
+  assert.equal(ev2.status, 200)
+  assert.equal(ev2.data.evidence, 'Coordinator added review context')
+  assert.equal(checkHoldRow(), true)
+
+  const msgRes = await send('POST', '/messages', { ...lead, body: { to: worker.id, body: 'Waiting on owner review for held card.' } })
+  assert.equal(msgRes.status, 201)
+
+  // Owner moving the card out of Blocked ends the hold; coordinator can move/edit again.
+  const ownerRelease = await send('PATCH', `/cards/${card.id}`, { ...owner, body: { revision: ev2.data.revision, status: 'ready' } })
+  assert.equal(ownerRelease.status, 200)
+  assert.equal(checkHoldRow(), false)
+  const leadAfter = await send('PATCH', `/cards/${card.id}`, { ...lead, body: { revision: ownerRelease.data.revision, status: 'review', title: 'Shader refactor v2' } })
+  assert.equal(leadAfter.status, 200)
+  assert.equal(leadAfter.data.status, 'review')
+  assert.equal(leadAfter.data.title, 'Shader refactor v2')
+})
