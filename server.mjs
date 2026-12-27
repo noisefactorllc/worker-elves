@@ -117,13 +117,40 @@ export function makeServer({ origin, basePath = '', dbPath, version = 'local', t
     }
   })
   const stop = server.close.bind(server)
-  server.close = (...args) => {
+  let closing = false, closed = false
+  server.close = (cb) => {
+    if (closing) {
+      if (typeof cb === 'function') {
+        if (closed) stop(cb)
+        else server.once('close', cb)
+      }
+      return server
+    }
+    if (!server.listening) return stop(cb)
+    closing = true
     api.drain()
-    const result = stop(...args)
-    server.closeIdleConnections?.()
-    return result
+    if (typeof cb === 'function') server.once('close', cb)
+    // Exit the current poll/check turn, then keep turning until a full poll
+    // phase accepts no queued connection (and reads the last accepted socket).
+    let saw = false, turns = 0
+    const onConn = () => { saw = true }
+    server.on('connection', onConn)
+    const step = () => {
+      if (saw && ++turns < 16) {
+        saw = false
+        return setImmediate(step)
+      }
+      server.off('connection', onConn)
+      stop()
+      server.closeIdleConnections?.()
+    }
+    setImmediate(() => setImmediate(step))
+    return server
   }
-  server.on('close', () => api.close())
+  server.once('close', () => {
+    closed = true
+    api.close()
+  })
   server.setTimeout(30000, socket => socket.destroy())
   return server
 }

@@ -1,7 +1,7 @@
 import assert from 'node:assert/strict'
 import test from 'node:test'
 import { once } from 'node:events'
-import { spawnSync } from 'node:child_process'
+import { spawn, spawnSync } from 'node:child_process'
 import { mkdtemp, readFile, rename, rm, writeFile } from 'node:fs/promises'
 import { existsSync } from 'node:fs'
 import { tmpdir } from 'node:os'
@@ -416,4 +416,84 @@ test('server.close wakes held watch long-polls immediately instead of delaying s
   const [resp]=await Promise.all([held,closing])
   assert.equal(resp.status,200)
   assert.ok(Date.now()-started<2000,'server.close should wake held long-polls immediately')
+})
+
+test('server.close drains queued accept-backlog connections before closing the listening socket and handles double close',async()=>{
+  const server=makeServer({origin,basePath:'/elves',dbPath:':memory:',version:'test'})
+  server.listen(0,'127.0.0.1')
+  await once(server,'listening')
+  const {port}=server.address()
+
+  const clientScript=`
+    import net from 'node:net'
+    const port = Number(process.argv[1]), origin = process.argv[2]
+    const bodies = ['{"name":"small-post!"}', '{"ok":true}']
+    const send = body => new Promise(resolve => {
+      const sock = net.connect(port, '127.0.0.1')
+      const chunks = []
+      let err = null
+      sock.on('connect', () => {
+        sock.write(
+          'POST /elves/api/none HTTP/1.1\\r\\n' +
+          'Host: 127.0.0.1\\r\\n' +
+          'Origin: ' + origin + '\\r\\n' +
+          'Content-Type: application/json\\r\\n' +
+          'Content-Length: ' + Buffer.byteLength(body) + '\\r\\n' +
+          'Connection: close\\r\\n\\r\\n' +
+          body
+        )
+      })
+      sock.on('data', d => chunks.push(d))
+      sock.on('error', e => { err = e.code })
+      sock.on('close', () => resolve({ bytes: Buffer.byteLength(body), err, head: Buffer.concat(chunks).toString('utf8').split('\\r\\n')[0] || '' }))
+    })
+    process.stdout.write('ready\\n')
+    setTimeout(async () => {
+      const results = await Promise.all(bodies.map(send))
+      process.stdout.write(JSON.stringify(results) + '\\n')
+    }, 20)
+  `
+  const child=spawn(process.execPath,['--input-type=module','-e',clientScript,String(port),origin],{stdio:['ignore','pipe','pipe']})
+  let out='',errOut=''
+  child.stderr.on('data',d=>{ errOut+=d })
+  const ready=new Promise((resolve,reject)=>{
+    child.stdout.on('data',d=>{
+      out+=d
+      if(out.includes('ready\n'))resolve()
+    })
+    child.once('error',reject)
+    child.once('exit',code=>{ if(!out.includes('ready\n'))reject(Error('client exited '+code+': '+errOut)) })
+  })
+  const finished=new Promise((resolve,reject)=>{
+    child.once('error',reject)
+    child.once('close',code=>code===0?resolve():reject(Error('client failed '+code+': '+errOut)))
+  })
+  await ready
+
+  // Block the event loop for 200 ms so both child TCP connections land in the kernel accept queue before close().
+  const until=Date.now()+200
+  while(Date.now()<until){}
+
+  let closeCount=0
+  const closed=new Promise(resolve=>server.close(()=>{ closeCount++; resolve() }))
+  await Promise.all([closed,finished])
+  assert.equal(closeCount,1,'close callback must fire once')
+  const line=out.trim().split('\n').pop()
+  const results=JSON.parse(line)
+  assert.equal(results.length,2)
+  for (const res of results) {
+    assert.equal(res.err,null,`queued ${res.bytes}B POST must not reset`)
+    assert.equal(res.head,'HTTP/1.1 401 Unauthorized',`queued ${res.bytes}B POST must receive full HTTP reply`)
+  }
+
+  // Calling close() twice must not close twice or throw; both callbacks fire once.
+  const second=makeServer({origin,basePath:'/elves',dbPath:':memory:',version:'test'})
+  second.listen(0,'127.0.0.1')
+  await once(second,'listening')
+  let c1=0,c2=0
+  const p1=new Promise(resolve=>second.close(()=>{ c1++; resolve() }))
+  const p2=new Promise(resolve=>second.close(()=>{ c2++; resolve() }))
+  await Promise.all([p1,p2])
+  assert.equal(c1,1)
+  assert.equal(c2,1)
 })
