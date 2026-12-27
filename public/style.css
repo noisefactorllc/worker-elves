@@ -296,6 +296,7 @@ ul{padding:0;margin:0;list-style:none}
 .rotation .meta{flex:1 1 340px}
 .rotation .cohort-tools{margin:0}
 .agent-actions{display:flex;align-items:center;gap:var(--hf-space-6);flex:none}
+.agent-actions .link{margin-left:0}
 .agent-actions:empty{display:none}
 .agent-actions button{padding:var(--hf-space-1-half) 0}
 .election{color:var(--hf-warning);background:var(--hf-warning-bg);border-radius:var(--hf-radius-lg);padding:var(--hf-space-3) var(--hf-space-4);overflow-wrap:anywhere}
@@ -510,9 +511,8 @@ input[type=checkbox]{width:18px;height:18px;margin:var(--hf-space-1) 0 0;flex:no
   #dialog{padding:var(--hf-space-5) var(--hf-space-4-half)}
   .person .elf{width:38px;height:38px}
   .agent,.browser{flex-wrap:wrap;row-gap:var(--hf-space-1)}
-  .agent-actions{width:100%;gap:var(--hf-space-3);flex-wrap:wrap}
-  .agent-actions .link:first-child{margin-left:0}
-  .agent-actions .danger:only-child{margin-left:auto}
+  .agent-actions{width:100%;justify-content:flex-start;gap:var(--hf-space-4);flex-wrap:wrap}
+  .agent-actions .link{margin-left:0}
   .requests .person{grid-template-columns:minmax(0,1fr) auto;gap:var(--hf-space-3)}
   .requests strong{font-size:var(--hf-size-md)}
   .requests .flex{grid-column:1/-1}

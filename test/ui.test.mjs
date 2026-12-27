@@ -3424,9 +3424,13 @@ test('live activity on the dashboard', async t => {
     const page = await browser.newPage(st)
     const code = await createLiveWorkspace(page, root)
     const lead = await submitJoinRequest(root, code, 'Lead')
+    const member = await submitJoinRequest(root, code, 'Worker')
     await page.eval('window.dispatchEvent(new Event("visibilitychange"))')
     await page.waitFor(`document.querySelector('[data-action="approve"][data-id="${lead.id}"]')`)
     await page.eval(`document.querySelector('[data-action="approve"][data-id="${lead.id}"]').click()`)
+    await page.waitFor(`!document.querySelector('[data-action="approve"][data-id="${lead.id}"]')`)
+    await page.waitFor(`document.querySelector('[data-action="approve"][data-id="${member.id}"]')`)
+    await page.eval(`document.querySelector('[data-action="approve"][data-id="${member.id}"]').click()`)
     await page.waitFor('!document.querySelector(".requests")')
 
     await page.eval('document.querySelector("[data-action=team]").click()')
@@ -3445,10 +3449,31 @@ test('live activity on the dashboard', async t => {
     assert.match(await page.eval('document.querySelector("li.person.agent .meta").textContent'), /Model <Alpha> 2\.1/)
     assert.equal(await page.eval('document.querySelectorAll("li.person.agent script, li.person.agent alpha").length'), 0)
 
-    // Verify clean fit at 320px and 1280px.
-    for (const width of [320, 1280]) {
+    // Verify clean fit at 320px, 390px (5-action row left-aligned with uniform space-4 gap), and 1280px.
+    for (const width of [320, 390, 1280]) {
       await page.cdp('Emulation.setDeviceMetricsOverride', { width, height: 800, deviceScaleFactor: 1, mobile: width < 640 })
       assert.equal(await page.eval('document.documentElement.scrollWidth <= document.documentElement.clientWidth'), true, `overflow at ${width}px`)
+      if (width === 390) {
+        const layout = await page.eval(`(() => {
+          const actions = [...document.querySelectorAll('li.person.agent .agent-actions')].find(el => el.querySelectorAll('button').length === 5)
+          if (!actions) return { missing: true }
+          const box = actions.getBoundingClientRect()
+          const rects = [...actions.querySelectorAll('button')].map(b => b.getBoundingClientRect())
+          const lines = []
+          for (const r of rects) {
+            const line = lines.find(l => Math.abs(l[0].top - r.top) < 4)
+            if (line) line.push(r)
+            else lines.push([r])
+          }
+          const leftAligned = lines.every(l => Math.abs(l[0].left - box.left) <= 1)
+          const gaps = lines.flatMap(l => l.slice(1).map((r, i) => Math.round(r.left - l[i].right)))
+          return { count: rects.length, lines: lines.length, leftAligned, gaps }
+        })()`)
+        assert.equal(layout.missing, undefined, 'expected 5-action member row')
+        assert.equal(layout.count, 5)
+        assert.equal(layout.leftAligned, true, `expected left-aligned lines at 390px: ${JSON.stringify(layout)}`)
+        assert.ok(layout.gaps.every(g => Math.abs(g - 16) <= 1), `expected 16px (space-4) gaps at 390px: ${JSON.stringify(layout)}`)
+      }
     }
 
     // Clear label by submitting empty input.
