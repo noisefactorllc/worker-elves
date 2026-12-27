@@ -18,6 +18,7 @@ const AUDITED_READ_ROUTES = Object.freeze([
   '/record',
   '/record/flow',
   '/record/agents',
+  '/record/advice',
   '/record/archive.zip',
   '/links',
   '/search',
@@ -671,6 +672,7 @@ test('Epic 1 Card 1: cross-workshop isolation wall blocks every GET route, searc
     { route: '/record', path: '/record?page=1', ok: [200] },
     { route: '/record/flow', path: '/record/flow', ok: [200] },
     { route: '/record/agents', path: '/record/agents', ok: [200] },
+    { route: '/record/advice', path: '/record/advice', ok: [200, 403] },
     { route: '/record/archive.zip', path: '/record/archive.zip', ok: [200, 403] },
     { route: '/links', path: '/links?page=1', ok: [200, 403] },
     { route: '/search', path: '/search?q=WSB_MARK&type=all', ok: [200] },
@@ -756,7 +758,7 @@ test('Epic 1 Card 1: cross-workshop isolation wall blocks every GET route, searc
   }
 
   // 3. Spoofed X-Cohort-Id pointing to Workshop B using Owner A's cookie fails closed with zero B markers.
-  for (const spoofPath of ['/state', '/links?page=1', '/search?q=WSB_MARK&type=all', '/record/agents', '/record/archive.zip', '/skills.zip']) {
+  for (const spoofPath of ['/state', '/links?page=1', '/search?q=WSB_MARK&type=all', '/record/agents', '/record/advice', '/record/archive.zip', '/skills.zip']) {
     const spoofed = await req('GET', spoofPath, { cookie: wsA.cookie, cohort: wsB.id })
     assert.ok([401, 403, 404].includes(spoofed.status), `Spoofed GET ${spoofPath} returned ${spoofed.status}`)
     assertNoMarkers(spoofed.buf, markersB, `ownerA spoofed cohort B GET ${spoofPath}`)
@@ -989,6 +991,7 @@ test('service_coordination: private service messages and dismissal reasons never
     ['leadB record', await req('GET', '/record', { token: wsB.lead.token })],
     ['leadB flow', await req('GET', '/record/flow', { token: wsB.lead.token })],
     ['leadB agents', await req('GET', '/record/agents', { token: wsB.lead.token })],
+    ['leadB advice', await req('GET', '/record/advice', { token: wsB.lead.token })],
     ['leadB search', await req('GET', '/search?q=WSB_SVC&type=all', { token: wsB.lead.token })],
     ['ownerB archive', await req('GET', '/record/archive.zip', { cookie: wsB.cookie, cohort: wsB.id })],
   ]) {

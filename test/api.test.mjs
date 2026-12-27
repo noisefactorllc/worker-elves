@@ -8,7 +8,7 @@ import { runInNewContext } from 'node:vm'
 import { join } from 'node:path'
 import { tmpdir } from 'node:os'
 import { DatabaseSync } from 'node:sqlite'
-import { createApi } from '../api.mjs'
+import { createApi, adviseAgentsForCard } from '../api.mjs'
 
 const clientHash = 'a'.repeat(64)
 const fresh = () => randomBytes(32).toString('base64url')
@@ -8492,4 +8492,123 @@ test('opt-in member remaining usage stores only percent left and reset time and 
   assert.equal((await send('PATCH', `/members/${river.id}/usage`, { ...river, body: { remaining: 12 } })).status, 200)
   assert.equal((await send('DELETE', `/members/${river.id}/usage`, owner)).status, 200)
   assert.equal((await stateOf(owner)).members.find(m => m.id === river.id).usage, undefined)
+})
+
+test('R5 pure advisor enforces hard rules first, 10-card threshold, R4 usage tie-break, top-3 cap, and records advice and choice', async t => {
+  const now = Date.now()
+  // 1) Pure function unit checks (no DB, no network, model-blind).
+  const members = [
+    { id: 'm-drained', name: 'Drained', role: 'member', rotation: { status: 'drained' }, usage: { remaining: 99, updatedAt: now } },
+    { id: 'm-busy', name: 'Busy', role: 'member', rotation: null, usage: { remaining: 95, updatedAt: now } },
+    { id: 'm-noaccess', name: 'NoAccess', role: 'member', rotation: null, hasAccess: false },
+    { id: 'm-author', name: 'Author', role: 'member', rotation: null, usage: { remaining: 90, updatedAt: now } },
+    { id: 'm-strong', name: 'Strong', role: 'member', rotation: null, usage: { remaining: 60, updatedAt: now } },
+    { id: 'm-new-hi', name: 'NewHi', role: 'member', rotation: null, usage: { remaining: 88, updatedAt: now } },
+    { id: 'm-new-lo', name: 'NewLo', role: 'member', rotation: null, usage: { remaining: 25, updatedAt: now } },
+    { id: 'm-weak', name: 'Weak', role: 'member', rotation: null, usage: { remaining: 95, updatedAt: now } },
+  ]
+  const activeCards = [{ id: 'other-card', status: 'working', assignee: 'm-busy' }]
+  const agentRecords = [
+    { id: 'm-strong', byKind: { code: { reviewed: 12, firstRoundApproved: 11, rounds: { average: 1.08 } } } },
+    { id: 'm-new-hi', byKind: { code: { reviewed: 4, firstRoundApproved: 1, rounds: { average: 2.0 } } } },
+    { id: 'm-new-lo', byKind: { code: { reviewed: 9, firstRoundApproved: 0, rounds: { average: 3.0 } } } },
+    { id: 'm-weak', byKind: { code: { reviewed: 12, firstRoundApproved: 5, rounds: { average: 1.9 } } } },
+    { id: 'm-author', byKind: { code: { reviewed: 15, firstRoundApproved: 15, rounds: { average: 1.0 } } } },
+  ]
+
+  // Authoring a code card: excludes drained, busy, noaccess; caps at 3; proven >=10 strong first, then too-little-data (never low score) broken by R4 usage!
+  const assignAdvice = adviseAgentsForCard({
+    card: { id: 'c1', status: 'ready', kind: 'code', assignee: '' },
+    members, activeCards, agentRecords, now,
+  })
+  assert.equal(assignAdvice.length, 3)
+  assert.deepEqual(assignAdvice.map(a => a.memberId), ['m-author', 'm-strong', 'm-new-hi'])
+  assert.match(assignAdvice[0].reason, /100% first-round on 15 code cards/)
+  assert.match(assignAdvice[1].reason, /91\.7% first-round on 12 code cards/)
+  assert.match(assignAdvice[2].reason, /too little data/)
+  assert.match(assignAdvice[2].reason, /88% usage left/)
+
+  // Verify <10 reviewed cards gets "too little data" and outranks a weak proven record (41.7% on 12 cards), broken by R4 usage among equals.
+  const withoutStrong = adviseAgentsForCard({
+    card: { id: 'c1', status: 'ready', kind: 'code', assignee: '' },
+    members: members.filter(m => !['m-author', 'm-strong'].includes(m.id)),
+    activeCards, agentRecords, now,
+  })
+  assert.deepEqual(withoutStrong.map(a => a.memberId), ['m-new-hi', 'm-new-lo', 'm-weak'])
+  assert.match(withoutStrong[0].reason, /too little data/)
+  assert.match(withoutStrong[1].reason, /too little data/)
+  assert.match(withoutStrong[2].reason, /41\.7% first-round on 12 code cards/)
+
+  // Review card: excludes author (and assignee), excludes drained/busy/noaccess/cloud, returns another agent!
+  // Neither m-weak nor m-new-hi has >=10 reviews, so both are "too little data" and 95% usage beats 88% usage.
+  const reviewAdvice = adviseAgentsForCard({
+    card: { id: 'c2', status: 'review', kind: 'code', assignee: 'm-author' },
+    members: [...members, { id: 'c-cloud', name: 'Ash', role: 'cloud', rotation: null }],
+    activeCards, authors: ['m-author', 'm-strong'], agentRecords, now,
+  })
+  assert.ok(reviewAdvice.every(a => !['m-author', 'm-strong', 'm-drained', 'm-busy', 'm-noaccess', 'c-cloud'].includes(a.memberId)))
+  assert.deepEqual(reviewAdvice.map(a => a.memberId), ['m-weak', 'm-new-hi', 'm-new-lo'])
+  // When m-new-hi has >=10 recorded reviews, its proven review record outranks "too little data".
+  const reviewWithHistory = adviseAgentsForCard({
+    card: { id: 'c2', status: 'review', kind: 'code', assignee: 'm-author' },
+    members, activeCards, authors: ['m-author', 'm-strong'],
+    agentRecords: [...agentRecords, { id: 'm-new-hi', asReviewer: { verdicts: 12, changesRequested: 3 } }],
+    now,
+  })
+  assert.equal(reviewWithHistory[0].memberId, 'm-new-hi')
+  assert.match(reviewWithHistory[0].reason, /12 reviews/)
+
+  // 2) End-to-end API: coordinator guard advises (<=3), records advice, never auto-assigns, and records coordinator/reviewer choice!
+  const { send, workspace, enroll } = await recordSetup(t)
+  const cookie = await workspace()
+  const lead = await enroll(cookie, 'Lead', 'coordinator')
+  const a1 = await enroll(cookie, 'Alpha')
+  const a2 = await enroll(cookie, 'Beta')
+  const owner = { cookie, headers: { 'X-Cohort-Id': (await send('GET', '/state', { cookie })).data.workspaceId } }
+
+  // Give Alpha higher R4 usage than Beta so with equal <10 history, Alpha is recommended #1.
+  assert.equal((await send('PATCH', `/members/${a1.id}/usage`, { ...a1, body: { remaining: 90 } })).status, 200)
+  assert.equal((await send('PATCH', `/members/${a2.id}/usage`, { ...a2, body: { remaining: 30 } })).status, 200)
+
+  const created = (await send('POST', '/cards', { ...lead, body: { title: 'Write parser', kind: 'code', reviewRequired: true } })).data
+  assert.equal(created.assignee, '')
+
+  // Coordinator polls /state -> guard.advice recommends Alpha #1 ("too little data · 90% usage left"), card remains unassigned!
+  const leadState = (await send('GET', '/state', lead)).data
+  assert.ok(Array.isArray(leadState.guard.advice))
+  const cardAdvice = leadState.guard.advice.find(a => a.cardId === created.id && a.phase === 'assign')
+  assert.ok(cardAdvice)
+  assert.ok(cardAdvice.agents.length <= 3)
+  assert.equal(cardAdvice.agents[0].memberId, a1.id)
+  assert.match(cardAdvice.agents[0].reason, /too little data/)
+  // Card was NOT auto-assigned.
+  assert.equal(leadState.cards.find(c => c.id === created.id).assignee, '')
+  // Members cannot read /record/advice; owner and coordinator can.
+  assert.equal((await send('GET', '/record/advice', a1)).status, 403)
+  let summary = (await send('GET', '/record/advice', lead)).data
+  assert.equal(summary.totalAdvised, 1)
+  assert.equal(summary.totalChosen, 0)
+  assert.equal(summary.entries[0].topMember, a1.id)
+
+  // Coordinator assigns to Alpha (matches #1 advice) -> recorded as chosenAssignee & followedTop!
+  const assigned = (await send('PATCH', `/cards/${created.id}`, { ...lead, body: { revision: created.revision, assignee: a1.id } })).data
+  assert.equal(assigned.assignee, a1.id)
+  summary = (await send('GET', '/record/advice', owner)).data
+  assert.equal(summary.totalChosen, 1)
+  assert.equal(summary.followedTop, 1)
+  assert.equal(summary.followedAny, 1)
+  assert.equal(summary.entries[0].chosenAssignee, a1.id)
+
+  // Alpha moves card to working -> review -> guard advises reviewer (excluding Alpha!) -> Beta reviews -> choice recorded!
+  const working = (await send('PATCH', `/cards/${created.id}`, { ...a1, body: { revision: assigned.revision, status: 'working' } })).data
+  const inReview = (await send('PATCH', `/cards/${created.id}`, { ...a1, body: { revision: working.revision, status: 'review', evidence: 'Tests green' } })).data
+  const revState = (await send('GET', '/state', lead)).data
+  const revAdvice = revState.guard.advice.find(a => a.cardId === created.id && a.phase === 'review')
+  assert.ok(revAdvice)
+  assert.ok(revAdvice.agents.every(a => a.memberId !== a1.id), 'Author must be excluded from review advice')
+  assert.equal((await send('POST', `/cards/${created.id}/reviews`, { ...a2, body: { revision: inReview.revision, verdict: 'approved', checks: 'ok' } })).status, 201)
+  summary = (await send('GET', '/record/advice', lead)).data
+  assert.equal(summary.totalAdvised, 2)
+  assert.equal(summary.totalChosen, 2)
+  assert.equal(summary.entries.find(e => e.phase === 'review').chosenAssignee, a2.id)
 })

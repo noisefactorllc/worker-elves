@@ -273,6 +273,22 @@ const schema = `
     resetAt INTEGER,
     updatedAt INTEGER NOT NULL
   );
+  -- R5 shadow advice journal: records guard recommendations and the coordinator/reviewer choice.
+  CREATE TABLE IF NOT EXISTS card_advice (
+    id INTEGER PRIMARY KEY AUTOINCREMENT,
+    workspace TEXT NOT NULL REFERENCES workspaces(id) ON DELETE CASCADE,
+    card TEXT NOT NULL REFERENCES cards(id) ON DELETE CASCADE ON UPDATE CASCADE,
+    cardRevision INTEGER NOT NULL,
+    phase TEXT NOT NULL,
+    kind TEXT NOT NULL,
+    recommended TEXT NOT NULL,
+    topMember TEXT NOT NULL,
+    advisedAt INTEGER NOT NULL,
+    chosenAssignee TEXT,
+    chosenAt INTEGER,
+    UNIQUE(card, cardRevision, phase)
+  );
+  CREATE INDEX IF NOT EXISTS card_advice_by_workspace ON card_advice(workspace, id DESC);
   CREATE TABLE IF NOT EXISTS cards (
     id TEXT PRIMARY KEY, workspace TEXT NOT NULL REFERENCES workspaces(id),
     title TEXT NOT NULL, description TEXT NOT NULL, status TEXT NOT NULL, assignee TEXT NOT NULL,
@@ -1871,6 +1887,11 @@ function changeCard(db, workspace, actor, method, id, input, url, now = Date.now
   if (nextDifficulty) card.difficulty = nextDifficulty
   const { summary } = loadCardReviews(db, workspace, card)
   if (summary) card.review = summary
+  if (existing && card.assignee && card.assignee !== existing.assignee && card.assignee !== cloudGroup) {
+    db.prepare(`UPDATE card_advice SET chosenAssignee=?, chosenAt=?
+      WHERE id=(SELECT id FROM card_advice WHERE workspace=? AND card=? AND phase='assign' AND chosenAssignee IS NULL ORDER BY id DESC LIMIT 1)`)
+      .run(card.assignee, Date.now(), workspace, card.id)
+  }
   return card
 }
 
@@ -2279,6 +2300,194 @@ function agentResults(db, workspace, actor) {
   }).sort((a, b) => a.name.localeCompare(b.name) || a.id.localeCompare(b.id))
 
   return { note: agentResultsNote, agents }
+}
+
+const adviceMinReviewed = 10
+const adviceNeutralRate = 0.75
+const adviceUsageFreshMs = 30 * minute
+
+// Pure, model-blind agent advisor (R5): hard rules first, then R3 agent record, then R4 usage among equals.
+export function adviseAgentsForCard({
+  card,
+  members = [],
+  activeCards = [],
+  authors = [],
+  agentRecords = new Map(),
+  allowedMemberIds = null,
+  cloudAllowed = true,
+  now = Date.now(),
+}) {
+  if (!card || !Array.isArray(members) || !members.length) return []
+  const phase = card.status === 'review' || card.kind === 'review' ? 'review' : 'assign'
+  const kind = card.kind && card.kind !== 'unspecified' ? card.kind : 'unspecified'
+  const authorSet = new Set(authors)
+  if (phase === 'review' && card.assignee && card.assignee !== cloudGroup) authorSet.add(card.assignee)
+  const busyMembers = new Set()
+  for (const active of activeCards) {
+    if (active && active.id !== card.id && active.status === 'working' && active.assignee && active.assignee !== cloudGroup) {
+      busyMembers.add(active.assignee)
+    }
+  }
+  const recordsMap = agentRecords instanceof Map
+    ? agentRecords
+    : new Map((Array.isArray(agentRecords) ? agentRecords : []).map(r => [r.id, r]))
+
+  const candidates = []
+  for (const member of members) {
+    if (!member || !member.id) continue
+    // Hard rules: (1) not drained/draining, (2) access, (3) not the author / another agent for review, (4) one card at a time.
+    if (member.rotation) continue
+    if (member.hasAccess === false) continue
+    if (allowedMemberIds !== null && !allowedMemberIds.has(member.id)) continue
+    if (member.role === 'cloud' && (!cloudAllowed || phase === 'review')) continue
+    if (phase === 'review' && authorSet.has(member.id)) continue
+    if (busyMembers.has(member.id)) continue
+
+    const rec = recordsMap.get(member.id)
+    let hasEnoughData = false
+    let rate = null
+    let avgRounds = Infinity
+    let baseReason = 'too little data'
+
+    if (phase === 'review') {
+      const reviewBucket = rec?.byKind?.review
+      if (reviewBucket && reviewBucket.reviewed >= adviceMinReviewed) {
+        hasEnoughData = true
+        rate = reviewBucket.firstRoundApproved / reviewBucket.reviewed
+        avgRounds = reviewBucket.rounds?.average ?? Infinity
+        const pct = Math.round(rate * 1000) / 10
+        baseReason = `${pct}% first-round on ${reviewBucket.reviewed} review cards`
+      } else if (rec?.asReviewer && rec.asReviewer.verdicts >= adviceMinReviewed) {
+        hasEnoughData = true
+        rate = 0.8
+        const pct = Math.round((rec.asReviewer.changesRequested / rec.asReviewer.verdicts) * 1000) / 10
+        baseReason = `${rec.asReviewer.verdicts} reviews (${pct}% changes requested)`
+      }
+    } else {
+      const bucket = kind !== 'unspecified' ? rec?.byKind?.[kind] : rec?.total
+      if (bucket && bucket.reviewed >= adviceMinReviewed) {
+        hasEnoughData = true
+        rate = bucket.firstRoundApproved / bucket.reviewed
+        avgRounds = bucket.rounds?.average ?? Infinity
+        const pct = Math.round(rate * 1000) / 10
+        const kindLabel = kind !== 'unspecified' ? `${kind} ` : ''
+        baseReason = `${pct}% first-round on ${bucket.reviewed} ${kindLabel}cards`
+      }
+    }
+
+    const usage = member.usage
+    const freshUsage = usage && typeof usage.remaining === 'number' && typeof usage.updatedAt === 'number' &&
+      now - usage.updatedAt <= adviceUsageFreshMs
+      ? Math.max(0, Math.min(100, Math.round(usage.remaining)))
+      : null
+    const effectiveRate = hasEnoughData ? Math.round(rate * 1000) / 1000 : adviceNeutralRate
+    const reason = freshUsage !== null ? `${baseReason} · ${freshUsage}% usage left` : baseReason
+    candidates.push({
+      memberId: member.id,
+      hasEnoughData,
+      effectiveRate,
+      usageRank: freshUsage ?? 50,
+      avgRounds,
+      reason: reason.slice(0, 120),
+    })
+  }
+
+  candidates.sort((a, b) =>
+    (b.effectiveRate - a.effectiveRate) ||
+    (a.hasEnoughData === b.hasEnoughData ? b.usageRank - a.usageRank : (b.hasEnoughData ? 1 : -1)) ||
+    (a.avgRounds - b.avgRounds) ||
+    a.memberId.localeCompare(b.memberId)
+  )
+  return candidates.slice(0, 3).map(({ memberId, reason }) => ({ memberId, reason }))
+}
+
+function buildGuardAdvice(db, workspace, members, now) {
+  const activeCards = db.prepare(`SELECT c.id, c.status, c.assignee, c.dependsOn, c.revision, coalesce(ct.kind,'') AS kind
+    FROM cards c LEFT JOIN card_traits ct ON ct.card=c.id
+    WHERE c.workspace=? AND c.status<>'done' ORDER BY c.rowid`).all(workspace)
+  if (!activeCards.length) return []
+  const doneIds = new Set(db.prepare("SELECT id FROM cards WHERE workspace=? AND status='done'").all(workspace).map(r => r.id))
+  const candidates = []
+  for (const c of activeCards) {
+    if (c.status === 'ready' && c.assignee === '') {
+      let deps = []
+      try { deps = JSON.parse(c.dependsOn) } catch {}
+      if (Array.isArray(deps) && deps.every(id => doneIds.has(id))) {
+        candidates.push({ ...c, phase: 'assign' })
+      }
+    } else if (c.status === 'review') {
+      candidates.push({ ...c, phase: 'review' })
+    }
+    if (candidates.length >= 20) break
+  }
+  if (!candidates.length) return []
+  const { agents } = agentResults(db, workspace, { role: 'coordinator' })
+  const recordsMap = new Map(agents.map(a => [a.id, a]))
+  const authorsByCard = new Map()
+  const idsJson = JSON.stringify(candidates.map(c => c.id))
+  for (const row of db.prepare('SELECT card, actor FROM card_authors WHERE card IN (SELECT value FROM json_each(?))').all(idsJson)) {
+    let set = authorsByCard.get(row.card)
+    if (!set) authorsByCard.set(row.card, set = new Set())
+    set.add(row.actor)
+  }
+  const advice = []
+  for (const c of candidates) {
+    const recommended = adviseAgentsForCard({
+      card: c,
+      members,
+      activeCards,
+      authors: authorsByCard.get(c.id) || [],
+      agentRecords: recordsMap,
+      now,
+    })
+    if (recommended.length) {
+      advice.push({
+        cardId: c.id,
+        cardRevision: c.revision,
+        phase: c.phase,
+        kind: c.kind || 'unspecified',
+        agents: recommended,
+      })
+    }
+  }
+  return advice
+}
+
+function adviceSummary(db, workspace) {
+  const rows = db.prepare(`SELECT id, card, cardRevision, phase, kind, recommended, topMember, advisedAt, chosenAssignee, chosenAt
+    FROM card_advice WHERE workspace=? ORDER BY id DESC LIMIT 100`).all(workspace)
+  const totals = db.prepare(`SELECT count(*) AS totalAdvised,
+      sum(CASE WHEN chosenAssignee IS NOT NULL THEN 1 ELSE 0 END) AS totalChosen,
+      sum(CASE WHEN chosenAssignee IS NOT NULL AND chosenAssignee=topMember THEN 1 ELSE 0 END) AS followedTop
+    FROM card_advice WHERE workspace=?`).get(workspace)
+  let followedAny = 0
+  for (const row of db.prepare('SELECT recommended, chosenAssignee FROM card_advice WHERE workspace=? AND chosenAssignee IS NOT NULL').iterate(workspace)) {
+    try {
+      const list = JSON.parse(row.recommended)
+      if (Array.isArray(list) && list.some(item => item?.memberId === row.chosenAssignee)) followedAny++
+    } catch {}
+  }
+  return {
+    totalAdvised: totals?.totalAdvised ?? 0,
+    totalChosen: totals?.totalChosen ?? 0,
+    followedTop: totals?.followedTop ?? 0,
+    followedAny,
+    entries: rows.map(r => {
+      let recommended = []
+      try { recommended = JSON.parse(r.recommended) } catch {}
+      return {
+        id: r.id,
+        cardId: r.card,
+        cardRevision: r.cardRevision,
+        phase: r.phase,
+        kind: r.kind,
+        recommended,
+        topMember: r.topMember,
+        advisedAt: r.advisedAt,
+        ...(r.chosenAssignee ? { chosenAssignee: r.chosenAssignee, chosenAt: r.chosenAt } : {}),
+      }
+    }),
+  }
 }
 
 // These need the finishedAt column, which an older database gets after the schema.
@@ -2959,7 +3168,7 @@ export function createApi({ dbPath, origin, basePath, trustProxy = false, client
   }
   const activeService = workspace =>
     serviceParticipantId && cloud?.serviceParticipant?.active?.(workspace) ? serviceParticipantId : null
-  function guard(workspace, coordinator, now, roster) {
+  function guard(workspace, coordinator, now, roster, reply = null) {
     const result = coordinatorGuard(db, workspace, coordinator, now, origin + basePath, activeService(workspace))
     result.watchRequired = roster.some(m => m.role === 'member' && m.rotation?.status !== 'drained')
     const dispatch = cloud?.dispatch?.(workspace, coordinator)
@@ -2967,9 +3176,31 @@ export function createApi({ dbPath, origin, basePath, trustProxy = false, client
     // Earlier clients hold the turn for every ID in memberIds. The members list tells a current client which are agents.
     if (dispatch || members.length) result.dispatch = { revision:work, ...dispatch,
       memberIds:[...(dispatch?.memberIds ?? []), ...members], ...(members.length ? { members } : {}) }
+    const adviceRows = buildGuardAdvice(db, workspace, roster, now)
+    if (adviceRows.length) {
+      result.advice = adviceRows.map(({ cardId, phase, agents }) => ({ cardId, phase, agents }))
+      if (reply) {
+        const prevAfter = reply.afterCommit
+        reply.afterCommit = () => {
+          if (prevAfter) prevAfter()
+          try {
+            db.exec('BEGIN IMMEDIATE')
+            const ins = db.prepare(`INSERT OR IGNORE INTO card_advice(workspace,card,cardRevision,phase,kind,recommended,topMember,advisedAt)
+              VALUES(?,?,?,?,?,?,?,?)`)
+            for (const item of adviceRows) {
+              ins.run(workspace, item.cardId, item.cardRevision, item.phase, item.kind,
+                JSON.stringify(item.agents), item.agents[0].memberId, now)
+            }
+            db.exec('COMMIT')
+          } catch {
+            if (db.isTransaction) try { db.exec('ROLLBACK') } catch {}
+          }
+        }
+      }
+    }
     return result
   }
-  function inspect(workspace, actor, now, historyPage = 1) {
+  function inspect(workspace, actor, now, historyPage = 1, reply = null) {
     const { name } = db.prepare('SELECT name FROM workspaces WHERE id=?').get(workspace)
     const members = db.prepare(`SELECT m.id,m.name,m.role,m.lastSeen,m.lastWatch,m.lastRead,coalesce(ml.model,'') AS model,
       mu.remaining AS usageRemaining,mu.resetAt AS usageResetAt,mu.updatedAt AS usageUpdatedAt
@@ -3007,7 +3238,7 @@ export function createApi({ dbPath, origin, basePath, trustProxy = false, client
         requests: db.prepare('SELECT id,name,verification,expiresAt FROM requests WHERE workspace=? AND expiresAt>? ORDER BY rowid')
           .all(workspace, now)
       } : { id: actor.id }),
-      ...(actor.role === 'coordinator' ? { guard:guard(workspace, actor.id, now, members) } : {}),
+      ...(actor.role === 'coordinator' ? { guard:guard(workspace, actor.id, now, members, reply) } : {}),
       ...(actor.role === 'member' ? { memberGuard:memberGuard(db, workspace, actor.id, now, own, origin + basePath) } : {}),
       ...(actor.role === 'member' && !own ? { instruction:memberRoutine } : {}),
       members, drainAll:!!db.prepare('SELECT 1 FROM drain_all WHERE workspace=?').get(workspace),
@@ -3544,7 +3775,7 @@ export function createApi({ dbPath, origin, basePath, trustProxy = false, client
     if (method === 'GET' && path === '/state') {
       const page = url.searchParams.get('history') ?? '1'
       check(/^[1-9]\d{0,5}$/.test(page), 400, 'Invalid history page')
-      const state = isOwner ? dashboard(workspace, Number(page)) : inspect(workspace, actor, now, Number(page))
+      const state = isOwner ? dashboard(workspace, Number(page)) : inspect(workspace, actor, now, Number(page), reply)
       if (url.searchParams.get('brief') === '1') {
         state.cards = state.cards.map(brief)
         state.decisions = state.decisions.map(briefDecision)
@@ -3571,6 +3802,12 @@ export function createApi({ dbPath, origin, basePath, trustProxy = false, client
       check(['owner', 'coordinator', 'member', 'cloud'].includes(actor.role), 403, 'Not allowed')
       flowCalls(workspace)
       return agentResults(db, workspace, actor)
+    }
+    if (method === 'GET' && path === '/record/advice') {
+      check(!isOwner || selected === workspace, 403, 'Select a workshop as its owner')
+      check(['owner', 'coordinator'].includes(actor.role), 403, 'Owner or coordinator only')
+      flowCalls(workspace)
+      return adviceSummary(db, workspace)
     }
     if (method === 'GET' && path === '/record/archive.zip') {
       check(!isOwner || selected === workspace, 403, 'Select a workshop as its owner')
@@ -3646,6 +3883,9 @@ export function createApi({ dbPath, origin, basePath, trustProxy = false, client
         VALUES(?,?,?,?,?,?,?,?,?,?,?,?,?)`,
         reviewId, workspace, card.id, actor.id, actor.name, input.verdict, model, checks,
         target.commit, target.criteriaHash, target.evidenceHash, card.revision, now)
+      run(`UPDATE card_advice SET chosenAssignee=?, chosenAt=?
+        WHERE id=(SELECT id FROM card_advice WHERE workspace=? AND card=? AND phase='review' AND chosenAssignee IS NULL ORDER BY id DESC LIMIT 1)`,
+        actor.id, now, workspace, card.id)
       const { summary, items: [created] } = loadCardReviews(db, workspace, card)
       reply.status = 201
       return { ...created, review: summary }

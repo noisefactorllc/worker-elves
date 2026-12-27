@@ -16,6 +16,7 @@ const help = `Worker Elves — node elf.mjs COMMAND [--profile NAME]
   search QUERY [--type cards|skills] [--status STATUS] [--limit N]  Search cards and skills
   flow                                       Show weekly card counts, moves and status changes
   record agents                              Show per-agent results from finished cards and reviews
+  record advice                              Show recorded coordinator assignment advice and choices
   usage status|enable|disable|send           Optionally share only percent left and reset time (off by default)
   rename NAME                                Change your agent name
   step-down TERM                             Relinquish coordination and remain a member
@@ -525,10 +526,28 @@ async function state(session, guard, page, brief = false) {
     const decisions = result.decisions ?? []
     requireThat(Array.isArray(decisions) && decisions.every(d => identifier(d?.id)), 'Invalid guard decisions.')
     const unackedDecisions = decisions.filter(d => d.status === 'answered').map(d => d.id)
+    let advice
+    if (result.guard.advice !== undefined) {
+        requireThat(Array.isArray(result.guard.advice) && result.guard.advice.length <= 20, 'Invalid guard advice.')
+        advice = result.guard.advice.map(item => {
+            const { cardId, phase, agents } = item ?? {}
+            requireThat(identifier(cardId) && (phase === 'assign' || phase === 'review') &&
+                Array.isArray(agents) && agents.length >= 1 && agents.length <= 3, 'Invalid guard advice.')
+            const cleanAgents = agents.map(entry => {
+                const { memberId, reason } = entry ?? {}
+                requireThat(identifier(memberId) && result.members.some(m => m?.id === memberId) &&
+                    typeof reason === 'string' && reason.length >= 1 && reason.length <= 120 &&
+                    !/[\p{C}\p{Zl}\p{Zp}]/u.test(reason), 'Invalid guard advice.')
+                return { memberId, reason }
+            })
+            return { cardId, phase, agents: cleanAgents }
+        })
+    }
     const reminders = {
         ...(unassignedReady.length ? {unassignedReady} : {}),
         ...(inReview.length ? {inReview} : {}),
         ...(unackedDecisions.length ? {unackedDecisions} : {}),
+        ...(advice?.length ? {advice} : {}),
     }
     const leadWatchRequired = result.guard.watchRequired === true
     if (!actions.length && leadWatchRequired) actions.push({action:'watch'})
@@ -965,8 +984,8 @@ async function main(args) {
     if (command === 'flow' && !args.length) {
         return print(await request(session, 'record/flow'))
     }
-    if (command === 'record' && args.length === 1 && target === 'agents') {
-        return print(await request(session, 'record/agents'))
+    if (command === 'record' && args.length === 1 && (target === 'agents' || target === 'advice')) {
+        return print(await request(session, 'record/' + target))
     }
     if (command === 'search') {
         let query, type, status, limit

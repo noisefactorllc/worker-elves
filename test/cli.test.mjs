@@ -2069,3 +2069,37 @@ test('usage sharing is off by default, requires per-profile opt-in, and sends on
     assert.deepEqual(requests.at(-1), { method: 'DELETE', url: usageUrl, body: null, valid: true })
     assert.deepEqual(await runWithEnv(['usage', 'status', ...profile]), { enabled: false, codexSessions: false, claudeStatusLine: false })
 })
+
+test('R5 guard surfaces validated top-3 advice and record advice CLI reads advice journal', async t => {
+    const { run, enroll, replies, requests } = await fixture(t)
+    await enroll(undefined, true, 'advice-cli')
+    const profile = ['--profile', 'advice-cli']
+    const advice = [{ cardId: 'card-1', phase: 'assign', agents: [{ memberId: 'agent-b', reason: 'too little data · 80% usage left' }] }]
+    replies.set('/elves/api/state', () => ({
+        status: 200,
+        data: {
+            id: 'agent-a', role: 'coordinator',
+            members: [{ id: 'agent-a', role: 'coordinator', name: 'Lead' }, { id: 'agent-b', role: 'member', name: 'River' }],
+            cards: [{ id: 'card-1', status: 'ready', assignee: '', dependsOn: [] }],
+            guard: { issues: [], advice },
+        },
+    }))
+    assert.deepEqual(await run(['guard', ...profile]), { clear: true, unassignedReady: ['card-1'], advice })
+
+    // Invalid advice (>3 agents or unknown member) fails closed!
+    replies.set('/elves/api/state', () => ({
+        status: 200,
+        data: {
+            id: 'agent-a', role: 'coordinator',
+            members: [{ id: 'agent-a', role: 'coordinator', name: 'Lead' }, { id: 'agent-b', role: 'member', name: 'River' }],
+            cards: [{ id: 'card-1', status: 'ready', assignee: '', dependsOn: [] }],
+            guard: { issues: [], advice: [{ cardId: 'card-1', phase: 'assign', agents: [{ memberId: 'ghost', reason: 'bad' }] }] },
+        },
+    }))
+    assert.match((await run(['guard', ...profile], '', false)).error, /Invalid guard advice/)
+
+    const summary = { totalAdvised: 1, totalChosen: 1, followedTop: 1, followedAny: 1, entries: [] }
+    replies.set('/elves/api/record/advice', () => ({ status: 200, data: summary }))
+    assert.deepEqual(await run(['record', 'advice', ...profile]), summary)
+    assert.equal(requests.at(-1).url, '/elves/api/record/advice')
+})
