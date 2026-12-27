@@ -8220,3 +8220,44 @@ test('cloud beforeCardChange hook enforces 409 for coordinator/member, rewrites 
   assert.equal(ownerBlock.status, 200)
   assert.equal(ownerBlock.data.status, 'blocked')
 })
+
+test('cloud notify delivers to coordinator by default or an explicit same-workspace member when recipientId is passed', async t => {
+  let cloudNotify = null
+  let hookDb = null
+  const { send, workspace, enroll } = await recordSetup(t, {
+    cloudFactory: ({ db, notify }) => {
+      hookDb = db
+      cloudNotify = notify
+      return { state: () => ({}), close() {}, selectProject() {} }
+    },
+  })
+  const cookie1 = await workspace('Notify Target 1')
+  const ws1 = (await send('GET', '/state', { cookie: cookie1 })).data.workspaceId
+  const lead1 = await enroll(cookie1, 'Lead1', 'coordinator')
+  const member1 = await enroll(cookie1, 'Member1', 'member')
+  const cookie2 = await workspace('Notify Target 2')
+  const ws2 = (await send('GET', '/state', { cookie: cookie2 })).data.workspaceId
+  const member2 = await enroll(cookie2, 'Member2', 'member')
+  const now = Date.now()
+  hookDb.prepare("INSERT INTO members(id,workspace,name,role,lastSeen,digest) VALUES('cloud-1',?,'Ash','cloud',?,'d-c1')").run(ws1, now)
+  hookDb.prepare("INSERT INTO members(id,workspace,name,role,lastSeen,digest) VALUES('cloud-2',?,'Fern','cloud',?,'d-c2')").run(ws1, now)
+
+  // Default recipient is coordinator.
+  assert.equal(cloudNotify(ws1, 'cloud-1', 'Default to lead'), true)
+  const leadMsgs = (await send('GET', '/messages?after=0', lead1)).data.messages
+  assert.ok(leadMsgs.some(m => m.from === 'cloud-1' && m.to === lead1.id && m.body === 'Default to lead'))
+
+  // Explicit member recipient delivers only to that member.
+  assert.equal(cloudNotify(ws1, 'cloud-1', 'Direct to member', member1.id), true)
+  const memMsgs = (await send('GET', '/messages?after=0', member1)).data.messages
+  assert.ok(memMsgs.some(m => m.from === 'cloud-1' && m.to === member1.id && m.body === 'Direct to member'))
+  const leadMsgsAfter = (await send('GET', '/messages?after=0', lead1)).data.messages
+  assert.ok(!leadMsgsAfter.some(m => m.body === 'Direct to member'))
+
+  // Cross-workspace, unknown, or cloud recipients are refused cleanly without inserting a message.
+  assert.equal(cloudNotify(ws1, 'cloud-1', 'Cross ws', member2.id), false)
+  assert.equal(cloudNotify(ws1, 'cloud-1', 'Missing', 'does-not-exist'), false)
+  assert.equal(cloudNotify(ws1, 'cloud-1', 'Cloud target', 'cloud-2'), false)
+  assert.equal(hookDb.prepare("SELECT count(*) n FROM messages WHERE body IN ('Cross ws','Missing','Cloud target')").get().n, 0)
+  assert.ok(ws2)
+})

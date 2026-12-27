@@ -2638,13 +2638,15 @@ export function createApi({ dbPath, origin, basePath, trustProxy = false, client
     db.prepare('INSERT INTO watch_events(id,workspace,recipient,card,revision,kind,createdAt) VALUES(?,?,?,?,?,?,?)')
       .run(watchEventId(workspace), workspace, recipient, card, revision, kind, now)
   }
-  function notify(workspace, memberId, body) {
+  function notify(workspace, memberId, body, recipientId = null) {
     check(db.prepare("SELECT 1 FROM members WHERE workspace=? AND id=? AND role='cloud'").get(workspace, memberId),
       403, 'Unknown cloud worker')
-    const coordinator = db.prepare("SELECT id FROM members WHERE workspace=? AND role='coordinator'").get(workspace)
-    if (!coordinator) return false
+    const target = recipientId
+      ? db.prepare("SELECT id FROM members WHERE workspace=? AND id=? AND role IN ('coordinator','member')").get(workspace, recipientId)
+      : db.prepare("SELECT id FROM members WHERE workspace=? AND role='coordinator'").get(workspace)
+    if (!target) return false
     db.prepare('INSERT INTO messages(id,workspace,sender,recipient,body,createdAt) VALUES(?,?,?,?,?,?)')
-      .run(messageId('messages', workspace), workspace, memberId, coordinator.id, text(body, 'message', 4000, true), Date.now())
+      .run(messageId('messages', workspace), workspace, memberId, target.id, text(body, 'message', 4000, true), Date.now())
     prune('messages', workspace, messageOverhead)
     markWake(workspace)
     return true
