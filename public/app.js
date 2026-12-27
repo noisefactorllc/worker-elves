@@ -202,7 +202,44 @@ function syncModalGutter() {
     document.documentElement.style.setProperty('--hf-sb', scrollbarWidth() + 'px')
   }
 }
-window.addEventListener('resize', syncModalGutter)
+let observedTabs
+const tabsResize = typeof ResizeObserver === 'function' ? new ResizeObserver(entries => {
+  for (const entry of entries) syncTabsStrip(entry.target)
+}) : null
+function syncTabsStrip(tabsEl, prevLeft) {
+  if (!tabsEl) return
+  const updateEdges = () => {
+    const max = Math.max(0, tabsEl.scrollWidth - tabsEl.clientWidth)
+    tabsEl.toggleAttribute('data-more-start', max > 1 && tabsEl.scrollLeft > 1)
+    tabsEl.toggleAttribute('data-more-end', max > 1 && tabsEl.scrollLeft < max - 1)
+  }
+  if (typeof prevLeft === 'number' && prevLeft > 0) tabsEl.scrollLeft = prevLeft
+  const active = tabsEl.querySelector('[aria-pressed="true"]')
+  if (active && tabsEl.scrollWidth > tabsEl.clientWidth + 1) {
+    const pad = 32
+    const tr = tabsEl.getBoundingClientRect()
+    const ar = active.getBoundingClientRect()
+    const left = ar.left - tr.left + tabsEl.scrollLeft
+    const right = left + ar.width
+    const max = tabsEl.scrollWidth - tabsEl.clientWidth
+    if (left < tabsEl.scrollLeft + pad) tabsEl.scrollLeft = Math.max(0, left - pad)
+    else if (right > tabsEl.scrollLeft + tabsEl.clientWidth - pad) tabsEl.scrollLeft = Math.min(max, right - tabsEl.clientWidth + pad)
+  }
+  updateEdges()
+  if (!tabsEl._edgeBound) {
+    tabsEl._edgeBound = true
+    tabsEl.addEventListener('scroll', updateEdges, { passive: true })
+  }
+  if (tabsResize && observedTabs !== tabsEl) {
+    if (observedTabs) tabsResize.unobserve(observedTabs)
+    observedTabs = tabsEl
+    tabsResize.observe(tabsEl)
+  }
+}
+window.addEventListener('resize', () => {
+  syncModalGutter()
+  syncTabsStrip(desk.querySelector('.tabs'))
+})
 function close(restore = true) {
   if (shade.hidden) return
   leave()
@@ -472,6 +509,9 @@ function spinArrow() {
 }
 function liveLine(c) {
   if (c.status !== 'working') return ''
+  const stage = stageOf(c)
+  const sameAsState = !stage || stage.name.trim().toLowerCase() === states.working.toLowerCase()
+  if (!c.activity && sameAsState) return ''
   const note = c.activity ? `<span class="live-text">${escape(c.activity)}</span>${c.activityAt?' · '+timeTag(c.activityAt):''}`
     : '<span class="live-text" aria-hidden="true">In progress</span>'
   return `<span class="live-line">${spinArrow()}${note}</span>`
@@ -1171,6 +1211,7 @@ function render() {
   if (!activeExt && !['board','list','team','record','skills','links'].includes(tab)) tab = 'board'
   const showingCards = tab==='board' || tab==='list'
   const scrollLeft = previous && desk.querySelector('.lanes')?.scrollLeft
+  const tabsLeft = previous && desk.querySelector('.tabs')?.scrollLeft
   const idleLeft = previous && desk.querySelector('.overview-idle')?.scrollLeft
   const recentLeft = previous && desk.querySelector('.recent-strip')?.scrollLeft
   const overviewScrolls = previous ? new Map(
@@ -1244,6 +1285,7 @@ function render() {
       ${extraLink}`
   }
   const lanes = desk.querySelector('.lanes')
+  syncTabsStrip(desk.querySelector('.tabs'), tabsLeft)
   if (tab==='skills') filterSkills()
   if (lanes && scrollLeft) lanes.scrollLeft = scrollLeft
   const idleRow = desk.querySelector('.overview-idle')

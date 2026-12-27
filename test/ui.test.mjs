@@ -37,16 +37,25 @@ test('dashboard views, focus restoration and small-screen dialog error visibilit
       await page.cdp('Emulation.setDeviceMetricsOverride',{width,height,deviceScaleFactor:1,mobile:width<1000})
       await click('[data-action=board]')
       await fits('html')
-      await fits('.tabs')
-      if (width <= 690) {
+      if (width > 690) {
+        await fits('.tabs')
+      } else {
         const tabCheck = await page.eval(`(() => {
-          const tabs = document.querySelector('.tabs').getBoundingClientRect()
-          return [...document.querySelectorAll('.tabs button')].every(b => {
-            const r = b.getBoundingClientRect()
-            return r.height >= 44 && r.right <= tabs.right + 1 && b.scrollWidth <= b.clientWidth + 1
-          })
+          const tabsEl = document.querySelector('.tabs')
+          const tabs = tabsEl.getBoundingClientRect()
+          const btns = [...tabsEl.querySelectorAll('button')]
+          const tops = new Set(btns.map(b => Math.round(b.getBoundingClientRect().top)))
+          const active = tabsEl.querySelector('[aria-pressed="true"]').getBoundingClientRect()
+          const overflows = tabsEl.scrollWidth > tabsEl.clientWidth + 1
+          return {
+            inViewport: tabs.right <= window.innerWidth + 1,
+            singleRow: tops.size === 1,
+            allBtnsOk: btns.every(b => b.getBoundingClientRect().height >= 44 && b.scrollWidth <= b.clientWidth + 1),
+            activeVisible: active.left >= tabs.left - 1 && active.right <= tabs.right + 1,
+            overflowCue: !overflows || tabsEl.hasAttribute('data-more-start') || tabsEl.hasAttribute('data-more-end'),
+          }
         })()`)
-        assert.equal(tabCheck, true, `6-tab mobile fit failed at ${width}px`)
+        assert.deepEqual(tabCheck, { inViewport: true, singleRow: true, allBtnsOk: true, activeVisible: true, overflowCue: true }, `6-tab mobile fit failed at ${width}px: ${JSON.stringify(tabCheck)}`)
       }
       await click('[data-action=links]')
       await page.waitFor('document.querySelector(".pinned-links strong")')
@@ -1577,9 +1586,11 @@ test('dashboard views, focus restoration and small-screen dialog error visibilit
       ['status ready', 'status working', 'status blocked', 'status review', 'status review', 'status done', 'status done'])
     const layout = `(() => {
       const lanes = [...document.querySelectorAll('.lane')]
+      const tabs = document.querySelector('.tabs').getBoundingClientRect()
       return { columns: new Set(lanes.map(l => l.offsetLeft)).size, narrowest: Math.min(...lanes.map(l => l.getBoundingClientRect().width)),
         page: document.documentElement.scrollWidth <= innerWidth,
-        tools: [...document.querySelectorAll('.tools button')].every(b => b.getBoundingClientRect().left >= 0 && b.getBoundingClientRect().right <= innerWidth) }
+        tools: tabs.left >= 0 && tabs.right <= innerWidth + 1 &&
+          [...document.querySelectorAll('.tools .cohort-tools button, .tabs [aria-pressed="true"]')].every(b => b.getBoundingClientRect().left >= 0 && b.getBoundingClientRect().right <= innerWidth + 1) }
     })()`
     const wide = await page.eval(layout)
     assert.ok(wide.columns === 7 && wide.narrowest >= 200 && wide.page && wide.tools, JSON.stringify(wide))
@@ -2432,19 +2443,26 @@ test('dashboard views, focus restoration and small-screen dialog error visibilit
       ['board', 'list', 'room', 'team', 'record', 'skills', 'links'],
       'extension tab with after:"list" renders right after List',
     )
-    // Verify 7-tab mobile fit at 320px and 390px: no sideways scroll, >=44px touch targets, no cut labels.
+    // Verify 7-tab mobile fit at 320px and 390px: no page sideways scroll, single-line scrolling .tabs with edge cue, >=44px touch targets, no cut labels.
     for (const [width, height] of [[320, 568], [390, 844]]) {
       await extPage.cdp('Emulation.setDeviceMetricsOverride', { width, height, deviceScaleFactor: 1, mobile: true })
+      await extPage.waitFor('document.querySelector(".tabs").hasAttribute("data-more-end") || document.querySelector(".tabs").scrollWidth <= document.querySelector(".tabs").clientWidth + 1')
       assert.equal(await extPage.eval('document.documentElement.scrollWidth <= document.documentElement.clientWidth'), true, `7-tab page width ${width}`)
-      assert.equal(await extPage.eval('document.querySelector(".tabs").scrollWidth <= document.querySelector(".tabs").clientWidth'), true, `7-tab bar width ${width}`)
       const ok = await extPage.eval(`(() => {
-        const tabs = document.querySelector('.tabs').getBoundingClientRect()
-        return [...document.querySelectorAll('.tabs button')].every(b => {
-          const r = b.getBoundingClientRect()
-          return r.height >= 44 && r.right <= tabs.right + 1 && b.scrollWidth <= b.clientWidth + 1
-        })
+        const tabsEl = document.querySelector('.tabs')
+        const tabs = tabsEl.getBoundingClientRect()
+        const btns = [...tabsEl.querySelectorAll('button')]
+        const tops = new Set(btns.map(b => Math.round(b.getBoundingClientRect().top)))
+        const active = tabsEl.querySelector('[aria-pressed="true"]').getBoundingClientRect()
+        return {
+          inViewport: tabs.right <= window.innerWidth + 1,
+          singleRow: tops.size === 1,
+          allBtnsOk: btns.every(b => b.getBoundingClientRect().height >= 44 && b.scrollWidth <= b.clientWidth + 1),
+          activeVisible: active.left >= tabs.left - 1 && active.right <= tabs.right + 1,
+          overflowCue: tabsEl.scrollWidth <= tabsEl.clientWidth + 1 || (tabsEl.hasAttribute('data-more-end') && getComputedStyle(tabsEl).maskImage !== 'none'),
+        }
       })()`)
-      assert.equal(ok, true, `7-tab touch targets/labels at ${width}px`)
+      assert.deepEqual(ok, { inViewport: true, singleRow: true, allBtnsOk: true, activeVisible: true, overflowCue: true }, `7-tab mobile bar at ${width}px: ${JSON.stringify(ok)}`)
     }
     await extPage.cdp('Emulation.setDeviceMetricsOverride', { width: 1280, height: 800, deviceScaleFactor: 1, mobile: false })
     await extPage.focus('.tabs [data-action=ext-tab][data-id=room]')
@@ -2527,8 +2545,7 @@ test('live activity on the dashboard', async t => {
     assert.deepEqual(await page.eval(`[...document.querySelectorAll('.overview-agent')].map(row => [
       row.querySelector('.overview-name').textContent, row.querySelector('.status').textContent
     ])`), [['Lake', 'Working'], ['River', 'Idle']])
-    assert.match(await page.eval('document.querySelector(".card .live-line").textContent'), /In progress/)
-    assert.ok(await page.eval('document.querySelector(".card .spin-arrow")'))
+    assert.equal(await page.eval('document.querySelector(".card .live-line")'), null)
     assert.equal(await page.eval('document.querySelector(".recent")'), null)
 
     // One 12-second refresh costs one state read; unchanged state does not churn the DOM or add polls.
@@ -4051,5 +4068,170 @@ test('live activity on the dashboard', async t => {
     assert.equal(await page.eval('document.querySelector("#dialog-title").textContent'), 'Transfer your workshop')
     await page.press('Escape')
     await page.waitFor('document.querySelector("#shade").hidden')
+  })
+
+  await t.test('sticky dialog footer, non-duplicate In progress line, and single-line scrolling phone tabs (Group D3-D5)', async st => {
+    const { root } = await startApp(st)
+    const page = await browser.newPage(st)
+    await page.cdp('Emulation.setDeviceMetricsOverride', { width: 1440, height: 900, deviceScaleFactor: 1, mobile: false })
+    const code = await createLiveWorkspace(page, root)
+    const token = randomBytes(32).toString('base64url')
+    const lead = await submitJoinRequest(root, code, 'Lead', token)
+    await page.eval('window.dispatchEvent(new Event("visibilitychange"))')
+    await page.waitFor(`document.querySelector('[data-action="approve"][data-id="${lead.id}"]')`)
+    await page.eval(`document.querySelector('[data-action="approve"][data-id="${lead.id}"]').click()`)
+    await page.waitFor('!document.querySelector(".requests")')
+
+    const call = (path, body, method = 'POST') => page.eval(`(async () => {
+      const r = await fetch(${JSON.stringify(root + '/api/' + path)}, {
+        method: ${JSON.stringify(method)}, headers: { 'Content-Type': 'application/json' }, body: ${JSON.stringify(JSON.stringify(body))}
+      })
+      if (!r.ok) throw Error(await r.text())
+      return r.json()
+    })()`)
+    // Create two stages under working: one matching state name ("In progress") and one distinct ("Coding").
+    const sameStage = await call('stages', { status: 'working', name: 'In progress' })
+    const diffStage = await call('stages', { status: 'working', name: 'Coding' })
+    const plainCard = await call('cards', { title: 'Plain working card', assignee: lead.id, status: 'working', description: 'Line '.repeat(180) })
+    const sameStageCard = await call('cards', { title: 'Same-name stage card', assignee: lead.id, status: 'working', stage: sameStage.id })
+    const diffStageCard = await call('cards', { title: 'Distinct stage card', assignee: lead.id, status: 'working', stage: diffStage.id })
+    const notedCard = await call('cards', { title: 'Noted working card', assignee: lead.id, status: 'working' })
+    await fetch(`${root}/api/cards/${notedCard.id}`, {
+      method: 'PATCH',
+      headers: { Authorization: 'Bearer ' + token, 'Content-Type': 'application/json' },
+      body: JSON.stringify({ revision: notedCard.revision, activity: 'Checking layout' }),
+    })
+    await page.eval('window.dispatchEvent(new Event("visibilitychange"))')
+    await page.waitFor(`document.querySelector('.card[data-id="${notedCard.id}"] .live-line')`)
+
+    // D4: omit duplicate "In progress" activity line on Board and List when no note & stage matches state (or unstaged),
+    // keep it when stage has a distinct name or when a real activity note is set.
+    for (const view of ['board', 'list']) {
+      await page.eval(`document.querySelector('.tabs [data-action=${view}]').click()`)
+      await page.waitFor(`document.querySelector('[data-action=edit][data-id="${notedCard.id}"] .live-line')`)
+      const d4 = await page.eval(`(() => {
+        const line = id => document.querySelector('[data-action=edit][data-id="' + id + '"] .live-line')?.textContent?.trim() || null
+        return {
+          plain: line(${JSON.stringify(plainCard.id)}),
+          sameStage: line(${JSON.stringify(sameStageCard.id)}),
+          diffStage: line(${JSON.stringify(diffStageCard.id)}),
+          noted: line(${JSON.stringify(notedCard.id)}),
+        }
+      })()`)
+      assert.equal(d4.plain, null, `D4 unstaged card without note must omit .live-line on ${view}: ${JSON.stringify(d4)}`)
+      assert.equal(d4.sameStage, null, `D4 same-name stage card without note must omit .live-line on ${view}: ${JSON.stringify(d4)}`)
+      assert.equal(d4.diffStage, 'In progress', `D4 distinct stage card without note keeps .live-line on ${view}: ${JSON.stringify(d4)}`)
+      assert.match(d4.noted || '', /^Checking layout · /, `D4 noted card keeps activity on ${view}: ${JSON.stringify(d4)}`)
+    }
+
+    // D3: Sticky .form-end keeps primary button visible in long Settings dialog (1440x900) and Edit card dialog (390x844).
+    await page.eval('document.querySelector("[data-action=settings]").click()')
+    await page.waitFor('!document.querySelector("#shade").hidden && document.querySelector("#dialog .form-end .primary")')
+    const settingsSticky = await page.eval(`(() => {
+      const d = document.querySelector('#dialog')
+      const dr = d.getBoundingClientRect()
+      const fe = d.querySelector('.form-end')
+      const fr = fe.getBoundingClientRect()
+      const br = fe.querySelector('.primary').getBoundingClientRect()
+      return {
+        position: getComputedStyle(fe).position,
+        overflows: d.scrollHeight > d.clientHeight,
+        inDialog: br.top >= dr.top && br.bottom <= dr.bottom + 1,
+        inViewport: br.bottom <= window.innerHeight + 1,
+        footerBottom: Math.round(fr.bottom),
+        dialogBottom: Math.round(dr.bottom),
+      }
+    })()`)
+    assert.equal(settingsSticky.position, 'sticky', JSON.stringify(settingsSticky))
+    assert.equal(settingsSticky.inDialog, true, `D3 Settings primary hidden below dialog at 1440x900: ${JSON.stringify(settingsSticky)}`)
+    assert.equal(settingsSticky.inViewport, true, `D3 Settings primary hidden below viewport at 1440x900: ${JSON.stringify(settingsSticky)}`)
+    await page.press('Escape')
+    await page.waitFor('document.querySelector("#shade").hidden')
+
+    await page.cdp('Emulation.setDeviceMetricsOverride', { width: 390, height: 844, deviceScaleFactor: 1, mobile: true })
+    await page.eval('document.querySelector(".tabs [data-action=board]").click()')
+    await page.waitFor(`document.querySelector('.card[data-id="${plainCard.id}"]')`)
+    await page.eval(`document.querySelector('.card[data-id="${plainCard.id}"]').click()`)
+    await page.waitFor('!document.querySelector("#shade").hidden && document.querySelector("#dialog .form-end .primary")')
+    const cardSticky = await page.eval(`(() => {
+      const d = document.querySelector('#dialog')
+      const dr = d.getBoundingClientRect()
+      const br = d.querySelector('.form-end .primary').getBoundingClientRect()
+      const overflows = d.scrollHeight > d.clientHeight
+      d.scrollTop = 120
+      const brScrolled = d.querySelector('.form-end .primary').getBoundingClientRect()
+      return {
+        overflows,
+        inDialogAtTop: br.top >= dr.top && br.bottom <= dr.bottom + 1 && br.bottom <= window.innerHeight + 1,
+        inDialogScrolled: brScrolled.top >= dr.top && brScrolled.bottom <= dr.bottom + 1 && brScrolled.bottom <= window.innerHeight + 1,
+      }
+    })()`)
+    assert.equal(cardSticky.overflows, true, JSON.stringify(cardSticky))
+    assert.equal(cardSticky.inDialogAtTop, true, `D3 Card editor primary hidden at top on 390px: ${JSON.stringify(cardSticky)}`)
+    assert.equal(cardSticky.inDialogScrolled, true, `D3 Card editor primary hidden while scrolled on 390px: ${JSON.stringify(cardSticky)}`)
+    await page.press('Escape')
+    await page.waitFor('document.querySelector("#shade").hidden')
+
+    // D5: Single-line horizontally scrollable tabs at 390px and 320px with edge cues and selected tab always in view.
+    for (const [width, height] of [[390, 844], [320, 568]]) {
+      await page.cdp('Emulation.setDeviceMetricsOverride', { width, height, deviceScaleFactor: 1, mobile: true })
+      await page.eval('document.querySelector(".tabs [data-action=board]").click()')
+      await page.waitFor('document.querySelector(".tabs [data-action=board][aria-pressed=true]")')
+      const boardState = await page.eval(`(() => {
+        const tabsEl = document.querySelector('.tabs')
+        const tr = tabsEl.getBoundingClientRect()
+        const btns = [...tabsEl.querySelectorAll('button')]
+        const tops = new Set(btns.map(b => Math.round(b.getBoundingClientRect().top)))
+        const active = tabsEl.querySelector('[aria-pressed="true"]').getBoundingClientRect()
+        const firstCard = document.querySelector('.card')?.getBoundingClientRect()
+        return {
+          singleRow: tops.size === 1,
+          tabsHeight: Math.round(tr.height),
+          overflows: tabsEl.scrollWidth > tabsEl.clientWidth + 1,
+          moreStart: tabsEl.hasAttribute('data-more-start'),
+          moreEnd: tabsEl.hasAttribute('data-more-end'),
+          maskImage: getComputedStyle(tabsEl).maskImage,
+          fadeStart: parseFloat(getComputedStyle(tabsEl).getPropertyValue('--tab-fade-start')),
+          fadeEnd: parseFloat(getComputedStyle(tabsEl).getPropertyValue('--tab-fade-end')),
+          activeVisible: active.left >= tr.left - 1 && active.right <= tr.right + 1,
+          cardTop: firstCard ? Math.round(firstCard.top) : null,
+          docOverflow: document.documentElement.scrollWidth > document.documentElement.clientWidth,
+        }
+      })()`)
+      assert.equal(boardState.singleRow, true, `D5 tabs wrapped at ${width}px: ${JSON.stringify(boardState)}`)
+      assert.ok(boardState.tabsHeight <= 60, `D5 tabs height expected single row <=60px at ${width}px: ${JSON.stringify(boardState)}`)
+      assert.equal(boardState.overflows, true, `D5 expected horizontal scroll on 6 tabs at ${width}px: ${JSON.stringify(boardState)}`)
+      assert.equal(boardState.moreStart, false, JSON.stringify(boardState))
+      assert.equal(boardState.moreEnd, true, `D5 expected right-edge overflow cue on Board at ${width}px: ${JSON.stringify(boardState)}`)
+      assert.notEqual(boardState.maskImage, 'none', `D5 expected edge fade mask at ${width}px: ${JSON.stringify(boardState)}`)
+      assert.equal(boardState.fadeStart, 0, `D5 left fade should be 0 at start on ${width}px: ${JSON.stringify(boardState)}`)
+      assert.ok(boardState.fadeEnd >= 16, `D5 right fade should be visible at start on ${width}px: ${JSON.stringify(boardState)}`)
+      assert.equal(boardState.activeVisible, true, JSON.stringify(boardState))
+      assert.equal(boardState.docOverflow, false, JSON.stringify(boardState))
+      if (width === 390) {
+        assert.ok(boardState.cardTop !== null && boardState.cardTop < 760, `D5 first card should appear well above fold at 390px: ${JSON.stringify(boardState)}`)
+      }
+
+      // Click last tab (Links): scrolls into view, left cue appears, right cue clears.
+      await page.eval('document.querySelector(".tabs [data-action=links]").click()')
+      await page.waitFor('document.querySelector(".tabs [data-action=links][aria-pressed=true]")')
+      const linksState = await page.eval(`(() => {
+        const tabsEl = document.querySelector('.tabs')
+        const tr = tabsEl.getBoundingClientRect()
+        const active = tabsEl.querySelector('[aria-pressed="true"]').getBoundingClientRect()
+        return {
+          activeVisible: active.left >= tr.left - 1 && active.right <= tr.right + 1,
+          moreStart: tabsEl.hasAttribute('data-more-start'),
+          moreEnd: tabsEl.hasAttribute('data-more-end'),
+          fadeStart: parseFloat(getComputedStyle(tabsEl).getPropertyValue('--tab-fade-start')),
+          fadeEnd: parseFloat(getComputedStyle(tabsEl).getPropertyValue('--tab-fade-end')),
+        }
+      })()`)
+      assert.equal(linksState.activeVisible, true, `D5 Links tab not scrolled into view at ${width}px: ${JSON.stringify(linksState)}`)
+      assert.equal(linksState.moreStart, true, `D5 expected left-edge cue on Links at ${width}px: ${JSON.stringify(linksState)}`)
+      assert.equal(linksState.moreEnd, false, `D5 right-edge cue should clear at end on Links at ${width}px: ${JSON.stringify(linksState)}`)
+      assert.ok(linksState.fadeStart >= 16, `D5 left fade should be visible on Links at ${width}px: ${JSON.stringify(linksState)}`)
+      assert.equal(linksState.fadeEnd, 0, `D5 right fade should be 0 on Links at ${width}px: ${JSON.stringify(linksState)}`)
+    }
   })
 })
