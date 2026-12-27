@@ -4159,29 +4159,48 @@ test('live activity on the dashboard', async t => {
       assert.match(d4.noted || '', /^Checking layout · /, `D4 noted card keeps activity on ${view}: ${JSON.stringify(d4)}`)
     }
 
-    // D3: Sticky .form-end keeps primary button visible in long Settings dialog (1440x900) and Edit card dialog (390x844).
-    await page.eval('document.querySelector("[data-action=settings]").click()')
-    await page.waitFor('!document.querySelector("#shade").hidden && document.querySelector("#dialog .form-end .primary")')
-    const settingsSticky = await page.eval(`(() => {
-      const d = document.querySelector('#dialog')
-      const dr = d.getBoundingClientRect()
-      const fe = d.querySelector('.form-end')
-      const fr = fe.getBoundingClientRect()
-      const br = fe.querySelector('.primary').getBoundingClientRect()
-      return {
-        position: getComputedStyle(fe).position,
-        overflows: d.scrollHeight > d.clientHeight,
-        inDialog: br.top >= dr.top && br.bottom <= dr.bottom + 1,
-        inViewport: br.bottom <= window.innerHeight + 1,
-        footerBottom: Math.round(fr.bottom),
-        dialogBottom: Math.round(dr.bottom),
-      }
-    })()`)
-    assert.equal(settingsSticky.position, 'sticky', JSON.stringify(settingsSticky))
-    assert.equal(settingsSticky.inDialog, true, `D3 Settings primary hidden below dialog at 1440x900: ${JSON.stringify(settingsSticky)}`)
-    assert.equal(settingsSticky.inViewport, true, `D3 Settings primary hidden below viewport at 1440x900: ${JSON.stringify(settingsSticky)}`)
-    await page.press('Escape')
-    await page.waitFor('document.querySelector("#shade").hidden')
+    // D3: Sticky .form-end keeps primary button visible in long Settings dialog (1440x900) and Edit card dialog (390x844),
+    // and #notice never overlaps any button of #dialog .form-end at 1440x900 or 390x844.
+    for (const [width, height] of [[1440, 900], [390, 844]]) {
+      await page.cdp('Emulation.setDeviceMetricsOverride', { width, height, deviceScaleFactor: 1, mobile: width < 640 })
+      await page.eval('document.querySelector("[data-action=settings]").click()')
+      await page.waitFor('!document.querySelector("#shade").hidden && document.querySelector("#dialog .form-end .primary")')
+      const settingsSticky = await page.eval(`(async () => {
+        const d = document.querySelector('#dialog')
+        const dr = d.getBoundingClientRect()
+        const fe = d.querySelector('.form-end')
+        const fr = fe.getBoundingClientRect()
+        const br = fe.querySelector('.primary').getBoundingClientRect()
+        const noticeEl = document.querySelector('#notice')
+        noticeEl.textContent = 'Workshop settings notice check.'
+        noticeEl.hidden = false
+        await new Promise(r => requestAnimationFrame(() => requestAnimationFrame(r)))
+        const nr = noticeEl.getBoundingClientRect()
+        const btns = [...fe.querySelectorAll('button,a')].map(b => b.getBoundingClientRect())
+        const overlapsAnyButton = btns.some(r => !(nr.bottom <= r.top || nr.top >= r.bottom || nr.right <= r.left || nr.left >= r.right))
+        const overlapsFooter = !(nr.bottom <= fr.top || nr.top >= fr.bottom || nr.right <= fr.left || nr.left >= fr.right)
+        noticeEl.hidden = true
+        return {
+          position: getComputedStyle(fe).position,
+          overflows: d.scrollHeight > d.clientHeight,
+          inDialog: br.top >= dr.top && br.bottom <= dr.bottom + 1,
+          inViewport: br.bottom <= window.innerHeight + 1,
+          noticeVisible: nr.height > 0 && nr.top >= 0 && nr.bottom <= window.innerHeight + 1,
+          overlapsAnyButton,
+          overlapsFooter,
+          noticeBottom: Math.round(nr.bottom),
+          footerTop: Math.round(fr.top),
+        }
+      })()`)
+      assert.equal(settingsSticky.position, 'sticky', JSON.stringify(settingsSticky))
+      assert.equal(settingsSticky.inDialog, true, `D3 Settings primary hidden below dialog at ${width}x${height}: ${JSON.stringify(settingsSticky)}`)
+      assert.equal(settingsSticky.inViewport, true, `D3 Settings primary hidden below viewport at ${width}x${height}: ${JSON.stringify(settingsSticky)}`)
+      assert.equal(settingsSticky.noticeVisible, true, `D3 #notice must remain visible in viewport at ${width}x${height}: ${JSON.stringify(settingsSticky)}`)
+      assert.equal(settingsSticky.overlapsAnyButton, false, `D3 #notice overlapped dialog footer button at ${width}x${height}: ${JSON.stringify(settingsSticky)}`)
+      assert.equal(settingsSticky.overlapsFooter, false, `D3 #notice overlapped dialog footer at ${width}x${height}: ${JSON.stringify(settingsSticky)}`)
+      await page.press('Escape')
+      await page.waitFor('document.querySelector("#shade").hidden')
+    }
 
     await page.cdp('Emulation.setDeviceMetricsOverride', { width: 390, height: 844, deviceScaleFactor: 1, mobile: true })
     await page.eval('document.querySelector(".tabs [data-action=board]").click()')
@@ -4249,7 +4268,7 @@ test('live activity on the dashboard', async t => {
 
       // Click last tab (Links): scrolls into view, left cue appears, right cue clears.
       await page.eval('document.querySelector(".tabs [data-action=links]").click()')
-      await page.waitFor('document.querySelector(".tabs [data-action=links][aria-pressed=true]")')
+      await page.waitFor('document.querySelector(".tabs [data-action=links][aria-pressed=true]") && document.querySelector(".shared-links h3")')
       const linksState = await page.eval(`(() => {
         const tabsEl = document.querySelector('.tabs')
         const tr = tabsEl.getBoundingClientRect()
@@ -4267,6 +4286,55 @@ test('live activity on the dashboard', async t => {
       assert.equal(linksState.moreEnd, false, `D5 right-edge cue should clear at end on Links at ${width}px: ${JSON.stringify(linksState)}`)
       assert.ok(linksState.fadeStart >= 16, `D5 left fade should be visible on Links at ${width}px: ${JSON.stringify(linksState)}`)
       assert.equal(linksState.fadeEnd, 0, `D5 right fade should be 0 on Links at ${width}px: ${JSON.stringify(linksState)}`)
+
+      // Focus ring on first and last tab lies fully inside .tabs without clipping on top, bottom, or outer sides.
+      if (width === 390) {
+        const tabTo = async selector => {
+          await page.focus('.heading .switch')
+          for (let i = 0; i < 16; i++) {
+            await page.press('Tab')
+            const hit = await page.eval(`document.activeElement === document.querySelector(${JSON.stringify(selector)})`)
+            if (hit) break
+          }
+          await page.eval('new Promise(r => requestAnimationFrame(() => requestAnimationFrame(r)))')
+          return page.eval(`(() => {
+            const tabsEl = document.querySelector('.tabs')
+            const tr = tabsEl.getBoundingClientRect()
+            const btn = document.querySelector(${JSON.stringify(selector)})
+            const br = btn.getBoundingClientRect()
+            const s = getComputedStyle(btn)
+            const ow = parseFloat(s.outlineWidth) || 0
+            const oo = parseFloat(s.outlineOffset) || 0
+            const reach = ow + oo
+            return {
+              focused: document.activeElement === btn,
+              focusVisible: btn.matches(':focus-visible'),
+              outlineStyle: s.outlineStyle,
+              ow,
+              oo,
+              ringLeft: br.left - reach,
+              ringRight: br.right + reach,
+              ringTop: br.top - reach,
+              ringBottom: br.bottom + reach,
+              barLeft: tr.left,
+              barRight: tr.right,
+              barTop: tr.top,
+              barBottom: tr.bottom,
+            }
+          })()`)
+        }
+        for (const [label, sel] of [['first', '.tabs button:first-child'], ['last', '.tabs button:last-child']]) {
+          const r = await tabTo(sel)
+          assert.equal(r.focused, true, `D5 ${label} tab did not focus: ${JSON.stringify(r)}`)
+          assert.equal(r.focusVisible, true, `D5 ${label} tab did not match :focus-visible: ${JSON.stringify(r)}`)
+          assert.equal(r.outlineStyle, 'solid', `D5 ${label} tab missing solid focus ring: ${JSON.stringify(r)}`)
+          assert.ok(r.ow >= 2, `D5 ${label} tab outline width too small: ${JSON.stringify(r)}`)
+          assert.ok(r.ringLeft >= r.barLeft - 0.5, `D5 ${label} tab focus ring clipped on left: ${JSON.stringify(r)}`)
+          assert.ok(r.ringRight <= r.barRight + 0.5, `D5 ${label} tab focus ring clipped on right: ${JSON.stringify(r)}`)
+          assert.ok(r.ringTop >= r.barTop - 0.5, `D5 ${label} tab focus ring clipped on top: ${JSON.stringify(r)}`)
+          assert.ok(r.ringBottom <= r.barBottom + 0.5, `D5 ${label} tab focus ring clipped on bottom: ${JSON.stringify(r)}`)
+        }
+      }
     }
   })
 })

@@ -122,12 +122,39 @@ async function api(path, method='GET', data, cohort=selected) {
   if (!response.ok) throw Object.assign(new Error(body.error || 'Could not reach your workshop. Please retry.'),{status:response.status})
   return body
 }
+function syncNoticePosition() {
+  const el = $('#notice')
+  if (!el || el.hidden) {
+    el?.style.removeProperty('--notice-bottom')
+    return
+  }
+  el.style.removeProperty('--notice-bottom')
+  if (shade.hidden) return
+  const footer = $('#dialog .form-end')
+  if (!footer) return
+  const nr = el.getBoundingClientRect()
+  const fr = footer.getBoundingClientRect()
+  if (!fr.height || !nr.height) return
+  const gap = 12
+  if (nr.top < fr.bottom + gap && nr.bottom > fr.top - gap) {
+    const lift = Math.ceil(window.innerHeight - fr.top + gap)
+    el.style.setProperty('--notice-bottom', Math.min(lift, Math.max(0, window.innerHeight - nr.height - gap)) + 'px')
+  }
+}
 function notice(message) {
   const el = $('#notice')
   el.textContent = message
   el.hidden = false
+  syncNoticePosition()
   clearTimeout(timer)
-  timer = setTimeout(() => el.hidden = true, 5500)
+  timer = setTimeout(() => {
+    el.hidden = true
+    el.style.removeProperty('--notice-bottom')
+  }, 5500)
+}
+if (typeof MutationObserver === 'function') {
+  const el = $('#notice')
+  if (el) new MutationObserver(syncNoticePosition).observe(el, { attributes: true, attributeFilter: ['hidden'] })
 }
 function report(error) {
   if (shade.hidden) return notice(error.message)
@@ -206,6 +233,17 @@ let observedTabs
 const tabsResize = typeof ResizeObserver === 'function' ? new ResizeObserver(entries => {
   for (const entry of entries) syncTabsStrip(entry.target)
 }) : null
+function revealTab(tabsEl, btn) {
+  if (!tabsEl || !btn || tabsEl.scrollWidth <= tabsEl.clientWidth + 1) return
+  const pad = 32
+  const tr = tabsEl.getBoundingClientRect()
+  const ar = btn.getBoundingClientRect()
+  const left = ar.left - tr.left + tabsEl.scrollLeft
+  const right = left + ar.width
+  const max = tabsEl.scrollWidth - tabsEl.clientWidth
+  if (left < tabsEl.scrollLeft + pad) tabsEl.scrollLeft = Math.max(0, left - pad)
+  else if (right > tabsEl.scrollLeft + tabsEl.clientWidth - pad) tabsEl.scrollLeft = Math.min(max, right - tabsEl.clientWidth + pad)
+}
 function syncTabsStrip(tabsEl, prevLeft) {
   if (!tabsEl) return
   const updateEdges = () => {
@@ -214,21 +252,18 @@ function syncTabsStrip(tabsEl, prevLeft) {
     tabsEl.toggleAttribute('data-more-end', max > 1 && tabsEl.scrollLeft < max - 1)
   }
   if (typeof prevLeft === 'number' && prevLeft > 0) tabsEl.scrollLeft = prevLeft
-  const active = tabsEl.querySelector('[aria-pressed="true"]')
-  if (active && tabsEl.scrollWidth > tabsEl.clientWidth + 1) {
-    const pad = 32
-    const tr = tabsEl.getBoundingClientRect()
-    const ar = active.getBoundingClientRect()
-    const left = ar.left - tr.left + tabsEl.scrollLeft
-    const right = left + ar.width
-    const max = tabsEl.scrollWidth - tabsEl.clientWidth
-    if (left < tabsEl.scrollLeft + pad) tabsEl.scrollLeft = Math.max(0, left - pad)
-    else if (right > tabsEl.scrollLeft + tabsEl.clientWidth - pad) tabsEl.scrollLeft = Math.min(max, right - tabsEl.clientWidth + pad)
-  }
+  const focused = tabsEl.contains(document.activeElement) ? document.activeElement.closest('button') : null
+  revealTab(tabsEl, focused || tabsEl.querySelector('[aria-pressed="true"]'))
   updateEdges()
   if (!tabsEl._edgeBound) {
     tabsEl._edgeBound = true
     tabsEl.addEventListener('scroll', updateEdges, { passive: true })
+    tabsEl.addEventListener('focusin', e => {
+      const btn = e.target?.closest?.('button')
+      if (!btn || !tabsEl.contains(btn)) return
+      revealTab(tabsEl, btn)
+      updateEdges()
+    })
   }
   if (tabsResize && observedTabs !== tabsEl) {
     if (observedTabs) tabsResize.unobserve(observedTabs)
@@ -239,7 +274,10 @@ function syncTabsStrip(tabsEl, prevLeft) {
 window.addEventListener('resize', () => {
   syncModalGutter()
   syncTabsStrip(desk.querySelector('.tabs'))
+  syncNoticePosition()
 })
+$('#dialog')?.addEventListener('scroll', () => { if (!$('#notice').hidden) syncNoticePosition() }, { passive: true })
+$('#dialog')?.addEventListener('toggle', () => { if (!$('#notice').hidden) syncNoticePosition() }, true)
 function close(restore = true) {
   if (shade.hidden) return
   leave()
@@ -251,6 +289,7 @@ function close(restore = true) {
   $('#home-details').inert = false
   document.body.classList.remove('modal')
   document.documentElement.style.removeProperty('--hf-sb')
+  syncNoticePosition()
   if (restore) findOpener(target)?.focus()
 }
 function show(title, markup, trigger) {
@@ -269,6 +308,7 @@ function show(title, markup, trigger) {
   $('#home-details').inert = true
   document.body.classList.add('modal')
   $('#dialog').scrollTop = 0
+  syncNoticePosition()
   ;(contents.querySelector('input,textarea') || $('#dialog')).focus()
 }
 $('#close').onclick = () => close()

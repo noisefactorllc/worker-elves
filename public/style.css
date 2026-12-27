@@ -511,14 +511,15 @@ input[type=checkbox]{width:18px;height:18px;margin:var(--hf-space-1) 0 0;flex:no
 .switch-qr-code{inline-size:min(100%,196px);aspect-ratio:1;border:var(--hf-border-width) solid var(--hf-border-subtle);border-radius:var(--hf-radius);overflow:hidden}
 .switch-qr-code svg{display:block;inline-size:100%;block-size:100%;stroke:none;forced-color-adjust:none}
 @media(max-width:640px){.switch-qr{display:none}}
-#notice{position:fixed;z-index:7;bottom:var(--hf-space-4-half);background:var(--hf-text-normal);color:var(--hf-bg-surface);padding:var(--hf-space-3) var(--hf-space-5);border-radius:var(--hf-radius-xl);left:50%;transform:translateX(-50%);width:max-content;max-width:95vw}
+#notice{position:fixed;z-index:7;bottom:var(--notice-bottom,var(--hf-space-4-half));background:var(--hf-text-normal);color:var(--hf-bg-surface);padding:var(--hf-space-3) var(--hf-space-5);border-radius:var(--hf-radius-xl);left:50%;transform:translateX(-50%);width:max-content;max-width:95vw}
 @media(max-width:690px){
-  .tabs{flex-wrap:nowrap;width:100%;max-width:100%;overflow-x:auto;overscroll-behavior-x:contain;scroll-snap-type:inline proximity;scroll-padding-inline:var(--hf-space-8);scrollbar-width:none;border-radius:var(--hf-radius-pill);gap:var(--hf-space-1);--tab-fade-dir:right;--tab-fade-start-pos:0;--tab-fade-end-pos:100%;mask:linear-gradient(currentColor,currentColor) no-clip subtract,linear-gradient(to var(--tab-fade-dir),currentColor,transparent) var(--tab-fade-start-pos) 0 / var(--tab-fade-start) 100% no-repeat no-clip,linear-gradient(to var(--tab-fade-dir),transparent,currentColor) var(--tab-fade-end-pos) 0 / var(--tab-fade-end) 100% no-repeat no-clip}
+  .tabs{flex-wrap:nowrap;width:100%;max-width:100%;overflow-x:auto;overscroll-behavior-x:contain;scroll-snap-type:inline proximity;scroll-padding-inline:var(--hf-space-8);scrollbar-width:none;border-radius:var(--hf-radius-pill);padding:var(--hf-space-1-half);gap:var(--hf-space-1);--tab-fade-dir:right;--tab-fade-start-pos:0;--tab-fade-end-pos:100%;mask:linear-gradient(currentColor,currentColor) no-clip subtract,linear-gradient(to var(--tab-fade-dir),currentColor,transparent) var(--tab-fade-start-pos) 0 / var(--tab-fade-start) 100% no-repeat no-clip,linear-gradient(to var(--tab-fade-dir),transparent,currentColor) var(--tab-fade-end-pos) 0 / var(--tab-fade-end) 100% no-repeat no-clip}
   .tabs[data-more-start]{--tab-fade-start:var(--hf-space-8)}
   .tabs[data-more-end]{--tab-fade-end:var(--hf-space-8)}
   .tabs:dir(rtl){--tab-fade-dir:left;--tab-fade-start-pos:100%;--tab-fade-end-pos:0}
   .tabs::-webkit-scrollbar{display:none}
   .tabs button{flex:none;scroll-snap-align:start;font-size:var(--hf-size-base);padding:var(--hf-space-2) var(--hf-space-3);min-block-size:var(--hf-touch-min);white-space:nowrap}
+  #desk .tabs button:focus-visible{outline-offset:var(--hf-border-width)}
   .tools .primary{padding:var(--hf-space-2) var(--hf-space-3);font-size:var(--hf-size-base)}
   .cohort-tools{gap:var(--hf-space-1) var(--hf-space-3-half)}
   .tools .cohort-tools:has([data-action=new],[data-action=new-skill]){width:100%;justify-content:space-between}
@@ -565,7 +566,7 @@ input[type=checkbox]{width:18px;height:18px;margin:var(--hf-space-1) 0 0;flex:no
   .overview-idle{margin-top:var(--hf-space-1)}
   .lane h2.status{padding-block:var(--hf-space-1-half)}
   .lane li{margin-top:var(--hf-space-1)}
-  .tabs{gap:var(--hf-space-1);padding:var(--hf-space-1)}
+  .tabs{gap:var(--hf-space-1);padding:var(--hf-space-1-half)}
   .tabs button{padding-inline:var(--hf-space-2-half)}
   .tools .primary{padding-inline:var(--hf-space-2-half)}
 }
