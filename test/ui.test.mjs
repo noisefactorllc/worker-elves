@@ -3696,23 +3696,58 @@ test('live activity on the dashboard', async t => {
 
     // B2 & B4: Row lists start at 0px relative to box heading across List, Workshop (Agents), Record, Skills;
     // Record search input has 16px gap to first row (matching Skills).
+    await page.waitFor('document.documentElement.dataset.renderer === "noisemaker" || document.documentElement.dataset.renderer === "unavailable"')
     for (const [width, height] of [[1440, 900], [390, 844]]) {
       await page.cdp('Emulation.setDeviceMetricsOverride', { width, height, deviceScaleFactor: 1, mobile: width < 640 })
       const checks = [
         ['list', '.sheet.board .sort', '.sheet.board .row'],
-        ['team', '.sheet h2', 'li.person.agent > div'],
+        ['team', '.sheet h2', 'li.person.agent'],
         ['record', '.sheet.record h2', '.sheet.record .row'],
         ['skills', '.sheet.skills h2', '.sheet.skills .row'],
       ]
       for (const [view, headSel, rowSel] of checks) {
         await page.eval(`document.querySelector('[data-action=${view}]').click()`)
         await page.waitFor(`document.querySelector(${JSON.stringify(rowSel)})`)
-        const inset = await page.eval(`(() => {
-          const h = document.querySelector(${JSON.stringify(headSel)}).getBoundingClientRect()
-          const r = document.querySelector(${JSON.stringify(rowSel)}).getBoundingClientRect()
-          return Math.round((r.left - h.left) * 10) / 10
-        })()`)
-        assert.ok(Math.abs(inset) <= 1, `B2 ${view} row inset expected 0px at ${width}px, got ${inset}`)
+        if (view === 'team') {
+          const measureAgentRow = () => page.eval(`(() => {
+            const h = document.querySelector(${JSON.stringify(headSel)}).getBoundingClientRect()
+            const row = document.querySelector(${JSON.stringify(rowSel)})
+            const avatar = row.querySelector(':scope > .avatar-slot, :scope > canvas.elf')
+            const avatarRect = avatar ? avatar.getBoundingClientRect() : null
+            const hasAvatar = Boolean(avatarRect && avatarRect.width > 0)
+            const textRect = row.querySelector(':scope > div').getBoundingClientRect()
+            const firstLeft = hasAvatar ? avatarRect.left : textRect.left
+            return {
+              renderer: document.documentElement.dataset.renderer,
+              hasAvatar,
+              inset: Math.round((firstLeft - h.left) * 10) / 10,
+              avatarGap: hasAvatar ? Math.round((textRect.left - avatarRect.right) * 10) / 10 : null,
+            }
+          })()`)
+          const initial = await measureAgentRow()
+          assert.ok(Math.abs(initial.inset) <= 1, `B2 team row inset expected 0px at ${width}px: ${JSON.stringify(initial)}`)
+          if (initial.hasAvatar) {
+            assert.ok(Math.abs(initial.avatarGap - 12) <= 1, `B2 team avatar gap expected 12px at ${width}px: ${JSON.stringify(initial)}`)
+          }
+          const origRenderer = await page.eval('document.documentElement.dataset.renderer')
+          for (const renderer of ['noisemaker', 'unavailable']) {
+            await page.eval(`document.documentElement.dataset.renderer = ${JSON.stringify(renderer)}`)
+            const row = await measureAgentRow()
+            assert.equal(row.hasAvatar, renderer === 'noisemaker', `B2 team expected avatar=${renderer === 'noisemaker'} at ${width}px: ${JSON.stringify(row)}`)
+            assert.ok(Math.abs(row.inset) <= 1, `B2 team row inset expected 0px at ${width}px (${renderer}): ${JSON.stringify(row)}`)
+            if (row.hasAvatar) {
+              assert.ok(Math.abs(row.avatarGap - 12) <= 1, `B2 team avatar gap expected 12px at ${width}px (${renderer}): ${JSON.stringify(row)}`)
+            }
+          }
+          await page.eval(`document.documentElement.dataset.renderer = ${JSON.stringify(origRenderer)}`)
+        } else {
+          const inset = await page.eval(`(() => {
+            const h = document.querySelector(${JSON.stringify(headSel)}).getBoundingClientRect()
+            const r = document.querySelector(${JSON.stringify(rowSel)}).getBoundingClientRect()
+            return Math.round((r.left - h.left) * 10) / 10
+          })()`)
+          assert.ok(Math.abs(inset) <= 1, `B2 ${view} row inset expected 0px at ${width}px, got ${inset}`)
+        }
       }
       await page.eval('document.querySelector("[data-action=record]").click()')
       await page.waitFor('document.querySelector("#record-search") && document.querySelector(".sheet.record ul")')
