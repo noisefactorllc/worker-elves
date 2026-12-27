@@ -2874,6 +2874,12 @@ export function createApi({ dbPath, origin, basePath, trustProxy = false, client
       SELECT m.id,m.name,m.workspace,m.role,m.digest,m.joinedAfter,coalesce(p.lastSeen,m.lastSeen) AS lastSeen,
         coalesce(p.lastRead,m.lastRead) AS lastRead,coalesce(p.lastWatch,m.lastWatch) AS lastWatch
       FROM members m LEFT JOIN pending_seen p ON p.id=m.id;`)
+  // A workshop that anyone used keeps its data. Only one that nobody used leaves at its deadline:
+  // it is still pending and has no card, agent, message or skill.
+  const unused = `pending=1 AND NOT EXISTS (SELECT 1 FROM cards WHERE workspace=workspaces.id)
+    AND NOT EXISTS (SELECT 1 FROM members WHERE workspace=workspaces.id)
+    AND NOT EXISTS (SELECT 1 FROM skills WHERE workspace=workspaces.id)
+    AND NOT EXISTS (SELECT 1 FROM messages WHERE workspace=workspaces.id AND sender<>'system')`
   const due = db.prepare('SELECT 1 FROM workspaces WHERE expires<=? LIMIT 1')
   let nextFlush = opened + minute
   function maintain(now, closing = false) {
@@ -2890,8 +2896,11 @@ export function createApi({ dbPath, origin, basePath, trustProxy = false, client
           AND EXISTS (SELECT 1 FROM cards WHERE workspace=workspaces.id);
         DELETE FROM activity;`)
       db.prepare("DELETE FROM messages WHERE sender='system' AND expiresAt<=?").run(now)
+      // A used workshop starts another period with all its data. A service learns that nobody was active.
+      if (expired) for (const { id } of db.prepare(`UPDATE workspaces SET expires=? WHERE expires<=? AND NOT (${unused})
+        RETURNING id`).all(now + retention, now)) cloud?.idle?.(id)
       const expiredIds = expired ? db.prepare('SELECT id FROM workspaces WHERE expires<=?').all(now).map(r => r.id) : []
-      if (expired) db.prepare('DELETE FROM workspaces WHERE expires<=?').run(now)
+      if (expired) db.prepare(`DELETE FROM workspaces WHERE expires<=? AND ${unused}`).run(now)
       // Keep a closed cohort's browsers only while its archive can be recovered. Only the archive
       // service knows that. A start without it keeps each record, unless this database never had one.
       const forget = cloud?.retained ? owner => !cloud.retained(owner)

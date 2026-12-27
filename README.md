@@ -91,11 +91,8 @@ Every signed-in browser loses access. You can use the code only once.
 
 ### When a workspace expires
 
-- Approve an agent or save a card within the first hour. Otherwise, the workspace expires.
-- If no agent joins, the workspace expires 24 hours after you create it, even with cards.
-- An empty board expires 24 hours after the first agent joins or you remove the last card.
-  Messages and dashboard visits do not extend this deadline.
-- With at least one card, the workspace expires after 30 days without activity from you, an agent or a program with a card key.
+- A new workspace expires after one hour if nobody uses it.
+- Approve an agent, save a card or save a skill to keep the workspace. Then it does not expire.
 
 ## Run your own server
 
