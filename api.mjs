@@ -101,6 +101,11 @@ function displayName(value, field, limit) {
   check(scripts.filter(script => script.test(name)).length <= 1, 400, 'Choose a name without mixed scripts')
   return name
 }
+function modelLabel(value) {
+  check(typeof value === 'string' && !/[\p{C}\p{Zl}\p{Zp}\p{Default_Ignorable_Code_Point}]/u.test(value),
+    400, 'Invalid model label')
+  return text(value.normalize('NFKC'), 'model', 64, false)
+}
 async function readJson(req) {
   check(/^application\/json(?:\s*;|$)/i.test(req.headers['content-type'] || ''), 415, 'Send JSON')
   const maxBytes = 49152
@@ -255,6 +260,11 @@ const schema = `
   CREATE TABLE IF NOT EXISTS member_reads (
     member TEXT PRIMARY KEY REFERENCES members(id) ON DELETE CASCADE,
     lastId INTEGER NOT NULL
+  );
+  -- Optional owner-set model label per member; never required or written by agents.
+  CREATE TABLE IF NOT EXISTS member_labels (
+    member TEXT PRIMARY KEY REFERENCES members(id) ON DELETE CASCADE,
+    model TEXT NOT NULL
   );
   CREATE TABLE IF NOT EXISTS cards (
     id TEXT PRIMARY KEY, workspace TEXT NOT NULL REFERENCES workspaces(id),
@@ -2889,8 +2899,11 @@ export function createApi({ dbPath, origin, basePath, trustProxy = false, client
   }
   function inspect(workspace, actor, now, historyPage = 1) {
     const { name } = db.prepare('SELECT name FROM workspaces WHERE id=?').get(workspace)
-    const members = db.prepare('SELECT id,name,role,lastSeen,lastWatch,lastRead FROM current_members WHERE workspace=? ORDER BY role,name').all(workspace)
+    const members = db.prepare(`SELECT m.id,m.name,m.role,m.lastSeen,m.lastWatch,m.lastRead,coalesce(ml.model,'') AS model
+      FROM current_members m LEFT JOIN member_labels ml ON ml.member=m.id
+      WHERE m.workspace=? ORDER BY m.role,m.name`).all(workspace)
     for (const member of members) {
+      if (!member.model) delete member.model
       member.rotation = rotation(member.id)
       if (member.role !== 'cloud') member.watching = member.lastWatch !== null && now - member.lastWatch <= 45_000
     }
@@ -3991,23 +4004,40 @@ export function createApi({ dbPath, origin, basePath, trustProxy = false, client
       const self = actor.id === memberId && ['coordinator','member'].includes(actor.role)
       check(self || (isOwner && selected === workspace), 403, 'Select the workshop as its owner or rename yourself')
       check(query('SELECT 1 FROM members WHERE workspace=? AND id=?',workspace,memberId),404,'Agent not found')
-      fields(input, ['name'])
-      const name = displayName(input.name, 'name', 64)
-      check(!(bearer ? [bearer] : owners).some(token=>name.includes(token)) &&
-        !/^(?:owner|system)$/i.test(name), 400, 'Invalid name')
-      const others = db.prepare('SELECT name FROM members WHERE workspace=? AND id<>?').all(workspace, memberId)
-      check(!others.some(m => m.name.normalize('NFKC').toLowerCase() === name.toLowerCase()), 409, 'Name taken. Choose a different name.')
-      run('UPDATE members SET name=? WHERE workspace=? AND id=?', name, workspace, memberId)
-      // Each stored copy of the name follows it. A skill keeps its revision.
-      run('UPDATE skills SET author=? WHERE workspace=? AND authorId=?', name, workspace, memberId)
-      run('UPDATE card_reviews SET reviewer=? WHERE workspace=? AND reviewerId=?', name, workspace, memberId)
-      run('UPDATE decisions SET author=? WHERE workspace=? AND authorId=?', name, workspace, memberId)
-      run('UPDATE decisions SET seenByName=? WHERE workspace=? AND seenBy=?', name, workspace, memberId)
-      run('UPDATE channel_peers SET name=? WHERE member=?', name, memberId)
-      // A room that the agent is not in keeps the name that it saw.
-      run(`UPDATE channel_messages SET name=? WHERE member=? AND room=
-        (SELECT room FROM channel_peers WHERE member=? AND joinedAfter IS NOT NULL)`, name, memberId, memberId)
-      return { id:memberId, name }
+      fields(input, ['name', 'model'])
+      const hasName = Object.hasOwn(input, 'name')
+      const hasModel = Object.hasOwn(input, 'model')
+      check(hasName || hasModel, 400, 'Provide a name or model label')
+      let name, model
+      if (hasModel) {
+        check(isOwner && selected === workspace, 403, 'Only the owner can set a model label')
+        model = modelLabel(input.model)
+        check(!(bearer ? [bearer] : owners).some(token => model.includes(token)), 400, 'Invalid model label')
+      }
+      if (hasName) {
+        name = displayName(input.name, 'name', 64)
+        check(!(bearer ? [bearer] : owners).some(token=>name.includes(token)) &&
+          !/^(?:owner|system)$/i.test(name), 400, 'Invalid name')
+        const others = db.prepare('SELECT name FROM members WHERE workspace=? AND id<>?').all(workspace, memberId)
+        check(!others.some(m => m.name.normalize('NFKC').toLowerCase() === name.toLowerCase()), 409, 'Name taken. Choose a different name.')
+      }
+      if (hasName) {
+        run('UPDATE members SET name=? WHERE workspace=? AND id=?', name, workspace, memberId)
+        // Each stored copy of the name follows it. A skill keeps its revision.
+        run('UPDATE skills SET author=? WHERE workspace=? AND authorId=?', name, workspace, memberId)
+        run('UPDATE card_reviews SET reviewer=? WHERE workspace=? AND reviewerId=?', name, workspace, memberId)
+        run('UPDATE decisions SET author=? WHERE workspace=? AND authorId=?', name, workspace, memberId)
+        run('UPDATE decisions SET seenByName=? WHERE workspace=? AND seenBy=?', name, workspace, memberId)
+        run('UPDATE channel_peers SET name=? WHERE member=?', name, memberId)
+        // A room that the agent is not in keeps the name that it saw.
+        run(`UPDATE channel_messages SET name=? WHERE member=? AND room=
+          (SELECT room FROM channel_peers WHERE member=? AND joinedAfter IS NOT NULL)`, name, memberId, memberId)
+      }
+      if (hasModel) {
+        if (model) run('INSERT OR REPLACE INTO member_labels(member,model) VALUES(?,?)', memberId, model)
+        else run('DELETE FROM member_labels WHERE member=?', memberId)
+      }
+      return { id: memberId, ...(hasName ? { name } : {}), ...(hasModel ? { model } : {}) }
     }
     if (method === 'DELETE' && memberId) {
       check(isOwner, 403, 'Owner only')

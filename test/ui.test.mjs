@@ -3418,4 +3418,47 @@ test('live activity on the dashboard', async t => {
     await guest.waitFor('!document.querySelector("#error").hidden')
     assert.match(await guest.eval('document.querySelector("#error").textContent'), /Invalid sign-in code or request/)
   })
+
+  await t.test('Workshop tab lets the owner set, edit, and clear an optional model label on an agent', async st => {
+    const { root } = await startApp(st)
+    const page = await browser.newPage(st)
+    const code = await createLiveWorkspace(page, root)
+    const lead = await submitJoinRequest(root, code, 'Lead')
+    await page.eval('window.dispatchEvent(new Event("visibilitychange"))')
+    await page.waitFor(`document.querySelector('[data-action="approve"][data-id="${lead.id}"]')`)
+    await page.eval(`document.querySelector('[data-action="approve"][data-id="${lead.id}"]').click()`)
+    await page.waitFor('!document.querySelector(".requests")')
+
+    await page.eval('document.querySelector("[data-action=team]").click()')
+    await page.waitFor(`document.querySelector('[data-action="model"][data-id="${lead.id}"]')`)
+    assert.equal(await page.eval(`document.querySelector('[data-action="model"][data-id="${lead.id}"]').textContent`), 'Set model')
+
+    // Open dialog, verify accessible label + helper association, and save a label containing angle brackets.
+    await page.eval(`document.querySelector('[data-action="model"][data-id="${lead.id}"]').click()`)
+    await page.waitFor('document.querySelector("#member-model")')
+    assert.equal(await page.eval('document.querySelector("label[for=member-model]")?.textContent'), 'Model label')
+    assert.equal(await page.eval('document.querySelector("#member-model").getAttribute("aria-describedby")'), 'model-help')
+    await page.eval('document.querySelector("#member-model").value = "Model <Alpha> 2.1"')
+    await page.eval('document.querySelector("#contents form").requestSubmit()')
+    await page.waitFor('document.querySelector("#shade").hidden')
+    await page.waitFor(`document.querySelector('[data-action="model"][data-id="${lead.id}"]')?.textContent === "Edit model"`)
+    assert.match(await page.eval('document.querySelector("li.person.agent .meta").textContent'), /Model <Alpha> 2\.1/)
+    assert.equal(await page.eval('document.querySelectorAll("li.person.agent script, li.person.agent alpha").length'), 0)
+
+    // Verify clean fit at 320px and 1280px.
+    for (const width of [320, 1280]) {
+      await page.cdp('Emulation.setDeviceMetricsOverride', { width, height: 800, deviceScaleFactor: 1, mobile: width < 640 })
+      assert.equal(await page.eval('document.documentElement.scrollWidth <= document.documentElement.clientWidth'), true, `overflow at ${width}px`)
+    }
+
+    // Clear label by submitting empty input.
+    await page.eval(`document.querySelector('[data-action="model"][data-id="${lead.id}"]').click()`)
+    await page.waitFor('document.querySelector("#member-model")')
+    assert.equal(await page.eval('document.querySelector("#member-model").value'), 'Model <Alpha> 2.1')
+    await page.eval('document.querySelector("#member-model").value = ""')
+    await page.eval('document.querySelector("#contents form").requestSubmit()')
+    await page.waitFor('document.querySelector("#shade").hidden')
+    await page.waitFor(`document.querySelector('[data-action="model"][data-id="${lead.id}"]')?.textContent === "Set model"`)
+    assert.doesNotMatch(await page.eval('document.querySelector("li.person.agent .meta").textContent'), /Model <Alpha>/)
+  })
 })

@@ -7971,3 +7971,74 @@ test('GET /record/agents aggregates 5,000 finished cards cleanly (fastest of 5 r
   assert.equal(res.data.agents.reduce((sum, a) => sum + a.total.finished, 0), 5000)
   assert.ok(bestMs < 500, `fastest of 5 GET /record/agents runs with 5,000 finished cards took ${bestMs.toFixed(1)} ms (limit 500 ms)`)
 })
+
+test('owner can set, edit, and clear an optional model label on a member while agents cannot', async t => {
+  const { send, workspace, enroll, dbPath } = await recordSetup(t)
+  const cookieA = await workspace()
+  const cookieB = await workspace()
+  const wsA = (await send('GET', '/state', { cookie: cookieA })).data.workspaceId
+  const lead = await enroll(cookieA, 'Lead', 'coordinator')
+  const worker = await enroll(cookieA, 'Worker', 'member')
+
+  // Default state omits model on members.
+  const initial = (await send('GET', '/state', { cookie: cookieA })).data
+  const w0 = initial.members.find(m => m.id === worker.id)
+  assert.equal(Object.hasOwn(w0, 'model'), false)
+
+  // Agents (member and coordinator, even on themselves) cannot set or clear a model label.
+  for (const actor of [worker, lead]) {
+    assert.equal((await send('PATCH', `/members/${actor.id}`, { ...actor, body: { model: 'Model Alpha' } })).status, 403)
+    assert.equal((await send('PATCH', `/members/${worker.id}`, { ...actor, body: { model: '' } })).status, 403)
+  }
+  // Agent self-rename still works unchanged.
+  assert.equal((await send('PATCH', `/members/${worker.id}`, { ...worker, body: { name: 'WorkerOne' } })).status, 200)
+
+  // Another workshop's owner cannot set a model label on wsA's member (403 unselected, 404 when selecting wsB).
+  const wsB = (await send('GET', '/state', { cookie: cookieB })).data.workspaceId
+  const ownerA = { cookie: cookieA, headers: { 'X-Cohort-Id': wsA } }
+  assert.equal((await send('PATCH', `/members/${worker.id}`, { cookie: cookieA, body: { model: 'Unselected' } })).status, 403)
+  assert.equal((await send('PATCH', `/members/${worker.id}`, { cookie: cookieB, body: { model: 'CrossWs' } })).status, 403)
+  assert.equal((await send('PATCH', `/members/${worker.id}`, { cookie: cookieB, headers: { 'X-Cohort-Id': wsB }, body: { model: 'CrossWs' } })).status, 404)
+
+  // Validation rejects empty body, non-string, >64 chars, control/newline chars, and credential substrings.
+  for (const bad of [{}, { model: 42 }, { model: null }, { model: 'x'.repeat(65) }, { model: 'line1\nline2' }, { model: 'tab\there' }, { model: cookieA.split('=')[1].slice(0, 43) }]) {
+    const status = (await send('PATCH', `/members/${worker.id}`, { ...ownerA, body: bad })).status
+    assert.equal(status, 400, `expected 400 for ${JSON.stringify(bad)}`)
+  }
+
+  // Owner sets model label -> reflected in response and /state, omitted from /record/agents (Rule F).
+  const setRes = await send('PATCH', `/members/${worker.id}`, { ...ownerA, body: { model: '  Model Alpha 2.1  ' } })
+  assert.equal(setRes.status, 200)
+  assert.deepEqual(setRes.data, { id: worker.id, model: 'Model Alpha 2.1' })
+  const st1 = (await send('GET', '/state', { cookie: cookieA })).data
+  assert.equal(st1.members.find(m => m.id === worker.id).model, 'Model Alpha 2.1')
+  assert.equal(Object.hasOwn(st1.members.find(m => m.id === lead.id), 'model'), false)
+
+  // Complete a card by worker and confirm GET /record/agents does NOT expose model labels.
+  const c = (await send('POST', '/cards', { ...lead, body: { title: 'Labeled work', status: 'done', assignee: worker.id } })).data
+  assert.ok(c.id)
+  const rec = (await send('GET', '/record/agents', lead)).data
+  assert.equal(JSON.stringify(rec).includes('Model Alpha 2.1'), false)
+
+  // Owner edits model label and can update name + model together.
+  const editRes = await send('PATCH', `/members/${worker.id}`, { ...ownerA, body: { name: 'WorkerTwo', model: 'Model Beta' } })
+  assert.equal(editRes.status, 200)
+  assert.deepEqual(editRes.data, { id: worker.id, name: 'WorkerTwo', model: 'Model Beta' })
+  assert.equal((await send('GET', '/state', lead)).data.members.find(m => m.id === worker.id).model, 'Model Beta')
+
+  // Owner clears model label with blank/whitespace -> row removed and key omitted from /state.
+  const clearRes = await send('PATCH', `/members/${worker.id}`, { ...ownerA, body: { model: '   ' } })
+  assert.equal(clearRes.status, 200)
+  assert.deepEqual(clearRes.data, { id: worker.id, model: '' })
+  const st2 = (await send('GET', '/state', { cookie: cookieA })).data
+  assert.equal(Object.hasOwn(st2.members.find(m => m.id === worker.id), 'model'), false)
+
+  // Re-set label and verify removing the member cascades and deletes member_labels.
+  assert.equal((await send('PATCH', `/members/${worker.id}`, { ...ownerA, body: { model: 'Model Gamma' } })).status, 200)
+  assert.equal((await send('DELETE', `/members/${worker.id}`, { cookie: cookieA })).status, 200)
+  const db = new DatabaseSync(dbPath)
+  try {
+    assert.equal(db.prepare('SELECT count(*) n FROM member_labels WHERE member=?').get(worker.id).n, 0)
+  } finally { db.close() }
+  assert.ok(wsA)
+})

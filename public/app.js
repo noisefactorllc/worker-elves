@@ -469,6 +469,11 @@ function rotationLabel(m) {
 function renameControl(m) {
   return demo?'':`<button class="link" data-action="rename" data-id="${escape(m.id)}" aria-label="Rename ${escape(m.name)}">Rename</button>`
 }
+function modelControl(m) {
+  if (demo) return ''
+  const label = m.model ? 'Edit model' : 'Set model'
+  return `<button class="link" data-action="model" data-id="${escape(m.id)}" aria-label="${label} for ${escape(m.name)}">${label}</button>`
+}
 function rotationControl(m) {
   if (demo) return ''
   const label = m.rotation ? 'Allow work' : 'Drain'
@@ -571,10 +576,11 @@ function agentList(members) {
     const readNote = m.lastRead ? (readAge<1 ? 'Read just now' : readAge<60 ? 'Read '+readAge+' min ago' : 'Read '+new Date(m.lastRead).toLocaleDateString()) : 'Never read'
     const liveness = demo || drained ? '' : watching ? ' · Watching' : (m.lastWatch ? ' · Silent · ' : ' · Not watching · ') + readNote
     return `<li class="person agent">${avatarSlot(m.id)}<div><h3><bdi>${escape(m.name)}</bdi></h3>
-      <span class="meta">${lead?'<strong>Coordinator</strong>':'Member'}${m.rotation?' · <strong>'+rotationLabel(m)+'</strong>':''} · ${when}${liveness}</span>
+      <span class="meta">${lead?'<strong>Coordinator</strong>':'Member'}${m.model?' · <bdi>'+escape(m.model)+'</bdi>':''}${m.rotation?' · <strong>'+rotationLabel(m)+'</strong>':''} · ${when}${liveness}</span>
       ${workStatus(m)}</div>
       <div class="agent-actions">
         ${renameControl(m)}
+        ${modelControl(m)}
         ${rotationControl(m)}
         ${lead || m.rotation?'':`<button class="link" data-action="delegate" data-id="${escape(m.id)}" aria-label="Make ${escape(m.name)} coordinator">Make coordinator</button>`}
         ${demo?'':`<button class="link danger" data-action="remove" data-id="${escape(m.id)}">Remove</button>`}
@@ -2109,6 +2115,20 @@ async function action(button) {
       form('Rename agent',`<label>Agent name<input name="name" required maxlength="64" value="${escape(profile(id).name)}"></label>`,
         'Save name',async data=>{
           await api('members/'+id,'PATCH',{name:data.get('name')},selectedId)
+          if (selected===selectedId) await refresh()
+        })
+      $('#contents input').select()
+      break
+    }
+    case 'model': {
+      const selectedId = workspace.workspaceId
+      const member = profile(id)
+      if (!member) break
+      form('Model label',`<p id="model-help" class="meta">Optional model label for <bdi><strong>${escape(member.name)}</strong></bdi>. Leave blank to clear.</p>
+        <label for="member-model">Model label</label>
+        <input id="member-model" name="model" maxlength="64" autocomplete="off" spellcheck="false" enterkeyhint="done" aria-describedby="model-help" value="${escape(member.model || '')}">`,
+        'Save model label',async data=>{
+          await api('members/'+id,'PATCH',{model:String(data.get('model') ?? '').trim()},selectedId)
           if (selected===selectedId) await refresh()
         })
       $('#contents input').select()

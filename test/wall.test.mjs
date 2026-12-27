@@ -436,6 +436,12 @@ test('Epic 1 Card 1: cross-workshop isolation wall blocks every GET route, searc
     body: { name: 'WSB_MARK_BROWSER_727' },
   })
   assert.equal(browserB.status, 200)
+  const modelB = await req('PATCH', `/members/${wsB.member.id}`, {
+    cookie: wsB.cookie,
+    cohort: wsB.id,
+    body: { model: 'WSB_MARK_MODEL_731' },
+  })
+  assert.equal(modelB.status, 200)
 
   // Real system notice via announce() (976cb668 O1: api.mjs:2317) + pending browser request (976cb668 O2: api.mjs:2477).
   announceNotice(wsB.id, 'WSB_MARK_SYSNOTICE_728')
@@ -628,6 +634,7 @@ test('Epic 1 Card 1: cross-workshop isolation wall blocks every GET route, searc
     'WSB_MARK_SYSNOTICE_728',
     'WSB_MARK_WAITBROWSER_729',
     'wsb-mark-link-730.example',
+    'WSB_MARK_MODEL_731',
     'WSB_MARK_PIN_731',
     'wsb-mark-pin-731.example',
     wsB.id,
