@@ -1071,7 +1071,7 @@ test('system broadcasts stay scoped, expire and never count as guard requests', 
   assert.deepEqual(await messages(lead, '?watch=1&after=' + ordinary.id), [])
 })
 
-test('busy chat and active notices have independent retention limits', async t => {
+test('busy chat keeps every message, and only a notice makes room for a newer notice', async t => {
   let host
   const { send, workspace, enroll } = await setup(t, { cloudFactory(ctx) {
     host = ctx
@@ -1091,14 +1091,15 @@ test('busy chat and active notices have independent retention limits', async t =
   db.exec('COMMIT')
   await post('New message')
   const inbox = async () => (await send('GET', '/messages', member)).data.messages.map(m => m.body)
-  assert.deepEqual((await inbox()).slice(0, 2), ['First', 'Message 2'])
+  assert.deepEqual((await inbox()).slice(0, 2), ['First', 'Message 1'])
   db.exec('BEGIN IMMEDIATE')
   for (const body of ['Second','Third','Fourth']) announce(team, body, Date.now() + 60000)
   db.exec('COMMIT')
-  assert.equal((await inbox())[0], 'Message 2')
+  assert.equal((await inbox())[0], 'Message 1')
   assert.deepEqual((await state()).notices, ['Second','Third','Fourth'])
   for (let i = 0; i < 44; i++) await post('界'.repeat(4000))
-  assert.deepEqual((await inbox()).slice(0, 3), ['Second','Third','Fourth'])
+  assert.deepEqual((await inbox()).slice(0, 3), ['Message 1','Message 2','Message 3'])
+  assert.equal(db.prepare("SELECT count(*) AS n FROM messages WHERE workspace=? AND sender<>'system'").get(team).n, 2045)
 })
 
 test('guard requires a read and an exact direct reply or reasoned dismissal in the same cohort', async t => {
@@ -1712,7 +1713,7 @@ test('guard names each available member without a card to work on while work is 
   assert.equal(await idle(), undefined, 'a drained member gets no new work')
 })
 
-test('a guard request survives message pruning until direct follow-up', async t => {
+test('a guard request stays readable behind a long history until direct follow-up', async t => {
   const { send, workspace, enroll } = await setup(t)
   const cookie = await workspace()
   const lead = await enroll(cookie, 'Lead', 'coordinator')
@@ -1721,7 +1722,7 @@ test('a guard request survives message pruning until direct follow-up', async t 
   const request = (await post(worker,lead.id,'Need help')).data
   for (let i=0; i<44; i++) await post(worker,'all','界'.repeat(4000))
   const guard = async () => (await send('GET', '/state', lead)).data.guard.issues
-  assert.equal((await guard())[0].action,'askToResend')
+  assert.equal((await guard())[0].action,'reply')
   const other = await enroll(cookie, 'Other')
   const notice = (await post(other,lead.id,'Notice')).data
   const dismiss = (memberId,messageId) => send('POST', '/guard/dismiss', {
@@ -1730,12 +1731,11 @@ test('a guard request survives message pruning until direct follow-up', async t 
   for (const path of ['/messages?guard=1','/messages']) {
     const {messages} = (await send('GET',path,lead)).data
     assert.equal(messages.at(-1).id,notice.id)
-    assert.ok(!messages.some(m=>m.id===request.id))
-    assert.equal((await dismiss(worker.id,request.id)).status,409)
+    assert.ok(messages.some(m=>m.id===request.id))
   }
   assert.equal((await dismiss(other.id,notice.id)).status,200)
-  assert.equal((await guard())[0].action,'askToResend')
-  await post(lead,worker.id,'Please repeat the request')
+  assert.equal((await guard())[0].action,'reply')
+  assert.equal((await send('POST', '/messages', {token:lead.token, body:{to:worker.id,body:'Here is the answer',replyTo:request.id}})).status,201)
   assert.deepEqual(await guard(), [])
 })
 
@@ -2185,26 +2185,19 @@ test('polls keep the displayed check-in cadence while batching persisted updates
   } finally { db.close() }
 })
 
-test('pruning starts above the exact byte budget and only removes the necessary oldest messages', async t => {
+test('no size of history deletes a message', async t => {
   const { send, workspace, enroll } = await setup(t)
   const { token } = await enroll(await workspace(), 'Writer')
-  const post = async body => assert.equal((await send('POST', '/messages', { token, body: { to: 'all', body } })).status, 201)
   const prepare = t.mock.method(DatabaseSync.prototype, 'prepare')
-  const deletes = () => prepare.mock.calls.filter(call => /DELETE FROM messages/i.test(call.arguments[0])).length
-  const oldest = ['a', 'bb', 'ccc']
-  const tail = [...Array(42).fill('界'.repeat(4000)), '界'.repeat(3326)]
-  const all = [...oldest, ...tail]
-  assert.equal(all.reduce((n, body) => n + 224 + Buffer.byteLength(body), 0), 512 * 1024)
-  for (const body of all) await post(body)
-  assert.equal(deletes(), 0)
-  const replacement = 'z'.repeat(454)
-  await post(replacement)
-  assert.equal(deletes(), 1)
+  // Together these take more than the 512 KiB at which older versions deleted the oldest.
+  const all = ['a', 'bb', 'ccc', ...Array(60).fill('界'.repeat(4000)), 'last']
+  for (const body of all) assert.equal((await send('POST', '/messages', { token, body: { to: 'all', body } })).status, 201)
+  assert.equal(prepare.mock.calls.filter(call => /DELETE FROM messages/i.test(call.arguments[0])).length, 0)
   const { messages } = (await send('GET', '/messages', { token })).data
-  assert.deepEqual(messages.map(m => m.body), [...tail, replacement])
+  assert.deepEqual(messages.map(m => m.body), all)
 })
 
-test('message retention discards only the oldest records for that cohort', async t => {
+test('no number of messages deletes the oldest', async t => {
   const { send, workspace, enroll, dbPath } = await setup(t)
   const one = await enroll(await workspace(), 'One')
   const other = await enroll(await workspace(), 'Other')
@@ -2218,11 +2211,11 @@ test('message retention discards only the oldest records for that cohort', async
     ) INSERT INTO messages(workspace,sender,recipient,body,createdAt)
       SELECT ?,?, 'all', 'Message ' || idx, ? FROM seq`).run(team, one.id, Date.now())
     assert.equal((await post(one.token)).status, 201)
-    assert.equal(db.prepare('SELECT count(*) AS n FROM messages WHERE workspace=?').get(team).n, 2000)
+    assert.equal(db.prepare('SELECT count(*) AS n FROM messages WHERE workspace=?').get(team).n, 2001)
   } finally { db.close() }
   const page = (await send('GET', '/messages', { token: one.token })).data.messages
   assert.equal(page.length, 100)
-  assert.equal(page[0].body, 'Message 2')
+  assert.equal(page[0].body, 'Message 1')
   assert.deepEqual((await send('GET', '/messages', { token: other.token })).data.messages, [unrelated])
 })
 
@@ -2353,7 +2346,7 @@ test('UTF-8 budgets are per workspace, including multibyte message and card fiel
     assert.equal(r.status, 201)
   }
   const tail = (await send('GET', '/messages', { token })).data.messages
-  assert.equal(tail.length, Math.floor(524288 / (12000 + 224)))
+  assert.equal(tail.length, 50)
   const add = owner => send('POST', '/cards', { cookie: owner, body: { title: '界', description: full, evidence: full } })
   const count = Math.floor(32 * 1024 * 1024 / (24000 + 224 + 5))
   const {workspaceId} = (await send('GET', '/state', {cookie})).data
@@ -4310,14 +4303,14 @@ test('the record lists finished cards by date, with original dates and undated c
   assert.deepEqual(brief.cards, full.cards.map(({ description, evidence, ...c }) => c))
 })
 
-test('a full record drops its oldest changes and never stops work', async t => {
+test('a large record keeps its oldest changes and never stops work', async t => {
   const { send, workspace, sql } = await recordSetup(t)
   const cookie = await workspace(), other = await workspace()
   await send('POST', '/cards', { cookie: other, body: { title: 'Elsewhere' } })
   const card = (await send('POST', '/cards', { cookie, body: { title: 'Busy' } })).data
   let elsewhere = (await send('GET', '/state', { cookie: other })).data.cards[0]
   const { workspace: id } = sql('SELECT workspace FROM cards WHERE id=?', card.id)
-  // Each text takes 16,000 bytes of the 32 MiB.
+  // Together these texts take more than the 32 MiB at which older versions deleted the oldest.
   sql(`WITH RECURSIVE n(i) AS (SELECT 1 UNION ALL SELECT i+1 FROM n WHERE i<2200)
     INSERT INTO card_changes(workspace,card,at,actor,revision,evidence) SELECT ?,?,i,'x',1,printf('%.*c',16000,'e') FROM n`, id, card.id)
   let current = card
@@ -4325,12 +4318,11 @@ test('a full record drops its oldest changes and never stops work', async t => {
     const r = await send('PATCH', '/cards/' + card.id, { cookie, body: { revision: current.revision, evidence: 'Step ' + i } })
     assert.equal(r.status, 200)
     current = r.data
-    // Another workshop that writes in turn does not take the trims of this one.
     elsewhere = (await send('PATCH', '/cards/' + elsewhere.id, { cookie: other, body: { revision: elsewhere.revision, evidence: 'Step ' + i } })).data
   }
   const { used, oldest } = sql('SELECT sum(octet_length(evidence)) AS used, min(at) AS oldest FROM card_changes WHERE workspace=?', id)
-  assert.ok(used <= 32 * 1024 * 1024 && used > 30 * 1024 * 1024)
-  assert.ok(oldest > 1)
+  assert.ok(used > 32 * 1024 * 1024)
+  assert.equal(oldest, 1)
   const { changes } = (await send('GET', `/cards/${card.id}/changes`, { cookie })).data
   assert.deepEqual([changes.length, changes[0].evidence], [200, 'Step 63'])
   assert.equal(sql("SELECT count(*) AS n FROM card_changes WHERE workspace<>?", id).n, 65)
@@ -7079,7 +7071,7 @@ test('278aed96: removing an agent blocks Working cards with watch event, alerts 
   assert.equal(newLeadWatch.messages.filter(m => m.body.includes(silentCard.id)).length, 0)
 
   // WorkerA checks in again -> clears card_silence; read --guard alone must NOT create hidden silence alert
-  // or write card_silence, and message retention must stay bounded at maxMessages (2000) when alert fires.
+  // or write card_silence, and the alert must not delete an older message.
   assert.equal((await send('GET', '/state', workerA)).status, 200)
   setLastActivity(workerA.id, 15 * 60_000 + 2000)
   const guardOnly = (await send('GET', '/messages?after=0&guard=1', workerC)).data
@@ -7104,7 +7096,7 @@ test('278aed96: removing an agent blocks Working cards with watch event, alerts 
     const db = new DatabaseSync(dbPath)
     const { n } = db.prepare("SELECT count(*) AS n FROM messages WHERE sender<>'system'").get()
     db.close()
-    assert.equal(n, 2000, 'silence alert insert must prune messages to stay within maxMessages')
+    assert.equal(n, 2001, 'the silence alert keeps every older message')
   }
 })
 
@@ -7279,7 +7271,7 @@ test('042adfcb: partial-history pruning sets historyPruned:true on reply issue a
   assert.equal(stAfter.guard.issues.some(i => i.memberId === peer.id && i.action === 'reply'), false)
 })
 
-test('537ca374 F1 & O1: expired unanswered decisions alert author and coordinator once with fixed text (no title) and 128-cap distinguishes answered-unacked', async t => {
+test('537ca374 F1 & O1: expired unanswered decisions alert author and coordinator once with fixed text (no title) and a new decision deletes no older one', async t => {
   let clock = Date.now()
   t.mock.method(Date, 'now', () => clock)
   const { send, workspace, enroll, reopen, dbPath } = await setup(t)
@@ -7328,7 +7320,7 @@ test('537ca374 F1 & O1: expired unanswered decisions alert author and coordinato
   for (const m of [...leadExpiry, ...peerExpiry]) {
     assert.equal(m.body.includes('SECRET_'), false, 'expiry alert must never include decision title')
   }
-  // DB status remains 'open' for 128-cap compatibility!
+  // The database keeps the status 'open'.
   assert.equal(sql('SELECT status FROM decisions WHERE id=?', dPeer.id).status, 'open')
 
   // No duplicate alert after reopen/restart OR after coordinator handoff!
@@ -7361,17 +7353,16 @@ test('537ca374 F1 & O1: expired unanswered decisions alert author and coordinato
   assert.equal(postRestartExpiry.length, 1)
   assert.equal(postRestartExpiry[0].body, 'Decision future-exp-1 expired without an answer. Ask again if it is still needed.')
 
-  // O1: When all 128 remaining decisions are answered-unacked, 129th decision returns coordinator-ack message!
+  // No number of older decisions blocks a new one or is deleted for it.
   const db = new DatabaseSync(dbPath)
   try {
-    db.prepare('DELETE FROM decisions WHERE workspace=?').run(workspaceId)
     const ins = db.prepare(`INSERT INTO decisions(id,workspace,title,rationale,options,status,revision,authorId,author,createdAt,expiresAt,choice,choiceLabel,answeredAt)
-      VALUES(?,?,'T','','["A","B"]','answered',2,?,'Peer',?,?,0,'A',?)`)
-    for (let i = 0; i < 128; i++) ins.run(`dec-${i}`, workspaceId, peer.id, clock, clock + 86400000, clock)
+      VALUES(?,?,'T','','["A","B"]',?,2,?,'Peer',?,?,0,'A',?)`)
+    for (let i = 0; i < 300; i++) ins.run(`dec-${i}`, workspaceId, i % 2 ? 'seen' : 'answered', peer.id, clock, clock + 86400000, clock)
+    const { n } = db.prepare('SELECT count(*) AS n FROM decisions WHERE workspace=?').get(workspaceId)
+    assert.equal((await send('POST', '/decisions', { ...peer, body: { title: 'One more', options: ['A', 'B'] } })).status, 201)
+    assert.equal(db.prepare('SELECT count(*) AS n FROM decisions WHERE workspace=?').get(workspaceId).n, n + 1)
   } finally { db.close() }
-  const capRes = await send('POST', '/decisions', { ...peer, body: { title: 'OneTooMany', options: ['A', 'B'] } })
-  assert.equal(capRes.status, 409)
-  assert.match(capRes.data.error, /coordinator must acknowledge answered decisions first/i)
 })
 
 test('service_coordination: newer arrival after read, deactivation, drained lead, handoff, restart, pruning, and zero unattended election', async t => {

@@ -32,7 +32,7 @@ const cardBudget = 32 * 1024 * 1024
 const maxActiveCards = 5000
 const historyBudget = 256 * 1024 * 1024
 const historySize = 50
-// Dated changes have a limit of their own. The oldest entries leave first, so a full record never stops work.
+// The size of the record that the weekly flow reports. No entry is deleted at this size.
 const recordBudget = 32 * 1024 * 1024
 const changeOverhead = 160
 const cardOverhead = 224
@@ -40,22 +40,15 @@ const storedCardBytes = `${cardOverhead} + octet_length(title) + octet_length(de
   octet_length(evidence) + octet_length("commit") + octet_length(dependsOn)`
 const storedChangeBytes = `${changeOverhead} + octet_length(coalesce(evidence,'')) + octet_length(coalesce("commit",'')) +
   octet_length(coalesce(assignee,'')) + octet_length(coalesce(stage,'')) + octet_length(actor)`
-const messageBudget = 512 * 1024
 const skillBudget = 128 * 1024
 const reviewBudget = 8 * 1024 * 1024
 const reviewOverhead = 256
 const storedReviewBytes = `${reviewOverhead} + octet_length(reviewer) + octet_length(model) + octet_length(checks) + octet_length("commit")`
 const maxOpenDecisions = 32
-const maxDecisions = 128
-const decisionBudget = 2 * 1024 * 1024
-const decisionOverhead = 256
 const minDecisionExpiry = 5 * minute
 const maxDecisionExpiry = 7 * day
 const defaultDecisionExpiry = day
-const storedDecisionBytes = `${decisionOverhead} + octet_length(title) + octet_length(rationale) + octet_length(options) + octet_length(links) + octet_length(desktopFallback) + octet_length(author) + octet_length(coalesce(choiceLabel,'')) + octet_length(note) + octet_length(coalesce(seenByName,''))`
-const maxMessages = 2000
 const maxNotices = 3
-const messageOverhead = 224
 const issue = () => randomBytes(32).toString('base64url')
 const hash = token => createHash('sha256').update(token).digest('hex')
 const validToken = token => typeof token === 'string' && /^[A-Za-z0-9_-]{43}$/.test(token)
@@ -2013,18 +2006,12 @@ function changeCard(db, workspace, actor, method, id, input, url, now = Date.now
 
 // Changes since the last trim, for each workshop. The first change after a start trims too,
 // so rows from an import or from a service that writes cards directly are counted soon.
-const untrimmed = new Map()
-
 // The triggers record a change without its author. The name stays readable after an agent leaves.
 function nameActor(db, workspace, actor, card, revision) {
   const name = actor.role === 'owner' ? 'Owner'
     : (actor.role === 'feed' || actor.role === 'service') ? (actor.name || '')
     : db.prepare('SELECT name FROM members WHERE id=?').get(actor.id)?.name ?? ''
-  const row = db.prepare("UPDATE card_changes SET actor=? WHERE card=? AND revision=? AND actor='' RETURNING id").get(name, card, revision)
-  if (!row) return
-  const count = untrimmed.get(workspace) ?? 64
-  if (count >= 64) trimRecord(db, workspace)
-  untrimmed.set(workspace, count >= 64 ? 1 : count + 1)
+  db.prepare("UPDATE card_changes SET actor=? WHERE card=? AND revision=? AND actor=''").run(name, card, revision)
 }
 
 function recordStage(db, workspace, card) {
@@ -2032,13 +2019,6 @@ function recordStage(db, workspace, card) {
   const { changes } = db.prepare('UPDATE card_changes SET stage=? WHERE card=? AND revision=?').run(name, card.id, card.revision)
   if (!changes) db.prepare('INSERT INTO card_changes(workspace,card,at,revision,stage) VALUES(?,?,?,?,?)')
     .run(workspace, card.id, Date.now(), card.revision, name)
-}
-
-function trimRecord(db, workspace) {
-  // Add up from the newest change. Everything older than the limit leaves.
-  db.prepare(`DELETE FROM card_changes WHERE workspace=? AND id<=(SELECT id FROM (
-    SELECT id, sum(${storedChangeBytes}) OVER (ORDER BY id DESC) AS used FROM card_changes WHERE workspace=?)
-    WHERE used>? ORDER BY id DESC LIMIT 1)`).run(workspace, workspace, recordBudget)
 }
 
 // A program with a card key names each card and the range of its source, for example two commits.
@@ -3018,7 +2998,6 @@ export function createApi({ dbPath, origin, basePath, trustProxy = false, client
     if (!target) return false
     db.prepare('INSERT INTO messages(id,workspace,sender,recipient,body,createdAt) VALUES(?,?,?,?,?,?)')
       .run(messageId('messages', workspace), workspace, memberId, target.id, text(body, 'message', 4000, true), Date.now())
-    prune('messages', workspace, messageOverhead)
     markWake(workspace)
     return true
   }
@@ -3117,7 +3096,6 @@ export function createApi({ dbPath, origin, basePath, trustProxy = false, client
         const lead = db.prepare("SELECT id FROM members WHERE workspace=? AND role='coordinator'").get(workspace)
         if (lead) wake(lead.id, refresh + ' Assign new tasks only to agents without a rotation field. Finish reviews for work already underway.')
       }
-      prune('messages', workspace, messageOverhead)
       markWake(workspace)
     }
     return { ok: true }
@@ -3145,7 +3123,6 @@ export function createApi({ dbPath, origin, basePath, trustProxy = false, client
           firstReadAt=CASE WHEN pending IS NOT NULL THEN firstReadAt END`)
         .run(recipientId, participant.id, id, id, now)
     }
-    prune('messages', workspace, messageOverhead)
     markWake(workspace)
     return { id, from: participant.id, to: recipientId, body: cleanBody, createdAt: now }
   }
@@ -3270,24 +3247,6 @@ export function createApi({ dbPath, origin, basePath, trustProxy = false, client
     result.election = { reason, candidate, deadline, votes, required:Math.floor(size / 2) + 1 }
     if (actor.role === 'member' && actor.id !== retired && !voted && !rotation(actor.id)) result.ballot = candidate || actor.id
     return result
-  }
-  function prune(table, workspace, overhead) {
-    const scope = table === 'messages' ? "workspace=? AND sender<>'system'" : 'room=?'
-    // SQLite can read octet_length from the record header. Walk the oldest
-    // rows in index order only when the new message exceeds a limit.
-    let { n, bytes } = db.prepare(`SELECT count(*) AS n, sum(octet_length(body)) AS bytes FROM ${table} WHERE ${scope}`).get(workspace)
-    bytes += n * overhead
-    if (n > maxMessages || bytes > messageBudget) {
-      const oldest = db.prepare(`SELECT id,octet_length(body) AS size FROM ${table} WHERE ${scope} ORDER BY id`)
-      let cutoff
-      for (const row of oldest.iterate(workspace)) {
-        cutoff = row.id
-        n--
-        bytes -= row.size + overhead
-        if (n <= maxMessages && bytes <= messageBudget) break
-      }
-      db.prepare(`DELETE FROM ${table} WHERE ${scope} AND id<=?`).run(workspace, cutoff)
-    }
   }
   const activeService = workspace =>
     serviceParticipantId && cloud?.serviceParticipant?.active?.(workspace) ? serviceParticipantId : null
@@ -3858,7 +3817,6 @@ export function createApi({ dbPath, origin, basePath, trustProxy = false, client
         const id = messageId('channel_messages',room)
         run(`INSERT INTO channel_messages(id,room,sender,cohort,kind,name,external,body,createdAt,member)
           VALUES(?,?,?,?,?,?,?,?,?,?)`,id,room,peer.id,peer.cohort,peer.kind,peer.name,+(peer.member===null),body,now,peer.member)
-        prune('channel_messages',room,1024)
         reply.status = 201
         return { id, from:peer.id, createdAt:now }
       }
@@ -4118,25 +4076,8 @@ export function createApi({ dbPath, origin, basePath, trustProxy = false, client
         check(!bearer || !texts.some(v => v.includes(bearer)), 400, 'Remove credentials before filing a decision')
         const openCount = query("SELECT count(*) AS n FROM decisions WHERE workspace=? AND status='open' AND expiresAt>?", workspace, now).n
         check(openCount < maxOpenDecisions, 409, 'Too many open decisions. Resolve or cancel one first.')
-        // Prune oldest closed or expired decisions beyond the per-workspace cap.
-        const total = query('SELECT count(*) AS n FROM decisions WHERE workspace=?', workspace).n
-        if (total >= maxDecisions) {
-          run(`DELETE FROM decisions WHERE id IN (
-            SELECT id FROM decisions WHERE workspace=? AND (status IN ('seen','cancelled') OR (status='open' AND expiresAt<=?))
-            ORDER BY createdAt ASC, rowid ASC LIMIT ?)`, workspace, now, total - maxDecisions + 1)
-        }
-        if (query('SELECT count(*) AS n FROM decisions WHERE workspace=?', workspace).n >= maxDecisions) {
-          const stillOpen = query("SELECT 1 FROM decisions WHERE workspace=? AND status='open' AND expiresAt>?", workspace, now)
-          check(false, 409, stillOpen
-            ? 'Decision limit reached. Acknowledge or cancel existing decisions first.'
-            : 'Decision limit reached. The coordinator must acknowledge answered decisions first.')
-        }
         const optionsJson = JSON.stringify(options)
         const linksJson = JSON.stringify(links)
-        const entryBytes = decisionOverhead + Buffer.byteLength(title) + Buffer.byteLength(rationale) +
-          Buffer.byteLength(optionsJson) + Buffer.byteLength(linksJson) + Buffer.byteLength(desktopFallback) + Buffer.byteLength(actor.name)
-        const usedBytes = query(`SELECT coalesce(sum(${storedDecisionBytes}),0) AS used FROM decisions WHERE workspace=?`, workspace).used
-        check(usedBytes + entryBytes <= decisionBudget, 413, 'Workshop decision storage is full.')
         const expiresAt = Math.min(now + ttl, query('SELECT expires FROM workspaces WHERE id=?', workspace).expires)
         const id = randomUUID()
         run(`INSERT INTO decisions(id,workspace,card,title,rationale,options,links,desktopFallback,status,revision,authorId,author,createdAt,expiresAt)
@@ -4181,20 +4122,16 @@ export function createApi({ dbPath, origin, basePath, trustProxy = false, client
           const lead = query("SELECT id FROM members WHERE workspace=? AND role='coordinator'", workspace)
           const authorMember = query("SELECT id FROM members WHERE workspace=? AND id=? AND role IN ('member','coordinator')", workspace, row.authorId)
           // Send only fixed system text with the decision ID under the owner identity, never agent-written text.
-          let woke = false
           if (lead) {
             run(`INSERT INTO messages(id,workspace,sender,recipient,body,createdAt) VALUES(?,?,'owner',?,?,?)`,
               messageId('messages', workspace), workspace, lead.id,
               `Decision ${decisionId} was answered by the owner. Read decision ${decisionId} and acknowledge it once seen.`, now)
-            woke = true
           }
           if (authorMember && authorMember.id !== lead?.id) {
             run(`INSERT INTO messages(id,workspace,sender,recipient,body,createdAt) VALUES(?,?,'owner',?,?,?)`,
               messageId('messages', workspace), workspace, authorMember.id,
               `Decision ${decisionId} was answered by the owner. Read decision ${decisionId} for the recorded choice.`, now)
-            woke = true
           }
-          if (woke) prune('messages', workspace, messageOverhead)
           return readDecision(query('SELECT * FROM decisions WHERE workspace=? AND id=?', workspace, decisionId), now)
         }
         if (sub === 'ack' && post) {
@@ -4756,7 +4693,6 @@ export function createApi({ dbPath, origin, basePath, trustProxy = false, client
             WHERE coordinator=? AND service=? AND pending IS NOT NULL
               AND (seen=pending OR NOT EXISTS (SELECT 1 FROM messages WHERE id=pending))`, actor.id, to)
         }
-        prune('messages',workspace,messageOverhead)
         const message = { id, from: actor.id, to, body, createdAt: now }
         if (toService && cloud?.serviceParticipant?.onMessage) {
           reply.afterCommit = () => cloud.serviceParticipant.onMessage(workspace, message)
@@ -4806,16 +4742,13 @@ export function createApi({ dbPath, origin, basePath, trustProxy = false, client
               WHERE c.workspace=? AND c.status='working' AND m.role='member'
                 AND max(coalesce(m.lastSeen,0), coalesce(m.lastWatch,0), coalesce(m.lastRead,0))<=?
               ORDER BY c.rowid`).all(currentActor.workspace, silenceCutoff)
-            let alerted = false
             for (const row of silentCards) {
               if (run('INSERT OR IGNORE INTO card_silence(card,member,at) VALUES(?,?,?)', row.card, row.member, stamp).changes) {
                 run(`INSERT INTO messages(id,workspace,sender,recipient,body,createdAt) VALUES(?,?,'owner',?,?,?)`,
                   messageId('messages', currentActor.workspace), currentActor.workspace, currentActor.id,
                   `Card ${row.card} has been Working with no check-in for 15 minutes. Check its status before reassigning.`, stamp)
-                alerted = true
               }
             }
-            if (alerted) prune('messages', currentActor.workspace, messageOverhead)
           }
           if (watching && !serviceWatch && activeServiceId) {
             if (run(`UPDATE service_coordination SET reminded=firstId
@@ -4825,7 +4758,6 @@ export function createApi({ dbPath, origin, basePath, trustProxy = false, client
               run(`INSERT INTO messages(id,workspace,sender,recipient,body,createdAt) VALUES(?,?,'owner',?,?,?)`,
                 messageId('messages', currentActor.workspace), currentActor.workspace, currentActor.id,
                 `${activeServiceId} has had an open request for 10 minutes or more. Run read and read --guard, then answer or dismiss the latest message.`, stamp)
-              prune('messages', currentActor.workspace, messageOverhead)
             }
           }
           if (!review) {
@@ -4854,7 +4786,6 @@ export function createApi({ dbPath, origin, basePath, trustProxy = false, client
                 }
               }
               if (expiryAlerted) {
-                prune('messages', currentActor.workspace, messageOverhead)
                 markWake(currentActor.workspace)
               }
             }
