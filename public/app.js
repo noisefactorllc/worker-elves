@@ -1076,7 +1076,8 @@ function reviewList({reviews,reviewRequired,state}) {
     const verdict = r.verdict==='approved' ? 'Approved' : 'Changes requested'
     const freshness = r.current ? 'Current' : r.independent===false ? 'Reviewer authored card' : 'Earlier revision'
     const meta = [dateAndTime(r.createdAt), r.reviewer, ...(r.model?[r.model]:[])]
-    const details = [verdict+' · '+freshness, ...(r.commit?['Commit: '+r.commit]:[])]
+    const family = r.sameModelFamily === true ? ' · Same model family' : ''
+    const details = [verdict+' · '+freshness+family, ...(r.commit?['Commit: '+r.commit]:[])]
     return `<li><p class="meta"><time datetime="${new Date(r.createdAt).toISOString()}">${escape(meta[0])}</time> · <bdi>${escape(meta[1])}</bdi>${meta[2]?' · <bdi>'+escape(meta[2])+'</bdi>':''}</p>
       ${details.map(line=>`<p>${escape(line)}</p>`).join('')}
       ${r.checks?`<details class="disclosure"><summary>${sectionArrow}Checks and notes</summary><pre class="skill-body">${escape(r.checks)}</pre></details>`:''}</li>`

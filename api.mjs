@@ -615,14 +615,42 @@ function reviewTarget(card) {
   return { commit: card.commit, criteriaHash: hash(card.description), evidenceHash: card.commit ? '' : hash(card.evidence) }
 }
 
-function evaluateReviews(card, authors, rows) {
+const modelFamilies = [
+  ['anthropic', /\b(?:claude|anthropic|opus|sonnet|haiku)(?=\b|\d)/i],
+  ['openai', /\b(?:(?:openai|gpt|codex)(?=\b|\d)|o[134]\b)/i],
+  ['google', /\b(?:gemini|google)(?=\b|\d)/i],
+  ['deepseek', /\bdeepseek(?=\b|\d)/i],
+  ['meta', /\b(?:llama|meta)(?=\b|\d)/i],
+  ['mistral', /\b(?:mistral|mixtral|codestral)(?=\b|\d)/i],
+  ['qwen', /\bqwen(?=\b|\d)/i],
+  ['xai', /\b(?:grok|xai)(?=\b|\d)/i],
+]
+function modelFamily(label) {
+  if (!label) return null
+  const matches = modelFamilies.filter(([, pattern]) => pattern.test(label))
+  return matches.length === 1 ? matches[0][0] : null
+}
+
+function reviewMembers(db, workspace) {
+  const members = db.prepare(`SELECT m.id, m.role, ml.model FROM members m
+    LEFT JOIN member_labels ml ON ml.member=m.id WHERE m.workspace=?`).all(workspace)
+  return new Map(members.map(m => [m.id, { role: m.role, family: modelFamily(m.model) }]))
+}
+
+function evaluateReviews(card, authors, rows, members) {
   const target = reviewTarget(card)
+  const writers = [...authors].map(id => members?.get(id))
+  const families = new Set(writers.map(m => m?.family).filter(Boolean))
+  const cloudOnly = writers.every(m => m?.role === 'cloud')
   const items = rows.map(row => {
     const matchesTarget = row.commit === target.commit && row.criteriaHash === target.criteriaHash &&
       row.evidenceHash === target.evidenceHash
     const independent = !authors.has(row.reviewerId)
     const current = matchesTarget && (row.verdict === 'changes_requested' || (independent && authors.size > 0))
-    return { ...row, independent, current }
+    const reviewer = members.get(row.reviewerId)
+    const sameModelFamily = families.size === 1 && families.has(reviewer?.family) &&
+      !(cloudOnly && reviewer.role === 'cloud')
+    return { ...row, independent, current, ...(sameModelFamily ? { sameModelFamily: true } : {}) }
   })
   const latestMatchingByReviewer = new Map()
   for (const item of items) {
@@ -641,6 +669,7 @@ function evaluateReviews(card, authors, rows) {
   const latest = items[0] && {
     id: items[0].id, reviewerId: items[0].reviewerId, reviewer: items[0].reviewer,
     verdict: items[0].verdict, ...(items[0].model ? { model: items[0].model } : {}),
+    ...(items[0].sameModelFamily ? { sameModelFamily: true } : {}),
     commit: items[0].commit, cardRevision: items[0].cardRevision, createdAt: items[0].createdAt, current: items[0].current,
   }
   const summary = (card.reviewRequired || items.length)
@@ -649,12 +678,13 @@ function evaluateReviews(card, authors, rows) {
   return { state, items, summary }
 }
 
-function loadCardReviews(db, card, extraAuthors) {
+function loadCardReviews(db, workspace, card, extraAuthors) {
   const authors = new Set(db.prepare('SELECT actor FROM card_authors WHERE card=?').all(card.id).map(r => r.actor))
   if (extraAuthors) for (const id of extraAuthors) authors.add(id)
   const rows = db.prepare(`SELECT id, reviewerId, reviewer, verdict, model, checks, "commit", criteriaHash, evidenceHash, cardRevision, createdAt
     FROM card_reviews WHERE card=? ORDER BY rowid DESC`).all(card.id)
-  return { authors, ...evaluateReviews(card, authors, rows) }
+  const members = rows.length ? reviewMembers(db, workspace) : null
+  return { authors, ...evaluateReviews(card, authors, rows, members) }
 }
 
 function attachReviews(db, workspace, cards) {
@@ -678,8 +708,9 @@ function attachReviews(db, workspace, cards) {
       list.push(row)
     }
   }
+  const members = reviewsByCard.size ? reviewMembers(db, workspace) : null
   for (const card of cards) {
-    const { summary } = evaluateReviews(card, authorsByCard.get(card.id) ?? new Set(), reviewsByCard.get(card.id) ?? [])
+    const { summary } = evaluateReviews(card, authorsByCard.get(card.id) ?? new Set(), reviewsByCard.get(card.id) ?? [], members)
     if (summary) card.review = summary
   }
   return cards
@@ -1593,7 +1624,7 @@ function changeCard(db, workspace, actor, method, id, input, url, now = Date.now
     else delete updated.kind
     if (nextDifficulty) updated.difficulty = nextDifficulty
     else delete updated.difficulty
-    const { summary } = loadCardReviews(db, updated)
+    const { summary } = loadCardReviews(db, workspace, updated)
     if (summary) updated.review = summary
     return updated
   }
@@ -1603,20 +1634,20 @@ function changeCard(db, workspace, actor, method, id, input, url, now = Date.now
     if (existing.status !== 'working') {
       check(nextActivity === '', 400, 'Activity belongs to working cards')
       const unchanged = { ...existing }
-      const { summary } = loadCardReviews(db, unchanged)
+      const { summary } = loadCardReviews(db, workspace, unchanged)
       if (summary) unchanged.review = summary
       return unchanged
     }
     if (nextActivity === existing.activity) {
       const unchanged = { ...existing }
-      const { summary } = loadCardReviews(db, unchanged)
+      const { summary } = loadCardReviews(db, workspace, unchanged)
       if (summary) unchanged.review = summary
       return unchanged
     }
     if (nextActivity) db.prepare('INSERT OR REPLACE INTO card_activity(card,text,at) VALUES(?,?,?)').run(existing.id, nextActivity, now)
     else db.prepare('DELETE FROM card_activity WHERE card=?').run(existing.id)
     const updated = { ...existing, activity: nextActivity, activityAt: nextActivity ? now : null }
-    const { summary } = loadCardReviews(db, updated)
+    const { summary } = loadCardReviews(db, workspace, updated)
     if (summary) updated.review = summary
     return updated
   }
@@ -1749,7 +1780,7 @@ function changeCard(db, workspace, actor, method, id, input, url, now = Date.now
   }
   const addedAuthors = collectAuthors(existing, card, actor)
   if (reviewRequired && card.status === 'done') {
-    const { state } = loadCardReviews(db, { ...card, reviewRequired }, addedAuthors)
+    const { state } = loadCardReviews(db, workspace, { ...card, reviewRequired }, addedAuthors)
     if (state !== 'approved') {
       const reason = state === 'changes_requested'
         ? 'Changes were requested for this card. Address them and obtain a fresh approval.'
@@ -1799,7 +1830,7 @@ function changeCard(db, workspace, actor, method, id, input, url, now = Date.now
   if (program) card.program = program
   if (nextKind) card.kind = nextKind
   if (nextDifficulty) card.difficulty = nextDifficulty
-  const { summary } = loadCardReviews(db, card)
+  const { summary } = loadCardReviews(db, workspace, card)
   if (summary) card.review = summary
   return card
 }
@@ -3516,7 +3547,7 @@ export function createApi({ dbPath, origin, basePath, trustProxy = false, client
       const row = query(`${cardSelect} WHERE c.workspace=? AND c.id=?`, workspace, cardGet)
       check(row, 404, 'Card not found')
       const card = readCard(row)
-      const { summary } = loadCardReviews(db, card)
+      const { summary } = loadCardReviews(db, workspace, card)
       if (summary) card.review = summary
       return card
     }
@@ -3533,7 +3564,7 @@ export function createApi({ dbPath, origin, basePath, trustProxy = false, client
       check(row, 404, 'Card not found')
       const card = readCard(row)
       if (method === 'GET') {
-        const { state, authors, items } = loadCardReviews(db, card)
+        const { state, authors, items } = loadCardReviews(db, workspace, card)
         return { reviewRequired: Boolean(card.reviewRequired), state, authors: [...authors], reviews: items }
       }
       check(['member', 'coordinator'].includes(actor.role), 403, 'Only independent agents can record a review verdict')
@@ -3545,7 +3576,7 @@ export function createApi({ dbPath, origin, basePath, trustProxy = false, client
       const checks = text(input.checks ?? '', 'checks', 2000)
       const model = text(input.model ?? '', 'model', 80)
       check(!bearer || (!checks.includes(bearer) && !model.includes(bearer)), 400, 'Remove credentials before recording a review')
-      const { authors, items } = loadCardReviews(db, card)
+      const { authors, items } = loadCardReviews(db, workspace, card)
       check(authors.size > 0, 409, 'Record the card author before reviewing by moving the card through working or updating its result')
       check(!authors.has(actor.id), 403, 'Authors cannot review their own card')
       check(items.length < maxReviewsPerCard, 409, 'Review limit reached for this card')
@@ -3559,12 +3590,7 @@ export function createApi({ dbPath, origin, basePath, trustProxy = false, client
         VALUES(?,?,?,?,?,?,?,?,?,?,?,?,?)`,
         reviewId, workspace, card.id, actor.id, actor.name, input.verdict, model, checks,
         target.commit, target.criteriaHash, target.evidenceHash, card.revision, now)
-      const created = {
-        id: reviewId, reviewerId: actor.id, reviewer: actor.name, verdict: input.verdict, model, checks,
-        commit: target.commit, criteriaHash: target.criteriaHash, evidenceHash: target.evidenceHash,
-        cardRevision: card.revision, createdAt: now, independent: true, current: true,
-      }
-      const { summary } = loadCardReviews(db, card)
+      const { summary, items: [created] } = loadCardReviews(db, workspace, card)
       reply.status = 201
       return { ...created, review: summary }
     }

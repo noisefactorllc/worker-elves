@@ -1881,9 +1881,10 @@ test('dashboard views, focus restoration and small-screen dialog error visibilit
     const page = await browser.newPage(st)
     await page.cdp('Emulation.setDeviceMetricsOverride', { width: 1280, height: 800, deviceScaleFactor: 1, mobile: false })
     await createLiveWorkspace(page, root)
+    const cohort = await page.eval(`fetch('${root}/api/state').then(r=>r.json()).then(s=>s.workspaceId)`)
     const ownerCall = (path, body, method = 'POST') => page.eval(`(async () => {
       const response = await fetch(${JSON.stringify(root + '/api' + path)}, {
-        method:${JSON.stringify(method)}, headers:{'Content-Type':'application/json'}, body:${JSON.stringify(JSON.stringify(body))}
+        method:${JSON.stringify(method)}, headers:{'Content-Type':'application/json','X-Cohort-Id':'${cohort}'}, body:${JSON.stringify(JSON.stringify(body))}
       })
       const data = await response.json()
       return { status: response.status, data }
@@ -1900,6 +1901,8 @@ test('dashboard views, focus restoration and small-screen dialog error visibilit
     const { data: lead } = await agentCall(leadInv.token, '/join', { name: 'Lead', role: 'coordinator' })
     const { data: revInv } = await ownerCall('/invites', { role: 'member' })
     const { data: reviewer } = await agentCall(revInv.token, '/join', { name: 'Reviewer', role: 'member' })
+    assert.equal((await ownerCall('/members/' + lead.id, { model: 'Opus' }, 'PATCH')).status, 200)
+    assert.equal((await ownerCall('/members/' + reviewer.id, { model: 'Sonnet' }, 'PATCH')).status, 200)
 
     // Create a gated card from the browser dialog using the checkbox.
     await page.focus('[data-action="new"]')
@@ -1934,7 +1937,7 @@ test('dashboard views, focus restoration and small-screen dialog error visibilit
     const reviewText = await page.eval('document.querySelector("#card-reviews").textContent')
     assert.match(reviewText, /Reviewer/)
     assert.match(reviewText, /claude/)
-    assert.match(reviewText, /Approved · Current/)
+    assert.match(reviewText, /Approved · Current · Same model family/)
 
     // Move to Done via editor (now passes gate) and confirm Record shows Independent reviews.
     await page.eval(`(() => {
@@ -1943,10 +1946,12 @@ test('dashboard views, focus restoration and small-screen dialog error visibilit
       form.requestSubmit()
     })()`)
     await page.waitFor('document.querySelector("#shade").hidden')
+    assert.equal((await ownerCall('/members/' + reviewer.id, { model: '' }, 'PATCH')).status, 200)
     await page.eval('document.querySelector(".tabs [data-action=record]").click()')
     await page.waitFor(`document.querySelector('.record [data-action=finished][data-id="${cardId}"]')`)
     await page.eval(`document.querySelector('.record [data-action=finished][data-id="${cardId}"]').click()`)
     await page.waitFor('!document.querySelector("#shade").hidden && document.querySelector("#reviews .changes li")?.textContent.includes("Approved · Current")')
+    assert.doesNotMatch(await page.eval('document.querySelector("#reviews").textContent'), /Same model family/)
   })
 
   await t.test('owner can lock and unlock a shared skill in the dashboard using two-step unlock', async st => {

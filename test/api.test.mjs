@@ -5022,6 +5022,73 @@ test('resend reaches members only and a retired coordinator re-enters the roster
   assert.equal((await state(a)).resend,true)
 })
 
+test('review family notices follow known owner labels without changing approval', async t => {
+  const { send, workspace, enroll, sql } = await recordSetup(t)
+  const cookie = await workspace()
+  const lead = await enroll(cookie, 'Lead', 'coordinator')
+  const author = await enroll(cookie, 'Author')
+  const reviewer = await enroll(cookie, 'Reviewer')
+  const headers = { 'X-Cohort-Id': (await send('GET', '/state', { cookie })).data.workspaceId }
+  const label = async (member, model) => {
+    assert.equal((await send('PATCH', '/members/' + member.id, { cookie, headers, body: { model } })).status, 200)
+  }
+  const card = (await send('POST', '/cards', { ...lead, body: {
+    title: 'Review', assignee: author.id, status: 'working', reviewRequired: true
+  } })).data
+  const path = '/cards/' + card.id
+  const submitted = await send('PATCH', path, { ...author, body: { revision: card.revision, status: 'review', commit: '1234567' } })
+  assert.equal(submitted.status, 200)
+  const revision = submitted.data.revision
+  const approve = () => send('POST', path + '/reviews', { ...reviewer, body: { revision, verdict: 'approved', model: 'Codex' } })
+  const checkFamily = async expected => {
+    const review = (await send('GET', path + '/reviews', lead)).data.reviews[0]
+    const summary = (await send('GET', path, lead)).data.review
+    const board = (await send('GET', '/state', { cookie })).data.cards.find(c => c.id === card.id).review
+    for (const item of [review, summary.latest, board.latest]) {
+      if (expected) assert.equal(item.sameModelFamily, true)
+      else assert.equal(Object.hasOwn(item, 'sameModelFamily'), false)
+    }
+    assert.equal(summary.state, 'approved')
+    assert.deepEqual(board, summary)
+  }
+  await label(author, 'GPT-5')
+  assert.equal((await approve()).status, 201)
+  await checkFamily(false)
+  await label(reviewer, 'Codex')
+  const result = await approve()
+  assert.equal(result.data.sameModelFamily, true)
+  assert.equal(result.data.review.latest.sameModelFamily, true)
+  await checkFamily(true)
+  await label(author, '')
+  await checkFamily(false)
+  for (const [a, b, same] of [
+    ['Claude Sonnet', 'Opus', true], ['OpenAI o3', 'GPT-5', true], ['Gemini', 'Google', true],
+    ['DeepSeek-R1', 'deepseek', true], ['Llama 3', 'Meta', true], ['Mixtral', 'Codestral', true],
+    ['Qwen', 'qwen-3', true], ['xAI', 'Grok', true], ['Claude', 'Codex', false],
+    ['Other', 'Other', false], ['Meta', 'metadata', false], ['o1', 'o11', false],
+  ]) {
+    await label(author, a)
+    await label(reviewer, b)
+    await checkFamily(same)
+  }
+  await label(author, 'Anthropic')
+  await label(reviewer, 'Haiku')
+  sql('UPDATE members SET role=? WHERE id IN (?,?)', 'cloud', author.id, reviewer.id)
+  await checkFamily(false)
+  sql('UPDATE members SET role=? WHERE id=?', 'member', reviewer.id)
+  await checkFamily(true)
+  sql('INSERT INTO card_authors(card,actor) VALUES(?,?)', card.id, lead.id)
+  await checkFamily(true)
+  await label(lead, 'Gemini')
+  await checkFamily(false)
+  await label(lead, 'Claude')
+  await checkFamily(true)
+  const done = await send('PATCH', path, { ...lead, body: { revision, status: 'done' } })
+  assert.equal(done.status, 200)
+  assert.equal(done.data.review.state, 'approved')
+  assert.equal(done.data.review.latest.sameModelFamily, true)
+})
+
 test('optional per-card independent review gate enforces non-author verdicts bound to result and criteria', async t => {
   const { send, workspace, enroll, reopen, dbPath } = await setup(t)
   const cookie = await workspace()
