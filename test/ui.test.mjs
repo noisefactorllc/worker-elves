@@ -3769,7 +3769,7 @@ test('live activity on the dashboard', async t => {
         for (const item of report.items) {
           assert.ok(item.h >= minH - 0.5, `D1 target too small on ${view} at ${width}px (min ${minH}): ${JSON.stringify(item)}`)
           if (item.cls.includes('link')) {
-            assert.ok(item.fontSize <= 15.5, `D1 link font size inflated at ${width}px: ${JSON.stringify(item)}`)
+            assert.ok(item.fontSize <= 16.5, `D1 link font size inflated at ${width}px: ${JSON.stringify(item)}`)
           }
         }
       }
@@ -3820,6 +3820,216 @@ test('live activity on the dashboard', async t => {
     assert.equal(deleteBtn.danger, true)
     assert.equal(deleteBtn.bg, 'rgb(163, 41, 37)')
     assert.equal(deleteBtn.color, 'rgb(255, 253, 246)')
+    await page.press('Escape')
+    await page.waitFor('document.querySelector("#shade").hidden')
+  })
+
+  await t.test('headings, <=6 text sizes, flow colors, round disclosure arrows, token spacing, workshop wording, and drawn avatar layout (Group C)', async st => {
+    const { root } = await startApp(st)
+    const page = await browser.newPage(st)
+    const code = await createLiveWorkspace(page, root)
+    const leadToken = randomBytes(32).toString('base64url')
+    const peerToken = randomBytes(32).toString('base64url')
+    const lead = await submitJoinRequest(root, code, 'Lead', leadToken)
+    const peer = await submitJoinRequest(root, code, 'Peer', peerToken)
+    await page.eval('window.dispatchEvent(new Event("visibilitychange"))')
+    await page.waitFor(`document.querySelector('[data-action="approve"][data-id="${lead.id}"]')`)
+    await page.eval(`document.querySelector('[data-action="approve"][data-id="${lead.id}"]').click()`)
+    await page.waitFor(`!document.querySelector('[data-action="approve"][data-id="${lead.id}"]')`)
+    await page.waitFor(`document.querySelector('[data-action="approve"][data-id="${peer.id}"]')`)
+    await page.eval(`document.querySelector('[data-action="approve"][data-id="${peer.id}"]').click()`)
+    await page.waitFor('!document.querySelector(".requests")')
+
+    const call = (path, body, method = 'POST') => page.eval(`(async () => {
+      const r = await fetch(${JSON.stringify(root + '/api/' + path)}, {
+        method: ${JSON.stringify(method)}, headers: { 'Content-Type': 'application/json' }, body: ${JSON.stringify(JSON.stringify(body))}
+      })
+      if (!r.ok) throw Error(await r.text())
+      return r.json()
+    })()`)
+    const doneCard = await call('cards', { title: 'Baseline done card', assignee: lead.id, status: 'done', evidence: 'Checked.' })
+    const activeCard = await call('cards', { title: 'Active work card', assignee: peer.id, status: 'working', dependsOn: [doneCard.id] })
+    await fetch(`${root}/api/cards/${activeCard.id}`, {
+      method: 'PATCH',
+      headers: { Authorization: 'Bearer ' + peerToken, 'Content-Type': 'application/json' },
+      body: JSON.stringify({ revision: activeCard.revision, activity: 'Verifying Group C styling' }),
+    })
+    await fetch(`${root}/api/decisions`, {
+      method: 'POST',
+      headers: { Authorization: 'Bearer ' + leadToken, 'Content-Type': 'application/json' },
+      body: JSON.stringify({ title: 'Confirm heading scale', options: ['Approve', 'Revise'] }),
+    })
+    await page.eval('window.dispatchEvent(new Event("visibilitychange"))')
+    await page.waitFor('document.querySelector(".decisions .decision-options .primary") && document.querySelector(".card")')
+
+    // Drawn avatar geometry check on Workshop (data-renderer=noisemaker): 54px avatar sits beside name/text with 12px gap.
+    await page.cdp('Emulation.setDeviceMetricsOverride', { width: 1440, height: 900, deviceScaleFactor: 1, mobile: false })
+    await page.eval('document.querySelector("[data-action=team]").click()')
+    await page.waitFor('document.querySelector("li.person.agent")')
+    const avatarRow = await page.eval(`(() => {
+      const prev = document.documentElement.dataset.renderer
+      document.documentElement.dataset.renderer = 'noisemaker'
+      const row = document.querySelector('li.person.agent')
+      const elf = row.querySelector('.elf').getBoundingClientRect()
+      const text = row.querySelector(':scope > div').getBoundingClientRect()
+      const h2 = document.querySelector('.sheet h2').getBoundingClientRect()
+      document.documentElement.dataset.renderer = prev || ''
+      return {
+        elfW: Math.round(elf.width),
+        elfH: Math.round(elf.height),
+        elfInset: Math.round((elf.left - h2.left) * 10) / 10,
+        gap: Math.round((text.left - elf.right) * 10) / 10,
+        sameRow: text.top < elf.bottom && text.bottom > elf.top,
+      }
+    })()`)
+    assert.equal(avatarRow.elfW, 54, JSON.stringify(avatarRow))
+    assert.equal(avatarRow.elfH, 54, JSON.stringify(avatarRow))
+    assert.ok(Math.abs(avatarRow.elfInset) <= 1, `drawn avatar inset expected 0px: ${JSON.stringify(avatarRow)}`)
+    assert.ok(Math.abs(avatarRow.gap - 12) <= 1, `drawn avatar to text gap expected 12px: ${JSON.stringify(avatarRow)}`)
+    assert.equal(avatarRow.sameRow, true, JSON.stringify(avatarRow))
+
+    // C1: Unified section heading size & weight across fixed boxes and collapsible headers (18px desktop, 16px phone).
+    for (const [width, height, expectedSize] of [[1440, 900, 18], [390, 844, 16]]) {
+      await page.cdp('Emulation.setDeviceMetricsOverride', { width, height, deviceScaleFactor: 1, mobile: width < 640 })
+      const checks = [
+        ['board', '.decisions summary h2'],
+        ['board', '.overview summary h2'],
+        ['list', '.sheet.board .sort'],
+        ['team', '.sheet > h2'],
+        ['record', '.sheet.weekly > h2'],
+        ['record', '.sheet.record > h2'],
+        ['skills', '.sheet.skills > h2'],
+        ['links', '.sheet.shared-links > h2'],
+      ]
+      for (const [view, sel] of checks) {
+        await page.eval(`document.querySelector('[data-action=${view}]').click()`)
+        await page.waitFor(`document.querySelector(${JSON.stringify(sel)})`)
+        if (view === 'links') await page.waitFor('document.querySelector(".shared-links h3")')
+        const h = await page.eval(`(() => {
+          const el = document.querySelector(${JSON.stringify(sel)})
+          const s = getComputedStyle(el)
+          const next = el.nextElementSibling
+          const gap = next ? Math.round(next.getBoundingClientRect().top - el.getBoundingClientRect().bottom) : null
+          return { size: Math.round(parseFloat(s.fontSize)), weight: Number(s.fontWeight), gap }
+        })()`)
+        assert.equal(h.size, expectedSize, `C1 ${view} ${sel} size at ${width}px: ${JSON.stringify(h)}`)
+        assert.equal(h.weight, 930, `C1 ${view} ${sel} weight at ${width}px: ${JSON.stringify(h)}`)
+        if (sel.includes('.sheet') && sel.endsWith('> h2') && h.gap !== null) {
+          assert.ok(Math.abs(h.gap - 12) <= 1, `C1 ${view} ${sel} space below expected 12px at ${width}px: ${JSON.stringify(h)}`)
+        }
+      }
+    }
+
+    // C2: At most 6 distinct text sizes across Board and open dialogs at 1440px (no 30, 17, 15, 13, 26).
+    await page.cdp('Emulation.setDeviceMetricsOverride', { width: 1440, height: 900, deviceScaleFactor: 1, mobile: false })
+    await page.eval('document.querySelector("[data-action=board]").click()')
+    await page.waitFor('document.querySelector(".card")')
+    const collectSizes = selector => page.eval(`(() => {
+      const root = document.querySelector(${JSON.stringify(selector)})
+      const sizes = new Set()
+      const walk = document.createTreeWalker(root, NodeFilter.SHOW_TEXT)
+      let node
+      while ((node = walk.nextNode())) {
+        if (!node.nodeValue.trim()) continue
+        const el = node.parentElement
+        if (!el || !el.getClientRects().length || el.closest('[hidden]') || getComputedStyle(el).clipPath === 'inset(50%)') continue
+        sizes.add(Math.round(parseFloat(getComputedStyle(el).fontSize)))
+      }
+      return [...sizes].sort((a, b) => b - a)
+    })()`)
+    const boardSizes = await collectSizes('#desk')
+    await page.eval('document.querySelector(".card").click()')
+    await page.waitFor('!document.querySelector("#shade").hidden && document.querySelector("#dialog h2")')
+    const dialogSizes = await collectSizes('#dialog')
+    const combinedSizes = [...new Set([...boardSizes, ...dialogSizes])].sort((a, b) => b - a)
+    assert.ok(combinedSizes.length <= 6, `C2 expected <=6 text sizes across Board+dialog, got ${JSON.stringify({ boardSizes, dialogSizes, combinedSizes })}`)
+    for (const bad of [30, 26, 17, 15, 13]) {
+      assert.equal(combinedSizes.includes(bad), false, `C2 stray text size ${bad}px in ${JSON.stringify(combinedSizes)}`)
+    }
+
+    // C4: Card dialog <details> use .disclosure + .section-arrow with native marker removed.
+    const dialogDisclosures = await page.eval(`(() => {
+      return [...document.querySelectorAll('#dialog details')].map(d => {
+        const s = d.querySelector(':scope > summary')
+        return {
+          hasClass: d.classList.contains('disclosure'),
+          hasArrow: Boolean(s?.querySelector('.section-arrow')),
+          listStyle: s ? getComputedStyle(s).listStyleType : '',
+          h: s ? Math.round(s.getBoundingClientRect().height) : 0,
+        }
+      })
+    })()`)
+    assert.ok(dialogDisclosures.length >= 3, JSON.stringify(dialogDisclosures))
+    for (const d of dialogDisclosures) {
+      assert.equal(d.hasClass, true, JSON.stringify(d))
+      assert.equal(d.hasArrow, true, JSON.stringify(d))
+      assert.equal(d.listStyle, 'none', JSON.stringify(d))
+      assert.ok(d.h >= 24, JSON.stringify(d))
+    }
+    await page.press('Escape')
+    await page.waitFor('document.querySelector("#shade").hidden')
+
+    // C3 & C4 on Record: Weekly flow colors match lane hues, and "Show the numbers" uses .section-arrow.
+    await page.eval('document.querySelector("[data-action=record]").click()')
+    await page.waitFor('document.querySelector(".weekly details summary")')
+    const recordChecks = await page.eval(`(() => {
+      const rgb = cls => {
+        const probe = document.createElement('span')
+        probe.className = cls
+        document.body.append(probe)
+        const c = getComputedStyle(probe).backgroundColor
+        probe.remove()
+        return c.match(/\\d+/g).map(Number)
+      }
+      const d = document.querySelector('.weekly details')
+      const s = d.querySelector('summary')
+      return {
+        ready: rgb('flow-ready'),
+        working: rgb('flow-working'),
+        review: rgb('flow-review'),
+        blocked: rgb('flow-blocked'),
+        done: rgb('flow-done'),
+        disclosure: d.classList.contains('disclosure'),
+        hasArrow: Boolean(s.querySelector('.section-arrow')),
+        listStyle: getComputedStyle(s).listStyleType,
+      }
+    })()`)
+    assert.ok(Math.abs(recordChecks.ready[0] - recordChecks.ready[1]) <= 20 && Math.abs(recordChecks.ready[1] - recordChecks.ready[2]) <= 20, `C3 ready flow must be neutral grey: ${JSON.stringify(recordChecks)}`)
+    assert.ok(recordChecks.working[2] > recordChecks.working[0] && recordChecks.working[2] > recordChecks.working[1], `C3 working flow must be blue: ${JSON.stringify(recordChecks)}`)
+    assert.ok(recordChecks.review[0] > recordChecks.review[2] && recordChecks.review[1] > recordChecks.review[2], `C3 review flow must be yellow/amber: ${JSON.stringify(recordChecks)}`)
+    assert.ok(recordChecks.blocked[0] > recordChecks.blocked[1] && recordChecks.blocked[0] > recordChecks.blocked[2], `C3 blocked flow must be red: ${JSON.stringify(recordChecks)}`)
+    assert.ok(recordChecks.done[1] > recordChecks.done[0], `C3 done flow must be green: ${JSON.stringify(recordChecks)}`)
+    assert.equal(recordChecks.disclosure, true)
+    assert.equal(recordChecks.hasArrow, true)
+    assert.equal(recordChecks.listStyle, 'none')
+
+    // C5: Static check on style.css — no raw px values left from audit list.
+    const cssText = await (await fetch(root + '/style.css')).text()
+    for (const forbidden of ['bottom:18px', 'top:12px', 'right:13px', 'min-height:44px', 'padding:2px', 'padding-block:6px']) {
+      assert.equal(cssText.includes(forbidden), false, `C5 raw px token leak: ${forbidden}`)
+    }
+    assert.doesNotMatch(cssText, /\.x\{[^}]*\b(?:12px|13px|38px)\b/, 'C5 .x must use --hf-space-* tokens')
+
+    // C6: 6 short visible UI strings use "workshop" (not "workspace").
+    assert.equal(await page.eval('document.querySelector(".tabs").getAttribute("aria-label")'), 'Workshop view')
+    await page.eval('document.querySelector("[data-action=settings]").click()')
+    await page.waitFor('!document.querySelector("#shade").hidden')
+    assert.equal(await page.eval('document.querySelector("#dialog-title").textContent'), 'Workshop settings')
+    await page.eval('document.querySelector("[data-action=transfer]").click()')
+    await page.waitFor('document.querySelector("#dialog-title").textContent === "Move dashboard access"')
+    assert.match(await page.eval('document.querySelector("#contents").textContent'), /take over your workshop/)
+    await page.press('Escape')
+    await page.waitFor('document.querySelector("#shade").hidden')
+    await page.eval('document.querySelector(".mast .explain").click()')
+    await page.waitFor('!document.querySelector("#shade").hidden')
+    assert.match(await page.eval('document.querySelector("#contents").textContent'), /Manage your workshop from this browser/)
+    await page.press('Escape')
+    await page.waitFor('document.querySelector("#shade").hidden')
+    await page.eval('document.querySelector(".heading .switch").click()')
+    await page.waitFor('document.querySelector("[data-action=recover]")')
+    await page.eval('document.querySelector("[data-action=recover]").click()')
+    await page.waitFor('document.querySelector("#dialog-title").textContent === "Transfer your workshop"')
+    assert.equal(await page.eval('document.querySelector("#dialog-title").textContent'), 'Transfer your workshop')
     await page.press('Escape')
     await page.waitFor('document.querySelector("#shade").hidden')
   })

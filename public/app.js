@@ -88,7 +88,7 @@ async function api(path, method='GET', data, cohort=selected) {
       if (!response.ok) {
         clearTimeout(idleTimer)
         const body = await response.json().catch(() => ({}))
-        throw Object.assign(new Error(body.error || 'Could not reach your workspace. Please retry.'),{status:response.status})
+        throw Object.assign(new Error(body.error || 'Could not reach your workshop. Please retry.'),{status:response.status})
       }
       if (response.headers.get('content-type')!=='application/zip') throw Error('Could not download archive. Please retry.')
       if (!response.body?.getReader) {
@@ -119,7 +119,7 @@ async function api(path, method='GET', data, cohort=selected) {
     return response.blob()
   }
   const body = await response.json().catch(() => ({}))
-  if (!response.ok) throw Object.assign(new Error(body.error || 'Could not reach your workspace. Please retry.'),{status:response.status})
+  if (!response.ok) throw Object.assign(new Error(body.error || 'Could not reach your workshop. Please retry.'),{status:response.status})
   return body
 }
 function notice(message) {
@@ -258,7 +258,7 @@ function explain() {
     ${$('.steps').outerHTML}
     <p>Choose a workshop on your dashboard and select Copy join prompt to invite more teammates.</p>
     <p>${extension?.memberLabel || 'Members'} can read every card and update their assignments. Keep their computers awake and connected.</p>
-    <p>Manage your workspace from this browser. Use Settings to move it before clearing cookies.</p>
+    <p>Manage your workshop from this browser. Use Settings to move it before clearing cookies.</p>
     <a class="primary" href="#demo">Explore the demo</a>`)
 }
 function promptFor({code,clientHash,expiresAt}) {
@@ -957,7 +957,7 @@ function flowView() {
       <g class="bands">${bands.join('')}</g>${bars.join('')}
       ${weeks.map((w,i)=>`<text x="${x(i)+bar/2}" y="${height+20}" text-anchor="middle">${escape(shortDay(w.until))}</text>`).join('')}</svg></div>
     <p class="meta flow-note" aria-live="polite">Point at a band or tap it to read its number.</p>
-    <details><summary>Show the numbers</summary><div class="flow-scroll"><table><thead><tr><th scope="col">Week to</th>${shown.map(k=>`<th scope="col">${states[k]}</th>`).join('')}</tr></thead>
+    <details class="disclosure"><summary>${sectionArrow}Show the numbers</summary><div class="flow-scroll"><table><thead><tr><th scope="col">Week to</th>${shown.map(k=>`<th scope="col">${states[k]}</th>`).join('')}</tr></thead>
       <tbody>${[...weeks].reverse().map(w=>`<tr><th scope="row">${escape(shortDay(w.until))}</th>${shown.map(k=>`<td>${w.cards[k]||0}</td>`).join('')}</tr>`).join('')}</tbody></table></div></details>
   </section>`
 }
@@ -977,7 +977,7 @@ function changeList(changes) {
     const preview = c.evidence ? resultsPreview(c.evidence) : ''
     return `<li><p class="meta"><time datetime="${new Date(c.at).toISOString()}">${escape(dateAndTime(c.at))}</time> · <bdi>${escape(c.actor||'Worker Elves')}</bdi></p>
       ${lines.map(line=>`<p>${escape(line)}</p>`).join('')}
-      ${preview?`<details><summary>Reported results</summary><div class="results-preview">${preview}</div></details>`:''}</li>`
+      ${preview?`<details class="disclosure"><summary>${sectionArrow}Reported results</summary><div class="results-preview">${preview}</div></details>`:''}</li>`
   }).join('')+'</ol>'
 }
 async function fillChanges(id) {
@@ -999,7 +999,7 @@ function reviewList({reviews,reviewRequired,state}) {
     const details = [verdict+' · '+freshness, ...(r.commit?['Commit: '+r.commit]:[])]
     return `<li><p class="meta"><time datetime="${new Date(r.createdAt).toISOString()}">${escape(meta[0])}</time> · <bdi>${escape(meta[1])}</bdi>${meta[2]?' · <bdi>'+escape(meta[2])+'</bdi>':''}</p>
       ${details.map(line=>`<p>${escape(line)}</p>`).join('')}
-      ${r.checks?`<details><summary>Checks and notes</summary><pre class="skill-body">${escape(r.checks)}</pre></details>`:''}</li>`
+      ${r.checks?`<details class="disclosure"><summary>${sectionArrow}Checks and notes</summary><pre class="skill-body">${escape(r.checks)}</pre></details>`:''}</li>`
   }).join('')+'</ol>'
 }
 async function fillReviews(id) {
@@ -1196,7 +1196,7 @@ function render() {
     ${demo ? '' : '<div class="cohort-tools flex"><button class="link" data-action="create">+ New workshop</button><button class="link" data-action="settings">Settings</button></div>'}</div>
     ${(workspace.notices || []).map(body => `<p class="ribbon" role="status"><span><strong>System notice</strong> · <bdi>${escape(body)}</bdi></span></p>`).join('')}
     ${capacityWarning(workspace.capacity)}
-    <div class="tools flex"><div class="tabs" role="group" aria-label="Workspace view">
+    <div class="tools flex"><div class="tabs" role="group" aria-label="Workshop view">
       <button data-action="board" aria-pressed="${tab==='board'}">Board</button>${renderExtTabs('board')}
       <button data-action="list" aria-pressed="${tab==='list'}">List</button>${renderExtTabs('list')}
       <button data-action="team" aria-pressed="${tab==='team'}">Workshop</button>${renderExtTabs('team')}
@@ -1454,7 +1454,7 @@ async function switchTo(id) {
 }
 function settings() {
   const previousName = workspace.name
-  form('Workspace settings',`
+  form('Workshop settings',`
     <label>Name<input required name="name" value="${escape(workspace.name)}" maxlength="100"></label>
     ${extension?.settings || ''}
     <h3>Card keys</h3>
@@ -1563,20 +1563,20 @@ function editor(id,given) {
     </div>
     ${extension?.assignmentNote || ''}
     <label>Description and acceptance criteria<textarea name="description" maxlength="4000" rows="8">${escape(card?.description)}</textarea></label>
-    ${deps.length?`<details><summary>Depends on${card?.dependsOn.length?' · '+card.dependsOn.length:''}</summary>
+    ${deps.length?`<details class="disclosure"><summary>${sectionArrow}Depends on${card?.dependsOn.length?' · '+card.dependsOn.length:''}</summary>
       ${deps.map(c=>`<label class="choice"><input type="checkbox" name="dependsOn" value="${escape(c.id)}" ${card?.dependsOn.includes(c.id)?'checked':''}>${escape(c.title)}</label>`).join('')}
       </details>`:''}
     <label class="choice"><input type="checkbox" name="reviewRequired" ${card?.reviewRequired?'checked':''}>Require independent review before Done</label>
-    <details ${card?.evidence||card?.commit?'open':''}><summary>Review and test evidence</summary>
+    <details class="disclosure" ${card?.evidence||card?.commit?'open':''}><summary>${sectionArrow}Review and test evidence</summary>
       <label>Commit<input name="commit" pattern="[A-Fa-f0-9]{7,64}" value="${escape(card?.commit)}" placeholder="Commit hash"></label>
       ${preview?`<section class="results-preview" aria-label="Reported results">
         <h3>Reported results</h3>${preview}
-      </section><details><summary>Edit reported results</summary>` : ''}
+      </section><details class="disclosure"><summary>${sectionArrow}Edit reported results</summary>` : ''}
       <label>Reported results<textarea rows="6" name="evidence" maxlength="4000">${escape(card?.evidence)}</textarea></label>${preview?'</details>':''}
       <p class="meta">Results are supplied by your team. Check the commit before accepting.</p>
     </details>
-    ${card && !demo && (card.reviewRequired || card.review)?`<details id="card-reviews"><summary>Independent reviews${card.review?' · '+escape(reviewStates[card.review.state]||card.review.state):''}</summary><div id="reviews"><p role="status">Loading…</p></div></details>`:''}
-    ${card && !demo?'<details id="card-history"><summary>History</summary><div id="changes"><p role="status">Loading…</p></div></details>':''}`
+    ${card && !demo && (card.reviewRequired || card.review)?`<details class="disclosure" id="card-reviews"><summary>${sectionArrow}Independent reviews${card.review?' · '+escape(reviewStates[card.review.state]||card.review.state):''}</summary><div id="reviews"><p role="status">Loading…</p></div></details>`:''}
+    ${card && !demo?`<details class="disclosure" id="card-history"><summary>${sectionArrow}History</summary><div id="changes"><p role="status">Loading…</p></div></details>`:''}`
   form(card?'Edit card':'New card',fields,card?'Save changes':'Add card',async data=>{
     const fields = Object.fromEntries(data)
     const reviewRequired = data.has('reviewRequired')
@@ -2162,7 +2162,7 @@ async function action(button) {
       break
     case 'transfer': {
       const {token,expiresAt} = await api('recovery','POST',{})
-      show('Move dashboard access','<p>Paste this code into the new browser by '+escape(expiry(expiresAt))+'. Anyone with this code can take over your workspace. Keep it private.</p><input aria-label="Transfer code" readonly>')
+      show('Move dashboard access','<p>Paste this code into the new browser by '+escape(expiry(expiresAt))+'. Anyone with this code can take over your workshop. Keep it private.</p><input aria-label="Transfer code" readonly>')
       const input = contents.querySelector('input')
       input.value = token
       input.select()
@@ -2203,7 +2203,7 @@ async function action(button) {
       })
       break
     }
-    case 'recover': form('Transfer your workspace','<label>One-time transfer code<input required name="token" type="password" autocomplete="off"></label>','Transfer access',async data=>{
+    case 'recover': form('Transfer your workshop','<label>One-time transfer code<input required name="token" type="password" autocomplete="off"></label>','Transfer access',async data=>{
       const result=await api('recover','POST',{token:data.get('token').trim(),add:true})
       await switchTo(result.workspaceId)
     });break
