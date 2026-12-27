@@ -62,7 +62,7 @@ function findChrome() {
   throw new Error('Chrome/Chromium binary not found; set CHROME to a Chromium executable path')
 }
 
-export async function startApp(t, basePath = '/elves', cloudFactory) {
+export async function startApp(t, basePath = '/elves', cloudFactory, dbPath = ':memory:') {
   for (let attempt = 0; attempt < 5; attempt++) {
     const probe = createNetServer()
     probe.listen(0, '127.0.0.1')
@@ -70,7 +70,7 @@ export async function startApp(t, basePath = '/elves', cloudFactory) {
     const { port } = probe.address()
     await new Promise(resolve => probe.close(resolve))
     const origin = 'http://127.0.0.1:' + port
-    const server = makeServer({ origin, basePath, cloudFactory, dbPath: ':memory:', version: 'test' })
+    const server = makeServer({ origin, basePath, cloudFactory, dbPath, version: 'test' })
     try {
       server.listen(port, '127.0.0.1')
       await once(server, 'listening')

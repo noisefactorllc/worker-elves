@@ -8261,3 +8261,69 @@ test('cloud notify delivers to coordinator by default or an explicit same-worksp
   assert.equal(hookDb.prepare("SELECT count(*) n FROM messages WHERE body IN ('Cross ws','Missing','Cloud target')").get().n, 0)
   assert.ok(ws2)
 })
+
+test('cohorts list reports boolean needsDecision only for the owner’s own workshops with open unexpired decisions or pending agent requests', async t => {
+  const { send, workspace, enroll, dbPath } = await recordSetup(t)
+  // Owner A has two workshops (ws1, ws2) sharing one owner browser cookie jar; Owner B has wsOther.
+  const cookie1 = await workspace('Workshop One')
+  const created2 = await send('POST', '/workspace', { cookie: cookie1, body: { name: 'Workshop Two' } })
+  assert.equal(created2.status, 201)
+  const cookie2 = created2.cookie
+  const ownerACookie = `${cookie1}; ${cookie2}`
+  const ws1 = (await send('GET', '/state', { cookie: cookie1 })).data.workspaceId
+  const ws2 = (await send('GET', '/state', { cookie: cookie2 })).data.workspaceId
+  const cookieB = await workspace('Other Owner Workshop')
+  const wsOther = (await send('GET', '/state', { cookie: cookieB })).data.workspaceId
+
+  const lead1 = await enroll(cookie1, 'Lead1', 'coordinator')
+  const lead2 = await enroll(cookie2, 'Lead2', 'coordinator')
+  const leadOther = await enroll(cookieB, 'LeadOther', 'coordinator')
+  assert.ok(lead1.id && lead2.id && leadOther.id)
+
+  const getOwnerACohorts = async () => {
+    const res = await send('GET', '/state', { cookie: ownerACookie, headers: { 'X-Cohort-Id': ws1 } })
+    assert.equal(res.status, 200)
+    return res.data.cohorts
+  }
+
+  // Initially false on both of Owner A's workshops, boolean-only (no text or count), and wsOther absent.
+  const c0 = await getOwnerACohorts()
+  assert.deepEqual(c0.map(c => Object.keys(c).sort()), [['id', 'name', 'needsDecision'], ['id', 'name', 'needsDecision']])
+  assert.equal(c0.some(c => c.id === wsOther), false)
+  assert.equal(c0.find(c => c.id === ws1).needsDecision, false)
+  assert.equal(c0.find(c => c.id === ws2).needsDecision, false)
+
+  // Another owner's workshop gets both an open decision and a pending agent join request -> zero effect on Owner A.
+  assert.equal((await send('POST', '/decisions', { ...leadOther, body: { title: 'Other owner decision', options: ['Yes', 'No'] } })).status, 201)
+  const otherPair = (await send('POST', '/pairing', { cookie: cookieB, body: {} })).data.code
+  assert.equal((await send('POST', '/requests', { body: { name: 'OtherAgent', code: otherPair }, token: randomBytes(32).toString('base64url') })).status, 201)
+  const cAfterOther = await getOwnerACohorts()
+  assert.equal(cAfterOther.every(c => c.needsDecision === false), true)
+  assert.equal(cAfterOther.some(c => c.id === wsOther), false)
+
+  // Pending agent join request in ws2 -> ws2.needsDecision becomes true, ws1 stays false; denying clears immediately.
+  const pair2 = (await send('POST', '/pairing', { cookie: cookie2, body: {} })).data.code
+  const req2 = (await send('POST', '/requests', { body: { name: 'PendingAgent', code: pair2 }, token: randomBytes(32).toString('base64url') })).data
+  const cAfterReq = await getOwnerACohorts()
+  assert.equal(cAfterReq.find(c => c.id === ws1).needsDecision, false)
+  assert.equal(cAfterReq.find(c => c.id === ws2).needsDecision, true)
+  assert.equal((await send('DELETE', `/requests/${req2.id}`, { cookie: cookie2 })).status, 200)
+  assert.equal((await getOwnerACohorts()).find(c => c.id === ws2).needsDecision, false)
+
+  // Open owner decision in ws2 -> ws2.needsDecision becomes true; answering clears immediately.
+  const dec2 = (await send('POST', '/decisions', { ...lead2, body: { title: 'Ship v2?', options: ['Ship', 'Hold'] } })).data
+  assert.equal((await getOwnerACohorts()).find(c => c.id === ws2).needsDecision, true)
+  assert.equal((await send('POST', `/decisions/${dec2.id}/answer`, { cookie: cookie2, body: { revision: dec2.revision, choice: 0, requestId: crypto.randomUUID() } })).status, 200)
+  assert.equal((await getOwnerACohorts()).find(c => c.id === ws2).needsDecision, false)
+
+  // Expired decision and expired agent request in ws2 must never set needsDecision.
+  const decExp = (await send('POST', '/decisions', { ...lead2, body: { title: 'Expired decision', options: ['A', 'B'] } })).data
+  const reqExp = (await send('POST', '/requests', { body: { name: 'ExpiredAgent', code: pair2 }, token: randomBytes(32).toString('base64url') })).data
+  assert.equal((await getOwnerACohorts()).find(c => c.id === ws2).needsDecision, true)
+  const db2 = new DatabaseSync(dbPath)
+  try {
+    db2.prepare('UPDATE decisions SET expiresAt=? WHERE id=?').run(Date.now() - 1000, decExp.id)
+    db2.prepare('UPDATE requests SET expiresAt=? WHERE id=?').run(Date.now() - 1000, reqExp.id)
+  } finally { db2.close() }
+  assert.equal((await getOwnerACohorts()).find(c => c.id === ws2).needsDecision, false)
+})

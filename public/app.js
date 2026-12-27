@@ -24,6 +24,9 @@ const selectionKey = 'elves.cohort.' + base
 const sectionNames = new Set(['decisions','overview','recent'])
 const sectionKey = name => 'elves.section.' + base + '.' + name
 const sectionArrow = '<svg class="section-arrow" width="22" height="22" viewBox="0 0 24 24" aria-hidden="true"><path d="m5 9 7 7 7-7"/></svg>'
+function notifyDot(label, extraClass = '') {
+  return `<span class="notify-dot${extraClass ? ' ' + extraClass : ''}" role="img" aria-label="${escape(label)}"></span>`
+}
 const sectionPrefs = new Map()
 const tempOpenSections = new Set()
 function savedSectionOpen(name) {
@@ -614,6 +617,7 @@ function agentOverview() {
   const members = workspace.members.filter(m => isMember(m) || m.role === 'cloud')
   if (!members.length) return ''
   const entries = members.map(m => ({ m, state: agentState(m) }))
+  const needsAttention = entries.some(e => e.state.tone === 'blocked')
   const active = entries.filter(e => e.state.cards.length)
   const idle = entries.filter(e => !e.state.cards.length)
   const renderActive = ({ m, state }) => {
@@ -634,7 +638,7 @@ function agentOverview() {
   </li>`
   return `<section class="overview" aria-labelledby="agent-overview-title">
     <details class="section-toggle" data-section="overview"${sectionOpen('overview')?' open':''}>
-      <summary data-section="overview">${sectionArrow}<h2 id="agent-overview-title">Agent status</h2></summary>
+      <summary data-section="overview">${sectionArrow}<h2 id="agent-overview-title">Agent status</h2>${needsAttention?notifyDot('Needs attention','section-closed-dot'):''}</summary>
       ${active.length ? `<ul class="overview-list">${active.map(renderActive).join('')}</ul>` : ''}
       ${idle.length ? `<ul class="overview-idle">${idle.map(renderIdle).join('')}</ul>` : ''}
     </details>
@@ -700,10 +704,12 @@ function electionStatus() {
 }
 function joinRequests() {
   if (demo || !workspace.requests.length) return ''
+  const activeRequests = workspace.requests.filter(r => !r.expiresAt || r.expiresAt > Date.now())
+  if (!activeRequests.length) return ''
   const role = nextRole()
-  return `<section class="sheet requests"><h2>Join requests</h2>
+  return `<section class="sheet requests"><h2>Join requests${notifyDot('Decision needed')}</h2>
     <p>Match each pairing code with your agent or trusted teammate before approving. ${role==='coordinator'?'The next agent you approve becomes your coordinator.':'Members can be elected coordinator.'}</p>
-    <ul>${workspace.requests.map(r=>`<li class="person" tabindex="-1" data-request-id="${escape(r.id)}">
+    <ul>${activeRequests.map(r=>`<li class="person" tabindex="-1" data-request-id="${escape(r.id)}">
       <div><h3><bdi>${escape(r.name)}</bdi></h3>
       <span class="meta">Expires at ${escape(expiry(r.expiresAt))}</span></div>
       <strong>${escape(r.verification)}</strong>
@@ -761,10 +767,10 @@ function decisionCards() {
         <button class="link danger" data-action="cancel-decision" data-id="${escape(d.id)}" data-revision="${d.revision}">Cancel</button>
       </div></li>`
   }).join('')
-  const openCount = items.filter(d => d.status === 'open').length
+  const openCount = items.filter(d => d.status === 'open' && (!d.expiresAt || d.expiresAt > Date.now())).length
   return `<section class="decisions" aria-labelledby="decisions-title">
     <details class="section-toggle" data-section="decisions"${sectionOpen('decisions')?' open':''}>
-      <summary data-section="decisions">${sectionArrow}<h2 id="decisions-title">Decisions</h2>${openCount?`<span class="section-count"> · ${openCount}</span>`:''}</summary>
+      <summary data-section="decisions">${sectionArrow}<h2 id="decisions-title">Decisions</h2>${openCount?`${notifyDot('Decision needed')}<span class="section-count"> · ${openCount}</span>`:''}</summary>
       <ul class="sheet">${rows}</ul>
     </details>
   </section>`
@@ -1270,11 +1276,12 @@ function render() {
   const tabSlots = new Set(['board','list','team','record','skills','links'])
   const renderExtTabs = slot => extTabs
     .filter(t => slot ? t.after === slot : !tabSlots.has(t.after))
-    .map(t=>`<button data-action="ext-tab" data-id="${escape(t.id)}" aria-pressed="${tab===t.id}"><bdi>${escape(t.label)}</bdi>${t.badge?` <span class="tab-badge" aria-label="${escape(t.badgeLabel||'Unread')}">${escape(String(t.badge))}</span>`:''}</button>`)
+    .map(t=>`<button data-action="ext-tab" data-id="${escape(t.id)}" aria-pressed="${tab===t.id}"><bdi>${escape(t.label)}</bdi>${t.badge?notifyDot(t.badgeLabel||'Unread','tab-badge'):''}</button>`)
     .join('')
+  const otherWorkshopNeedsDecision = !demo && (workspace.cohorts || []).some(c => c.id !== workspace.workspaceId && c.needsDecision)
   const beforeMarkup = `
     ${demo?`<div class="ribbon">Interactive demo · Changes stay in this tab. <a class="under" href="#home">Start your own workshop →</a></div>`:''}
-    <div class="heading flex"><h1>${demo?escape(workspace.name):`<button class="switch" data-action="cohorts" aria-label="Switch workshop, current workshop ${escape(workspace.name)}" aria-haspopup="dialog"><bdi>${escape(workspace.name)}</bdi><svg width="22" height="22" viewBox="0 0 24 24" aria-hidden="true"><path d="m5 9 7 7 7-7"/></svg></button>`}</h1>
+    <div class="heading flex"><h1>${demo?escape(workspace.name):`<button class="switch" data-action="cohorts" aria-label="Switch workshop, current workshop ${escape(workspace.name)}${otherWorkshopNeedsDecision?', decision needed':''}" aria-haspopup="dialog"><bdi>${escape(workspace.name)}</bdi><span class="switch-icon"><svg width="22" height="22" viewBox="0 0 24 24" aria-hidden="true"><path d="m5 9 7 7 7-7"/></svg>${otherWorkshopNeedsDecision?notifyDot('Decision needed'):''}</span></button>`}</h1>
     ${demo ? '' : '<div class="cohort-tools flex"><button class="link" data-action="create">+ New workshop</button><button class="link" data-action="settings">Settings</button></div>'}</div>
     ${(workspace.notices || []).map(body => `<p class="ribbon" role="status"><span><strong>System notice</strong> · <bdi>${escape(body)}</bdi></span></p>`).join('')}
     ${capacityWarning(workspace.capacity)}
@@ -1488,6 +1495,7 @@ function cohorts(list=workspace.cohorts) {
     <li><button data-action="switch" data-id="${escape(c.id)}" aria-current="${c.id===selected}">
       <bdi>${escape(c.name)}</bdi>
       ${list.some(w=>w.name===c.name && w.id!==c.id)?'<small>'+escape(c.id.slice(0,8))+'</small>':''}
+      ${c.needsDecision?notifyDot('Decision needed'):''}
       ${c.id===selected?'<span>Current</span>':''}</button></li>`).join('')
   const menu=`<ul class="cohorts">${choices}</ul>`
   if (desk.hidden) return show('Choose a workshop to copy its prompt',menu,copyButton)

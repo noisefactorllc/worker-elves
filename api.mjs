@@ -3091,8 +3091,11 @@ export function createApi({ dbPath, origin, basePath, trustProxy = false, client
     }
     function dashboard(id, historyPage) {
       const result = inspect(id, ownerActor, now, historyPage)
-      const cohorts = available.filter(w=>w.id!==id).map(({id,name})=>({id,name}))
-      cohorts.push({id,name:result.name})
+      const pendingDecision = db.prepare(`SELECT 1 FROM decisions WHERE workspace=? AND status='open' AND expiresAt>?
+        UNION ALL SELECT 1 FROM requests WHERE workspace=? AND expiresAt>? LIMIT 1`)
+      const needsDecision = workspaceId => Boolean(pendingDecision.get(workspaceId, now, workspaceId, now))
+      const cohorts = available.filter(w=>w.id!==id).map(({id:cohortId,name})=>({id:cohortId,name,needsDecision:needsDecision(cohortId)}))
+      cohorts.push({id,name:result.name,needsDecision:needsDecision(id)})
       cohorts.sort((a,b)=>a.name.localeCompare(b.name) || a.id.localeCompare(b.id))
       const room = roomFor(id) ?? null
       const peers = db.prepare(`SELECT id,cohort,kind,name,member IS NULL AS external,verification,expiresAt,
