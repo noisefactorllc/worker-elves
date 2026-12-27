@@ -3304,8 +3304,8 @@ test('live activity on the dashboard', async t => {
     assert.ok(desktopLayout.c.bottom <= desktopLayout.s.top + 1, 'New workshop must be on its own line above Sign in')
     assert.ok(desktopLayout.c.bottom <= desktopLayout.r.top + 1, 'New workshop must be on its own line above Transfer')
     assert.ok(Math.abs(desktopLayout.s.top - desktopLayout.r.top) <= 2, `links must share one baseline at 1280px: ${JSON.stringify(desktopLayout)}`)
-    assert.ok(desktopLayout.r.left - desktopLayout.s.right >= 12, `links must have a clear gap: ${JSON.stringify(desktopLayout)}`)
-    assert.ok(Math.abs(desktopLayout.s.left - desktopLayout.c.left) <= 2, 'links must align with New workshop left edge')
+    assert.ok(desktopLayout.s.left - desktopLayout.r.right >= 12, `links must have a clear gap: ${JSON.stringify(desktopLayout)}`)
+    assert.ok(Math.abs(desktopLayout.r.left - desktopLayout.c.left) <= 2, 'links must align with New workshop left edge')
     assert.ok(desktopLayout.qrTop >= desktopLayout.s.bottom, 'QR section sits below links')
     assert.ok(desktopLayout.qrWidth > 100 && desktopLayout.qrHeight > 100, 'QR visible on desktop')
     assert.equal(desktopLayout.svgRole, 'img')
@@ -3367,15 +3367,15 @@ test('live activity on the dashboard', async t => {
       assert.equal(m.fits, true, `dialog must fit at ${width}px`)
       assert.equal(m.qrHidden, true, `QR must be hidden at ${width}px`)
       assert.equal(m.qrHasSvg, false, `QR SVG must not be rendered at ${width}px`)
-      assert.ok(m.c.bottom <= m.s.top + 1, `New workshop above Sign in at ${width}px`)
+      assert.ok(m.c.bottom <= m.r.top + 1, `New workshop above Transfer at ${width}px`)
       const sameRow = Math.abs(m.s.top - m.r.top) <= 2
       if (sameRow) {
-        assert.ok(m.r.left - m.s.right >= 12, `links must have clear gap when on one line at ${width}px`)
+        assert.ok(m.s.left - m.r.right >= 12, `links must have clear gap when on one line at ${width}px`)
       } else {
         assert.ok(Math.abs(m.s.left - m.r.left) <= 1, `wrapped links must share exact left edge at ${width}px: ${JSON.stringify(m)}`)
-        assert.ok(m.r.top >= m.s.bottom, `wrapped links must not overlap at ${width}px`)
+        assert.ok(m.s.top >= m.r.bottom, `wrapped links must not overlap at ${width}px`)
       }
-      assert.ok(Math.abs(m.s.left - m.c.left) <= 2, `Sign in left edge must match New workshop at ${width}px`)
+      assert.ok(Math.abs(m.r.left - m.c.left) <= 2, `Transfer left edge must match New workshop at ${width}px`)
       await owner.press('Escape')
       await owner.waitFor('document.querySelector("#shade").hidden')
     }

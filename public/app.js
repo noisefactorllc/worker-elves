@@ -1393,8 +1393,8 @@ function cohorts(list=workspace.cohorts) {
     <div class="switch-actions">
       <button class="primary" data-action="create">New workshop</button>
       <div class="switch-links">
-        <button class="link" data-action="sign-in">Sign in with a code</button>
         <button class="link" data-action="recover">Use a transfer code</button>
+        <button class="link" data-action="sign-in">Sign in with a code</button>
       </div>
     </div>
     <div id="switch-qr" class="switch-qr" hidden>
