@@ -3535,6 +3535,19 @@ test('live activity on the dashboard', async t => {
         if (width >= 1280) {
           assert.equal(m.singleLineTools, true, `.tools wrapped on ${view} at ${width}px: ${JSON.stringify(m)}`)
         }
+        if (width === 1440 && view === 'team') {
+          const rotAlign = await page.eval(`(() => {
+            const rot = document.querySelector('.rotation .cohort-tools')?.getBoundingClientRect()
+            const act = document.querySelector('li.person.agent .agent-actions')?.getBoundingClientRect()
+            return rot && act ? { rotRight: Math.round(rot.right * 10) / 10, actRight: Math.round(act.right * 10) / 10 } : null
+          })()`)
+          assert.ok(rotAlign, 'expected rotation tools and agent actions at 1440px')
+          assert.ok(Math.abs(rotAlign.rotRight - rotAlign.actRight) <= 1, `Drain all right edge mismatch at 1440px: ${JSON.stringify(rotAlign)}`)
+        }
+        if (width === 1920 && view === 'record') {
+          const svgWidth = await page.eval('document.querySelector(".flow-scroll svg")?.getBoundingClientRect().width ?? 0')
+          assert.ok(svgWidth > 0 && svgWidth <= 960.5, `Weekly flow svg exceeded 960px at 1920px: ${svgWidth}`)
+        }
         snapshots.push({ view, ...m })
       }
       // Zero horizontal shift across all tabs (including scrolling Board vs short Skills/Links).
@@ -3543,6 +3556,43 @@ test('live activity on the dashboard', async t => {
         assert.ok(Math.abs(s.h1Left - base.h1Left) <= 0.5, `h1 shifted between ${base.view} and ${s.view} at ${width}px: ${base.h1Left} vs ${s.h1Left}`)
         assert.ok(Math.abs(s.tabsLeft - base.tabsLeft) <= 0.5, `tabs shifted between ${base.view} and ${s.view} at ${width}px: ${base.tabsLeft} vs ${s.tabsLeft}`)
       }
+    }
+
+    // Modal scrollbar-gutter check: with visible desktop scrollbar at 1440x900, opening a dialog on
+    // both a short tab (Links) and a long tab (Board) stretches #shade to innerWidth with <=0.5px layout shift.
+    await page.cdp('Emulation.setDeviceMetricsOverride', { width: 1440, height: 900, deviceScaleFactor: 1, mobile: false })
+    for (const view of ['links', 'board']) {
+      await page.eval(`document.querySelector('[data-action=${view}]').click()`)
+      await page.waitFor(`document.querySelector('[data-action=${view}][aria-pressed="true"]')`)
+      const measure = () => page.eval(`(() => {
+        const nav = document.querySelector('.mast nav').getBoundingClientRect()
+        const tabs = document.querySelector('.tabs').getBoundingClientRect()
+        const tools = document.querySelector('.tools').getBoundingClientRect()
+        const shade = document.querySelector('#shade').getBoundingClientRect()
+        return {
+          innerWidth: window.innerWidth,
+          scrollWidth: document.documentElement.scrollWidth,
+          navRight: Math.round(nav.right * 10) / 10,
+          tabsLeft: Math.round(tabs.left * 10) / 10,
+          toolsRight: Math.round(tools.right * 10) / 10,
+          shadeRight: Math.round(shade.right * 10) / 10,
+        }
+      })()`)
+      const before = await measure()
+      await page.eval('document.querySelector("[data-action=settings]").click()')
+      await page.waitFor('!document.querySelector("#shade").hidden')
+      const during = await measure()
+      assert.equal(during.shadeRight, during.innerWidth, `#shade did not reach innerWidth on ${view}: ${JSON.stringify(during)}`)
+      assert.equal(during.scrollWidth, during.innerWidth, `scrollWidth mismatch while modal open on ${view}: ${JSON.stringify(during)}`)
+      assert.ok(Math.abs(during.tabsLeft - before.tabsLeft) <= 0.5, `tabs shifted on modal open (${view}): ${JSON.stringify({ before, during })}`)
+      assert.ok(Math.abs(during.toolsRight - before.toolsRight) <= 0.5, `tools shifted on modal open (${view}): ${JSON.stringify({ before, during })}`)
+      assert.ok(Math.abs(during.navRight - before.navRight) <= 0.5, `header nav shifted on modal open (${view}): ${JSON.stringify({ before, during })}`)
+      await page.press('Escape')
+      await page.waitFor('document.querySelector("#shade").hidden')
+      const after = await measure()
+      assert.ok(Math.abs(after.tabsLeft - before.tabsLeft) <= 0.5, `tabs shifted on modal close (${view}): ${JSON.stringify({ before, after })}`)
+      assert.ok(Math.abs(after.toolsRight - before.toolsRight) <= 0.5, `tools shifted on modal close (${view}): ${JSON.stringify({ before, after })}`)
+      assert.ok(Math.abs(after.navRight - before.navRight) <= 0.5, `header nav shifted on modal close (${view}): ${JSON.stringify({ before, after })}`)
     }
   })
 })

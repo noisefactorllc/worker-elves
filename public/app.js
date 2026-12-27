@@ -189,6 +189,20 @@ function leave() {
 window.addEventListener('pagehide',()=>{
   if (signIn) fetch(base+'/api/browsers/requests/'+signIn.id,{method:'DELETE',credentials:'same-origin',keepalive:true}).catch(()=>{})
 })
+function scrollbarWidth() {
+  const box = document.createElement('div')
+  box.className = 'sb-probe'
+  document.body.append(box)
+  const w = box.offsetWidth - box.clientWidth
+  box.remove()
+  return w > 0 ? w : 0
+}
+function syncModalGutter() {
+  if (document.body.classList.contains('modal')) {
+    document.documentElement.style.setProperty('--hf-sb', scrollbarWidth() + 'px')
+  }
+}
+window.addEventListener('resize', syncModalGutter)
 function close(restore = true) {
   if (shade.hidden) return
   leave()
@@ -199,6 +213,7 @@ function close(restore = true) {
   $('#page').inert = false
   $('#home-details').inert = false
   document.body.classList.remove('modal')
+  document.documentElement.style.removeProperty('--hf-sb')
   if (restore) findOpener(target)?.focus()
 }
 function show(title, markup, trigger) {
@@ -211,6 +226,7 @@ function show(title, markup, trigger) {
   $('#dialog-title').textContent = title
   contents.innerHTML = markup
   $('#error').hidden = true
+  document.documentElement.style.setProperty('--hf-sb', scrollbarWidth() + 'px')
   shade.hidden = false
   $('#page').inert = true
   $('#home-details').inert = true
