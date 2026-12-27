@@ -8559,6 +8559,9 @@ test('R5 pure advisor enforces hard rules first, 10-card threshold, R4 usage tie
   assert.match(reviewWithHistory[0].reason, /12 reviews/)
 
   // 2) End-to-end API: coordinator guard advises (<=3), records advice, never auto-assigns, and records coordinator/reviewer choice!
+  let clockOffset = 0
+  const realNow = Date.now
+  t.mock.method(Date, 'now', () => realNow() + clockOffset)
   const { send, workspace, enroll } = await recordSetup(t)
   const cookie = await workspace()
   const lead = await enroll(cookie, 'Lead', 'coordinator')
@@ -8599,9 +8602,12 @@ test('R5 pure advisor enforces hard rules first, 10-card threshold, R4 usage tie
   assert.equal(summary.followedAny, 1)
   assert.equal(summary.entries[0].chosenAssignee, a1.id)
 
-  // Alpha moves card to working -> review -> guard advises reviewer (excluding Alpha!) -> Beta reviews -> choice recorded!
+  // Alpha moves card to working -> review -> within 30s cooldown guard serves cached advice, after 30s recomputes reviewer advice (excluding Alpha!) -> Beta reviews -> choice recorded!
   const working = (await send('PATCH', `/cards/${created.id}`, { ...a1, body: { revision: assigned.revision, status: 'working' } })).data
   const inReview = (await send('PATCH', `/cards/${created.id}`, { ...a1, body: { revision: working.revision, status: 'review', evidence: 'Tests green' } })).data
+  const throttledState = (await send('GET', '/state', lead)).data
+  assert.equal(throttledState.guard.advice.find(a => a.cardId === created.id && a.phase === 'review'), undefined)
+  clockOffset += 31_000
   const revState = (await send('GET', '/state', lead)).data
   const revAdvice = revState.guard.advice.find(a => a.cardId === created.id && a.phase === 'review')
   assert.ok(revAdvice)
@@ -8611,4 +8617,103 @@ test('R5 pure advisor enforces hard rules first, 10-card threshold, R4 usage tie
   assert.equal(summary.totalAdvised, 2)
   assert.equal(summary.totalChosen, 2)
   assert.equal(summary.entries.find(e => e.phase === 'review').chosenAssignee, a2.id)
+})
+
+test('R5 advice cache stays fast on 4,900 cards / 20 agents, throttles to 30s on edits, and skips duplicate card_advice rows', async t => {
+  let clockOffset = 0
+  const realNow = Date.now
+  t.mock.method(Date, 'now', () => realNow() + clockOffset)
+  const { send, workspace, enroll, dbPath } = await recordSetup(t)
+  const cookie = await workspace()
+  const lead = await enroll(cookie, 'Lead', 'coordinator')
+  const agents = []
+  for (let i = 0; i < 19; i++) agents.push(await enroll(cookie, `Agent${i}`))
+  const wsId = (await send('GET', '/state', { cookie })).data.workspaceId
+
+  // Seed 4,900 cards (4,885 done with authors/reviews + 15 unassigned ready) across 20 agents.
+  const db = new DatabaseSync(dbPath)
+  t.after(() => db.close())
+  const t0 = realNow()
+  db.exec('BEGIN IMMEDIATE')
+  const insCard = db.prepare(`INSERT INTO cards(id,workspace,title,description,status,assignee,dependsOn,revision,evidence,"commit",finishedAt)
+    VALUES(?,?,?,?,?,?, '[]', 2, 'ok', '', ?)`)
+  const insTrait = db.prepare("INSERT INTO card_traits(card,kind,difficulty) VALUES(?,'code','low')")
+  const insAuth = db.prepare('INSERT INTO card_authors(card,actor) VALUES(?,?)')
+  const insRev = db.prepare(`INSERT INTO card_reviews(id,workspace,card,reviewerId,reviewer,verdict,model,checks,"commit",criteriaHash,evidenceHash,cardRevision,createdAt)
+    VALUES(?,?,?,?,?,'approved','','ok','','h1','h2',2,?)`)
+  for (let i = 0; i < 4885; i++) {
+    const cid = `done-${i}`
+    const author = agents[i % agents.length]
+    const reviewer = agents[(i + 1) % agents.length]
+    insCard.run(cid, wsId, `Done ${i}`, 'desc', 'done', author.id, t0 - 1000)
+    insTrait.run(cid)
+    insAuth.run(cid, author.id)
+    insRev.run(`rev-${i}`, wsId, cid, reviewer.id, `Agent${(i + 1) % agents.length}`, t0 - 500)
+  }
+  const open0Id = '00000000-0000-4000-8000-000000000001'
+  for (let i = 0; i < 15; i++) {
+    const cid = i === 0 ? open0Id : `open-${i}`
+    insCard.run(cid, wsId, `Open ${i}`, 'desc', 'ready', '', null)
+    insTrait.run(cid)
+  }
+  db.exec('COMMIT')
+
+  // Cold coordinator GET /state computes and caches advice; stores 15 card_advice rows.
+  const cold = await send('GET', '/state', lead)
+  assert.equal(cold.status, 200)
+  assert.equal(cold.data.guard.advice.length, 15)
+  assert.equal(db.prepare('SELECT count(*) AS n FROM card_advice WHERE workspace=?').get(wsId).n, 15)
+
+  // Warm cached coordinator GET /state vs non-advice member GET /state on the exact same 4,900-card workshop.
+  const median = values => [...values].sort((a, b) => a - b)[Math.floor(values.length / 2)]
+  const memberTimes = []
+  const coordTimes = []
+  for (let i = 0; i < 7; i++) {
+    const ms0 = performance.now()
+    assert.equal((await send('GET', '/state', agents[0])).status, 200)
+    memberTimes.push(performance.now() - ms0)
+    const cs0 = performance.now()
+    const cs = await send('GET', '/state', lead)
+    coordTimes.push(performance.now() - cs0)
+    assert.equal(cs.status, 200)
+    assert.equal(cs.data.guard.advice.length, 15)
+  }
+  const memberMed = median(memberTimes)
+  const coordMed = median(coordTimes)
+  assert.ok(coordMed - memberMed <= 15, `Cached coordinator state (${coordMed.toFixed(2)}ms) should stay near baseline (${memberMed.toFixed(2)}ms)`)
+  // Unchanged polls even past 30s stay cached and store nothing new in card_advice.
+  clockOffset += 60_000
+  const unchangedAfterMin = await send('GET', '/state', lead)
+  assert.equal(unchangedAfterMin.status, 200)
+  assert.equal(db.prepare('SELECT count(*) AS n FROM card_advice WHERE workspace=?').get(wsId).n, 15)
+
+  // Mutating an open card's description/revision bumps revision (not advice) and after 31s a real change (e.g. a member usage update that keeps top-3 identical) must NOT insert duplicate card_advice rows!
+  const beforeCount = db.prepare('SELECT count(*) AS n FROM card_advice WHERE workspace=?').get(wsId).n
+  assert.equal((await send('PATCH', `/members/${agents[0].id}/usage`, { ...agents[0], body: { remaining: 50 } })).status, 200)
+  // Within 30s of last compute? Here clockOffset was +60s since cold compute, so next GET recomputes once, then a second edit within 30s is throttled!
+  const recomputed = await send('GET', '/state', lead)
+  assert.equal(recomputed.status, 200)
+  // Updating usage to 50% changes the reason text ("50% usage left") ONLY for agents[0] if it's in top 3; updating revision on open-0 and recomputing after 31s with identical advice must store 0 new rows!
+  const afterFirstRecompute = db.prepare('SELECT count(*) AS n FROM card_advice WHERE workspace=?').get(wsId).n
+  db.prepare("UPDATE cards SET revision=revision+1, status='ready' WHERE id=?").run(open0Id)
+  db.prepare("UPDATE workspace_advice_epoch SET epoch=epoch+1 WHERE workspace=?").run(wsId)
+  clockOffset += 31_000
+  assert.equal((await send('GET', '/state', lead)).status, 200)
+  assert.equal(db.prepare('SELECT count(*) AS n FROM card_advice WHERE workspace=?').get(wsId).n, afterFirstRecompute,
+    'Identical recomputed advice must not insert duplicate card_advice rows even after cardRevision changes')
+  assert.ok(afterFirstRecompute >= beforeCount)
+
+  // Assigning and then unassigning a card closes the old advice row (chosenAssignee set) and records one fresh row on next recompute.
+  const open0 = (await send('GET', '/state', lead)).data.cards.find(c => c.id === open0Id)
+  const assigned0 = (await send('PATCH', `/cards/${open0Id}`, { ...lead, body: { revision: open0.revision, assignee: agents[0].id } })).data
+  assert.equal(assigned0.assignee, agents[0].id)
+  const reopened0 = (await send('PATCH', `/cards/${open0Id}`, { ...lead, body: { revision: assigned0.revision, assignee: '' } })).data
+  assert.equal(reopened0.assignee, '')
+  clockOffset += 31_000
+  assert.equal((await send('GET', '/state', lead)).status, 200)
+  assert.equal(db.prepare("SELECT count(*) AS n FROM card_advice WHERE workspace=? AND card=? AND phase='assign' AND chosenAssignee IS NULL").get(wsId, open0Id).n, 1)
+
+  // Expiring/deleting the workshop with workspace_advice_epoch triggers succeeds cleanly without FK errors.
+  db.prepare('DELETE FROM workspaces WHERE id=?').run(wsId)
+  assert.equal(db.prepare('SELECT 1 FROM workspace_advice_epoch WHERE workspace=?').get(wsId), undefined)
 })

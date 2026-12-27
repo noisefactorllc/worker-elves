@@ -289,6 +289,7 @@ const schema = `
     UNIQUE(card, cardRevision, phase)
   );
   CREATE INDEX IF NOT EXISTS card_advice_by_workspace ON card_advice(workspace, id DESC);
+  CREATE INDEX IF NOT EXISTS card_advice_by_card_phase ON card_advice(workspace, card, phase, id DESC);
   CREATE TABLE IF NOT EXISTS cards (
     id TEXT PRIMARY KEY, workspace TEXT NOT NULL REFERENCES workspaces(id),
     title TEXT NOT NULL, description TEXT NOT NULL, status TEXT NOT NULL, assignee TEXT NOT NULL,
@@ -556,6 +557,121 @@ const schema = `
   CREATE TRIGGER IF NOT EXISTS retire_browsers BEFORE DELETE ON workspaces
     WHEN EXISTS (SELECT 1 FROM browsers WHERE workspace=OLD.id AND digest<>OLD.owner) BEGIN
     INSERT OR REPLACE INTO retired_browsers SELECT digest,OLD.owner FROM browsers WHERE workspace=OLD.id;
+  END;
+  -- Monotonic per-workshop mutation epoch for caching coordinator advice without polling scans.
+  CREATE TABLE IF NOT EXISTS workspace_advice_epoch (
+    workspace TEXT PRIMARY KEY REFERENCES workspaces(id) ON DELETE CASCADE,
+    epoch INTEGER NOT NULL DEFAULT 0
+  );
+  CREATE TRIGGER IF NOT EXISTS advice_epoch_cards_ins AFTER INSERT ON cards BEGIN
+    INSERT INTO workspace_advice_epoch(workspace, epoch) VALUES(NEW.workspace, 1)
+      ON CONFLICT(workspace) DO UPDATE SET epoch=epoch+1;
+  END;
+  CREATE TRIGGER IF NOT EXISTS advice_epoch_cards_upd AFTER UPDATE OF status, assignee, dependsOn ON cards
+    WHEN NEW.status<>OLD.status OR NEW.assignee<>OLD.assignee OR NEW.dependsOn<>OLD.dependsOn BEGIN
+    INSERT INTO workspace_advice_epoch(workspace, epoch) VALUES(NEW.workspace, 1)
+      ON CONFLICT(workspace) DO UPDATE SET epoch=epoch+1;
+  END;
+  CREATE TRIGGER IF NOT EXISTS advice_epoch_cards_del AFTER DELETE ON cards BEGIN
+    INSERT INTO workspace_advice_epoch(workspace, epoch)
+      SELECT id, 1 FROM workspaces WHERE id=OLD.workspace
+      ON CONFLICT(workspace) DO UPDATE SET epoch=epoch+1;
+  END;
+  CREATE TRIGGER IF NOT EXISTS advice_epoch_traits_ins AFTER INSERT ON card_traits BEGIN
+    INSERT INTO workspace_advice_epoch(workspace, epoch)
+      SELECT workspace, 1 FROM cards WHERE id=NEW.card
+      ON CONFLICT(workspace) DO UPDATE SET epoch=epoch+1;
+  END;
+  CREATE TRIGGER IF NOT EXISTS advice_epoch_traits_upd AFTER UPDATE OF kind, difficulty ON card_traits BEGIN
+    INSERT INTO workspace_advice_epoch(workspace, epoch)
+      SELECT workspace, 1 FROM cards WHERE id=NEW.card
+      ON CONFLICT(workspace) DO UPDATE SET epoch=epoch+1;
+  END;
+  CREATE TRIGGER IF NOT EXISTS advice_epoch_traits_del AFTER DELETE ON card_traits BEGIN
+    INSERT INTO workspace_advice_epoch(workspace, epoch)
+      SELECT c.workspace, 1 FROM cards c JOIN workspaces w ON w.id=c.workspace WHERE c.id=OLD.card
+      ON CONFLICT(workspace) DO UPDATE SET epoch=epoch+1;
+  END;
+  CREATE TRIGGER IF NOT EXISTS advice_epoch_reviews_ins AFTER INSERT ON card_reviews BEGIN
+    INSERT INTO workspace_advice_epoch(workspace, epoch) VALUES(NEW.workspace, 1)
+      ON CONFLICT(workspace) DO UPDATE SET epoch=epoch+1;
+  END;
+  CREATE TRIGGER IF NOT EXISTS advice_epoch_reviews_upd AFTER UPDATE OF verdict ON card_reviews BEGIN
+    INSERT INTO workspace_advice_epoch(workspace, epoch) VALUES(NEW.workspace, 1)
+      ON CONFLICT(workspace) DO UPDATE SET epoch=epoch+1;
+  END;
+  CREATE TRIGGER IF NOT EXISTS advice_epoch_reviews_del AFTER DELETE ON card_reviews BEGIN
+    INSERT INTO workspace_advice_epoch(workspace, epoch)
+      SELECT id, 1 FROM workspaces WHERE id=OLD.workspace
+      ON CONFLICT(workspace) DO UPDATE SET epoch=epoch+1;
+  END;
+  CREATE TRIGGER IF NOT EXISTS advice_epoch_authors_ins AFTER INSERT ON card_authors BEGIN
+    INSERT INTO workspace_advice_epoch(workspace, epoch)
+      SELECT workspace, 1 FROM cards WHERE id=NEW.card
+      ON CONFLICT(workspace) DO UPDATE SET epoch=epoch+1;
+  END;
+  CREATE TRIGGER IF NOT EXISTS advice_epoch_authors_del AFTER DELETE ON card_authors BEGIN
+    INSERT INTO workspace_advice_epoch(workspace, epoch)
+      SELECT c.workspace, 1 FROM cards c JOIN workspaces w ON w.id=c.workspace WHERE c.id=OLD.card
+      ON CONFLICT(workspace) DO UPDATE SET epoch=epoch+1;
+  END;
+  CREATE TRIGGER IF NOT EXISTS advice_epoch_holds_ins AFTER INSERT ON card_holds BEGIN
+    INSERT INTO workspace_advice_epoch(workspace, epoch)
+      SELECT workspace, 1 FROM cards WHERE id=NEW.card
+      ON CONFLICT(workspace) DO UPDATE SET epoch=epoch+1;
+  END;
+  CREATE TRIGGER IF NOT EXISTS advice_epoch_holds_del AFTER DELETE ON card_holds BEGIN
+    INSERT INTO workspace_advice_epoch(workspace, epoch)
+      SELECT c.workspace, 1 FROM cards c JOIN workspaces w ON w.id=c.workspace WHERE c.id=OLD.card
+      ON CONFLICT(workspace) DO UPDATE SET epoch=epoch+1;
+  END;
+  CREATE TRIGGER IF NOT EXISTS advice_epoch_members_ins AFTER INSERT ON members BEGIN
+    INSERT INTO workspace_advice_epoch(workspace, epoch) VALUES(NEW.workspace, 1)
+      ON CONFLICT(workspace) DO UPDATE SET epoch=epoch+1;
+  END;
+  CREATE TRIGGER IF NOT EXISTS advice_epoch_members_upd AFTER UPDATE OF role, name ON members
+    WHEN NEW.role<>OLD.role OR NEW.name<>OLD.name BEGIN
+    INSERT INTO workspace_advice_epoch(workspace, epoch) VALUES(NEW.workspace, 1)
+      ON CONFLICT(workspace) DO UPDATE SET epoch=epoch+1;
+  END;
+  CREATE TRIGGER IF NOT EXISTS advice_epoch_members_del AFTER DELETE ON members BEGIN
+    INSERT INTO workspace_advice_epoch(workspace, epoch)
+      SELECT id, 1 FROM workspaces WHERE id=OLD.workspace
+      ON CONFLICT(workspace) DO UPDATE SET epoch=epoch+1;
+  END;
+  CREATE TRIGGER IF NOT EXISTS advice_epoch_usage_ins AFTER INSERT ON member_usage BEGIN
+    INSERT INTO workspace_advice_epoch(workspace, epoch)
+      SELECT workspace, 1 FROM members WHERE id=NEW.member
+      ON CONFLICT(workspace) DO UPDATE SET epoch=epoch+1;
+  END;
+  CREATE TRIGGER IF NOT EXISTS advice_epoch_usage_upd AFTER UPDATE OF remaining, resetAt, updatedAt ON member_usage BEGIN
+    INSERT INTO workspace_advice_epoch(workspace, epoch)
+      SELECT workspace, 1 FROM members WHERE id=NEW.member
+      ON CONFLICT(workspace) DO UPDATE SET epoch=epoch+1;
+  END;
+  CREATE TRIGGER IF NOT EXISTS advice_epoch_usage_del AFTER DELETE ON member_usage BEGIN
+    INSERT INTO workspace_advice_epoch(workspace, epoch)
+      SELECT m.workspace, 1 FROM members m JOIN workspaces w ON w.id=m.workspace WHERE m.id=OLD.member
+      ON CONFLICT(workspace) DO UPDATE SET epoch=epoch+1;
+  END;
+  CREATE TRIGGER IF NOT EXISTS advice_epoch_drains_ins AFTER INSERT ON drains BEGIN
+    INSERT INTO workspace_advice_epoch(workspace, epoch)
+      SELECT workspace, 1 FROM members WHERE id=NEW.member
+      ON CONFLICT(workspace) DO UPDATE SET epoch=epoch+1;
+  END;
+  CREATE TRIGGER IF NOT EXISTS advice_epoch_drains_del AFTER DELETE ON drains BEGIN
+    INSERT INTO workspace_advice_epoch(workspace, epoch)
+      SELECT m.workspace, 1 FROM members m JOIN workspaces w ON w.id=m.workspace WHERE m.id=OLD.member
+      ON CONFLICT(workspace) DO UPDATE SET epoch=epoch+1;
+  END;
+  CREATE TRIGGER IF NOT EXISTS advice_epoch_drain_all_ins AFTER INSERT ON drain_all BEGIN
+    INSERT INTO workspace_advice_epoch(workspace, epoch) VALUES(NEW.workspace, 1)
+      ON CONFLICT(workspace) DO UPDATE SET epoch=epoch+1;
+  END;
+  CREATE TRIGGER IF NOT EXISTS advice_epoch_drain_all_del AFTER DELETE ON drain_all BEGIN
+    INSERT INTO workspace_advice_epoch(workspace, epoch)
+      SELECT id, 1 FROM workspaces WHERE id=OLD.workspace
+      ON CONFLICT(workspace) DO UPDATE SET epoch=epoch+1;
   END;
 `
 
@@ -2406,15 +2522,22 @@ function buildGuardAdvice(db, workspace, members, now) {
     FROM cards c LEFT JOIN card_traits ct ON ct.card=c.id
     WHERE c.workspace=? AND c.status<>'done' ORDER BY c.rowid`).all(workspace)
   if (!activeCards.length) return []
-  const doneIds = new Set(db.prepare("SELECT id FROM cards WHERE workspace=? AND status='done'").all(workspace).map(r => r.id))
+  let doneIds = null
   const candidates = []
   for (const c of activeCards) {
     if (c.status === 'ready' && c.assignee === '') {
       let deps = []
-      try { deps = JSON.parse(c.dependsOn) } catch {}
-      if (Array.isArray(deps) && deps.every(id => doneIds.has(id))) {
-        candidates.push({ ...c, phase: 'assign' })
+      if (c.dependsOn && c.dependsOn !== '[]') {
+        try { deps = JSON.parse(c.dependsOn) } catch {}
       }
+      if (!Array.isArray(deps)) continue
+      if (deps.length) {
+        if (!doneIds) {
+          doneIds = new Set(db.prepare("SELECT id FROM cards WHERE workspace=? AND status='done'").all(workspace).map(r => r.id))
+        }
+        if (!deps.every(id => doneIds.has(id))) continue
+      }
+      candidates.push({ ...c, phase: 'assign' })
     } else if (c.status === 'review') {
       candidates.push({ ...c, phase: 'review' })
     }
@@ -2799,7 +2922,7 @@ export function createApi({ dbPath, origin, basePath, trustProxy = false, client
         }
       }
       db.exec('COMMIT')
-      for (const id of expiredIds) { wakeWorkspace(id); watchEpochs.delete(id) }
+      for (const id of expiredIds) { wakeWorkspace(id); watchEpochs.delete(id); adviceCache.delete(id) }
       nextFlush = now + minute
     } catch (error) {
       if (db.isTransaction) db.exec('ROLLBACK')
@@ -3168,6 +3291,12 @@ export function createApi({ dbPath, origin, basePath, trustProxy = false, client
   }
   const activeService = workspace =>
     serviceParticipantId && cloud?.serviceParticipant?.active?.(workspace) ? serviceParticipantId : null
+  const adviceCooldownMs = 30_000
+  const adviceCache = new Map()
+  const readAdviceEpoch = db.prepare('SELECT epoch FROM workspace_advice_epoch WHERE workspace=?')
+  const latestCardAdvice = db.prepare('SELECT recommended, chosenAssignee FROM card_advice WHERE workspace=? AND card=? AND phase=? ORDER BY id DESC LIMIT 1')
+  const insertCardAdvice = db.prepare(`INSERT OR IGNORE INTO card_advice(workspace,card,cardRevision,phase,kind,recommended,topMember,advisedAt)
+    VALUES(?,?,?,?,?,?,?,?)`)
   function guard(workspace, coordinator, now, roster, reply = null) {
     const result = coordinatorGuard(db, workspace, coordinator, now, origin + basePath, activeService(workspace))
     result.watchRequired = roster.some(m => m.role === 'member' && m.rotation?.status !== 'drained')
@@ -3176,20 +3305,40 @@ export function createApi({ dbPath, origin, basePath, trustProxy = false, client
     // Earlier clients hold the turn for every ID in memberIds. The members list tells a current client which are agents.
     if (dispatch || members.length) result.dispatch = { revision:work, ...dispatch,
       memberIds:[...(dispatch?.memberIds ?? []), ...members], ...(members.length ? { members } : {}) }
-    const adviceRows = buildGuardAdvice(db, workspace, roster, now)
-    if (adviceRows.length) {
-      result.advice = adviceRows.map(({ cardId, phase, agents }) => ({ cardId, phase, agents }))
-      if (reply) {
+    const epoch = readAdviceEpoch.get(workspace)?.epoch ?? 0
+    let entry = adviceCache.get(workspace)
+    let computedFresh = false
+    if (!entry || (entry.epoch !== epoch && now - entry.computedAt >= adviceCooldownMs)) {
+      const adviceRows = buildGuardAdvice(db, workspace, roster, now)
+      entry = {
+        epoch,
+        computedAt: now,
+        rows: adviceRows,
+        publicAdvice: adviceRows.map(({ cardId, phase, agents }) => ({ cardId, phase, agents })),
+      }
+      adviceCache.set(workspace, entry)
+      computedFresh = true
+    }
+    if (entry.publicAdvice.length) {
+      result.advice = entry.publicAdvice
+      if (reply && computedFresh) {
+        const freshRows = entry.rows
         const prevAfter = reply.afterCommit
         reply.afterCommit = () => {
           if (prevAfter) prevAfter()
+          const pending = []
+          for (const item of freshRows) {
+            const recommendedJson = JSON.stringify(item.agents)
+            const prev = latestCardAdvice.get(workspace, item.cardId, item.phase)
+            if (prev && prev.chosenAssignee == null && prev.recommended === recommendedJson) continue
+            pending.push({ item, recommendedJson })
+          }
+          if (!pending.length) return
           try {
             db.exec('BEGIN IMMEDIATE')
-            const ins = db.prepare(`INSERT OR IGNORE INTO card_advice(workspace,card,cardRevision,phase,kind,recommended,topMember,advisedAt)
-              VALUES(?,?,?,?,?,?,?,?)`)
-            for (const item of adviceRows) {
-              ins.run(workspace, item.cardId, item.cardRevision, item.phase, item.kind,
-                JSON.stringify(item.agents), item.agents[0].memberId, now)
+            for (const { item, recommendedJson } of pending) {
+              insertCardAdvice.run(workspace, item.cardId, item.cardRevision, item.phase, item.kind,
+                recommendedJson, item.agents[0].memberId, now)
             }
             db.exec('COMMIT')
           } catch {
@@ -4945,7 +5094,10 @@ export function createApi({ dbPath, origin, basePath, trustProxy = false, client
         pendingWakes = null
       }
       for (const ws of wakes) wakeWorkspace(ws)
-      if (reply.deletedWorkspace) watchEpochs.delete(reply.deletedWorkspace)
+      if (reply.deletedWorkspace) {
+        watchEpochs.delete(reply.deletedWorkspace)
+        adviceCache.delete(reply.deletedWorkspace)
+      }
       if (reply.afterCommit) {
         try { Promise.resolve(reply.afterCommit()).catch(() => {}) } catch {}
       }
