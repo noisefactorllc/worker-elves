@@ -260,6 +260,11 @@ const schema = `
     card TEXT NOT NULL REFERENCES cards(id) ON DELETE CASCADE ON UPDATE CASCADE,
     PRIMARY KEY (member, card)
   );
+  -- Members whose last taken card was self-pulled; allows immediate next pull until given a card or idle reason.
+  CREATE TABLE IF NOT EXISTS member_self_pull (
+    member TEXT PRIMARY KEY REFERENCES members(id) ON DELETE CASCADE,
+    at INTEGER NOT NULL
+  );
   -- Track the highest message ID each member has fetched via read (never watch) for member guard unread checks.
   CREATE TABLE IF NOT EXISTS member_reads (
     member TEXT PRIMARY KEY REFERENCES members(id) ON DELETE CASCADE,
@@ -1554,7 +1559,8 @@ function offeredSelfPullCard(db, workspace, memberId, now, syncedCoordinator = u
   const pullers = db.prepare(`SELECT f.member, f.since
     FROM member_free_since f
     JOIN members m ON m.id=f.member
-    WHERE m.workspace=? AND m.role='member' AND f.since<=?
+    WHERE m.workspace=? AND m.role='member'
+      AND (f.since<=? OR EXISTS (SELECT 1 FROM member_self_pull sp WHERE sp.member=f.member))
     ORDER BY f.since ASC, f.member ASC`).all(workspace, now - selfPullDelay)
   const idx = pullers.findIndex(r => r.member === memberId)
   if (idx === -1) return null
@@ -1917,15 +1923,16 @@ function changeCard(db, workspace, actor, method, id, input, url, now = Date.now
     if (actor.role === 'member' && patch && existing.assignee !== actor.id && input.status === 'working') {
       const { coordinator } = syncFreeMembers(db, workspace, now)
       const freeRow = db.prepare('SELECT since FROM member_free_since WHERE member=?').get(actor.id)
-      const canSelfPull = Boolean(freeRow && now - freeRow.since >= selfPullDelay)
+      const continuousPull = Boolean(db.prepare('SELECT 1 FROM member_self_pull WHERE member=?').get(actor.id))
+      const canSelfPull = Boolean(freeRow && (now - freeRow.since >= selfPullDelay || continuousPull))
       if (canSelfPull) {
         check(input.revision === existing.revision, 409, 'Reload this card before editing')
         if (isOpenPullCard(db, workspace, coordinator, existing.id)) {
           taken = true
           memberTaken = true
         }
-      } else if (Number.isInteger(input.revision) && input.revision !== existing.revision &&
-          existing.status === 'working' && existing.evidence.includes(selfPullEvidenceTag) &&
+      } else if (!freeRow && Number.isInteger(input.revision) && input.revision !== existing.revision &&
+          existing.status === 'working' && openPullCards(db, workspace, coordinator, 1).length === 0 &&
           isMemberFreeWithoutOpenCards(db, workspace, actor.id, now)) {
         throw new Problem(409, 'Reload this card before editing')
       }
@@ -2172,6 +2179,14 @@ function changeCard(db, workspace, actor, method, id, input, url, now = Date.now
     } else if (!card.assignee) {
       db.prepare('DELETE FROM card_owner_assigned WHERE card=?').run(card.id)
     }
+  }
+  if (memberTaken) {
+    db.prepare('INSERT OR REPLACE INTO member_self_pull(member,at) VALUES(?,?)').run(actor.id, now)
+  } else if ((actor.role === 'coordinator' || actor.role === 'owner') &&
+      card.assignee && card.assignee !== cloudGroup &&
+      ['ready', 'working'].includes(card.status) &&
+      (!existing || existing.assignee !== card.assignee || !['ready', 'working'].includes(existing.status))) {
+    db.prepare('DELETE FROM member_self_pull WHERE member=?').run(card.assignee)
   }
   if (card.status === 'working' && card.activity) {
     if (!continuingWork || card.activity !== existing.activity) {
@@ -2849,15 +2864,18 @@ const recordSchema = `
   DROP TRIGGER IF EXISTS clear_free_on_idle_ins;
   CREATE TRIGGER clear_free_on_idle_ins AFTER INSERT ON idle_reasons BEGIN
     DELETE FROM member_free_since WHERE member=NEW.member;
+    DELETE FROM member_self_pull WHERE member=NEW.member;
   END;
   DROP TRIGGER IF EXISTS clear_free_on_idle_upd;
   CREATE TRIGGER clear_free_on_idle_upd AFTER UPDATE ON idle_reasons BEGIN
     DELETE FROM member_free_since WHERE member=NEW.member;
+    DELETE FROM member_self_pull WHERE member=NEW.member;
   END;
   DROP TRIGGER IF EXISTS clear_free_on_role_change;
   CREATE TRIGGER clear_free_on_role_change AFTER UPDATE OF role ON members
     WHEN NEW.role<>OLD.role BEGIN
     DELETE FROM member_free_since WHERE member=NEW.id AND NEW.role<>'member';
+    DELETE FROM member_self_pull WHERE member=NEW.id AND NEW.role<>'member';
     DELETE FROM member_free_since
       WHERE member IN (SELECT id FROM members WHERE workspace=NEW.workspace AND role='member')
         AND NOT ${hasOpenPullSql('NEW.workspace')};
@@ -3030,6 +3048,10 @@ export function createApi({ dbPath, origin, basePath, trustProxy = false, client
   }
   db.exec('CREATE UNIQUE INDEX IF NOT EXISTS watch_events_vacancy_card ON watch_events(workspace, card) WHERE recipient IS NULL')
   db.exec(recordSchema)
+  db.exec(`INSERT OR IGNORE INTO card_owner_assigned(card)
+    SELECT c.id FROM cards c
+    WHERE c.status<>'done' AND c.assignee<>'' AND c.assignee<>'cloud'
+      AND (SELECT cc.actor FROM card_changes cc WHERE cc.card=c.id AND cc.assignee IS NOT NULL ORDER BY cc.id DESC LIMIT 1)='Owner';`)
   db.exec(`INSERT OR IGNORE INTO member_history(workspace, member, name) SELECT workspace, id, name FROM members;
     INSERT OR IGNORE INTO member_history(workspace, member, name)
       SELECT workspace, reviewerId, reviewer FROM card_reviews ORDER BY createdAt DESC, rowid DESC;`)
@@ -5160,7 +5182,9 @@ export function createApi({ dbPath, origin, basePath, trustProxy = false, client
               .all(currentActor.workspace, currentActor.id, afterEvent)
             const leadId = isLead ? currentActor.id
               : (query("SELECT id FROM members WHERE workspace=? AND role='coordinator'", currentActor.workspace)?.id ?? null)
-            const selfPullReady = !isLead && Boolean(query('SELECT 1 FROM member_free_since WHERE member=? AND since<=?',
+            const selfPullReady = !isLead && Boolean(query(
+              `SELECT 1 FROM member_free_since f
+               WHERE f.member=? AND (f.since<=? OR EXISTS (SELECT 1 FROM member_self_pull sp WHERE sp.member=f.member))`,
               currentActor.id, stamp - selfPullDelay))
             const live = []
             for (const row of rows) {
@@ -5225,7 +5249,9 @@ export function createApi({ dbPath, origin, basePath, trustProxy = false, client
             const freeRow = query('SELECT since FROM member_free_since WHERE member=?', actor.id)
             if (freeRow) {
               const pullAt = freeRow.since + selfPullDelay
-              if (pullAt > now) holdMs = Math.min(holdMs, pullAt - now)
+              if (pullAt > now && !query('SELECT 1 FROM member_self_pull WHERE member=?', actor.id)) {
+                holdMs = Math.min(holdMs, pullAt - now)
+              }
             } else if (leadRec?.id) {
               const excuseUntil = query('SELECT until FROM idle_reasons WHERE member=? AND coordinator=? AND until>?',
                 actor.id, leadRec.id, now)?.until

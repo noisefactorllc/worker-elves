@@ -8750,10 +8750,17 @@ test('members self-pull open Ready cards after 5 minutes free: timing, chat repl
   assert.equal((await send('GET', '/messages', lead)).data.messages.length, beforeMsgs)
   assert.equal((await state(lead)).guard.dispatch, undefined)
 
-  // Finish C1 -> River becomes free again with C2 open.
+  // Finish C1 -> River self-pulled C1, so with coordinator still silent, River can take C2 immediately;
+  // then give River a card from coordinator (which ends continuous self-pull and restores the 5-minute wait).
   const c2 = (await send('POST', '/cards', { ...lead, body: { title: 'Open 2' } })).data
   const c3 = (await send('POST', '/cards', { ...lead, body: { title: 'Open 3' } })).data
+  const c4 = (await send('POST', '/cards', { ...lead, body: { title: 'Open 4' } })).data
   assert.equal((await send('PATCH', '/cards/' + c1.id, { ...river, body: { revision: pulled.data.revision, status: 'done' } })).status, 200)
+  // Coordinator gives River c4, then River finishes c4 -> continuous self-pull ends, 5m clock counts again!
+  const givenDone = (await send('PATCH', '/cards/' + c4.id, { ...lead, body: { revision: c4.revision, assignee: river.id } })).data
+  assert.equal((await send('PATCH', '/cards/' + c4.id, { ...river, body: { revision: givenDone.revision, status: 'working' } })).status, 200)
+  const c4Working = (await state(river)).cards.find(x => x.id === c4.id)
+  assert.equal((await send('PATCH', '/cards/' + c4.id, { ...river, body: { revision: c4Working.revision, status: 'done' } })).status, 200)
   await send('GET', '/messages?watch=1', river)
   const start2 = now
   assert.equal(readFree(river.id).since, start2)
@@ -8792,10 +8799,13 @@ test('members self-pull open Ready cards after 5 minutes free: timing, chat repl
   assert.equal(pulledAny.data.assignee, river.id)
   assert.equal(pulledAny.data.evidence, 'taken by River, no card was handed out for 5 minutes')
 
-  // No coordinator: step down lead, finish C3, wait 5m -> River self-pulls C2 without any coordinator.
+  // No coordinator: coordinator assigns a card first (clearing continuous self-pull), then steps down;
+  // River finishes and must wait 5m before self-pulling C2 without any coordinator.
+  const c5 = (await send('POST', '/cards', { ...lead, body: { title: 'Open 5', assignee: river.id } })).data
   const leadTerm = (await state(lead)).leadership.term
   assert.equal((await send('POST', '/step-down', { ...lead, body: { term: leadTerm } })).status, 200)
   assert.equal((await send('PATCH', '/cards/' + c3.id, { ...river, body: { revision: pulledAny.data.revision, status: 'done' } })).status, 200)
+  assert.equal((await send('PATCH', '/cards/' + c5.id, { ...river, body: { revision: c5.revision, status: 'done' } })).status, 200)
   await send('GET', '/messages?watch=1', river)
   assert.equal((await state(river)).leadership.coordinatorId, null)
   now += 4 * 60_000 + 59_000
@@ -8805,6 +8815,141 @@ test('members self-pull open Ready cards after 5 minutes free: timing, chat repl
   const pulledNoLead = await send('PATCH', '/cards/' + c2.id, { ...river, body: { revision: unassigned.revision, status: 'working' } })
   assert.equal(pulledNoLead.status, 200)
   assert.equal(pulledNoLead.data.assignee, river.id)
+})
+
+test('continuous self-pull: 3 cards in a row without wait (across restart, guard and watch), reset by coordinator/owner card or idle reason', async t => {
+  let now = Date.parse('2027-02-03T12:00:00Z')
+  t.mock.method(Date, 'now', () => now)
+  const { send, workspace, enroll, reopen } = await setup(t)
+  const cookie = await workspace('ContinuousPull')
+  const wsId = (await send('GET', '/state', { cookie })).data.workspaceId
+  const lead = await enroll(cookie, 'Lead', 'coordinator')
+  const river = await enroll(cookie, 'River')
+  const state = async who => (await send('GET', '/state', who)).data
+
+  const c1 = (await send('POST', '/cards', { ...lead, body: { title: 'Row 1' } })).data
+  const c2 = (await send('POST', '/cards', { ...lead, body: { title: 'Row 2' } })).data
+  const c3 = (await send('POST', '/cards', { ...lead, body: { title: 'Row 3' } })).data
+  const c4 = (await send('POST', '/cards', { ...lead, body: { title: 'Row 4' } })).data
+  const c5 = (await send('POST', '/cards', { ...lead, body: { title: 'Row 5' } })).data
+  const c6 = (await send('POST', '/cards', { ...lead, body: { title: 'Row 6' } })).data
+  const c7 = (await send('POST', '/cards', { ...lead, body: { title: 'Row 7' } })).data
+
+  // Wait 5 minutes once, then take 3 cards in a row (c1 -> c2 -> c3) with ZERO wait between them!
+  await send('GET', '/messages?watch=1', river)
+  now += 5 * 60_000
+  const w1 = await send('GET', '/messages?watch=1&afterEvent=0', river)
+  assert.equal(w1.data.events?.[0]?.cardId, c1.id)
+  const e1 = w1.data.events[0].id
+  const t1 = await send('PATCH', '/cards/' + c1.id, { ...river, body: { revision: c1.revision, status: 'working' } })
+  assert.equal(t1.status, 200)
+  assert.equal((await send('PATCH', '/cards/' + c1.id, { ...river, body: { revision: t1.data.revision, status: 'done' } })).status, 200)
+
+  // Survives a restart: guard AND watch immediately offer c2 with zero wait!
+  reopen()
+  assert.deepEqual((await state(river)).memberGuard.issues, [{ action: 'workCard', cardId: c2.id }])
+  const w2 = await send('GET', `/messages?watch=1&afterEvent=${e1}`, river)
+  assert.equal(w2.data.events?.length, 1)
+  assert.equal(w2.data.events[0].cardId, c2.id)
+  assert.equal(w2.data.events[0].kind, 'assigned')
+  const e2 = w2.data.events[0].id
+  const t2 = await send('PATCH', '/cards/' + c2.id, { ...river, body: { revision: c2.revision, status: 'working' } })
+  assert.equal(t2.status, 200)
+  assert.equal((await send('PATCH', '/cards/' + c2.id, { ...river, body: { revision: t2.data.revision, status: 'done' } })).status, 200)
+
+  // Third card in a row (c3) also offered immediately by guard and watch and taken with zero wait!
+  assert.deepEqual((await state(river)).memberGuard.issues, [{ action: 'workCard', cardId: c3.id }])
+  const w3 = await send('GET', `/messages?watch=1&afterEvent=${e2}`, river)
+  assert.equal(w3.data.events?.length, 1)
+  assert.equal(w3.data.events[0].cardId, c3.id)
+  assert.equal(w3.data.events[0].kind, 'assigned')
+  const e3 = w3.data.events[0].id
+  const t3 = await send('PATCH', '/cards/' + c3.id, { ...river, body: { revision: c3.revision, status: 'working' } })
+  assert.equal(t3.status, 200)
+  assert.equal((await send('PATCH', '/cards/' + c3.id, { ...river, body: { revision: t3.data.revision, status: 'done' } })).status, 200)
+
+  // Now coordinator gives River c4 -> continuous self-pull ends! After River finishes c4, 5 minutes count again!
+  const coordAssigned = (await send('PATCH', '/cards/' + c4.id, { ...lead, body: { revision: c4.revision, assignee: river.id } })).data
+  assert.equal((await send('PATCH', '/cards/' + c4.id, { ...river, body: { revision: coordAssigned.revision, status: 'working' } })).status, 200)
+  const c4w = (await state(river)).cards.find(x => x.id === c4.id)
+  assert.equal((await send('PATCH', '/cards/' + c4.id, { ...river, body: { revision: c4w.revision, status: 'done' } })).status, 200)
+  await send('GET', `/messages?watch=1&afterEvent=${e3}`, river)
+  // Immediate take of c5 refused (403); at 4:59 still refused (403); at 5:00 allowed (200)!
+  assert.equal((await send('PATCH', '/cards/' + c5.id, { ...river, body: { revision: c5.revision, status: 'working' } })).status, 403)
+  assert.deepEqual((await state(river)).memberGuard.issues, [{ action: 'requestCard', coordinatorId: lead.id, cardId: c5.id }])
+  now += 4 * 60_000 + 59_000
+  assert.equal((await send('PATCH', '/cards/' + c5.id, { ...river, body: { revision: c5.revision, status: 'working' } })).status, 403)
+  now += 1_000
+  const t5 = await send('PATCH', '/cards/' + c5.id, { ...river, body: { revision: c5.revision, status: 'working' } })
+  assert.equal(t5.status, 200)
+  assert.equal((await send('PATCH', '/cards/' + c5.id, { ...river, body: { revision: t5.data.revision, status: 'done' } })).status, 200)
+
+  // Idle reason in between ends continuous self-pull: after 15m excuse ends, River must wait 5 full minutes again!
+  assert.equal((await send('POST', '/guard/idle', { ...lead, body: { memberId: river.id, reason: 'Hold briefly' } })).status, 200)
+  assert.equal((await send('PATCH', '/cards/' + c6.id, { ...river, body: { revision: c6.revision, status: 'working' } })).status, 403)
+  now += 15 * 60_000
+  await send('GET', `/messages?watch=1&afterEvent=${e3}`, river)
+  assert.equal((await send('PATCH', '/cards/' + c6.id, { ...river, body: { revision: c6.revision, status: 'working' } })).status, 403)
+  now += 4 * 60_000 + 59_000
+  assert.equal((await send('PATCH', '/cards/' + c6.id, { ...river, body: { revision: c6.revision, status: 'working' } })).status, 403)
+  now += 1_000
+  const t6 = await send('PATCH', '/cards/' + c6.id, { ...river, body: { revision: c6.revision, status: 'working' } })
+  assert.equal(t6.status, 200)
+  assert.equal((await send('PATCH', '/cards/' + c6.id, { ...river, body: { revision: t6.data.revision, status: 'done' } })).status, 200)
+
+  // Owner giving River a card also ends continuous self-pull!
+  const ownerGiven = (await send('PATCH', '/cards/' + c7.id, { cookie, headers: { 'X-Cohort-Id': wsId }, body: { revision: c7.revision, assignee: river.id } })).data
+  assert.equal((await send('PATCH', '/cards/' + c7.id, { ...river, body: { revision: ownerGiven.revision, status: 'done' } })).status, 200)
+  const c8 = (await send('POST', '/cards', { ...lead, body: { title: 'Row 8' } })).data
+  await send('GET', `/messages?watch=1&afterEvent=${e3}`, river)
+  assert.equal((await send('PATCH', '/cards/' + c8.id, { ...river, body: { revision: c8.revision, status: 'working' } })).status, 403)
+})
+
+test('upgrade from pre-release database backfills card_owner_assigned idempotently from card_changes', async t => {
+  let now = Date.parse('2027-02-04T12:00:00Z')
+  t.mock.method(Date, 'now', () => now)
+  const { send, workspace, enroll, reopen, dbPath } = await setup(t)
+  const cookie = await workspace('UpgradeBackfill')
+  const wsId = (await send('GET', '/state', { cookie })).data.workspaceId
+  const lead = await enroll(cookie, 'Lead', 'coordinator')
+  const river = await enroll(cookie, 'River')
+  const state = async who => (await send('GET', '/state', who)).data
+
+  // Create one card given by Owner to Lead (plus an owner edit without assignee change),
+  // one card assigned by Lead to Lead, and one done card given by Owner.
+  const ownerCard = (await send('POST', '/cards', { cookie, headers: { 'X-Cohort-Id': wsId }, body: { title: 'Owner Task', assignee: lead.id } })).data
+  const ownerEdited = (await send('PATCH', '/cards/' + ownerCard.id, { cookie, headers: { 'X-Cohort-Id': wsId }, body: { revision: ownerCard.revision, description: 'Updated text' } })).data
+  const agentCard = (await send('POST', '/cards', { ...lead, body: { title: 'Lead Queue Task', assignee: lead.id } })).data
+  const ownerDone = (await send('POST', '/cards', { cookie, headers: { 'X-Cohort-Id': wsId }, body: { title: 'Owner Done', assignee: lead.id, status: 'done' } })).data
+  assert.ok(ownerDone.id)
+
+  // Drop card_owner_assigned to reproduce an exact pre-release f78f8245 database before reopening on the new code!
+  reopen(() => {
+    const d = new DatabaseSync(dbPath)
+    try {
+      d.exec('DROP TRIGGER IF EXISTS clear_owner_assigned; DROP TRIGGER IF EXISTS clear_free_on_owner_assigned_ins; DROP TABLE IF EXISTS card_owner_assigned;')
+    } finally { d.close() }
+  })
+
+  const ownerAssignedIds = () => {
+    const d = new DatabaseSync(dbPath)
+    try { return d.prepare('SELECT card FROM card_owner_assigned ORDER BY card').all().map(r => r.card) }
+    finally { d.close() }
+  }
+  assert.deepEqual(ownerAssignedIds(), [ownerCard.id])
+
+  // Reopening again gives the exact same result (idempotent at every start).
+  reopen()
+  assert.deepEqual(ownerAssignedIds(), [ownerCard.id])
+
+  // After 5 minutes free, only the agent-assigned card can be taken; the owner-given card is refused with 403!
+  await send('GET', '/messages?watch=1', river)
+  now += 5 * 60_000
+  assert.deepEqual((await state(river)).memberGuard.issues, [{ action: 'workCard', cardId: agentCard.id }])
+  assert.equal((await send('PATCH', '/cards/' + ownerCard.id, { ...river, body: { revision: ownerEdited.revision, status: 'working' } })).status, 403)
+  const pulled = await send('PATCH', '/cards/' + agentCard.id, { ...river, body: { revision: agentCard.revision, status: 'working' } })
+  assert.equal(pulled.status, 200)
+  assert.equal(pulled.data.assignee, river.id)
 })
 
 test('members self-pull contention (2 members / 1 card, 2 members / 2 cards), offer priority, refusals, rotation, working card, and no-open-card trigger', async t => {
