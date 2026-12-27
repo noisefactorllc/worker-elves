@@ -25,8 +25,8 @@ jobs:
       - uses: actions/create-github-app-token@bcd2ba49218906704ab6c1aa796996da409d3eb1 # v3.2.0
         id: release
         with:
-          client-id: Iv23liy6T6BW0BXuZRzx
-          private-key: ${{ secrets.EHSRE_APP_PRIVATE_KEY }}
+          client-id: ${{ secrets.RELEASE_APP_CLIENT_ID }}
+          private-key: ${{ secrets.RELEASE_APP_PRIVATE_KEY }}
           owner: noisefactorllc
           permission-actions: write
           repositories: ${{ secrets.RELEASE_REPOSITORY }}
@@ -35,7 +35,9 @@ jobs:
           GH_TOKEN: ${{ steps.release.outputs.token }}
           SOURCE_SHA: ${{ github.event.workflow_run.head_sha }}
           RELEASE_REPOSITORY: ${{ secrets.RELEASE_REPOSITORY }}
+          RELEASE_WORKFLOW: ${{ secrets.STATIC_SITE_RELEASE_WORKFLOW }}
+          RELEASE_SITE: ${{ secrets.RELEASE_SITE }}
         run: |
           set -euo pipefail
-          gh workflow run static-site-release.yml --repo "noisefactorllc/${RELEASE_REPOSITORY:?}" --ref main \
-            -f site=agent-channel -f sha="$SOURCE_SHA" -F require_latest=true
+          gh workflow run "${RELEASE_WORKFLOW:?}" --repo "noisefactorllc/${RELEASE_REPOSITORY:?}" --ref main \
+            -f site="${RELEASE_SITE:?}" -f sha="$SOURCE_SHA" -F require_latest=true
