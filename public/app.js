@@ -500,7 +500,7 @@ const extensionHost = document.createElement('div')
 extensionHost.className = 'extension-tab-host'
 const extension = extraLink ? (await import('./extension.js')).default({
   base, escape, show, form, avatar, renderPeople, api, refresh, profile, nextRole, notice, options, expiry,
-  rotationControl, rotationLabel, renameControl, workStatus,
+  rotationControl, rotationLabel, renameControl, workStatus, agentLocation,
   get workspace() { return workspace },
   get current() { return !desk.hidden && !demo && workspace },
   get generation() { return generation },
@@ -661,6 +661,7 @@ function rotationTools() {
   </div>`
 }
 function workStatus(m) {
+  if (m.coordinationOnly) return '<div class="activity"><span class="status">Coordination only</span></div>'
   const cards = workspace.cards.filter(c=>c.assignee===m.id && c.status==='working')
   if (!cards.length) return '<div class="activity"><span class="status">Idle</span></div>'
   return cards.map(c=>{
@@ -684,7 +685,7 @@ function memberName(m) {
   return m.id === cloudGroup.id ? m.name : (extension?.name?.(m) || m.name)
 }
 function agentOverview() {
-  const members = workspace.members.filter(m => isMember(m) || m.role === 'cloud')
+  const members = workspace.members.filter(m => !m.coordinationOnly && (isMember(m) || m.role === 'cloud'))
   if (!members.length) return ''
   const entries = members.map(m => ({ m, state: agentState(m) }))
   const needsAttention = entries.some(e => e.state.tone === 'blocked')
@@ -1906,7 +1907,7 @@ function resultsPreview(value) {
 function editor(id,given) {
   const card = workspace.cards.find(c=>c.id===id) || given
   const deps = [...cardsById.values()].filter(c=>c.id!==id)
-  const agents = Object.fromEntries(workspace.members.filter(m=>!m.rotation || m.id===card?.assignee)
+  const agents = Object.fromEntries(workspace.members.filter(m=>!m.coordinationOnly && (!m.rotation || m.id===card?.assignee))
     .map(m=>[m.id,(extension?.name(m) || m.name)+(m.rotation?' · '+rotationLabel(m):'')]))
   if (workspace.members.some(m=>m.role==='cloud') || card?.assignee===cloudGroup.id) agents[cloudGroup.id] = cloudGroup.name
   // One control sets the status and the stage. Each stage follows its status.
