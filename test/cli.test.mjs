@@ -2270,8 +2270,24 @@ test('guide bans holding working cards without progress and coordinator guard va
         stalledWorking: ['card-self'],
     })
 
-    // Invalid stalledWorking entries are rejected locally (exit 1).
-    for (const bad of ['card-self', ['bad id'], Array.from({ length: 201 }, (_, i) => 'c' + i)]) {
+    // Valid boards with >200 stalled working cards (up to maxActiveCards 5000) pass cleanly.
+    const manyStalled = Array.from({ length: 250 }, (_, i) => 'stalled-' + i)
+    replies.set('/elves/api/state', () => ({ status: 200, data: {
+        ...base,
+        cards: [
+            ...manyStalled.map(id => ({ id, status: 'working', assignee: 'agent-b' })),
+            { id: 'card-self', status: 'working', assignee: 'agent-a' },
+        ],
+        guard: { issues: [{ memberId: 'agent-b', action: 'checkIn' }], stalledWorking: [...manyStalled, 'card-self'] },
+    } }))
+    assert.deepEqual(await run(['guard', ...profile], '', 2), {
+        clear: false,
+        issues: [{ memberId: 'agent-b', action: 'checkIn' }, { action: 'workCard', cardId: 'card-self' }],
+        stalledWorking: [...manyStalled, 'card-self'],
+    })
+
+    // Invalid stalledWorking entries (including >5000 cap) are rejected locally (exit 1).
+    for (const bad of ['card-self', ['bad id'], Array.from({ length: 5001 }, (_, i) => 'c' + i)]) {
         replies.set('/elves/api/state', () => ({ status: 200, data: {
             ...base, guard: { issues: [], stalledWorking: bad }
         } }))

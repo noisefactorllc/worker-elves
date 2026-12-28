@@ -552,11 +552,12 @@ async function state(session, guard, page, brief = false) {
     }
     let stalledWorking
     if (result.guard.stalledWorking !== undefined) {
-        requireThat(Array.isArray(result.guard.stalledWorking) && result.guard.stalledWorking.length <= 200 &&
+        requireThat(Array.isArray(result.guard.stalledWorking) && result.guard.stalledWorking.length <= 5000 &&
             result.guard.stalledWorking.every(id => identifier(id)), 'Invalid guard stalled cards.')
+        const cardById = new Map(cards.map(c => [c.id, c]))
         stalledWorking = [...new Set(result.guard.stalledWorking)]
         for (const cardId of stalledWorking) {
-            const card = cards.find(c => c.id === cardId)
+            const card = cardById.get(cardId)
             if (card?.status === 'working' && card.assignee === session.id) {
                 actions.push({ action: 'workCard', cardId })
             }
