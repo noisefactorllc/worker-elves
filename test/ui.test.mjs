@@ -3592,10 +3592,18 @@ test('live activity on the dashboard', async t => {
     const { root } = await startApp(st)
     const page = await browser.newPage(st)
     const code = await createLiveWorkspace(page, root)
-    const lead = await submitJoinRequest(root, code, 'Lead')
+    const lead = await submitJoinRequest(root, code, 'Lead', undefined, { model: 'Example <Beta> 2.1' })
     const member = await submitJoinRequest(root, code, 'Worker')
     await page.eval('window.dispatchEvent(new Event("visibilitychange"))')
     await page.waitFor(`document.querySelector('[data-action="approve"][data-id="${lead.id}"]')`)
+    const checkLocation = async selector => {
+      const details = await page.eval(`(() => {
+        const el = document.querySelector(${JSON.stringify(selector)})?.querySelector('.agent-location')
+        return [el?.textContent, el?.querySelectorAll('beta').length]
+      })()`)
+      assert.deepEqual(details, ['studio-2 · Terminal · Example <Beta> 2.1', 0])
+    }
+    await checkLocation(`[data-request-id="${lead.id}"]`)
     await page.eval(`document.querySelector('[data-action="approve"][data-id="${lead.id}"]').click()`)
     await page.waitFor(`!document.querySelector('[data-action="approve"][data-id="${lead.id}"]')`)
     await page.waitFor(`document.querySelector('[data-action="approve"][data-id="${member.id}"]')`)
@@ -3604,6 +3612,7 @@ test('live activity on the dashboard', async t => {
 
     await page.eval('document.querySelector("[data-action=team]").click()')
     await page.waitFor(`document.querySelector('[data-action="model"][data-id="${lead.id}"]')`)
+    await checkLocation('li.person.agent')
     assert.equal(await page.eval(`document.querySelector('[data-action="model"][data-id="${lead.id}"]').textContent`), 'Set model')
 
     // Open dialog, verify accessible label + helper association, and save a label containing angle brackets.
