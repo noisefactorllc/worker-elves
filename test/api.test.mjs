@@ -4285,6 +4285,33 @@ test('skills belong to one cohort, survive restart and reject stale edits and cr
   assert.equal((await create(writer)).status,401)
 })
 
+test('shared skills start with an ordinary assignment in an empty workshop and reach an eligible reviewer', async t=>{
+  let coordinator
+  const {send,workspace,enroll}=await setup(t,{cloudFactory:()=>({
+    coordinator:{owns:(_,id)=>id===coordinator},state(){},close(){},
+  })})
+  const cookie=await workspace()
+  const lead=await enroll(cookie,'River','coordinator')
+  const writer=await enroll(cookie,'Sky')
+  const peer=await enroll(cookie,'Cedar')
+  const {data:card}=await send('POST','/cards',{...lead,body:{title:'Verify totals',assignee:writer.id}})
+  const {data:work}=await send('PATCH','/cards/'+card.id,{...writer,body:{revision:card.revision,status:'working'}})
+  assert.deepEqual(work.sharedSkills.catalog,[])
+  assert.match(work.sharedSkills.instruction,/skills add/)
+  assert.match((await send('GET','/state?brief=1',writer)).data.instruction,/skills add/)
+  assert.match((await send('GET','/state',lead)).data.guard.instruction,/skillChanges/)
+  coordinator=lead.id
+  const {data:proposal}=await send('POST','/skills',{...writer,body:{
+    card:card.id,name:'verify-totals',description:'Check daily totals',body:'Group by local date and compare the sums.',
+  }})
+  assert.equal(proposal.status,'pending')
+  const messages=async who=>(await send('GET','/messages',who)).data.messages.map(m=>m.body).join('\n')
+  assert.ok(!(await messages(lead)).includes(proposal.id))
+  assert.ok((await messages(peer)).includes('skills review '+proposal.id))
+  await approveSkill(send,peer,proposal)
+  assert.equal((await send('GET','/skills',writer)).data.skills[0].name,'verify-totals')
+})
+
 test('shared skills pin a working card, require independent review and preserve competing revisions', async t=>{
   const {send,workspace,enroll,reopen}=await setup(t)
   const cookie=await workspace()
