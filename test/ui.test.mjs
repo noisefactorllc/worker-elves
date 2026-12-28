@@ -27,8 +27,14 @@ test('dashboard views, focus restoration and small-screen dialog error visibilit
     }
     const card = (await post('cards',{title:'Choose a cover',status:'working',assignee:id,
       evidence:'https://example.org/report?x=1&y=2'})).id
-    await post('skills',{name:'workshop-resources',description:'Pinned workshop guides',
+    const pin = await post('skills',{name:'workshop-resources',description:'Pinned workshop guides',
       body:'- [Design guide](https://example.org/guide)'})
+    assert.equal(await page.eval(`(async()=>{
+      const {workspaceId}=await fetch('${root}/api/state').then(r=>r.json())
+      return (await fetch('${root}/api/skill-changes/${pin.id}',{method:'POST',
+        headers:{'Content-Type':'application/json','X-Cohort-Id':workspaceId},
+        body:JSON.stringify({verdict:'approved',checks:'Checked the guide.'})})).status
+    })()`),200)
     await page.goto(root+'#home')
     await page.goto(root+'#dashboard')
     await page.waitFor('document.querySelector("[data-action=links]")')
@@ -567,6 +573,43 @@ test('dashboard views, focus restoration and small-screen dialog error visibilit
     await page.goto(root + '#demo')
     await page.waitFor('document.querySelector(".ribbon")')
     assert.equal(await page.eval(scroll), 0)
+  })
+
+  await t.test('Skills reviews proposed steps before sharing them and shows their history', async st=>{
+    const {root} = await startApp(st)
+    const page = await browser.newPage(st)
+    const code = await createLiveWorkspace(page,root)
+    const token = randomBytes(32).toString('base64url')
+    const {id,verification} = await submitJoinRequest(root,code,'Rowan',token)
+    const init = JSON.stringify({method:'POST',headers:{'Content-Type':'application/json'},body:JSON.stringify({role:'coordinator',verification})})
+    assert.equal(await page.eval(`fetch('${root}/api/requests/${id}',${init}).then(r=>r.status)`),200)
+    const steps = 'Use <b>plain text</b> and verify the export.'
+    const response = await fetch(root+'/api/skills',{method:'POST',headers:{Authorization:'Bearer '+token,
+      'Content-Type':'application/json'},body:JSON.stringify({name:'check-export',description:'Before delivery',body:steps})})
+    assert.equal(response.status,201)
+    await page.goto(root+'#home')
+    await page.goto(root+'#dashboard')
+    await page.waitFor('document.querySelector("[data-action=skills] .notify-dot")')
+    const click = selector=>page.eval(`document.querySelector('${selector}').click()`)
+    await click('[data-action=skills]')
+    assert.equal(await page.eval('document.querySelectorAll("[data-action=skill]").length'),0)
+    await click('[data-action=skill-change]')
+    await page.waitFor('document.querySelector("#contents [name=verdict]")')
+    assert.equal(await page.eval('document.querySelector("#contents .skill-body").textContent'),steps)
+    for (const width of [390,1280]) {
+      await page.cdp('Emulation.setDeviceMetricsOverride',{width,height:780,deviceScaleFactor:1,mobile:width<600})
+      assert.equal(await page.eval('document.querySelector("#dialog").scrollWidth <= document.querySelector("#dialog").clientWidth'),true)
+    }
+    await page.eval(`document.querySelector('#contents [name=verdict]').value='approved'
+      document.querySelector('#contents [name=checks]').value='Compared the export.'
+      document.querySelector('#contents form').requestSubmit()`)
+    await page.waitFor('document.querySelector("#shade").hidden && document.querySelector("#skill-library [data-action=skill]")')
+    assert.equal(await page.eval('document.querySelector("[data-action=skills] .notify-dot")'),null)
+    assert.equal((await page.active()).action,'skills')
+    await click('.skills details summary')
+    await click('.skills details [data-action=skill-change]')
+    await page.waitFor('document.querySelector("#contents").textContent.includes("Compared the export.")')
+    assert.match(await page.eval('document.querySelector("#contents").textContent'),/Approved · Owner/)
   })
 
   await t.test('Skills supports mobile editing, search, safe reading and a scoped ZIP download', async st => {

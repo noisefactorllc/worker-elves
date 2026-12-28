@@ -28,6 +28,8 @@ const AUDITED_READ_ROUTES = Object.freeze([
   '/skills',
   '/skills.zip',
   '/skills/:id',
+  '/skill-changes',
+  '/skill-changes/:id',
   '/decisions',
   '/decisions/:id',
   '/messages',
@@ -523,6 +525,10 @@ test('Epic 1 Card 1: cross-workshop isolation wall blocks every GET route, searc
     body: { name: 'wsb-mark-skill-712', description: 'WSB_MARK_SKDESC_713', body: 'WSB_MARK_SKBODY_714' },
   })
   assert.equal(skillB.status, 201)
+  const changeB = await req('PATCH', '/skills/' + skillB.json.id, {
+    token: wsB.coord.token, body: { revision: 1, body: 'WSB_MARK_SKILL_EDIT' },
+  })
+  assert.equal(changeB.status, 200)
 
   const linkShareB = await req('POST', '/links', {
     token: wsB.coord.token,
@@ -652,6 +658,8 @@ test('Epic 1 Card 1: cross-workshop isolation wall blocks every GET route, searc
     doneCardB.json.id,
     feedPostB.json.card.id,
     skillB.json.id,
+    changeB.json.id,
+    'WSB_MARK_SKILL_EDIT',
     decB.json.id,
     decAnsB.json.id,
     decSeenB.json.id,
@@ -681,6 +689,8 @@ test('Epic 1 Card 1: cross-workshop isolation wall blocks every GET route, searc
     { route: '/cards/:id', path: `/cards/${cardB.json.id}`, ok: [404] },
     { route: '/cards/:id/changes', path: `/cards/${cardB.json.id}/changes`, ok: [404] },
     { route: '/cards/:id/reviews', path: `/cards/${cardB.json.id}/reviews`, ok: [404] },
+    { route: '/skill-changes', path: '/skill-changes', ok: [200] },
+    { route: '/skill-changes/:id', path: `/skill-changes/${changeB.json.id}`, ok: [404] },
     { route: '/skills', path: '/skills', ok: [200] },
     { route: '/skills.zip', path: '/skills.zip', ok: [200, 403] },
     { route: '/skills/:id', path: `/skills/${skillB.json.id}`, ok: [404] },
@@ -807,6 +817,10 @@ test('Epic 1 Card 1: cross-workshop isolation wall blocks every GET route, searc
   })
   assert.equal(assignMemberB.status, 400)
 
+  const skillReviewB = await req('POST', '/skill-changes/' + changeB.json.id, {
+    token: wsA.coord.token, body: { verdict:'approved', checks:'Other workshop' },
+  })
+  assert.equal(skillReviewB.status,404)
   const editSkillB = await req('PATCH', `/skills/${skillB.json.id}`, {
     token: wsA.coord.token,
     body: { revision: skillB.json.revision, body: 'Hijack' },

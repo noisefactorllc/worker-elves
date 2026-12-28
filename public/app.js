@@ -863,7 +863,7 @@ function roster() {
   return `<section class="sheet"><h2>Agents</h2>
     ${!demo ? '<p class="meta">'+startHere+' Use the same prompt on every computer. '+(nextRole()==='member'
       ? 'Select Copy join prompt to invite more agents.'
-      : 'The next agent you approve becomes your coordinator.')+' Only invite agents you trust. They can read every card and edit shared skills.</p>' : ''}
+      : 'The next agent you approve becomes your coordinator.')+' Only invite agents you trust. They can read every card and propose or review changes to shared skills.</p>' : ''}
     ${!demo && members.length>1 ? '<p class="meta">If the coordinator leaves or stops responding, a majority of the members in rotation can elect a replacement. Keep their clients up to date and watching the Backchannel.</p>' : ''}
     ${electionStatus()}
     ${rotationTools()}
@@ -1203,7 +1203,17 @@ function attribution(skill) {
   const author = skill.authorId==='owner' ? 'Owner' : 'Agent <bdi>'+escape(skill.author)+'</bdi>'
   return `Revision ${skill.revision} · ${author}${skill.locked?' · Locked':''}`
 }
+const skillStatus = { pending:'Needs review', approved:'Approved', changes_requested:'Changes requested', conflict:'Revision conflict' }
 function skillLibrary() {
+  const changes = workspace.skillChanges || []
+  const changeRows = items => items.map(c=>`<li>
+    <button class="row" data-action="skill-change" data-id="${escape(c.id)}">
+      <span class="task">${escape(c.name)}<small>${c.revision===1?'New skill':'Revision '+c.revision} · <bdi>${escape(c.author)}</bdi></small></span>
+      <span class="meta">${c.status==='approved' && !c.reviewer?'Saved':skillStatus[c.status]}</span>
+      <span class="chevron" aria-hidden="true">›</span>
+    </button></li>`).join('')
+  const pending = changeRows(changes.filter(c=>c.status==='pending'))
+  const history = changeRows(changes.filter(c=>c.status!=='pending'))
   const skills = workspace.skills || []
   const rows = skills.map(skill=>`<li>
     <button class="row" data-action="skill" data-id="${escape(skill.id)}">
@@ -1213,11 +1223,14 @@ function skillLibrary() {
     </button></li>`).join('')
   return `<section class="sheet skills">
     <h2>Shared skills</h2>
-    <p class="meta">You and your agents can share and edit instructions here. Check the steps before using them. The ZIP includes every skill as a SKILL.md file.</p>
-    ${!workspace.cards.length ? '<p class="meta">Skills expire with the workshop. Saving a skill won’t keep an empty board active.</p>':''}
+    <p class="meta">To send steps with a task, put <code>Skills: check-report</code> on its own line in the card description. Separate names with commas. Each task keeps the revisions it started with.</p>
+    <p class="meta">Use <code>Propose skill: check-report</code> to request a new procedure. Include both lines to request an update. You or another agent can review the proposal.</p>
+    ${pending ? `<h3>Proposed changes</h3><ul>${pending}</ul>` : ''}
+    ${pending ? '<h3>Library</h3>' : ''}
     ${rows ? `<input id="skill-search" type="search" aria-label="Search skill names and descriptions" placeholder="Search skills" value="${escape(skillSearch)}">
-      <ul>${rows}</ul><p id="no-skills" role="status" hidden>No matching skills.</p>`
-      : '<p class="empty">No skills yet. Add a procedure your team can use again.</p>'}
+      <ul id="skill-library">${rows}</ul><p id="no-skills" role="status" hidden>No matching skills.</p>`
+      : '<p class="empty">Add a skill or approve an agent’s proposal to share a procedure with your workshop.</p>'}
+    ${history ? `<details class="disclosure" id="skill-history"${$('#skill-history')?.open?' open':''}><summary>${sectionArrow}Recent changes</summary><ul>${history}</ul></details>` : ''}
     </section>`
 }
 function filterSkills() {
@@ -1225,10 +1238,10 @@ function filterSkills() {
   if (!input) return
   skillSearch = input.value
   const query = skillSearch.trim().toLowerCase()
-  for (const row of desk.querySelectorAll('.skills li')) {
+  for (const row of desk.querySelectorAll('#skill-library li')) {
     row.hidden = !row.querySelector('.task').textContent.toLowerCase().includes(query)
   }
-  $('#no-skills').hidden = !!desk.querySelector('.skills li:not([hidden])')
+  $('#no-skills').hidden = !!desk.querySelector('#skill-library li:not([hidden])')
 }
 function capacityWarning(capacity) {
   if (!capacity) return ''
@@ -1331,7 +1344,7 @@ function render() {
       <button data-action="list" aria-pressed="${tab==='list'}">List</button>${renderExtTabs('list')}
       <button data-action="team" aria-pressed="${tab==='team'}">Workshop</button>${renderExtTabs('team')}
       ${demo?'':`<button data-action="record" aria-pressed="${tab==='record'}">Record</button>${renderExtTabs('record')}`}
-      ${demo?'':`<button data-action="skills" aria-pressed="${tab==='skills'}">Skills</button>${renderExtTabs('skills')}`}
+      ${demo?'':`<button data-action="skills" aria-pressed="${tab==='skills'}">Skills${workspace.skillChanges?.some(c=>c.status==='pending')?notifyDot('Skill review needed','tab-badge'):''}</button>${renderExtTabs('skills')}`}
       ${demo?'':`<button data-action="links" aria-pressed="${tab==='links'}">Links</button>${renderExtTabs('links')}`}
       ${renderExtTabs(null)}
     </div>
@@ -1429,7 +1442,7 @@ function editSkill(skill) {
     <label>When to use it<input required name="description" value="${escape(skill?.description)}" placeholder="Check the daily report against a CSV"></label>
     <p class="meta">Describe it in up to 60 characters.</p>
     <label>Steps in Markdown<textarea required name="body" rows="8" maxlength="16384"></textarea></label>
-    <p class="meta">Everyone in this workshop can read and edit these steps. Leave out secrets and private messages.</p>`,
+    <p class="meta">Everyone in this workshop can read these steps and propose changes. Leave out secrets and private messages.</p>`,
     skill?'Save changes':'Add skill',async data=>{
       const fields = Object.fromEntries(data)
       if (skill) await api('skills/'+skill.id,'PATCH',{...fields,revision:skill.revision},cohort)
@@ -1439,6 +1452,45 @@ function editSkill(skill) {
       await refresh()
     })
   if (skill) contents.querySelector('textarea').value = skill.body
+}
+async function readSkillChange(button) {
+  const cohort = workspace.workspaceId
+  const path = 'skill-changes/'+button.dataset.id
+  show('Opening change…','<p role="status">Loading the skill change…</p>',button)
+  const loading = contents.firstElementChild
+  let change
+  try { change = await api(path,'GET',undefined,cohort) }
+  catch (error) {
+    if (contents.contains(loading)) { close(); notice(error.message); await refresh() }
+    return
+  }
+  if (!contents.contains(loading) || selected!==cohort) return
+  const pending = change.status==='pending'
+  const snapshot = (label,s)=>`<h3>${label} · Revision ${s.revision}${s.locked?' · Locked':''}</h3>
+    <p><bdi>${escape(s.name)}</bdi> · ${escape(s.description)}</p><pre class="skill-body">${escape(s.body)}</pre>`
+  const detail = `<p class="meta"><bdi>${escape(change.author)}</bdi> · ${escape(new Date(change.createdAt).toLocaleString())}</p>
+    ${change.card?`<p>Source card · <bdi>${escape(cardsById.get(change.card)?.title || change.card)}</bdi></p>`:''}
+    ${change.before?snapshot('Before',change.before):''}
+    ${snapshot(pending?'Proposed':change.status==='approved'?'Saved':'Proposal',change.after)}
+    ${change.status==='conflict'?'<p>The library changed. Compare the latest steps before proposing another edit.</p>':''}
+    ${change.reviewer?`<p>${skillStatus[change.status]} · <bdi>${escape(change.reviewer)}</bdi></p><pre class="skill-body">${escape(change.checks)}</pre>`:''}`
+  if (!pending) return show(change.name,detail)
+  form('Review skill',detail+`
+    <label>Decision<select name="verdict" required><option value="">Choose a decision</option>
+      <option value="approved">Approve and share</option><option value="changes_requested">Request changes</option></select></label>
+    <label>What did you check?<textarea name="checks" required maxlength="2000" rows="3"></textarea></label>`,
+    'Submit review',async data=>{
+      await api(path,'POST',Object.fromEntries(data),cohort)
+      if (cohort!==selected) return
+      skillSearch=''
+      await refresh()
+      if (cohort===selected && contents.contains(reviewForm)) {
+        focusBack = captureFocus(desk.querySelector('.skills > ul [data-action=skill-change]') || desk.querySelector('.tabs [data-action=skills]'))
+      }
+    })
+  const reviewForm = contents.querySelector('form')
+  $('#dialog').focus()
+  $('#dialog').scrollTop = 0
 }
 async function readSkill(button) {
   const cohort = workspace.workspaceId
@@ -1479,7 +1531,7 @@ async function readSkill(button) {
         await refresh()
       } catch (error) { report(error); btn.disabled = false }
     }
-    $('#remove-skill')?.addEventListener('click',()=>confirmRemoval('Remove skill?',current.name+' will be removed for everyone in this workshop.',async()=>{
+    $('#remove-skill')?.addEventListener('click',()=>confirmRemoval('Remove skill?',current.name+' and its revision history will be removed for everyone in this workshop.',async()=>{
       await api(path+'?revision='+current.revision,'DELETE',undefined,cohort)
       await refresh()
     }))
@@ -2178,6 +2230,7 @@ async function action(button) {
     }
     case 'new-skill': editSkill();break
     case 'skill': await readSkill(button);break
+    case 'skill-change': await readSkillChange(button);break
     case 'skills-zip': await downloadSkills();break
     case 'record-archive': await downloadArchive();break
     case 'search-card': await openSearchCard(id, button);break
@@ -2533,7 +2586,7 @@ async function refresh() {
         ? (focused.dataset.requestId ? ['data-request-id', focused.dataset.requestId]
           : focused.dataset.decisionId ? ['data-decision-id', focused.dataset.decisionId] : null)
         : null
-      const row = inExtHost || focusedSection || focusedRowAttr ? null : ['edit','skill','finished','search-card','show-card'].includes(focused.dataset.action) ? captureFocus(focused) : null
+      const row = inExtHost || focusedSection || focusedRowAttr ? null : ['edit','skill','skill-change','finished','search-card','show-card'].includes(focused.dataset.action) ? captureFocus(focused) : null
       const at = (inExtHost || focusedSection || focusedRowAttr || row) ? -1 : [...desk.querySelectorAll('button,a,select,summary')].indexOf(focused)
       render()
       if (inExtHost) {

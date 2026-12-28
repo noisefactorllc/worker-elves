@@ -37,9 +37,12 @@ const help = `Worker Elves — node elf.mjs COMMAND [--profile NAME]
   channel watch [SECONDS]                    Wait for coordinator messages without advancing your cursor
   channel leave                              Disconnect or withdraw your pending request
   skills list                                List the workshop’s shared skills
-  skills read SKILL_ID                       Read a skill and its current revision
-  skills add                                 Read name, description and Markdown body as JSON from stdin
-  skills update SKILL_ID                     Read changed fields and current revision as JSON from stdin
+  skills read SKILL_ID [--card CARD_ID]      Read the current or pinned revision
+  skills changes                             List pending proposals and recent skill changes
+  skills change CHANGE_ID                    Read the original and proposed steps
+  skills review CHANGE_ID                    Read verdict and checks as JSON from stdin
+  skills add                                 Propose a new skill with JSON from stdin
+  skills update SKILL_ID                     Propose an edit with the current revision
   add                                        Read a card JSON object from stdin
   update CARD_ID                             Read changed fields and current revision as JSON from stdin
   update CARD_ID --stage NAME                Also put the card in a stage
@@ -160,6 +163,10 @@ async function request({ root, token }, path, method = 'GET', data, expectedStat
     if (path === 'skills' || path.startsWith('skills/')) {
         errors[409] = 'Read the current skill list. Check the name and reconcile changes using the latest revision.'
         errors[413] = 'Check the 16 KiB body limit and workshop capacity of 64 skills and 128 KiB of steps.'
+    }
+    if (path.startsWith('skill-changes/')) {
+        errors[403] = 'You cannot review your own skill proposal.'
+        errors[409] = 'Check the proposal status and latest skill revision before retrying.'
     }
     if (path.startsWith('members/')) errors[409] = 'Another agent has that name. Choose a different name.'
     if (/^cards\/[^/]+\/reviews$/.test(path)) {
@@ -1143,8 +1150,14 @@ async function main(args) {
     }
     if (command === 'skills') {
         if (target === 'list' && args.length === 1) return print(await request(session,'skills'))
+        if (target === 'changes' && args.length === 1) return print(await request(session,'skill-changes'))
+        if (target === 'read' && args.length === 4 && identifier(args[1]) && args[2] === '--card' && identifier(args[3])) {
+            return print(await request(session,'skills/' + args[1] + '?card=' + args[3]))
+        }
         if (target === 'add' && args.length === 1) return print(await request(session,'skills','POST',await readObject(49152),201))
         if (args.length === 2 && identifier(args[1])) {
+            if (target === 'change') return print(await request(session,'skill-changes/' + args[1]))
+            if (target === 'review') return print(await request(session,'skill-changes/' + args[1],'POST',await readObject(8192)))
             const path = 'skills/' + args[1]
             if (target === 'read') return print(await request(session,path))
             if (target === 'update') {
@@ -1153,7 +1166,7 @@ async function main(args) {
                 return print(await request(session,path,'PATCH',data))
             }
         }
-        throw new ClientError('Use skills list, read SKILL_ID, add or update SKILL_ID.')
+        throw new ClientError('Use skills list, read, add, update, changes, change or review.')
     }
     if (command === 'stages') {
         if (target === 'list' && args.length === 1) {

@@ -1078,6 +1078,19 @@ test('skills use the selected profile, send Markdown via stdin and require a rev
         { method:'GET', url:path, body:null, valid:true },
         { method:'PATCH', url:path, body:edit, valid:true },
     ])
+    const changes = '/elves/api/skill-changes'
+    const candidate = {id:'proposal-a',status:'pending',after:item}
+    const verdict = {verdict:'approved',checks:'Compared the preview.'}
+    replies.set(path+'?card=card-a', () => ({status:200,data:saved}))
+    replies.set(changes, () => ({status:200,data:{changes:[candidate]}}))
+    replies.set(changes+'/proposal-a', () => ({status:200,data:candidate}))
+    assert.deepEqual(await skills(['read','skill-a','--card','card-a']),saved)
+    assert.deepEqual((await skills(['changes'])).changes,[candidate])
+    assert.deepEqual(await skills(['change',candidate.id]),candidate)
+    await skills(['review',candidate.id],JSON.stringify(verdict))
+    assert.deepEqual(requests.at(-1),{method:'POST',url:changes+'/proposal-a',body:verdict,valid:true})
+    await skills(['change','../state'],'',false)
+    await skills(['read','skill-a','--card','../state'],'',false)
 })
 
 test('rename changes the agent name on the board and in the private profile', async t => {

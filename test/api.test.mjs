@@ -845,6 +845,14 @@ test('separate cohorts cannot see or change each other’s cards, invitations or
   assert.equal(unassigned.revision, 2)
 })
 
+async function approveSkill(send, reviewer, change) {
+  assert.equal(change.status,'pending')
+  const result = await send('POST','/skill-changes/'+change.id,{...reviewer,body:{verdict:'approved',checks:'Verified the steps.'}})
+  assert.equal(result.status,200,JSON.stringify(result.data))
+  assert.equal(result.data.status,'approved')
+  return (await send('GET','/skills/'+change.skillId,reviewer)).data
+}
+
 test('an agent changes its own name, and every roster shows the new name with the same ID', async t => {
   const { send, workspace, enroll, dbPath } = await setup(t)
   const cookie = await workspace()
@@ -853,7 +861,7 @@ test('an agent changes its own name, and every roster shows the new name with th
   const rename = (actor, id, name) => send('PATCH','/members/'+id,{...actor,body:{name}})
   const names = async actor => Object.fromEntries((await send('GET','/state',actor)).data.members.map(m=>[m.id,m.name]))
   const card = (await send('POST','/cards',{...lead,body:{title:'Check the report',assignee:member.id}})).data
-  const skill = (await send('POST','/skills',{...lead,body:{name:'checks',description:'Before review',body:'Run the tests.'}})).data
+  const skill = await approveSkill(send,member,(await send('POST','/skills',{...lead,body:{name:'checks',description:'Before review',body:'Run the tests.'}})).data)
   const code = (await send('POST','/channel/invite',{cookie,body:{}})).data.code
   const enter = async () => {
     const peer = (await send('POST','/channel/join',{...lead,body:{code}})).data
@@ -3679,7 +3687,9 @@ test('an upgrade recognizes agents that left before join records and never short
   }
   const leave = async (owner, path, body) => {
     const agent = await enroll(owner, 'Writer')
-    assert.equal((await send('POST', path, { token: agent.token, body })).status, 201)
+    const created = await send('POST', path, { token: agent.token, body })
+    assert.equal(created.status, 201)
+    if (path === '/skills') await approveSkill(send, {cookie:owner,headers:{'x-cohort-id':(await send('GET','/state',{cookie:owner})).data.workspaceId}}, created.data)
     assert.equal((await send('DELETE', '/members/' + agent.id, { cookie: owner })).status, 200)
   }
   await leave(wrote, '/messages', { to: 'all', body: 'Done' })
@@ -3951,7 +3961,7 @@ test('skills belong to one cohort, survive restart and reject stale edits and cr
   assert.equal((await create({cookie})).status,403)
   const made=await create(writer)
   assert.equal(made.status,201)
-  const {id,revision}=made.data
+  const {id,revision}=await approveSkill(send,lead,made.data)
   const path='/skills/'+id
   assert.equal(revision,1)
   assert.equal(made.data.author,'Writer')
@@ -3963,7 +3973,9 @@ test('skills belong to one cohort, survive restart and reject stale edits and cr
   assert.deepEqual((await send('GET','/skills',second)).data.skills,[])
   const edit={revision,body:'Updated 🪴'}
   assert.equal((await send('PATCH',path,{...second,body:edit})).status,404)
-  assert.equal((await send('PATCH',path,{...lead,body:edit})).status,200)
+  const proposed=await send('PATCH',path,{...lead,body:edit})
+  assert.equal(proposed.status,200)
+  await approveSkill(send,writer,proposed.data)
   assert.equal((await send('PATCH',path,{...first,body:edit})).status,409)
   reopen()
   const saved=(await send('GET',path,first)).data
@@ -3991,6 +4003,83 @@ test('skills belong to one cohort, survive restart and reject stale edits and cr
   assert.equal((await send('DELETE','/members/'+writer.id,first)).status,200)
   assert.equal((await send('GET','/skills',writer)).status,401)
   assert.equal((await create(writer)).status,401)
+})
+
+test('shared skills pin a working card, require independent review and preserve competing revisions', async t=>{
+  const {send,workspace,enroll,reopen}=await setup(t)
+  const cookie=await workspace()
+  const lead=await enroll(cookie,'River','coordinator'), writer=await enroll(cookie,'Sky')
+  const owner={cookie,headers:{'x-cohort-id':(await send('GET','/state',{cookie})).data.workspaceId}}
+  const read=async (path,who=lead)=>(await send('GET',path,who)).data
+  const source=(await send('POST','/cards',{...lead,body:{title:'Check the report',assignee:writer.id}})).data
+  const create={card:source.id,name:'check-copy',description:'Review copy',body:'Verify the uniqueproof result.'}
+  const proposal=(await send('POST','/skills',{...writer,body:create})).data
+  const url='/skill-changes/'+proposal.id
+  const review={verdict:'approved',checks:'Checked the source.'}
+  assert.equal(proposal.status,'pending')
+  assert.equal((await read('/state?brief=1')).skillChanges[0].body,undefined)
+  assert.equal((await read('/messages')).messages.at(-1).body.includes(proposal.id),true)
+  assert.equal((await read('/skill-changes')).changes[0].card,source.id)
+  assert.deepEqual((await read('/skills')).skills,[])
+  assert.deepEqual((await read('/search?q=uniqueproof')).results,[])
+  assert.equal((await send('GET','/skills.zip',owner)).archive.length,22)
+  assert.equal((await send('POST',url,{...writer,body:review})).status,403)
+  assert.equal((await send('POST',url,{...lead,body:{...review,checks:lead.token}})).status,400)
+  assert.equal((await send('POST',url,{...lead,body:{...review,body:'replace'}})).status,400)
+  reopen()
+  const skill=await approveSkill(send,lead,proposal)
+  assert.equal((await send('POST',url,{...owner,body:review})).status,409)
+  assert.equal((await read('/search?q=uniqueproof')).results[0].id,skill.id)
+  const start=async ()=>(await send('POST','/cards',{...lead,body:{title:'Apply',status:'working',
+    description:'Skills: check-copy, missing, check-copy',assignee:writer.id}})).data
+  const card=await start()
+  assert.equal(card.sharedSkills.catalog[0].body,undefined)
+  assert.deepEqual(card.sharedSkills.skills.map(s=>s.body),[create.body])
+  assert.deepEqual(card.sharedSkills.missing,['missing'])
+  const path='/skills/'+skill.id
+  const propose=async body=>(await send('PATCH',path,{...writer,body:{revision:1,body}})).data
+  const edit=await propose('Revised steps'), competing=await propose('Different steps')
+  assert.equal(edit.before.body,create.body)
+  const refused=await propose('Discard these steps')
+  assert.equal((await send('POST','/skill-changes/'+refused.id,{...owner,body:{...review,verdict:'changes_requested'}})).data.status,'changes_requested')
+  assert.match((await read('/messages',writer)).messages.at(-1).body,/Changes requested/)
+  assert.equal((await read(path)).body,create.body)
+  await approveSkill(send,owner,edit)
+  assert.equal((await read('/skill-changes/'+competing.id)).status,'conflict')
+  assert.equal((await send('POST','/skill-changes/'+competing.id,{...lead,body:review})).status,409)
+  reopen()
+  assert.equal((await read(path+'?card='+card.id)).body,create.body)
+  assert.equal((await read('/cards/'+card.id)).sharedSkills.skills[0].revision,1)
+  assert.equal((await start()).sharedSkills.skills[0].body,'Revised steps')
+  const later=(await send('PATCH',path,{...writer,body:{revision:2,body:'Stale'}})).data
+  await send('PATCH',path,{...owner,body:{revision:2,locked:true}})
+  assert.equal((await send('POST','/skill-changes/'+later.id,{...lead,body:review})).status,409)
+  assert.equal((await read(path)).locked,true)
+})
+
+test('shared skills migrate existing steps and pin cards already in progress only once', async t=>{
+  const {send,workspace,enroll,reopen,dbPath}=await setup(t)
+  const cookie=await workspace()
+  const agent=await enroll(cookie,'River','coordinator')
+  const owner={cookie,headers:{'x-cohort-id':(await send('GET','/state',{cookie})).data.workspaceId}}
+  const card=(await send('POST','/cards',{...agent,body:{title:'Check',status:'working',assignee:agent.id}})).data
+  const original={name:'check-report',description:'Review a report',body:'Check totals',locked:true}
+  const skill=(await send('POST','/skills',{...owner,body:original})).data
+  const path='/skills/'+skill.id+'?card='+card.id
+  assert.equal((await send('GET',path,agent)).status,404)
+  reopen(()=>{
+    const db=new DatabaseSync(dbPath)
+    try {
+      db.exec('DROP TRIGGER pin_card_skills; DROP TRIGGER pin_new_card_skills; DROP TABLE card_skills; DROP TABLE skill_changes;')
+    } finally { db.close() }
+  })
+  const pinned=await send('GET',path,agent)
+  assert.equal(pinned.data.body,original.body)
+  assert.equal(pinned.data.locked,true)
+  const other=(await send('POST','/skills',{...owner,body:{...original,name:'other'}})).data
+  reopen()
+  assert.equal((await send('GET','/skills/'+other.id+'?card='+card.id,agent)).status,404)
+  assert.equal((await send('GET','/skill-changes',agent)).data.changes.length,2)
 })
 
 test('skill files have portable paths, bounded content, trusted attribution and no credentials', async t=>{
@@ -4026,11 +4115,13 @@ test('skills stay with a board without cards, including skills saved before anyo
   advance(60_000)
   assert.equal((await send('GET','/skills.zip',owner)).status,200)
   assert.equal(count.get().n,1)
-  const agent = await enroll(await workspace(),'Agent')
+  const other = await workspace()
+  const agent = await enroll(other,'Agent')
   advance(retentionDay - 60_000)
   const saved = await send('POST','/skills',{...agent,body})
   assert.equal(saved.status,201)
   assert.equal(saved.data.authorId,agent.id)
+  await approveSkill(send,{cookie:other,headers:{'x-cohort-id':(await send('GET','/state',{cookie:other})).data.workspaceId}},saved.data)
   advance(60_000)
   assert.equal((await send('GET','/skills',agent)).status,200)
   assert.equal(count.get().n,2)
@@ -4038,15 +4129,17 @@ test('skills stay with a board without cards, including skills saved before anyo
 
 test('cohort skill budget accounts for replacements and rejected changes are atomic', async t => {
   const { send, workspace, enroll } = await setup(t)
-  const member = await enroll(await workspace(),'Writer')
+  const cookie = await workspace()
+  const member = await enroll(cookie,'Writer')
+  const reviewer = await enroll(cookie,'Reviewer','coordinator')
   const add = name => send('POST','/skills',{...member,body:{name,description:'Preview',body:'x'.repeat(16384)}})
-  const first = (await add('one')).data
-  for (let n=2; n<=8; n++) assert.equal((await add('skill-'+n)).status,201)
+  const first = await approveSkill(send,reviewer,(await add('one')).data)
+  for (let n=2; n<=8; n++) await approveSkill(send,reviewer,(await add('skill-'+n)).data)
   assert.equal((await add('ninth')).status,413)
   const update = body => send('PATCH','/skills/'+first.id,{...member,body:{revision:first.revision,...body}})
   assert.equal((await update({name:'skill-2'})).status,409)
   assert.equal((await update({authorId:'owner'})).status,400)
-  assert.equal((await update({body:'🪴'.repeat(4096)})).status,200)
+  await approveSkill(send,reviewer,(await update({body:'🪴'.repeat(4096)})).data)
   assert.equal((await send('GET','/skills',member)).data.skills.length,8)
 })
 
@@ -4219,12 +4312,14 @@ test('workshop resource pins preserve order, filter unsafe links and stay separa
     '- [Bad](javascript:alert(1))','* [Other](http://example.org/other)','- [Private](https://u:p@example.org/)'].join('\n')
   const skill=await send('POST','/skills',{...agent,body:{name:'workshop-resources',description:'References',body}})
   assert.equal(skill.status,201)
+  const owner={cookie,headers:{'x-cohort-id':wsId}}
+  await approveSkill(send,owner,skill.data)
   reopen()
   const snapshot=await readLinks(cookie,wsId)
   assert.deepEqual(snapshot.resources,[{title:'Guide',url:'https://example.org/start'},{title:'Other',url:'http://example.org/other'}])
   assert.deepEqual(snapshot.links,[])
   assert.deepEqual((await readLinks(other,otherId)).resources,[])
-  await send('PATCH','/skills/'+skill.data.id,{...agent,body:{revision:1,body:'No links'}})
+  await approveSkill(send,owner,(await send('PATCH','/skills/'+skill.data.skillId,{...agent,body:{revision:1,body:'No links'}})).data)
   assert.equal((await readLinks(cookie,wsId)).links[0].card,card.id)
 })
 
@@ -6474,7 +6569,7 @@ test('FTS5 search survives nested finishedAt triggers, enforces tenant isolation
   checkFts()
 
   // Add skill in A and overlapping word in B
-  const skA = (await send('POST', '/skills', { ...leadA, body: { name: 'fts-check', description: 'Verify café query', body: 'Run 中文文档 check on cd26e5c9' } })).data
+  const skA = (await send('POST', '/skills', { cookie:cookieA, headers:{'x-cohort-id':wsA}, body: { name: 'fts-check', description: 'Verify café query', body: 'Run 中文文档 check on cd26e5c9' } })).data
   assert.ok(skA.id)
   const cB = (await send('POST', '/cards', { ...leadB, body: { title: 'Sharedword café secret-B', description: 'Belongs only to B' } })).data
   assert.ok(cB.id)
@@ -6553,7 +6648,7 @@ test('streaming GET /api/record/archive.zip enforces owner/cohort auth and expor
     const ins = db.prepare('INSERT INTO card_changes(workspace,card,at,actor,revision,status) VALUES(?,?,?,?,?,?)')
     for (let rev = 10; rev <= 220; rev++) ins.run(wsA, c1.id, 1700000000000 + rev, 'LeadA', rev, 'working')
   } finally { db.close() }
-  await send('POST', '/skills', { ...leadA, body: { name: 'export-runbook', description: 'Export checklist', body: '1. Download archive.' } })
+  await send('POST', '/skills', { cookie:cookieA, headers:{'x-cohort-id':wsA}, body: { name: 'export-runbook', description: 'Export checklist', body: '1. Download archive.' } })
 
   // Member and unselected owner are refused
   assert.equal((await send('GET', '/record/archive.zip', leadA)).status, 403)
