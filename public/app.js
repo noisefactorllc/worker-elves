@@ -1133,6 +1133,7 @@ async function fillReviews(id) {
   catch (error) { markup = '<p class="meta">'+escape(error.message)+'</p>' }
   if (contents.contains(place)) place.innerHTML = markup
 }
+const cardIdNote = card => card?.id ? `<p class="meta card-id">Card ID <code dir="ltr">${escape(card.id)}</code></p>` : ''
 async function finishedCard(id,button,loadedCard=null) {
   const cohort = workspace.workspaceId
   // Never take a stub from cardsById (history.dependencies only has id and title).
@@ -1155,6 +1156,7 @@ async function finishedCard(id,button,loadedCard=null) {
     ${preview?`<h3>Reported results</h3><div class="results-preview">${preview}</div>`:''}
     ${hasReviews?'<h3>Independent reviews</h3><div id="reviews"><p role="status">Loading…</p></div>':''}
     <h3>History</h3><div id="changes"><p role="status">Loading…</p></div>
+    ${cardIdNote(card)}
     <div class="form-end"><button class="primary" id="edit-finished">Edit card</button></div>`,button)
   $('#edit-finished').onclick=()=>editor(id,card)
   return Promise.all([fillChanges(id), ...(hasReviews?[fillReviews(id)]:[])])
@@ -1703,7 +1705,8 @@ function editor(id,given) {
       <p class="meta">Results are supplied by your team. Check the commit before accepting.</p>
     </details>
     ${card && !demo && (card.reviewRequired || card.review)?`<details class="disclosure" id="card-reviews"><summary>${sectionArrow}Independent reviews${card.review?' · '+escape(reviewStates[card.review.state]||card.review.state):''}</summary><div id="reviews"><p role="status">Loading…</p></div></details>`:''}
-    ${card && !demo?`<details class="disclosure" id="card-history"><summary>${sectionArrow}History</summary><div id="changes"><p role="status">Loading…</p></div></details>`:''}`
+    ${card && !demo?`<details class="disclosure" id="card-history"><summary>${sectionArrow}History</summary><div id="changes"><p role="status">Loading…</p></div></details>`:''}
+    ${cardIdNote(card)}`
   form(card?'Edit card':'New card',fields,card?'Save changes':'Add card',async data=>{
     const fields = Object.fromEntries(data)
     const reviewRequired = data.has('reviewRequired')

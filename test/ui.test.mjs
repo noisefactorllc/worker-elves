@@ -4685,3 +4685,110 @@ test('red notification dot appears across decisions, join requests, other worksh
   await pageA.waitFor('document.querySelectorAll(".person.agent .usage-line").length === 0')
   })
 })
+
+test('expanded card dialogs show subtle card ID footer without cluttering collapsed cards or new-card form', async t => {
+  // Register t.after in FIFO teardown order: close browser -> close server.
+  const browser = await launchBrowser(t)
+  const { root } = await startApp(t)
+  await t.test('live board, list, record, editor, and demo expanded cards', async st => {
+    const page = await browser.newPage(st)
+    await page.cdp('Emulation.setDeviceMetricsOverride', { width: 1280, height: 800, deviceScaleFactor: 1, mobile: false })
+    await createLiveWorkspace(page, root)
+
+    // Switch to Board tab; New card dialog must not render a card ID footer.
+    await page.eval('document.querySelector(".tabs [data-action=board]").click()')
+    await page.waitFor('document.querySelector("[data-action=new]")')
+    await page.eval('document.querySelector("[data-action=new]").click()')
+    await page.waitFor('!document.querySelector("#shade").hidden && document.querySelector("#contents input[name=title]")')
+    assert.equal(await page.eval('document.querySelector("#contents .card-id")'), null)
+    await page.eval(`(() => {
+      const form = document.querySelector('#contents form')
+      form.elements.title.value = 'Footer ID check'
+      form.elements.description.value = 'Verify expanded card shows ID at bottom.'
+      form.requestSubmit()
+    })()`)
+    await page.waitFor('document.querySelector("#shade").hidden && document.querySelectorAll(".lanes .card").length === 1')
+    const cardId = await page.eval('document.querySelector(".lanes .card").dataset.id')
+    assert.match(cardId, /^[0-9a-f-]{36}$/)
+
+    // Collapsed board tile and list row stay clean (no card ID rendered inside tile/row text).
+    assert.equal(await page.eval(`document.querySelector('.card[data-id="${cardId}"]').textContent.includes("${cardId}")`), false)
+    await page.eval('document.querySelector(".tabs [data-action=list]").click()')
+    await page.waitFor(`document.querySelector('.row[data-id="${cardId}"]')`)
+    assert.equal(await page.eval(`document.querySelector('.row[data-id="${cardId}"]').textContent.includes("${cardId}")`), false)
+
+    // Opening active card shows .card-id right before .form-end with smaller muted monospace text and no horizontal overflow at 1280px & 320px.
+    await page.eval(`document.querySelector('.row[data-id="${cardId}"]').click()`)
+    await page.waitFor('!document.querySelector("#shade").hidden && document.querySelector("#contents .card-id code")')
+    for (const width of [1280, 320]) {
+      await page.cdp('Emulation.setDeviceMetricsOverride', { width, height: 800, deviceScaleFactor: 1, mobile: width < 640 })
+      const metrics = await page.eval(`(() => {
+        const dialog = document.querySelector('#dialog')
+        const note = document.querySelector('#contents .card-id')
+        const code = note.querySelector('code')
+        const formEnd = document.querySelector('#contents .form-end')
+        const noteStyle = getComputedStyle(note)
+        const bodyStyle = getComputedStyle(document.body)
+        return {
+          text: note.textContent.trim(),
+          codeText: code.textContent,
+          dir: code.getAttribute('dir'),
+          beforeFormEnd: note.nextElementSibling === formEnd,
+          noteSize: parseFloat(noteStyle.fontSize),
+          bodySize: parseFloat(bodyStyle.fontSize),
+          userSelect: getComputedStyle(code).userSelect,
+          overflow: dialog.scrollWidth > dialog.clientWidth,
+        }
+      })()`)
+      assert.equal(metrics.text, 'Card ID ' + cardId)
+      assert.equal(metrics.codeText, cardId)
+      assert.equal(metrics.dir, 'ltr')
+      assert.equal(metrics.beforeFormEnd, true)
+      assert.ok(metrics.noteSize < metrics.bodySize, `expected subtle size (${metrics.noteSize} < ${metrics.bodySize})`)
+      assert.equal(metrics.userSelect, 'all')
+      assert.equal(metrics.overflow, false, `dialog overflow at ${width}px`)
+    }
+
+    // Move card to Done and verify finished card view (Record) + Edit card from finished view both show .card-id cleanly.
+    await page.cdp('Emulation.setDeviceMetricsOverride', { width: 1280, height: 800, deviceScaleFactor: 1, mobile: false })
+    await page.eval(`(() => {
+      const form = document.querySelector('#contents form')
+      form.elements.status.value = 'done'
+      form.requestSubmit()
+    })()`)
+    await page.waitFor('document.querySelector("#shade").hidden')
+    await page.eval('document.querySelector(".tabs [data-action=record]").click()')
+    await page.waitFor(`document.querySelector('.record [data-action=finished][data-id="${cardId}"]')`)
+    await page.eval(`document.querySelector('.record [data-action=finished][data-id="${cardId}"]').click()`)
+    await page.waitFor('!document.querySelector("#shade").hidden && document.querySelector("#contents .card-id code")')
+    for (const width of [1280, 320]) {
+      await page.cdp('Emulation.setDeviceMetricsOverride', { width, height: 800, deviceScaleFactor: 1, mobile: width < 640 })
+      const metrics = await page.eval(`(() => {
+        const dialog = document.querySelector('#dialog')
+        const note = document.querySelector('#contents .card-id')
+        const code = note.querySelector('code')
+        const formEnd = document.querySelector('#contents .form-end')
+        return {
+          codeText: code.textContent,
+          beforeFormEnd: note.nextElementSibling === formEnd,
+          overflow: dialog.scrollWidth > dialog.clientWidth,
+        }
+      })()`)
+      assert.equal(metrics.codeText, cardId)
+      assert.equal(metrics.beforeFormEnd, true)
+      assert.equal(metrics.overflow, false, `finished dialog overflow at ${width}px`)
+    }
+
+    await page.eval('document.querySelector("#edit-finished").click()')
+    await page.waitFor('document.querySelector("#contents form") && document.querySelector("#contents .card-id code")')
+    assert.equal(await page.eval('document.querySelector("#contents .card-id code").textContent'), cardId)
+
+    // Interactive demo also displays the expanded card ID cleanly without cluttering collapsed tiles.
+    await page.goto(root + '#demo')
+    await page.waitFor('document.querySelector(".lanes .card[data-id=\\"1\\"]")')
+    assert.equal(await page.eval('document.querySelector(".lanes .card[data-id=\\"1\\"] .card-id")'), null)
+    await page.eval('document.querySelector(".lanes .card[data-id=\\"1\\"]").click()')
+    await page.waitFor('!document.querySelector("#shade").hidden && document.querySelector("#contents .card-id code")')
+    assert.equal(await page.eval('document.querySelector("#contents .card-id").textContent.trim()'), 'Card ID 1')
+  })
+})
