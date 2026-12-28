@@ -6,7 +6,7 @@ import { chmodSync, copyFileSync, mkdtempSync, readFileSync, rmSync, statSync, w
 import { tmpdir } from 'node:os'
 import { join } from 'node:path'
 import { fileURLToPath } from 'node:url'
-import { buildConfig, handleHook, hasRunningWatch, isMainEntry, isPrivatePath, resolveProfile, runCheck, runGuard, validateGuardOutput } from '../elf-hooks.mjs'
+import { buildConfig, formatReminder, handleHook, hasRunningWatch, isMainEntry, isPrivatePath, resolveProfile, runCheck, runGuard, validateGuardOutput } from '../elf-hooks.mjs'
 
 const hooksBin = fileURLToPath(new URL('../elf-hooks.mjs', import.meta.url))
 
@@ -378,7 +378,15 @@ test('fail-open silent behavior across exit 0, exit 1, SIGTERM-ignoring hang, ov
   }
 })
 
-test('all 10 guard actions, ID boundary lengths 1 and 128, and canary leakage prevention', () => {
+test('skill review reminder includes only a validated change ID',()=>{
+  const issues=changeId=>validateGuardOutput({clear:false,issues:[{action:'reviewSkill',changeId,body:'private'}]})
+  assert.equal(issues('invalid id'),null)
+  const reminder=formatReminder('river',issues('skill-a'))
+  assert.match(reminder,/skills change skill-a.*skills review skill-a/)
+  assert.doesNotMatch(reminder,/private/)
+})
+
+test('guard actions, ID boundary lengths 1 and 128, and canary leakage prevention', () => {
   const id1 = 'M'
   const id128 = 'A'.repeat(128)
   const rev64 = 'a'.repeat(64)

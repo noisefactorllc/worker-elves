@@ -1084,6 +1084,32 @@ function skillChange(db, workspace, id) {
     after: readSkillRow({ name:row.name, description, body, revision:row.revision, locked }) }
 }
 
+// Match the pinned catalog, since a later edit may already be in the search index.
+function matchingSkills(library, card) {
+  const words = value => value.normalize('NFKC').toLowerCase().match(/[\p{L}\p{N}]+/gu) || []
+  const common = new Set(['this','that','with','from','into','when','then','your','have','will','using','should','before','after','only','must','without','each','other'])
+  const description = (card.description || '').replace(/^\s*(?:Propose skill|Run|Skills):.*$/gim,'')
+  const task = new Set(words((card.title || '') + '\n' + description))
+  const ranked = []
+  for (const skill of library) {
+    const name = words(skill.name)
+    const named = name.every(word=>task.has(word)) && name.some(word=>!common.has(word))
+    const terms = new Set(words(skill.description).filter(word=>word.length>=4 && !common.has(word)))
+    const hits = [...terms].filter(word=>task.has(word)).length
+    const exact = named && (name.length>1 || [...terms].some(word=>word!==name[0] && task.has(word)))
+    if (exact || (hits>=2 && hits*2>=terms.size)) ranked.push({skill,exact,hits})
+  }
+  ranked.sort((a,b)=>b.exact-a.exact || b.hits-a.hits)
+  const selected = []
+  for (const {skill} of ranked) {
+    // Leave room for the task itself, even with escaped Markdown in a worker prompt.
+    if (Buffer.byteLength(JSON.stringify(JSON.stringify([...selected,skill])))>24*1024) continue
+    selected.push(skill)
+    if (selected.length===3) break
+  }
+  return selected
+}
+
 function cardSkills(db, workspace, card) {
   const library = db.prepare(`SELECT v.skillId AS id,v.name,v.description,v.revision,v.body FROM card_skills p
     JOIN skill_changes v ON p.skill=v.skillId AND p.revision=v.revision AND v.status='approved'
@@ -1093,7 +1119,7 @@ function cardSkills(db, workspace, card) {
     const match = /^\s*Skills:\s*(.+)$/i.exec(line)
     if (match) for (const name of match[1].split(',')) if (name.trim()) names.add(name.trim())
   }
-  const skills = library.filter(s=>names.has(s.name))
+  const skills = names.size ? library.filter(s=>names.has(s.name)) : matchingSkills(library,card)
   for (const skill of skills) names.delete(skill.name)
   return { skills, missing:[...names], catalog:library.map(({body,...item})=>item) }
 }
@@ -3522,6 +3548,12 @@ export function createApi({ dbPath, origin, basePath, trustProxy = false, client
       .run(messageId('messages',workspace),workspace,recipient,body,now)
     markWake(workspace)
   }
+  function skillReviewers(workspace, now) {
+    return db.prepare(`SELECT id,role FROM current_members WHERE workspace=? AND role IN ('coordinator','member')
+      AND id NOT IN (SELECT member FROM drains) ORDER BY lastSeen>? DESC,role='coordinator' DESC,id`)
+      .all(workspace,now-coordinatorTimeout)
+      .filter(m=>m.role!=='coordinator' || !cloud?.coordinator?.owns?.(workspace,m.id))
+  }
   function saveSkill(workspace, actor, current, input, now, credentials) {
     const owner = actor.role === 'owner'
     const {card = null, ...changes} = input
@@ -3545,16 +3577,56 @@ export function createApi({ dbPath, origin, basePath, trustProxy = false, client
       publishSkill(db, workspace, skill, now)
       return skill
     }
-    const target = db.prepare(`SELECT id,role FROM current_members WHERE workspace=? AND id<>? AND role IN ('coordinator','member')
-      AND id NOT IN (SELECT member FROM drains) ORDER BY lastSeen>? DESC,role='coordinator' DESC,lastSeen DESC,id`)
-      .all(workspace,actor.id,now-coordinatorTimeout)
-      .find(m=>m.role!=='coordinator' || !cloud?.coordinator?.owns?.(workspace,m.id))
+    const target = skillReviewers(workspace,now).find(m=>m.id!==actor.id)
     if (target) notifySkill(workspace,target.id,'Read the proposal with skills change ' + id +
       '. Check the steps against the source evidence without running them. Use skills review ' + id +
       ' with a verdict of approved or changes_requested and specific checks.',now)
     return skillChange(db,workspace,id)
   }
+  function reviewSkill(workspace,actor,change,input,now,credentials) {
+    fields(input,['verdict','checks'])
+    check(change.authorId !== actor.id, 403, 'Authors cannot review their own skill change.')
+    check(change.status === 'pending', 409, 'This change is no longer pending. Check the latest revision.')
+    check(reviewVerdicts.has(input.verdict), 400, 'Invalid verdict')
+    const checks = text(input.checks,'checks',2000,true)
+    checkSkillSecrets(checks,credentials)
+    let skill
+    if (input.verdict === 'approved') {
+      const current = change.revision > 1 ? findSkill(db,workspace,change.skillId) : null
+      const {name,description,body} = change.after
+      const author = {id:change.authorId,name:change.author}
+      skill = prepareSkill(db,workspace,author,current,{name,description,body,
+        ...(current ? {revision:change.revision-1} : {})},now,credentials)
+      skill.id = change.skillId
+    }
+    db.prepare(`UPDATE skill_changes SET status=?,reviewerId=?,reviewer=?,checks=?,reviewedAt=? WHERE workspace=? AND id=?`).run(
+      input.verdict,actor.id,actor.name || 'Owner',checks,now,workspace,change.id)
+    if (skill) publishSkill(db,workspace,skill,now)
+    if (db.prepare("SELECT 1 FROM members WHERE workspace=? AND id=? AND role IN ('member','coordinator')").get(workspace,change.authorId)) {
+      notifySkill(workspace,change.authorId,(skill ? 'Skill approved.' : 'Changes requested.') + ' Read the review with skills change ' + change.id + '.',now)
+    }
+    return skillChange(db,workspace,change.id)
+  }
   const workshopSkills = {
+    candidate(workspace, reviewerId, changeId) {
+      const source = db.prepare(`SELECT c.id AS card,c.title,c.description,c.evidence,c.revision FROM skill_changes p
+        JOIN cards c ON c.id=p.card AND c.workspace=p.workspace
+        JOIN members a ON a.id=p.authorId AND a.workspace=p.workspace AND a.role='cloud'
+        JOIN members r ON r.id=? AND r.workspace=p.workspace AND r.role='cloud' AND r.id<>a.id
+        WHERE p.workspace=? AND p.id=? AND p.status='pending' AND c.assignee=p.authorId
+          AND c.status IN ('review','done') AND trim(c.evidence)<>''
+          AND NOT EXISTS (SELECT 1 FROM card_changes h WHERE h.card=p.card AND h.status='working' AND h.at>p.createdAt)`)
+        .get(reviewerId,workspace,changeId)
+      if (!source) return null
+      const {id,before,after} = skillChange(db,workspace,changeId)
+      return {id,before,after,...source}
+    },
+    review(workspace, reviewerId, changeId, revision, input) {
+      const candidate = workshopSkills.candidate(workspace,reviewerId,changeId)
+      check(db.isTransaction && candidate && candidate.revision===revision, 409, 'Check the latest proposal and source evidence.')
+      const actor = db.prepare("SELECT id,name,role FROM members WHERE workspace=? AND id=? AND role='cloud'").get(workspace,reviewerId)
+      return reviewSkill(workspace,actor,skillChange(db,workspace,changeId),input,Date.now(),[])
+    },
     forCard(workspace, card) {
       const {skills,missing} = cardSkills(db,workspace,card)
       return {skills,missing}
@@ -3819,6 +3891,13 @@ export function createApi({ dbPath, origin, basePath, trustProxy = false, client
       delete member.usageUpdatedAt
       memberStatus(workspace, member, actor.role === 'owner', now)
     }
+    const changes = skillChanges(db,workspace,actor.role==='owner')
+    if (changes.length && (actor.role==='member' || actor.role==='coordinator')) {
+      const reviewers = skillReviewers(workspace,now)
+      for (const change of changes) {
+        if (reviewers.find(m=>m.id!==change.authorId)?.id===actor.id) change.reviewRequested = true
+      }
+    }
     const own = members.find(m=>m.id===actor.id)?.rotation
     const notices = db.prepare("SELECT body FROM messages WHERE workspace=? AND sender='system' AND expiresAt>? ORDER BY id")
       .all(workspace, now).map(row => row.body)
@@ -3842,7 +3921,7 @@ export function createApi({ dbPath, origin, basePath, trustProxy = false, client
       ...(own ? { rotation:{ ...own, instruction:wrapUp } } : {}),
       ...boardPage(db, workspace, historyPage, actor.role === 'owner'),
       stages: listStages(db, workspace), skills: listSkills(db, workspace),
-      skillChanges: skillChanges(db, workspace, actor.role === 'owner'),
+      skillChanges: changes,
       decisions: listDecisions(db, workspace, now, false),
       invites: actor.role === 'member' ? [] :
         db.prepare('SELECT id,role,expiresAt FROM invites WHERE workspace=? AND expiresAt>? ORDER BY rowid').all(workspace, now)
@@ -4562,29 +4641,7 @@ export function createApi({ dbPath, origin, basePath, trustProxy = false, client
         const change = skillChange(db,workspace,changeId)
         if (method === 'GET') return change
         if (post) {
-          fields(input,['verdict','checks'])
-          check(change.authorId !== actor.id, 403, 'Authors cannot review their own skill change.')
-          check(change.status === 'pending', 409, 'This change is no longer pending. Check the latest revision.')
-          check(reviewVerdicts.has(input.verdict), 400, 'Invalid verdict')
-          const checks = text(input.checks,'checks',2000,true)
-          const credentials = bearer ? [bearer] : owners
-          checkSkillSecrets(checks,credentials)
-          let skill
-          if (input.verdict === 'approved') {
-            const current = change.revision > 1 ? findSkill(db,workspace,change.skillId) : null
-            const {name,description,body} = change.after
-            const author = {id:change.authorId,name:change.author}
-            skill = prepareSkill(db,workspace,author,current,{name,description,body,
-              ...(current ? {revision:change.revision-1} : {})},now,credentials)
-            skill.id = change.skillId
-          }
-          run(`UPDATE skill_changes SET status=?,reviewerId=?,reviewer=?,checks=?,reviewedAt=? WHERE workspace=? AND id=?`,
-            input.verdict,actor.id,actor.name || 'Owner',checks,now,workspace,changeId)
-          if (skill) publishSkill(db,workspace,skill,now)
-          if (query("SELECT 1 FROM members WHERE workspace=? AND id=? AND role IN ('member','coordinator')",workspace,change.authorId)) {
-            notifySkill(workspace,change.authorId,(skill ? 'Skill approved.' : 'Changes requested.') + ' Read the review with skills change ' + change.id + '.',now)
-          }
-          return skillChange(db,workspace,changeId)
+          return reviewSkill(workspace,actor,change,input,now,bearer ? [bearer] : owners)
         }
       }
     }

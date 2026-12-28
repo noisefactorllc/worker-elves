@@ -18,7 +18,7 @@ const MAX_GUARD_BYTES = 1024 * 1024
 const MAX_ISSUES = 1024
 const MAX_DISPLAYED_ISSUES = 12
 const ISSUE_PRIORITY = {
-  reply: 0, askToResend: 1, read: 2, resend: 3, workCard: 4,
+  reply: 0, askToResend: 1, read: 2, resend: 3, reviewSkill: 4, workCard: 4,
   requestCard: 5, checkIn: 6, restartWatch: 7, assign: 8, watch: 9,
 }
 const DEFAULT_TIMEOUT_MS = 2000
@@ -230,6 +230,10 @@ export function validateGuardOutput(parsed) {
         if (!validId(item.coordinatorId)) return null
         validated.push({ action: 'resend', coordinatorId: item.coordinatorId })
         break
+      case 'reviewSkill':
+        if (!validId(item.changeId)) return null
+        validated.push({ action: 'reviewSkill', changeId: item.changeId })
+        break
       case 'workCard':
         if (!validId(item.cardId)) return null
         validated.push({ action: 'workCard', cardId: item.cardId })
@@ -261,6 +265,7 @@ export function formatReminder(profile, issues, compact = false, { watchReminder
       case 'assign': parts.push(item.next ? `queue next card for ${item.memberId}` : `assign a card to ${item.memberId}`); break
       case 'read': parts.push('run read for unread messages'); break
       case 'resend': parts.push(`resend unanswered request to coordinator ${item.coordinatorId}`); break
+      case 'reviewSkill': parts.push(`check skills change ${item.changeId} against its evidence and record skills review ${item.changeId}`); break
       case 'workCard': parts.push(`continue assigned card ${item.cardId}`); break
       case 'requestCard': parts.push(item.cardId ? `request card ${item.cardId} from coordinator ${item.coordinatorId}` : `request an open card from coordinator ${item.coordinatorId}`); break
       case 'watch': parts.push('keep watch 300 running (verify before ending, and before more work after a wake or compaction, re-arm only if absent)'); hasWatchInParts = true; break

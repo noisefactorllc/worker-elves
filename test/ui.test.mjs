@@ -44,7 +44,7 @@ test('dashboard views, focus restoration and small-screen dialog error visibilit
       await page.eval('[...document.querySelectorAll("#more-views-menu button")].map(b=>[b.dataset.action,b.getAttribute("role"),b.getAttribute("aria-checked")])'),
       [['record','menuitemradio','false'],['skills','menuitemradio','false']],
     )
-    // Trigger semantics: commandfor/command without legacy popovertarget/aria-details, immediate popover sibling, and pending skill dot.
+    // Trigger semantics: commandfor/command without legacy popovertarget/aria-details, immediate popover sibling, and no owner alerts for agent reviews.
     const triggerMeta = await page.eval(`(() => {
       const t = document.querySelector('#more-views-trigger')
       const m = document.querySelector('#more-views-menu')
@@ -68,8 +68,8 @@ test('dashboard views, focus restoration and small-screen dialog error visibilit
       command: 'toggle-popover',
       hasPopovertarget: false,
       hasAriaDetails: false,
-      hasTriggerDot: true,
-      hasSkillDot: true,
+      hasTriggerDot: false,
+      hasSkillDot: false,
     })
 
     // Keyboard open (Enter) focuses Record; ArrowDown/Up/Home/End move & wrap; Escape closes and returns focus to trigger.
@@ -676,10 +676,12 @@ test('dashboard views, focus restoration and small-screen dialog error visibilit
     assert.equal(response.status,201)
     await page.goto(root+'#home')
     await page.goto(root+'#dashboard')
-    await page.waitFor('document.querySelector("[data-action=skills] .notify-dot")')
+    await page.waitFor('document.querySelector("[data-action=skills]")')
+    assert.equal(await page.eval('document.querySelector("[data-action=skills] .notify-dot")'),null)
     const click = selector=>page.eval(`document.querySelector('${selector}').click()`)
     await click('[data-action=skills]')
     assert.equal(await page.eval('document.querySelectorAll("[data-action=skill]").length'),0)
+    assert.doesNotMatch(await page.eval('document.querySelector(".skills").textContent'),/Skills:|Propose skill:|approve an agent/)
     await click('[data-action=skill-change]')
     await page.waitFor('document.querySelector("#contents [name=verdict]")')
     assert.equal(await page.eval('document.querySelector("#contents .skill-body").textContent'),steps)

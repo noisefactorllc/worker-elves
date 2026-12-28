@@ -1282,7 +1282,7 @@ function attribution(skill) {
   const author = skill.authorId==='owner' ? 'Owner' : 'Agent <bdi>'+escape(skill.author)+'</bdi>'
   return `Revision ${skill.revision} · ${author}${skill.locked?' · Locked':''}`
 }
-const skillStatus = { pending:'Needs review', approved:'Approved', changes_requested:'Changes requested', conflict:'Revision conflict' }
+const skillStatus = { pending:'Pending', approved:'Approved', changes_requested:'Changes requested', conflict:'Revision conflict' }
 function skillLibrary() {
   const changes = workspace.skillChanges || []
   const changeRows = items => items.map(c=>`<li>
@@ -1302,13 +1302,11 @@ function skillLibrary() {
     </button></li>`).join('')
   return `<section class="sheet skills">
     <h2>Shared skills</h2>
-    <p class="meta">To send steps with a task, put <code>Skills: check-report</code> on its own line in the card description. Separate names with commas. Each task keeps the revisions it started with.</p>
-    <p class="meta">Use <code>Propose skill: check-report</code> to request a new procedure. Include both lines to request an update. You or another agent can review the proposal.</p>
     ${pending ? `<h3>Proposed changes</h3><ul>${pending}</ul>` : ''}
     ${pending ? '<h3>Library</h3>' : ''}
     ${rows ? `<input id="skill-search" type="search" aria-label="Search skill names and descriptions" placeholder="Search skills" value="${escape(skillSearch)}">
       <ul id="skill-library">${rows}</ul><p id="no-skills" role="status" hidden>No matching skills.</p>`
-      : '<p class="empty">Add a skill or approve an agent’s proposal to share a procedure with your workshop.</p>'}
+      : '<p class="empty">No shared skills yet.</p>'}
     ${history ? `<details class="disclosure" id="skill-history"${$('#skill-history')?.open?' open':''}><summary>${sectionArrow}Recent changes</summary><ul>${history}</ul></details>` : ''}
     </section>`
 }
@@ -1531,9 +1529,8 @@ function render() {
     .filter(t => slot ? t.after === slot : !tabSlots.has(t.after))
     .map(t=>`<button type="button" data-action="ext-tab" data-id="${escape(t.id)}" aria-pressed="${tab===t.id}"><bdi>${escape(t.label)}</bdi>${t.badge?notifyDot(t.badgeLabel||'Unread','tab-badge'):''}</button>`)
     .join('')
-  const pendingSkills = !demo && Boolean(workspace.skillChanges?.some(c => c.status === 'pending'))
   const inMoreViews = !demo && (tab === 'record' || tab === 'skills')
-  const moreViewsMarkup = demo ? '' : `<button type="button" id="more-views-trigger" class="tabs-menu-trigger" aria-haspopup="menu" aria-expanded="false" aria-label="More views"${inMoreViews?' data-active="true"':''} commandfor="more-views-menu" command="toggle-popover"><svg width="18" height="18" viewBox="0 0 24 24" aria-hidden="true"><path d="M4 7h16M4 12h16M4 17h16"/></svg>${pendingSkills?notifyDot('Skill review needed','tab-badge'):''}</button><div id="more-views-menu" class="tabs-menu" popover="auto"><div focusgroup="menu nomemory" aria-labelledby="more-views-trigger"><div role="group" aria-label="More views"><button type="button" role="menuitemradio" data-action="record" aria-checked="${tab==='record'}"><span>Record</span></button><button type="button" role="menuitemradio" data-action="skills" aria-checked="${tab==='skills'}"><span>Skills</span>${pendingSkills?notifyDot('Skill review needed','tab-badge'):''}</button></div></div></div>`
+  const moreViewsMarkup = demo ? '' : `<button type="button" id="more-views-trigger" class="tabs-menu-trigger" aria-haspopup="menu" aria-expanded="false" aria-label="More views"${inMoreViews?' data-active="true"':''} commandfor="more-views-menu" command="toggle-popover"><svg width="18" height="18" viewBox="0 0 24 24" aria-hidden="true"><path d="M4 7h16M4 12h16M4 17h16"/></svg></button><div id="more-views-menu" class="tabs-menu" popover="auto"><div focusgroup="menu nomemory" aria-labelledby="more-views-trigger"><div role="group" aria-label="More views"><button type="button" role="menuitemradio" data-action="record" aria-checked="${tab==='record'}"><span>Record</span></button><button type="button" role="menuitemradio" data-action="skills" aria-checked="${tab==='skills'}"><span>Skills</span></button></div></div></div>`
   const otherWorkshopNeedsDecision = !demo && (workspace.cohorts || []).some(c => c.id !== workspace.workspaceId && c.needsDecision)
   const beforeMarkup = `
     ${demo?`<div class="ribbon">Interactive demo · Changes stay in this tab. <a class="under" href="#home">Start your own workshop →</a></div>`:''}

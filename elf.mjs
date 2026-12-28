@@ -469,6 +469,13 @@ async function state(session, guard, page, brief = false) {
     requireThat(['coordinator', 'member'].includes(result.role) && Array.isArray(result.members) &&
         ((!session.name && !guard) || result.members.some(m => m?.id === session.id && m.role === result.role)), 'Invalid agent state.')
     if (!guard) return print(result)
+    const skillReviews = []
+    for (const change of result.skillChanges ?? []) {
+        if (change?.reviewRequested !== true) continue
+        requireThat(identifier(change.id) && identifier(change.authorId) && change.authorId !== session.id &&
+            change.status === 'pending', 'Invalid skill review request.')
+        skillReviews.push({ action:'reviewSkill', changeId:change.id })
+    }
     if (result.role === 'member') {
         const issues = result.memberGuard?.issues
         requireThat(Array.isArray(issues), 'Member guard unavailable. Check the server version.')
@@ -491,6 +498,7 @@ async function state(session, guard, page, brief = false) {
             }
             throw new ClientError('Invalid guard action.')
         })
+        actions.push(...skillReviews)
         const memberWatchRequired = result.memberGuard.watchRequired === true
         if (!actions.length && memberWatchRequired) actions.push({ action: 'watch' })
         if (!actions.length) return print({ clear: true })
@@ -600,6 +608,7 @@ async function state(session, guard, page, brief = false) {
         ...(unackedDecisions.length ? {unackedDecisions} : {}),
         ...(advice?.length ? {advice} : {}),
     }
+    actions.push(...skillReviews)
     const leadWatchRequired = result.guard.watchRequired === true
     if (!actions.length && leadWatchRequired) actions.push({action:'watch'})
     if (!actions.length) return print({ clear:true, ...reminders })

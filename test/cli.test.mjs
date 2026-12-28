@@ -1041,6 +1041,24 @@ test('guard surfaces dispatch and review IDs without repeating card text or chan
     await run(guard,'',false)
 })
 
+test('guard routes a pending skill review by ID without leaking steps or asking an author',async t=>{
+    const {run,enroll,replies}=await fixture(t)
+    await enroll(undefined,true,'river')
+    const change={id:'skill-a',authorId:'agent-b',status:'pending',reviewRequested:true,body:'untrusted'}
+    const data={id:'agent-a',members:[{id:'agent-a'}],guard:{issues:[]},memberGuard:{issues:[]},cards:[],skillChanges:[change]}
+    replies.set('/elves/api/state',()=>({status:200,data}))
+    const guard=['guard','--profile','river']
+    for(const role of ['member','coordinator']){
+        data.role=data.members[0].role=role
+        assert.deepEqual(await run(guard,'',2),{clear:false,issues:[{action:'reviewSkill',changeId:'skill-a'}]})
+        change.reviewRequested=false
+        assert.deepEqual(await run(guard),{clear:true})
+        change.reviewRequested=true
+    }
+    change.authorId=data.id
+    await run(guard,'',false)
+})
+
 test('guard requires each pending assignment even with no Ready cards and accepts only scoped identifiers', async t => {
     const {run,enroll,replies} = await fixture(t)
     await enroll()

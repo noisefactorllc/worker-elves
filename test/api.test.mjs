@@ -4308,8 +4308,68 @@ test('shared skills start with an ordinary assignment in an empty workshop and r
   const messages=async who=>(await send('GET','/messages',who)).data.messages.map(m=>m.body).join('\n')
   assert.ok(!(await messages(lead)).includes(proposal.id))
   assert.ok((await messages(peer)).includes('skills review '+proposal.id))
+  const reviews=async who=>(await send('GET','/state',who)).data.skillChanges.filter(c=>c.reviewRequested).map(c=>c.id)
+  assert.deepEqual(await reviews(writer),[])
+  assert.deepEqual(await reviews(peer),[proposal.id])
   await approveSkill(send,peer,proposal)
+  assert.deepEqual(await reviews(peer),[])
   assert.equal((await send('GET','/skills',writer)).data.skills[0].name,'verify-totals')
+})
+
+test('shared skills follow ordinary task wording using approved revisions and bounded steps', async t=>{
+  const {send,workspace,enroll}=await setup(t)
+  const cookie=await workspace()
+  const lead=await enroll(cookie,'River','coordinator'), writer=await enroll(cookie,'Sky')
+  const owner={cookie,headers:{'x-cohort-id':(await send('GET','/state',{cookie})).data.workspaceId}}
+  const add=async(name,description,body)=>(await send('POST','/skills',{...owner,body:{name,description,body}})).data
+  const dates=await add('compare-dates','Verify calendar boundaries','Use local midnight.')
+  await add('format-file','Export worksheets','Check the columns.')
+  await add('check','Check shipping costs','Compare shipping charges.')
+  await add('large-export','Large exports','"'.repeat(12000))
+  await send('POST','/skills',{...writer,body:{name:'calendar-dates',description:'Check dates',body:'Still pending.'}})
+  const work=async(title,description='')=>(await send('POST','/cards',{...lead,body:{title,description,status:'working',assignee:writer.id}})).data
+  const card=await work('Compare the dates','Include a large export')
+  const names=card=>card.sharedSkills.skills.map(s=>s.name)
+  assert.deepEqual(names(card),['compare-dates'])
+  assert.deepEqual(names(await work('Check calendar boundaries')),['compare-dates'])
+  assert.deepEqual(names(await work('Check column order','Run: compare-dates')),[])
+  assert.deepEqual(names(await work('Check shipping')),['check'])
+  assert.deepEqual(names(await work('Compare dates','Skills: format-file')),['format-file'])
+  assert.equal((await send('PATCH','/skills/'+dates.id,{...owner,body:{revision:1,body:'New procedure.'}})).status,200)
+  const pinned=(await send('GET','/cards/'+card.id,writer)).data
+  assert.equal(pinned.sharedSkills.skills[0].body,'Use local midnight.')
+  assert.equal((await work('Compare dates')).sharedSkills.skills[0].body,'New procedure.')
+})
+
+test('shared skills require an independent worker and current source evidence for service reviews',async t=>{
+  let host
+  const {workspace,send}=await setup(t,{cloudFactory(ctx){host=ctx;return {state(){},close(){}}}})
+  const cookie=await workspace()
+  const ws=(await send('GET','/state',{cookie})).data.workspaceId
+  const {db,workshopSkills:skills}=host
+  db.exec('BEGIN IMMEDIATE')
+  try {
+    for(const id of ['writer','checker']) db.prepare(`INSERT INTO members(id,workspace,name,role,lastSeen,digest)
+      VALUES(?,?,?,'cloud',?,?)`).run(id,ws,id,Date.now(),id)
+    db.prepare(`INSERT INTO cards(id,workspace,title,description,status,assignee,dependsOn,revision,evidence,"commit")
+      VALUES('source',?,'Verify totals','','working','writer','[]',1,'','')`).run(ws)
+    const {id}=skills.propose(ws,'writer',{id:'source'},{name:'check-totals',description:'Check totals',body:'Compare both sums.'})
+    const candidate=()=>skills.candidate(ws,'checker',id)
+    assert.equal(candidate(),null)
+    db.exec("UPDATE cards SET status='review',revision=2,evidence='The sums match.' WHERE id='source'")
+    assert.equal(skills.candidate(ws,'writer',id),null)
+    assert.equal(skills.candidate('other','checker',id),null)
+    assert.equal(candidate().evidence,'The sums match.')
+    const verdict={verdict:'approved',checks:'Compared the sums.'}
+    assert.throws(()=>skills.review(ws,'writer',id,2,verdict),/latest proposal/)
+    db.exec("UPDATE cards SET revision=3,evidence='Sums checked again.' WHERE id='source'")
+    assert.throws(()=>skills.review(ws,'checker',id,2,verdict),/latest proposal/)
+    const accepted=skills.review(ws,'checker',id,3,verdict)
+    assert.equal(accepted.status,'approved')
+    assert.equal(accepted.reviewerId,'checker')
+    assert.equal(candidate(),null)
+    assert.throws(()=>skills.review(ws,'checker',id,3,verdict),/latest proposal/)
+  } finally {db.exec('ROLLBACK')}
 })
 
 test('shared skills pin a working card, require independent review and preserve competing revisions', async t=>{
