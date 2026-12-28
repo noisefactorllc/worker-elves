@@ -2036,9 +2036,9 @@ test('dashboard views, focus restoration and small-screen dialog error visibilit
       return { status: r.status, data: await r.json() }
     }
     const { data: leadInv } = await ownerCall('/invites', { role: 'coordinator' })
-    const { data: lead } = await agentCall(leadInv.token, '/join', { name: 'Lead', role: 'coordinator' })
+    const { data: lead } = await agentCall(leadInv.token, '/join', { host: 'studio-2', harness: 'Terminal', name: 'Lead', role: 'coordinator' })
     const { data: revInv } = await ownerCall('/invites', { role: 'member' })
-    const { data: reviewer } = await agentCall(revInv.token, '/join', { name: 'Reviewer', role: 'member' })
+    const { data: reviewer } = await agentCall(revInv.token, '/join', { host: 'studio-2', harness: 'Terminal', name: 'Reviewer', role: 'member' })
     assert.equal((await ownerCall('/members/' + lead.id, { model: 'Opus' }, 'PATCH')).status, 200)
     assert.equal((await ownerCall('/members/' + reviewer.id, { model: 'Sonnet' }, 'PATCH')).status, 200)
 
@@ -2138,7 +2138,7 @@ test('dashboard views, focus restoration and small-screen dialog error visibilit
     const req = await fetch(root + '/api/requests', {
       method: 'POST',
       headers: { 'Content-Type': 'application/json', Authorization: 'Bearer ' + token },
-      body: JSON.stringify({ name: 'River', code: pairing.code }),
+      body: JSON.stringify({ host: 'studio-2', harness: 'Terminal', name: 'River', code: pairing.code }),
     }).then(r => r.json())
     await page.eval(`fetch('${root}/api/requests/${req.id}', { method: 'POST', headers: { 'Content-Type': 'application/json' }, body: JSON.stringify({ role: 'coordinator', verification: '${req.verification}' }) })`)
 
@@ -2232,7 +2232,7 @@ test('dashboard views, focus restoration and small-screen dialog error visibilit
     const req = await fetch(root + '/api/requests', {
       method: 'POST',
       headers: { 'Content-Type': 'application/json', Authorization: 'Bearer ' + token },
-      body: JSON.stringify({ name: 'River', code: pairing.code }),
+      body: JSON.stringify({ host: 'studio-2', harness: 'Terminal', name: 'River', code: pairing.code }),
     }).then(r => r.json())
     await page.eval(`fetch('${root}/api/requests/${req.id}', { method: 'POST', headers: { 'Content-Type': 'application/json' }, body: JSON.stringify({ role: 'coordinator', verification: '${req.verification}' }) })`)
 
@@ -2341,7 +2341,7 @@ test('dashboard views, focus restoration and small-screen dialog error visibilit
       const req = await fetch(root + '/api/requests', {
         method: 'POST',
         headers: { 'Content-Type': 'application/json', Authorization: 'Bearer ' + token },
-        body: JSON.stringify({ name, code }),
+        body: JSON.stringify({ host: 'studio-2', harness: 'Terminal', name, code }),
       }).then(r => r.json())
       await page.eval(`fetch('${root}/api/requests/${req.id}', { method: 'POST', headers: { 'Content-Type': 'application/json' }, body: JSON.stringify({ role: '${role}', verification: '${req.verification}' }) })`)
     }
@@ -2391,7 +2391,7 @@ test('dashboard views, focus restoration and small-screen dialog error visibilit
     const req = await fetch(root + '/api/requests', {
       method: 'POST',
       headers: { 'Content-Type': 'application/json', Authorization: 'Bearer ' + leadToken },
-      body: JSON.stringify({ name: 'Lead', code }),
+      body: JSON.stringify({ host: 'studio-2', harness: 'Terminal', name: 'Lead', code }),
     }).then(r => r.json())
     await page.eval(`fetch('${root}/api/requests/${req.id}', { method: 'POST', headers: { 'Content-Type': 'application/json' }, body: JSON.stringify({ role: 'coordinator', verification: '${req.verification}' }) })`)
 
@@ -2578,7 +2578,7 @@ test('dashboard views, focus restoration and small-screen dialog error visibilit
     const req = await fetch(extApp.root + '/api/requests', {
       method: 'POST',
       headers: { 'Content-Type': 'application/json', Authorization: 'Bearer ' + leadToken },
-      body: JSON.stringify({ name: 'Lead', code: extCode }),
+      body: JSON.stringify({ host: 'studio-2', harness: 'Terminal', name: 'Lead', code: extCode }),
     }).then(r => r.json())
     await extPage.eval(`fetch('${extApp.root}/api/requests/${req.id}', { method: 'POST', headers: { 'Content-Type': 'application/json' }, body: JSON.stringify({ role: 'coordinator', verification: '${req.verification}' }) })`)
 

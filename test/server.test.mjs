@@ -406,7 +406,7 @@ test('server.close wakes held watch long-polls immediately instead of delaying s
   const cookie=created.headers.get('set-cookie').split(';')[0]
   const pair=await (await fetch(base+'/pairing',{method:'POST',headers:{Origin:origin,Cookie:cookie,'Content-Type':'application/json'},body:'{}'})).json()
   const token=randomBytes(32).toString('base64url')
-  const req=await (await fetch(base+'/requests',{method:'POST',headers:{Authorization:'Bearer '+token,'Content-Type':'application/json'},body:JSON.stringify({name:'Lead',code:pair.code})})).json()
+  const req=await (await fetch(base+'/requests',{method:'POST',headers:{Authorization:'Bearer '+token,'Content-Type':'application/json'},body:JSON.stringify({ host: 'studio-2', harness: 'Terminal',name:'Lead',code:pair.code})})).json()
   assert.equal((await fetch(base+'/requests/'+req.id,{method:'POST',headers:{Origin:origin,Cookie:cookie,'Content-Type':'application/json'},body:JSON.stringify({role:'coordinator',verification:req.verification})})).status,200)
 
   const started=Date.now()

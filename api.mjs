@@ -95,6 +95,18 @@ function displayName(value, field, limit) {
   check(scripts.filter(script => script.test(name)).length <= 1, 400, 'Choose a name without mixed scripts')
   return name
 }
+const identityFields = ['host', 'harness', 'model']
+function agentIdentity(input, token) {
+  const { host } = input
+  check(typeof host === 'string' && /^[a-zA-Z][a-zA-Z0-9_-]{0,31}$/.test(host), 400, 'Use a short, non-personal host alias')
+  const harness = displayName(input.harness, 'harness', 64)
+  const model = input.model === undefined ? '' : modelLabel(input.model)
+  check(![harness, model].some(value => value.includes(token)), 400, 'Remove credentials from agent details')
+  return JSON.stringify({ host, harness, ...(model ? { model } : {}) })
+}
+function withIdentity({ identity, ...row }) {
+  return identity ? { ...row, identity: JSON.parse(identity) } : row
+}
 function modelLabel(value) {
   check(typeof value === 'string' && !/[\p{C}\p{Zl}\p{Zp}\p{Default_Ignorable_Code_Point}]/u.test(value),
     400, 'Invalid model label')
@@ -3117,7 +3129,8 @@ export function createApi({ dbPath, origin, basePath, trustProxy = false, client
     db.exec('COMMIT')
   }
   for (const [table, column] of [['workspaces', 'recoveryBrowser'], ['invites', 'browser'],
-    ['browser_codes', 'browser'], ['browser_requests', 'issuer']]) {
+    ['browser_codes', 'browser'], ['browser_requests', 'issuer'],
+    ['members', 'identity'], ['requests', 'identity'], ['channel_peers', 'identity']]) {
     if (lacks(table, column)) db.exec(`ALTER TABLE ${table} ADD COLUMN ${column} TEXT`)
   }
   if (!db.prepare('PRAGMA table_info(messages)').all().some(col => col.name === 'expiresAt')) {
@@ -3199,7 +3212,7 @@ export function createApi({ dbPath, origin, basePath, trustProxy = false, client
   db.exec(`CREATE TEMP TABLE pending_seen (id TEXT PRIMARY KEY, lastSeen INTEGER NOT NULL, lastRead INTEGER, lastWatch INTEGER) WITHOUT ROWID;
     CREATE TEMP TABLE activity (workspace TEXT PRIMARY KEY, deadline INTEGER NOT NULL) WITHOUT ROWID;
     CREATE TEMP VIEW current_members AS
-      SELECT m.id,m.name,m.workspace,m.role,m.digest,m.joinedAfter,coalesce(p.lastSeen,m.lastSeen) AS lastSeen,
+      SELECT m.id,m.name,m.workspace,m.role,m.digest,m.joinedAfter,m.identity,coalesce(p.lastSeen,m.lastSeen) AS lastSeen,
         coalesce(p.lastRead,m.lastRead) AS lastRead,coalesce(p.lastWatch,m.lastWatch) AS lastWatch
       FROM members m LEFT JOIN pending_seen p ON p.id=m.id;`)
   // A workshop that anyone used keeps its data. Only one that nobody used leaves at its deadline:
@@ -3732,10 +3745,11 @@ export function createApi({ dbPath, origin, basePath, trustProxy = false, client
   function inspect(workspace, actor, now, historyPage = 1, reply = null) {
     const { name } = db.prepare('SELECT name FROM workspaces WHERE id=?').get(workspace)
     const members = db.prepare(`SELECT m.id,m.name,m.role,m.lastSeen,m.lastWatch,m.lastRead,coalesce(ml.model,'') AS model,
+      CASE WHEN ? THEN m.identity END AS identity,
       mu.remaining AS usageRemaining,mu.resetAt AS usageResetAt,mu.updatedAt AS usageUpdatedAt
       FROM current_members m LEFT JOIN member_labels ml ON ml.member=m.id
       LEFT JOIN member_usage mu ON mu.member=m.id
-      WHERE m.workspace=? ORDER BY m.role,m.name`).all(workspace)
+      WHERE m.workspace=? ORDER BY m.role,m.name`).all(Number(actor.role === 'owner'), workspace).map(withIdentity)
     for (const member of members) {
       if (!member.model) delete member.model
       if (member.usageRemaining !== null && member.usageRemaining !== undefined) {
@@ -3764,8 +3778,8 @@ export function createApi({ dbPath, origin, basePath, trustProxy = false, client
       ...(actor.role === 'owner' ? {} : { services: cloud?.instructions?.(workspace, actor.role) }),
       ...(actor.role !== 'owner' && activeServiceId ? { serviceParticipants: [{ id: activeServiceId, name: activeServiceName }] } : {}),
       ...(actor.role === 'owner' ? {
-        requests: db.prepare('SELECT id,name,verification,expiresAt FROM requests WHERE workspace=? AND expiresAt>? ORDER BY rowid')
-          .all(workspace, now)
+        requests: db.prepare('SELECT id,name,verification,expiresAt,identity FROM requests WHERE workspace=? AND expiresAt>? ORDER BY rowid')
+          .all(workspace, now).map(withIdentity)
       } : { id: actor.id }),
       ...(actor.role === 'coordinator' ? { guard:guard(workspace, actor.id, now, members, reply) } : {}),
       ...(actor.role === 'member' ? { memberGuard:memberGuard(db, workspace, actor.id, now, own, origin + basePath) } : {}),
@@ -3910,9 +3924,9 @@ export function createApi({ dbPath, origin, basePath, trustProxy = false, client
       cohorts.push({id,name:result.name,needsDecision:needsDecision(id)})
       cohorts.sort((a,b)=>a.name.localeCompare(b.name) || a.id.localeCompare(b.id))
       const room = roomFor(id) ?? null
-      const peers = db.prepare(`SELECT id,cohort,kind,name,member IS NULL AS external,verification,expiresAt,
+      const peers = db.prepare(`SELECT id,cohort,kind,name,member IS NULL AS external,verification,expiresAt,identity,
           member=? AS local FROM channel_peers WHERE room=? AND (expiresAt IS NULL OR expiresAt>?) ORDER BY rowid`)
-        .all(result.leadership.coordinatorId,room,now)
+        .all(result.leadership.coordinatorId,room,now).map(withIdentity)
       const invitation = query('SELECT expiresAt FROM channels WHERE room=? AND issuer IS NOT NULL AND expiresAt>?',room,now)
       const visiting = query(`SELECT CASE WHEN p.verification IS NULL THEN coalesce(w.name,'another owner') END AS name,p.id,p.verification
         FROM channel_peers p JOIN channels c ON c.room=p.room LEFT JOIN workspaces w ON c.issuer=w.id AND c.shared=0
@@ -3972,7 +3986,7 @@ export function createApi({ dbPath, origin, basePath, trustProxy = false, client
       }
     }
 
-    function addMember(workspace, id, name, role, digest, pending) {
+    function addMember(workspace, id, name, role, digest, pending, identity) {
       const members = db.prepare('SELECT name FROM members WHERE workspace=?').all(workspace)
       check(members.length < 128, 409, 'Member limit reached')
       const assigned = uniqueMemberName(members, name)
@@ -3983,7 +3997,7 @@ export function createApi({ dbPath, origin, basePath, trustProxy = false, client
         check(!query("SELECT 1 FROM members WHERE workspace=? AND role='coordinator'", workspace), 409, 'Coordinator already joined')
       }
       const joinedAfter = query('SELECT coalesce(max(id),0) AS cursor FROM messages WHERE workspace=?', workspace).cursor
-      run("INSERT INTO members(id,workspace,name,role,lastSeen,digest,joinedAfter) VALUES(?,?,?,'member',?,?,?)", id, workspace, assigned, now, digest, joinedAfter)
+      run("INSERT INTO members(id,workspace,name,role,lastSeen,digest,joinedAfter,identity) VALUES(?,?,?,'member',?,?,?,?)", id, workspace, assigned, now, digest, joinedAfter, identity)
       if (role === 'coordinator') handoff(workspace, id, now)
       else nextTerm(workspace)
       renew(workspace)
@@ -3992,7 +4006,7 @@ export function createApi({ dbPath, origin, basePath, trustProxy = false, client
 
     if (post && path === '/join') {
       check(bearer, 401, unavailable)
-      fields(input, ['name', 'role'])
+      fields(input, ['name', 'role', ...identityFields])
       const name = displayName(input.name, 'name', 64)
       const invite = query(`SELECT i.*,w.pending,w.expires FROM invites i JOIN workspaces w ON i.workspace=w.id
         WHERE i.digest=? AND i.expiresAt>? AND w.expires>?`, hash(bearer), now, now)
@@ -4002,7 +4016,7 @@ export function createApi({ dbPath, origin, basePath, trustProxy = false, client
       const id = randomUUID()
       const token = issue()
       run('DELETE FROM invites WHERE id=?', invite.id)
-      const assigned = addMember(workspace, id, name, role, hash(token), invite.pending)
+      const assigned = addMember(workspace, id, name, role, hash(token), invite.pending, agentIdentity(input, bearer))
       reply.status = 201
       return { id, token, role, name: assigned }
     }
@@ -4049,7 +4063,7 @@ export function createApi({ dbPath, origin, basePath, trustProxy = false, client
       const invalid = 'Invalid pairing code or request'
       requestLimit(ip)
       const digest = newCredential(invalid)
-      fields(input, ['name', 'code'])
+      fields(input, ['name', 'code', ...identityFields])
       const name = displayName(input.name, 'name', 64)
       check(!name.includes(bearer) && typeof input.code === 'string', 401, invalid)
       const target = query(`SELECT p.workspace,w.expires FROM pairing p JOIN workspaces w ON w.id=p.workspace
@@ -4060,8 +4074,8 @@ export function createApi({ dbPath, origin, basePath, trustProxy = false, client
       workspaceRequests(workspace)
       const request = pendingPairing(target.expires)
       remember(workspace, digest)
-      run('INSERT INTO requests(id,workspace,name,digest,verification,expiresAt) VALUES(?,?,?,?,?,?)',
-        request.id, workspace, name, digest, request.verification, request.expiresAt)
+      run('INSERT INTO requests(id,workspace,name,digest,verification,expiresAt,identity) VALUES(?,?,?,?,?,?,?)',
+        request.id, workspace, name, digest, request.verification, request.expiresAt, agentIdentity(input, bearer))
       reply.status = 201
       return request
     }
@@ -4142,7 +4156,7 @@ export function createApi({ dbPath, origin, basePath, trustProxy = false, client
 
     // An invitation identifies the room. Only a matching verification approved
     // by its owner grants access. A guest credential is never a board identity.
-    function joinChannel(member, digest, cohort, kind, name) {
+    function joinChannel(member, digest, cohort, kind, name, identity = null) {
       check(typeof input.code === 'string' && input.code,400,'Enter the Backchannel invitation code')
       const host = query(`SELECT c.room,w.id,w.expires FROM channels c JOIN workspaces w ON w.id=c.issuer
         WHERE c.code=? AND c.expiresAt>? AND w.expires>?`, input.code, now, now)
@@ -4153,18 +4167,18 @@ export function createApi({ dbPath, origin, basePath, trustProxy = false, client
       check(query('SELECT count(*) AS n FROM channel_peers WHERE room=?',host.room).n < 64,409,'Channel full')
       const request = pendingPairing(host.expires)
       if (digest) remember(host.id,digest)
-      run(`INSERT INTO channel_peers(id,room,member,digest,cohort,kind,name,verification,expiresAt)
-        VALUES(?,?,?,?,?,?,?,?,?)`,request.id,host.room,member,digest,cohort,kind,name,request.verification,request.expiresAt)
+      run(`INSERT INTO channel_peers(id,room,member,digest,cohort,kind,name,verification,expiresAt,identity)
+        VALUES(?,?,?,?,?,?,?,?,?,?)`,request.id,host.room,member,digest,cohort,kind,name,request.verification,request.expiresAt,identity)
       reply.status = 201
       return request
     }
     if (post && path === '/channel/connect') {
       requestLimit(ip)
-      fields(input,['code','cohort','kind','name'])
+      fields(input,['code','cohort','kind','name',...identityFields])
       const digest = newCredential(unavailable)
       const labels = ['cohort','kind','name'].map(k=>displayName(input[k],k,64))
       check(!labels.some(v=>v.includes(bearer)),400,'Invalid guest identity')
-      return joinChannel(null,digest,...labels)
+      return joinChannel(null,digest,...labels,agentIdentity(input,bearer))
     }
 
     // A card key opens this one route. It is no member, so every other route refuses it.
@@ -4755,7 +4769,7 @@ export function createApi({ dbPath, origin, basePath, trustProxy = false, client
     }
     if ((post || method === 'DELETE') && requestId) {
       check(isOwner, 403, 'Owner only')
-      const request = query('SELECT name,digest,verification,expiresAt FROM requests WHERE workspace=? AND id=? AND expiresAt>?', workspace, requestId, now)
+      const request = query('SELECT name,digest,verification,expiresAt,identity FROM requests WHERE workspace=? AND id=? AND expiresAt>?', workspace, requestId, now)
       check(request, 404, 'Request not found or expired')
       if (post) {
         fields(input, ['role', 'verification'])
@@ -4764,7 +4778,7 @@ export function createApi({ dbPath, origin, basePath, trustProxy = false, client
         verifyPairing(request)
         const coordinator = query("SELECT 1 FROM members WHERE workspace=? AND role='coordinator'", workspace)
         check(role === (coordinator ? 'member' : 'coordinator'), 409, 'Reload before approving this role')
-        addMember(workspace, requestId, request.name, role, request.digest, ownerRecord.pending)
+        addMember(workspace, requestId, request.name, role, request.digest, ownerRecord.pending, request.identity)
         if (ownerRecord.pending) reply.cookie = ownerCookie(ownerRecord.token, ownerLifetime)
       }
       run('DELETE FROM requests WHERE workspace=? AND id=?', workspace, requestId)

@@ -327,12 +327,12 @@ async function setupWall(t) {
 
     const invC = await req('POST', '/invites', { cookie, cohort: wsId, body: { role: 'coordinator' } })
     assert.equal(invC.status, 201)
-    const coord = await req('POST', '/join', { token: invC.json.token, body: { name: coordName } })
+    const coord = await req('POST', '/join', { token: invC.json.token, body: { host: 'studio-2', harness: 'Terminal', name: coordName } })
     assert.equal(coord.status, 201)
 
     const invM = await req('POST', '/invites', { cookie, cohort: wsId, body: { role: 'member' } })
     assert.equal(invM.status, 201)
-    const member = await req('POST', '/join', { token: invM.json.token, body: { name: memberName } })
+    const member = await req('POST', '/join', { token: invM.json.token, body: { host: 'studio-2', harness: 'Terminal', name: memberName } })
     assert.equal(member.status, 201)
 
     const feed = await req('POST', '/feeds', { cookie, cohort: wsId, body: { name: feedName } })
@@ -467,7 +467,7 @@ test('Epic 1 Card 1: cross-workshop isolation wall blocks every GET route, searc
   assert.ok([200, 201].includes(pairB.status))
   const pendReqB = await req('POST', '/requests', {
     token: randomBytes(32).toString('base64url'),
-    body: { code: pairB.json.code, name: 'WSB_MARK_PENDING_726' },
+    body: { host: 'studio-2', harness: 'Terminal', code: pairB.json.code, name: 'WSB_MARK_PENDING_726' },
   })
   assert.equal(pendReqB.status, 201)
 
@@ -914,7 +914,7 @@ test('service_coordination: private service messages and dismissal reasons never
   const mkWs = async name => {
     const w = await req('POST', '/workspace', { body: { name } })
     const inv = await req('POST', '/invites', { cookie: w.cookie, cohort: w.json.workspaceId, body: { role: 'coordinator' } })
-    const c = await req('POST', '/join', { token: inv.json.token, body: { name: name + 'Lead' } })
+    const c = await req('POST', '/join', { token: inv.json.token, body: { host: 'studio-2', harness: 'Terminal', name: name + 'Lead' } })
     return { id: w.json.workspaceId, cookie: w.cookie, lead: c.json }
   }
   const wsA = await mkWs('AlphaSvc')

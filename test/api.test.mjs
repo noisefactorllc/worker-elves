@@ -12,6 +12,7 @@ import { createApi, adviseAgentsForCard } from '../api.mjs'
 
 const clientHash = 'a'.repeat(64)
 const fresh = () => randomBytes(32).toString('base64url')
+const connection = { host: 'studio-2', harness: 'Terminal' }
 const shortCode = /^[A-HJ-NP-Z2-9]{4}-[A-HJ-NP-Z2-9]{4}$/
 
 async function setup(t, { secure = false, trustProxy = false, cloudFactory, maxWatchWaiters, maxMemberWatchWaiters } = {}) {
@@ -80,7 +81,7 @@ async function setup(t, { secure = false, trustProxy = false, cloudFactory, maxW
   }
   async function enroll(cookie, name, role = 'member') {
     const { token } = await invite(cookie, role)
-    const r = await send('POST', '/join', { body: { name, role }, token })
+    const r = await send('POST', '/join', { body: { ...connection, name, role }, token })
     assert.equal(r.status, 201)
     assert.equal(r.data.role, role)
     return r.data
@@ -93,7 +94,7 @@ async function setup(t, { secure = false, trustProxy = false, cloudFactory, maxW
     return r.data
   }
   async function request(code, name, token = fresh()) {
-    const r = await send('POST', '/requests', { token, body: { code, name } })
+    const r = await send('POST', '/requests', { token, body: { ...connection, code, name } })
     assert.equal(r.status, 201)
     assert.equal(r.setCookie, null)
     assert.match(r.data.verification, shortCode)
@@ -101,7 +102,7 @@ async function setup(t, { secure = false, trustProxy = false, cloudFactory, maxW
     assert.match(r.data.id, /^[0-9a-f]{8}-[0-9a-f]{4}-4[0-9a-f]{3}-[89ab][0-9a-f]{3}-[0-9a-f]{12}$/)
     const { id, verification, expiresAt } = r.data
     assert.deepEqual(r.data, { pending: true, id, verification, expiresAt })
-    return { token, pending: r.data, row: { id, verification, expiresAt, name } }
+    return { token, pending: r.data, row: { id, verification, expiresAt, name, identity: connection } }
   }
   const approve = (cookie, { id, verification }, role) =>
     send('POST', '/requests/' + id, { cookie, body: { role, verification } })
@@ -132,6 +133,35 @@ async function setup(t, { secure = false, trustProxy = false, cloudFactory, maxW
   return { send, workspace, invite, enroll, reopen, dbPath, pairing, request, approve, browserCode, signIn, admit, addBrowser,
     handle: (...args) => api.handle(...args), drain: () => api.drain(), local, prefix }
 }
+test('agent identity is required on new connections and stays with the owner after approval', async t => {
+  const { workspace, pairing, send, approve, invite, reopen } = await setup(t)
+  const cookie = await workspace()
+  const { code } = await pairing(cookie)
+  const identity = { host: 'studio-3', harness: 'Terminal', model: 'Example 2.1' }
+  const token = fresh()
+  const ask = fields => send('POST', '/requests', { token, body: { name: 'River', code, ...fields } })
+  for (const invalid of [{}, { ...identity, harness: '' }, { ...identity, host: 'a.b' },
+    { ...identity, host: 'name@example.com' }, { ...identity, host: '1234567890' },
+    { ...identity, model: token }, { ...identity, harness: token }]) {
+    assert.equal((await ask(invalid)).status, 400)
+  }
+  const request = await ask(identity)
+  assert.equal(request.status, 201)
+  const state = async auth => (await send('GET', '/state', auth)).data
+  assert.deepEqual((await state({ cookie })).requests[0].identity, identity)
+  assert.equal((await approve(cookie, request.data, 'coordinator')).status, 200)
+  reopen()
+  assert.deepEqual((await state({ cookie })).members[0].identity, identity)
+  assert.equal((await state({ token })).members[0].identity, undefined)
+  const guest = await invite(cookie)
+  const direct = body => send('POST', '/join', { token: guest.token, body: { name: 'Lake', ...body } })
+  assert.equal((await direct({})).status, 400)
+  const other = { host: 'work-2', harness: 'Shell' }
+  const joined = await direct(other)
+  assert.equal(joined.status, 201)
+  assert.deepEqual((await state({ cookie })).members.find(m => m.id === joined.data.id).identity, other)
+})
+
 const digest = cookie => createHash('sha256').update(cookie.split('=')[1]).digest('hex')
 
 test('a drain freezes intake while the current card goes through review, corrections and delivery', async t=>{
@@ -347,7 +377,7 @@ test('one owner can approve from either cohort, but identical labels never join 
   const approve = (cookie,peer) => send('POST','/channel/peers/'+peer.id,{cookie,body:{verification:peer.verification}})
   const guest = async code => {
     const token = fresh()
-    const result = await send('POST','/channel/connect',{token,body:{code,name:'River',kind:'External',cohort:'Studio'}})
+    const result = await send('POST','/channel/connect',{token,body:{ ...connection, code,name:'River',kind:'External',cohort:'Studio'}})
     assert.equal(result.status,201)
     return { token,...result.data }
   }
@@ -493,7 +523,7 @@ test('the room survives the end of its original host and closes with the last ow
   await enroll(second,'Lead','coordinator')
   const {code} = (await send('POST','/channel/invite',{cookie:first,body:{}})).data
   const token = fresh()
-  const {id,verification} = (await send('POST','/channel/connect',{token,body:{code,cohort:'Studio',kind:'Guest',name:'Lead'}})).data
+  const {id,verification} = (await send('POST','/channel/connect',{token,body:{ ...connection, code,cohort:'Studio',kind:'Guest',name:'Lead'}})).data
   assert.equal((await send('POST','/channel/peers/'+id,{cookie:second,body:{verification}})).status,200)
   const db = new DatabaseSync(dbPath)
   try {
@@ -667,7 +697,7 @@ test('an external coordinator needs verified channel access, never a board or an
   const member=await enroll(cookie,'Lake')
   const board=await pairing(cookie)
   const { code }=(await send('POST','/channel/invite',{cookie,body:{}})).data
-  const connect=(token,invite=code)=>send('POST','/channel/connect',{token,body:{code:invite,kind:'Non-Elves',cohort:'Studio',name:'Sky'}})
+  const connect=(token,invite=code)=>send('POST','/channel/connect',{token,body:{ ...connection, code:invite,kind:'Non-Elves',cohort:'Studio',name:'Sky'}})
   assert.equal((await connect(fresh(),board.code)).status,401)
   assert.equal((await connect(member.token)).status,401)
   const token=fresh()
@@ -783,7 +813,7 @@ test('visiting coordinators cannot use up the host cohort’s write allowance', 
     visitors.push({ token: lead.token, id: (await send('POST', '/channel/join', { ...lead, body: { code } })).data })
   }
   const token = fresh()
-  visitors.push({ token, id: (await send('POST', '/channel/connect', { token, body: { code, kind: 'Non-Elves', cohort: 'Studio', name: 'Fern' } })).data })
+  visitors.push({ token, id: (await send('POST', '/channel/connect', { token, body: { ...connection, code, kind: 'Non-Elves', cohort: 'Studio', name: 'Fern' } })).data })
   for (const visitor of visitors) {
     assert.equal((await approve(visitor.id)).status, 200)
     visitor.id = visitor.id.id
@@ -810,14 +840,14 @@ test('channel requests cannot use up the host cohort’s pairing allowance', asy
   const { code } = (await send('POST', '/channel/invite', { cookie, body: {} })).data
   const connect = async () => {
     const token = fresh()
-    const { status } = await send('POST', '/channel/connect', { token, ...from(), body: { code, kind: 'Non-Elves', cohort: 'Studio', name: 'Fern' } })
+    const { status } = await send('POST', '/channel/connect', { token, ...from(), body: { ...connection, code, kind: 'Non-Elves', cohort: 'Studio', name: 'Fern' } })
     if (status === 201) assert.equal((await send('DELETE', '/channel', { token, ...from() })).status, 200)
     return status
   }
   for (let i = 0; i < 128; i++) assert.equal(await connect(), 201)
   // Channel requests keep a limit of their own.
   assert.equal(await connect(), 429)
-  const pair = await send('POST', '/requests', { token: fresh(), ...from(), body: { name: 'Lake', code: board.code } })
+  const pair = await send('POST', '/requests', { token: fresh(), ...from(), body: { ...connection, name: 'Lake', code: board.code } })
   assert.equal(pair.status, 201)
 })
 
@@ -842,7 +872,7 @@ test('invites are role-bound, single use under contention, expiring, and hashed 
   const cookie = await workspace()
   const previous = await invite(cookie, 'coordinator')
   const current = await invite(cookie, 'coordinator')
-  const redeem = (token, role) => send('POST', '/join', { token, body: { name: 'Chair', role } })
+  const redeem = (token, role) => send('POST', '/join', { token, body: { ...connection, name: 'Chair', role } })
   assert.equal((await redeem(previous.token)).status, 401)
   assert.equal((await redeem(current.token, 'member')).status, 409)
   const attempts = await Promise.all([redeem(current.token), redeem(current.token)])
@@ -887,7 +917,7 @@ test('separate cohorts cannot see or change each other’s cards, invitations or
     assert.equal((await send('POST', '/cards', { cookie: b, body: { title: 'Invalid', ...bad } })).status, 400)
   }
   assert.equal((await send('DELETE', '/invites/' + pending.id, { cookie: a })).status, 200)
-  assert.equal((await send('POST', '/join', { token: pending.token, body: { name: 'Late' } })).status, 401)
+  assert.equal((await send('POST', '/join', { token: pending.token, body: { ...connection, name: 'Late' } })).status, 401)
   assert.equal((await send('DELETE', '/members/' + member.id, { cookie: a })).status, 200)
   assert.equal((await send('GET', '/state', { token: member.token })).status, 401)
   const [unassigned] = (await send('GET', '/state', { cookie: a })).data.cards
@@ -1013,7 +1043,7 @@ test('an upgrade records which agent sent each Backchannel message, so a later r
   const peer = (await send('POST','/channel/join',{...lead,body:{code}})).data
   assert.equal((await send('POST','/channel/peers/'+peer.id,{cookie,body:{verification:peer.verification}})).status,200)
   const guest = fresh()
-  const visitor = (await send('POST','/channel/connect',{token:guest,body:{code,cohort:'Studio',kind:'external',name:'Kestrel'}})).data
+  const visitor = (await send('POST','/channel/connect',{token:guest,body:{ ...connection, code,cohort:'Studio',kind:'external',name:'Kestrel'}})).data
   assert.equal((await send('POST','/channel/peers/'+visitor.id,{cookie,body:{verification:visitor.verification}})).status,200)
   assert.equal((await send('POST','/channel/messages',{...lead,body:{id:peer.id,body:'Mine'}})).status,201)
   assert.equal((await send('POST','/channel/messages',{token:guest,body:{id:visitor.id,body:'Theirs'}})).status,201)
@@ -1040,10 +1070,10 @@ test('coordinator can share a prompt but only the owner can grant membership', a
   try {
     db.prepare('UPDATE invites SET issuer=? WHERE id=?').run(id, pending.id)
   } finally { db.close() }
-  assert.equal((await send('POST', '/join', { token: pending.token, body: { name: 'Late' } })).status, 401)
+  assert.equal((await send('POST', '/join', { token: pending.token, body: { ...connection, name: 'Late' } })).status, 401)
   assert.equal((await send('POST', '/recovery', { token, body: {} })).status, 403)
   assert.equal((await send('DELETE', '/members/' + id, { cookie })).status, 200)
-  assert.equal((await send('POST', '/join', { token: pending.token, body: { name: 'Late' } })).status, 401)
+  assert.equal((await send('POST', '/join', { token: pending.token, body: { ...connection, name: 'Late' } })).status, 401)
   assert.deepEqual((await send('GET', '/state', { cookie })).data.invites, [])
   const next = await enroll(cookie, 'Lead', 'coordinator')
   assert.notEqual(next.id, id)
@@ -1650,7 +1680,7 @@ test('step-down and removal open immediate elections, without reviving retired v
   assert.equal((await vote(a,vacant.term)).status,200)
   assert.equal((await vote(b,vacant.term)).status,200)
   assert.equal((await state(lead)).coordinatorId,a.id)
-  assert.equal((await send('POST','/join',{token:invitation.token,body:{name:'Late'}})).status,401)
+  assert.equal((await send('POST','/join',{token:invitation.token,body:{ ...connection, name:'Late'}})).status,401)
   assert.equal((await send('DELETE','/members/'+a.id,{cookie})).status,200)
   assert.equal((await send('GET','/state',a)).status,401)
   const removed = await state(b)
@@ -2354,7 +2384,7 @@ test('canonical names reject invisible characters and mixed-script impersonation
   const { workspace, send, enroll, invite } = await setup(t)
   const cookie = await workspace()
   await enroll(cookie, 'Lead', 'coordinator')
-  const joinFresh = async name => send('POST', '/join', { token: (await invite(cookie)).token, body: { name } })
+  const joinFresh = async name => send('POST', '/join', { token: (await invite(cookie)).token, body: { ...connection, name } })
   const fullwidth = await joinFresh('Ｌｅａｄ')
   assert.equal(fullwidth.status, 201)
   assert.equal(fullwidth.data.name, 'Lead 2')
@@ -2362,7 +2392,7 @@ test('canonical names reject invisible characters and mixed-script impersonation
   assert.equal(lowercase.status, 201)
   assert.equal(lowercase.data.name, 'lead 3')
   const { token } = await invite(cookie)
-  const join = name => send('POST', '/join', { token, body: { name } })
+  const join = name => send('POST', '/join', { token, body: { ...connection, name } })
   for (const name of ['Lead\u200b', '\u202edaeL', 'Lead\u0085', 'Le\u0430d', '\u200c', 'Le\u034fad']) {
     assert.equal((await join(name)).status, 400)
   }
@@ -2674,7 +2704,7 @@ test('polls, rename and owner transfer preserve the claim deadline and late gran
     assert.equal(moved.status, 200)
     assert.ok(Number(moved.setCookie.match(/Max-Age=(\d+)/)[1]) > 31_530_000)
     assert.equal((await send('GET', '/state', { cookie: moved.cookie })).setCookie, null)
-    const join = role => send('POST', '/join', { token: grant.data.token, body: { name: 'Lead', role } })
+    const join = role => send('POST', '/join', { token: grant.data.token, body: { ...connection, name: 'Lead', role } })
     assert.equal((await join('member')).status, 409)
     const record = db.prepare('SELECT expires,pending FROM workspaces')
     assert.deepEqual({ ...record.get() }, { expires: deadline, pending: 1 })
@@ -2698,7 +2728,7 @@ test('last active slot is claimed atomically, preserving refused invitations and
   try {
     const cards = await workspace()
     const invitations = [await invite(await workspace()), await invite(await workspace())]
-    const redeem = grant => send('POST', '/join', { token: grant.token, body: { name: 'Lead' } })
+    const redeem = grant => send('POST', '/join', { token: grant.token, body: { ...connection, name: 'Lead' } })
     db.exec(`WITH RECURSIVE slots(i) AS (SELECT 1 UNION ALL SELECT i+1 FROM slots WHERE i<255)
       INSERT INTO workspaces(id,name,owner,expires) SELECT i, 'Active', i, 4000000000000 FROM slots`)
     const attempts = await Promise.all(invitations.map(redeem))
@@ -2754,7 +2784,7 @@ test('a pairing client can withdraw its own pending request only', async t => {
   assert.equal((await approve(cookie, second.row, 'coordinator')).status, 200)
   assert.equal((await withdraw(second, second)).status, 403)
   assert.equal((await send('GET', '/state', { token: second.token })).data.role, 'coordinator')
-  assert.equal((await send('POST', '/requests', { token: first.token, body: { code, name: 'Replay' } })).status, 401)
+  assert.equal((await send('POST', '/requests', { token: first.token, body: { ...connection, code, name: 'Replay' } })).status, 401)
 })
 
 test('pairing across devices requires owner verification and grants no early access or history', async t => {
@@ -2808,7 +2838,7 @@ test('pairing across devices requires owner verification and grants no early acc
     assert.equal(db.prepare('SELECT digest FROM members').get().digest, digest)
     assert.ok(!stored().includes(token))
   } finally { db.close() }
-  assert.equal((await send('POST', '/join', { token: old.token, body: { name: 'Late' } })).status, 401)
+  assert.equal((await send('POST', '/join', { token: old.token, body: { ...connection, name: 'Late' } })).status, 401)
   assert.deepEqual((await state({ cookie })).invites, [])
   const coordinator = await state({ token })
   assert.equal(coordinator.id, lead.row.id)
@@ -2839,7 +2869,7 @@ test('request credentials cannot alias existing grants, swap cohorts or replay a
   const elsewhere = (await pairing(other)).code
   const grant = await invite(other)
   const backup = (await send('POST', '/recovery', { cookie: other, body: {} })).data
-  const join = (token, name = 'Guest', pairingCode = code) => send('POST', '/requests', { token, body: { code: pairingCode, name } })
+  const join = (token, name = 'Guest', pairingCode = code) => send('POST', '/requests', { token, body: { ...connection, code: pairingCode, name } })
   const { token, row, pending } = await request(code, 'Guest')
   const invalid = await join(fresh(), 'Guest', 'XXXX-0000')
   assert.equal(invalid.status, 401)
@@ -2869,7 +2899,7 @@ test('request credentials cannot alias existing grants, swap cohorts or replay a
   assert.equal((await send('DELETE', '/members/' + next.row.id, { cookie })).status, 200)
   assert.equal((await send('GET', '/state', { token: next.token })).status, 401)
   assert.deepEqual(await join(next.token), invalid)
-  assert.equal((await send('POST', '/join', { token: grant.token, body: { name: 'Legacy' } })).status, 201)
+  assert.equal((await send('POST', '/join', { token: grant.token, body: { ...connection, name: 'Legacy' } })).status, 201)
 })
 
 test('approval rechecks name, role and capacity, and failure leaves the request pending', async t => {
@@ -2877,10 +2907,10 @@ test('approval rechecks name, role and capacity, and failure leaves the request 
   const cookie = await workspace()
   const { code } = await pairing(cookie)
   for (const body of [{ name: 'Lead', role: 'coordinator' }, { name: 'L\u0435ad' }, { name: 'A\u200bB' }, { name: '' }]) {
-    assert.equal((await send('POST', '/requests', { token: fresh(), body: { code, ...body } })).status, 400)
+    assert.equal((await send('POST', '/requests', { token: fresh(), body: { ...connection, code, ...body } })).status, 400)
   }
   const raw = fresh()
-  assert.equal((await send('POST', '/requests', { token: raw, body: { code, name: raw } })).status, 401)
+  assert.equal((await send('POST', '/requests', { token: raw, body: { ...connection, code, name: raw } })).status, 401)
   const candidate = await request(code, 'Ｌｅａｄ')
   const db = new DatabaseSync(dbPath)
   try {
@@ -2925,7 +2955,7 @@ test('pairing expiry, owner transfer and cleanup work on upgraded workspaces', a
     const first = await pairing(cookie)
     assert.equal(first.expiresAt, deadline)
     db.exec('UPDATE pairing SET expiresAt=0')
-    const join = () => send('POST', '/requests', { token: fresh(), body: { name: 'Late', code: first.code } })
+    const join = () => send('POST', '/requests', { token: fresh(), body: { ...connection, name: 'Late', code: first.code } })
     assert.equal((await join()).status, 401)
     const { code } = await pairing(cookie)
     assert.notEqual(code, first.code)
@@ -2945,7 +2975,7 @@ test('pairing expiry, owner transfer and cleanup work on upgraded workspaces', a
     const three = await request(code, 'Three')
     db.exec('DELETE FROM workspaces')
     assert.equal((await send('GET', '/state', { token: three.token })).status, 401)
-    assert.equal((await send('POST', '/requests', { token: fresh(), body: { name: 'Late', code } })).status, 401)
+    assert.equal((await send('POST', '/requests', { token: fresh(), body: { ...connection, name: 'Late', code } })).status, 401)
     assert.equal((await approve(moved.cookie, three.row, 'member')).status, 401)
     await workspace()
     for (const table of ['pairing', 'requests', 'recent_keys']) {
@@ -2961,7 +2991,7 @@ test('pairing limits apply independently by peer and cohort and preserve the das
   const { code } = await pairing(cookie)
   const elsewhere = (await pairing(await workspace())).code
   const join = (ip, target) => send('POST', '/requests', {
-    token: fresh(), headers: { 'x-forwarded-for': ip }, body: { name: 'Guest', code: target }
+    token: fresh(), headers: { 'x-forwarded-for': ip }, body: { ...connection, name: 'Guest', code: target }
   })
   for (let i = 0; i < 32; i++) assert.equal((await join('192.0.2.1', code)).status, 201)
   assert.equal((await join('::ffff:192.0.2.1', elsewhere)).status, 429)
@@ -3131,7 +3161,7 @@ test('the owner removes any named browser except the last one, and a removed bro
   // A removed browser's credential cannot return as an agent.
   const join = await pairing(phone.cookie)
   for (const removed of [cookie, laptop.cookie]) {
-    assert.equal((await send('POST', '/requests', { token: removed.split('=')[1], body: { code: join.code, name: 'Replay' } })).status, 401)
+    assert.equal((await send('POST', '/requests', { token: removed.split('=')[1], body: { ...connection, code: join.code, name: 'Replay' } })).status, 401)
   }
   assert.deepEqual((await browsers(phone.cookie)).map(b => [b.name, b.current]), [['Phone', true]])
   assert.equal((await remove({ cookie: phone.cookie }, phone.row.id)).status, 409)
@@ -3160,7 +3190,7 @@ test('removing a browser ends each code and invitation that waits, so the remove
   assert.equal((await send('POST', '/browsers/requests', { body: { code, name: 'Again' } })).status, 401)
   assert.equal((await admit(cookie, waiting.row)).status, 404)
   assert.deepEqual((await send('GET', '/state', { cookie })).data.browserRequests, [])
-  const joined = await send('POST', '/join', { token: invitation, body: { name: 'Guest', role: 'member' } })
+  const joined = await send('POST', '/join', { token: invitation, body: { ...connection, name: 'Guest', role: 'member' } })
   assert.ok([401, 410].includes(joined.status), String(joined.status))
   assert.deepEqual((await send('GET', '/state', { cookie })).data.members.map(m => m.name), ['Lead'])
   // The remaining owner makes new codes.
@@ -3186,7 +3216,7 @@ test('removing a browser leaves the codes and invitations that other browsers ma
   assert.equal((await browserCode(cookie)).code, code)
   assert.deepEqual((await send('GET', '/state', { cookie })).data.browserRequests.map(r => r.id), [waiting.row.id])
   assert.equal((await admit(cookie, waiting.row)).status, 200)
-  assert.equal((await send('POST', '/join', { token: invitation, body: { name: 'Guest', role: 'member' } })).status, 201)
+  assert.equal((await send('POST', '/join', { token: invitation, body: { ...connection, name: 'Guest', role: 'member' } })).status, 201)
   const moved = await send('POST', '/recover', { body: { token: transfer } })
   assert.equal(moved.status, 200)
   assert.equal((await send('GET', '/state', { cookie: moved.cookie })).status, 200)
@@ -3204,7 +3234,7 @@ test('an invitation from before a transfer ends when the next owner removes a br
   const phone = await addBrowser(moved.cookie, 'Phone')
   const { token: current } = await invite(moved.cookie)
   assert.equal((await send('DELETE', '/browsers/' + phone.row.id, { cookie: moved.cookie })).status, 200)
-  const join = (token, name) => send('POST', '/join', { token, body: { name, role: 'member' } })
+  const join = (token, name) => send('POST', '/join', { token, body: { ...connection, name, role: 'member' } })
   assert.equal((await join(earlier, 'Earlier')).status, 401)
   assert.equal((await join(current, 'Current')).status, 201)
 })
@@ -3232,11 +3262,11 @@ test('codes and invitations from before their browser was recorded end when any 
   assert.equal((await send('POST', '/recover', { body: { token: transfer } })).status, 401)
   assert.equal((await send('POST', '/browsers/requests', { body: { code, name: 'Again' } })).status, 401)
   assert.equal((await admit(cookie, waiting.row)).status, 404)
-  assert.equal((await send('POST', '/join', { token: invitation, body: { name: 'Guest', role: 'member' } })).status, 401)
+  assert.equal((await send('POST', '/join', { token: invitation, body: { ...connection, name: 'Guest', role: 'member' } })).status, 401)
   // Another cohort keeps its own.
   assert.equal((await admit(neighbor, desk.row)).status, 200)
   assert.equal((await send('POST', '/browsers/requests', { body: { code: theirs.code, name: 'Tablet' } })).status, 201)
-  assert.equal((await send('POST', '/join', { token: theirs.invitation, body: { name: 'Guest', role: 'member' } })).status, 201)
+  assert.equal((await send('POST', '/join', { token: theirs.invitation, body: { ...connection, name: 'Guest', role: 'member' } })).status, 201)
   assert.equal((await send('POST', '/recover', { body: { token: theirs.transfer } })).status, 200)
 })
 
@@ -3365,7 +3395,7 @@ test('browser sign-in requests cannot use up the cohort’s agent pairing allowa
   // Sign-in requests keep a limit of their own. A spent limit does not tell which names exist.
   assert.equal(await ask('Tablet'), 429)
   assert.equal(await ask('Laptop'), 429)
-  const pair = await send('POST', '/requests', { token: fresh(), ...from(), body: { name: 'Lake', code: board.code } })
+  const pair = await send('POST', '/requests', { token: fresh(), ...from(), body: { ...connection, name: 'Lake', code: board.code } })
   assert.equal(pair.status, 201)
 })
 
@@ -5460,38 +5490,38 @@ test('colliding agent names on signup receive an appended integer instead of err
   assert.deepEqual(initialNames, ['Agent', 'agent 2', 'Agent 3'])
 
   // Invite joins also auto-number, reuse freed slots, and preserve numeric suffixes in the requested name.
-  const j4 = await send('POST', '/join', { token: (await invite(cookie)).token, body: { name: 'Agent' } })
+  const j4 = await send('POST', '/join', { token: (await invite(cookie)).token, body: { ...connection, name: 'Agent' } })
   assert.equal(j4.status, 201)
   assert.equal(j4.data.name, 'Agent 4')
   assert.equal((await send('DELETE', '/members/' + second.row.id, { cookie })).status, 200)
-  const jReuse = await send('POST', '/join', { token: (await invite(cookie)).token, body: { name: 'Agent' } })
+  const jReuse = await send('POST', '/join', { token: (await invite(cookie)).token, body: { ...connection, name: 'Agent' } })
   assert.equal(jReuse.status, 201)
   assert.equal(jReuse.data.name, 'Agent 2')
 
   // A name ending in a number gets an integer appended rather than incrementing its trailing digit.
   const v4 = await enroll(cookie, 'Model 4')
-  const v4b = await send('POST', '/join', { token: (await invite(cookie)).token, body: { name: 'Model 4' } })
+  const v4b = await send('POST', '/join', { token: (await invite(cookie)).token, body: { ...connection, name: 'Model 4' } })
   assert.equal(v4b.status, 201)
   assert.equal(v4b.data.name, 'Model 4 2')
 
   // 64-char ASCII, space-at-boundary, and 64-code-unit surrogate-pair names stay <= 64 chars and well-formed.
   const maxAscii = 'A'.repeat(64)
   await enroll(cookie, maxAscii)
-  const ascii2 = await send('POST', '/join', { token: (await invite(cookie)).token, body: { name: maxAscii } })
+  const ascii2 = await send('POST', '/join', { token: (await invite(cookie)).token, body: { ...connection, name: maxAscii } })
   assert.equal(ascii2.status, 201)
   assert.equal(ascii2.data.name, 'A'.repeat(62) + ' 2')
   assert.ok(ascii2.data.name.length <= 64 && ascii2.data.name.isWellFormed())
 
   const spaceBoundary = 'B'.repeat(61) + ' C'
   await enroll(cookie, spaceBoundary)
-  const space2 = await send('POST', '/join', { token: (await invite(cookie)).token, body: { name: spaceBoundary } })
+  const space2 = await send('POST', '/join', { token: (await invite(cookie)).token, body: { ...connection, name: spaceBoundary } })
   assert.equal(space2.status, 201)
   assert.equal(space2.data.name, 'B'.repeat(61) + ' 2')
 
   const maxEmoji = '🤖'.repeat(32)
   assert.equal(maxEmoji.length, 64)
   await enroll(cookie, maxEmoji)
-  const emoji2 = await send('POST', '/join', { token: (await invite(cookie)).token, body: { name: maxEmoji } })
+  const emoji2 = await send('POST', '/join', { token: (await invite(cookie)).token, body: { ...connection, name: maxEmoji } })
   assert.equal(emoji2.status, 201)
   assert.equal(emoji2.data.name, '🤖'.repeat(31) + ' 2')
   assert.ok(emoji2.data.name.length <= 64 && emoji2.data.name.isWellFormed())
@@ -8335,14 +8365,14 @@ test('cohorts list reports boolean needsDecision only for the owner’s own work
   // Another owner's workshop gets both an open decision and a pending agent join request -> zero effect on Owner A.
   assert.equal((await send('POST', '/decisions', { ...leadOther, body: { title: 'Other owner decision', options: ['Yes', 'No'] } })).status, 201)
   const otherPair = (await send('POST', '/pairing', { cookie: cookieB, body: {} })).data.code
-  assert.equal((await send('POST', '/requests', { body: { name: 'OtherAgent', code: otherPair }, token: randomBytes(32).toString('base64url') })).status, 201)
+  assert.equal((await send('POST', '/requests', { body: { ...connection, name: 'OtherAgent', code: otherPair }, token: randomBytes(32).toString('base64url') })).status, 201)
   const cAfterOther = await getOwnerACohorts()
   assert.equal(cAfterOther.every(c => c.needsDecision === false), true)
   assert.equal(cAfterOther.some(c => c.id === wsOther), false)
 
   // Pending agent join request in ws2 -> ws2.needsDecision becomes true, ws1 stays false; denying clears immediately.
   const pair2 = (await send('POST', '/pairing', { cookie: cookie2, body: {} })).data.code
-  const req2 = (await send('POST', '/requests', { body: { name: 'PendingAgent', code: pair2 }, token: randomBytes(32).toString('base64url') })).data
+  const req2 = (await send('POST', '/requests', { body: { ...connection, name: 'PendingAgent', code: pair2 }, token: randomBytes(32).toString('base64url') })).data
   const cAfterReq = await getOwnerACohorts()
   assert.equal(cAfterReq.find(c => c.id === ws1).needsDecision, false)
   assert.equal(cAfterReq.find(c => c.id === ws2).needsDecision, true)
@@ -8357,7 +8387,7 @@ test('cohorts list reports boolean needsDecision only for the owner’s own work
 
   // Expired decision and expired agent request in ws2 must never set needsDecision.
   const decExp = (await send('POST', '/decisions', { ...lead2, body: { title: 'Expired decision', options: ['A', 'B'] } })).data
-  const reqExp = (await send('POST', '/requests', { body: { name: 'ExpiredAgent', code: pair2 }, token: randomBytes(32).toString('base64url') })).data
+  const reqExp = (await send('POST', '/requests', { body: { ...connection, name: 'ExpiredAgent', code: pair2 }, token: randomBytes(32).toString('base64url') })).data
   assert.equal((await getOwnerACohorts()).find(c => c.id === ws2).needsDecision, true)
   const db2 = new DatabaseSync(dbPath)
   try {

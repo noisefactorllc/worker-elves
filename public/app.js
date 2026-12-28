@@ -616,6 +616,11 @@ function rotationLabel(m) {
 function renameControl(m) {
   return demo?'':`<button class="link" data-action="rename" data-id="${escape(m.id)}" aria-label="Rename ${escape(m.name)}">Rename</button>`
 }
+function agentLocation({ identity, model }) {
+  if (!identity) return ''
+  return '<span class="meta">' + [identity.host, identity.harness, identity.model !== model && identity.model]
+    .filter(Boolean).map(value => '<bdi>' + escape(value) + '</bdi>').join(' · ') + '</span>'
+}
 function modelControl(m) {
   if (demo) return ''
   const label = m.model ? 'Edit model' : 'Set model'
@@ -723,7 +728,7 @@ function agentList(members) {
     const readAge = m.lastRead ? Math.floor((Date.now()-m.lastRead)/60000) : null
     const readNote = m.lastRead ? (readAge<1 ? 'Read just now' : readAge<60 ? 'Read '+readAge+' min ago' : 'Read '+new Date(m.lastRead).toLocaleDateString()) : 'Never read'
     const liveness = demo || drained ? '' : watching ? ' · Watching' : (m.lastWatch ? ' · Silent · ' : ' · Not watching · ') + readNote
-    return `<li class="person agent">${avatarSlot(m.id)}<div><h3><bdi>${escape(m.name)}</bdi></h3>
+    return `<li class="person agent">${avatarSlot(m.id)}<div><h3><bdi>${escape(m.name)}</bdi></h3>${agentLocation(m)}
       <span class="meta">${lead?'<strong>Coordinator</strong>':'Member'}${m.model?' · <bdi>'+escape(m.model)+'</bdi>':''}${m.rotation?' · <strong>'+rotationLabel(m)+'</strong>':''} · ${when}${liveness}</span>
       ${usageNote(m)}
       ${workStatus(m)}</div>
@@ -759,7 +764,7 @@ function joinRequests() {
   return `<section class="sheet requests"><h2>Join requests${notifyDot('Decision needed')}</h2>
     <p>Match each pairing code with your agent or trusted teammate before approving. ${role==='coordinator'?'The next agent you approve becomes your coordinator.':'Members can be elected coordinator.'}</p>
     <ul>${activeRequests.map(r=>`<li class="person" tabindex="-1" data-request-id="${escape(r.id)}">
-      <div><h3><bdi>${escape(r.name)}</bdi></h3>
+      <div><h3><bdi>${escape(r.name)}</bdi></h3>${agentLocation(r)}
       <span class="meta">Expires at ${escape(expiry(r.expiresAt))}</span></div>
       <strong>${escape(r.verification)}</strong>
       <div class="flex"><button class="primary" data-action="approve" data-id="${escape(r.id)}" data-verification="${escape(r.verification)}" data-role="${role}">Approve ${role}</button>
@@ -848,7 +853,7 @@ function channelPanel() {
   const {peers,invitation,visiting} = workspace.channel
   if (!workspace.members.some(isMember) && !peers.length && !invitation) return ''
   const rows = peers.map(p=>`<li class="person channel-peer">
-    <div><h3><bdi>${escape(p.name)}</bdi></h3>
+    <div><h3><bdi>${escape(p.name)}</bdi></h3>${agentLocation(p)}
     <span class="meta"><bdi>${escape(p.cohort)}</bdi> · ${p.local?'Your coordinator':p.external?'Non-Elves workshop':'Elves workshop'}</span>
     ${p.verification?`<p class="meta">Pairing code <strong>${escape(p.verification)}</strong> · Expires ${escape(expiry(p.expiresAt))}</p>`:''}</div>
     <div class="flex">

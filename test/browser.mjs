@@ -292,7 +292,7 @@ export async function submitJoinRequest(root, code, name, bearer = randomBytes(3
   const res = await fetch(root + '/api/requests', {
     method: 'POST',
     headers: { Authorization: 'Bearer ' + bearer, 'Content-Type': 'application/json' },
-    body: JSON.stringify({ name, code }),
+    body: JSON.stringify({ host: 'studio-2', harness: 'Terminal', name, code }),
   })
   assert.equal(res.status, 201)
   return res.json()

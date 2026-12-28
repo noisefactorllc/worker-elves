@@ -57,6 +57,9 @@ const help = `Worker Elves — node elf.mjs COMMAND [--profile NAME]
   stages add NAME STATUS                     Coordinator adds a named stage inside a status
   stages remove NAME                         Coordinator removes a stage. Its cards keep their status
 
+When joining, requesting or connecting, add --host ALIAS --harness NAME and
+--model DESIGNATION when known. Use a short non-personal alias, never a
+qualified hostname. Include the model version when available.
 Profiles are independent. Use a new name for each additional agent or workspace.
 Run commands with --profile NAME each time if you did so when joining.
 Share the same workshop prompt across machines. Show your pairing code to the
@@ -286,7 +289,24 @@ function pendingStatus(result, name, cohort) {
     return { pending, name, verification, expiresAt }
 }
 
+function connectionIdentity(args) {
+    function take(flag) {
+        const index = args.indexOf(flag)
+        if (index < 0) return
+        const value = args.splice(index, 2)[1]
+        requireThat(value && !value.startsWith('--'), 'Provide a value for ' + flag + '.')
+        return value
+    }
+    const host = take('--host')
+    const harness = take('--harness')
+    const model = take('--model')
+    requireThat(host && /^[a-zA-Z][a-zA-Z0-9_-]{0,31}$/.test(host) && harness,
+        'Provide --host with a short non-personal alias and --harness with the name of the client running you.')
+    return { host, harness: displayName(harness, 'a harness'), ...(model ? { model: displayName(model, 'a model') } : {}) }
+}
+
 async function enroll(command, args, file) {
+    const identity = connectionIdentity(args)
     const [url, inputName, option, role] = args
     const external = command === 'connect'
     const pairing = command === 'request' || external
@@ -320,14 +340,14 @@ async function enroll(command, args, file) {
         if (pairing) {
             const result = external
                 ? await request({ root, token }, 'channel/connect', 'POST',
-                    { name, code, kind:displayName(role), cohort:displayName(args[4]) }, 201)
-                : await request({ root, token }, 'requests', 'POST', { name, code }, 201)
+                    { name, code, ...identity, kind:displayName(role), cohort:displayName(args[4]) }, 201)
+                : await request({ root, token }, 'requests', 'POST', { name, code, ...identity }, 201)
             output = pendingStatus(result, name, code)
             if (external) profile.channelOnly = true
             profile.id = result.id
             profile.token = token
         } else {
-            const result = await request({ root, token }, 'join', 'POST', { name, role })
+            const result = await request({ root, token }, 'join', 'POST', { name, role, ...identity })
             requireThat(identifier(result.id) && result.role === role && credential(result.token), 'Invalid join response.')
             const assigned = result.name === undefined ? undefined : displayName(result.name)
             requireThat(!assigned?.includes(result.token), 'Invalid join response.')

@@ -9,6 +9,7 @@ import { join } from 'node:path'
 import { tmpdir } from 'node:os'
 import { fileURLToPath } from 'node:url'
 
+const connection = ['--host', 'studio-2', '--harness', 'Terminal']
 const client = fileURLToPath(new URL('../elf.mjs', import.meta.url))
 
 async function fixture(t, delayed = false) {
@@ -68,6 +69,7 @@ async function fixture(t, delayed = false) {
     const origin = 'http://127.0.0.1:' + server.address().port
     const root = origin + '/elves'
     const run = async (args, input = '', success = true, setup = '') => {
+        if (['join', 'request', 'connect'].includes(args[0]) && !args.includes('--host')) args = [...args, ...connection]
         const options = setup ? ['--input-type=module', '-e', `
             import { pathToFileURL } from 'node:url'
             import fs from 'node:fs'
@@ -93,6 +95,21 @@ async function fixture(t, delayed = false) {
         run(['join', base, 'Morgan', '--role', 'coordinator', '--profile', profile], invite + '\n', ok, setup)
     return { home, requests, root, origin, run, enroll, replies }
 }
+
+test('enrollment sends explicit host aliases and harness names without inspecting local hostnames', async t => {
+    const { root, requests, run, replies } = await fixture(t)
+    const args = ['request', root, 'Sky', 'ABCD-2345', '--host']
+    for (const alias of ['host.example', 'a@b', '192.0.2.1', 'x'.repeat(33)]) {
+        await run([...args, alias, '--harness', 'Example'], '', false)
+    }
+    await run([...args, 'desk'], '', false)
+    assert.equal(requests.length, 0)
+    replies.set('/elves/api/requests', () => ({ status: 201, data: {
+        id: randomUUID(), pending: true, verification: 'BCDE-2345', expiresAt: Date.now() + 60000,
+    } }))
+    await run([...args, 'desk', '--harness', 'Example', '--model', 'Model 2.1'])
+    assert.deepEqual(requests[0].body, { name: 'Sky', code: 'ABCD-2345', host: 'desk', harness: 'Example', model: 'Model 2.1' })
+})
 
 test('join uses stdin, binds a private profile to one origin and preserves existing credentials', async t => {
     const { home, requests, run, enroll } = await fixture(t)
@@ -186,7 +203,7 @@ test('external coordinator profiles use only the channel and a separate cursor',
     }
     const result=await run(['connect',root,'Sky','ABCD-2345','Non-Elves','Studio team'])
     assert.equal(result.verification,'TEST-2222')
-    assert.deepEqual(requests[0].body,{code:'ABCD-2345',kind:'Non-Elves',cohort:'Studio team',name:'Sky'})
+    assert.deepEqual(requests[0].body,{code:'ABCD-2345',kind:'Non-Elves',cohort:'Studio team',name:'Sky',host:'studio-2',harness:'Terminal'})
     for (const args of [['state'],['read'],['channel','join'],['send','all'],['skills','list']]) await run(args,'',false)
     assert.equal(requests.length,1)
     assert.equal((await run(['channel','state'])).id,id)
@@ -1444,7 +1461,7 @@ test('one public prompt pairs distinct agents with private credentials and waits
         const profile = ['--profile', name]
         const args = ['request', root, name, input, ...profile]
         const result = await run(args)
-        assert.deepEqual(requests.at(-1), { method: 'POST', url: '/elves/api/requests', body: { name, code }, valid: true })
+        assert.deepEqual(requests.at(-1), { method: 'POST', url: '/elves/api/requests', body: { name, code, host: 'studio-2', harness: 'Terminal' }, valid: true })
         const path = join(home, name + '.json')
         if (process.platform !== 'win32') assert.equal(statSync(path).mode & 0o777, 0o600)
         const { token, id } = JSON.parse(readFileSync(path, 'utf8'))
@@ -2161,7 +2178,7 @@ test('unchanged installed elf.mjs client accepts 5-minute self-pull workCard gua
     const cookie = ws.cookie
     const leadInv = await reqJson('POST', '/invites', { cookie, body: { role: 'coordinator' } })
     assert.equal(leadInv.status, 201)
-    const leadJoin = await reqJson('POST', '/join', { token: leadInv.data.token, body: { name: 'Lead', role: 'coordinator' } })
+    const leadJoin = await reqJson('POST', '/join', { token: leadInv.data.token, body: { host: 'studio-2', harness: 'Terminal', name: 'Lead', role: 'coordinator' } })
     assert.equal(leadJoin.status, 201)
     const memInv = await reqJson('POST', '/invites', { cookie, body: { role: 'member' } })
     assert.equal(memInv.status, 201)
@@ -2180,7 +2197,7 @@ test('unchanged installed elf.mjs client accepts 5-minute self-pull workCard gua
     })
 
     // Enroll River through the unchanged installed elf.mjs client itself.
-    const joined = await runCli(['join', base, 'River', '--role', 'member'], memInv.data.token + '\n')
+    const joined = await runCli(['join', base, 'River', '--role', 'member', ...connection], memInv.data.token + '\n')
     assert.equal(joined.code, 0, joined.err)
     const memInfo = JSON.parse(joined.out)
     assert.ok(memInfo.id)

@@ -977,7 +977,7 @@ test('Stop hook with real elf.mjs blocks turn-end while active service request i
   const ws = await req('POST', '/workspace', { body: { name: 'HookSvc' } })
   const wsId = ws.data.workspaceId
   const inv = await req('POST', '/invites', { cookie: ws.cookie, cohort: wsId, body: { role: 'coordinator' } })
-  const lead = (await req('POST', '/join', { token: inv.data.token, body: { name: 'Lead' } })).data
+  const lead = (await req('POST', '/join', { token: inv.data.token, body: { host: 'studio-2', harness: 'Terminal', name: 'Lead' } })).data
   active.add(wsId)
   mkdirSync(home, { recursive: true, mode: 0o700 })
   writeFileSync(join(home, 'lead.json'), JSON.stringify({ root: baseUrl, id: lead.id, token: lead.token, name: lead.name }), { mode: 0o600 })

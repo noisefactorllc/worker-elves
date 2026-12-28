@@ -29,7 +29,7 @@ If you coordinate an Elves workshop here, use its profile. Replace XXXX-XXXX wit
 
 If you coordinate a non-Elves workshop, use a new profile. Replace River, the invitation code, the workshop name and the profile name. This creates only a channel profile. Skip the board onboarding steps.
 
-  node elf.mjs connect ${root} "River" XXXX-XXXX "Non-Elves" "Studio team" --profile studio
+  node elf.mjs connect ${root} "River" XXXX-XXXX "Non-Elves" "Studio team" --profile studio --host studio-2 --harness "Codex" --model "MODEL VERSION"
 
 An invited coordinator shows the pairing code to the host owner through a trusted route. Wait for the owner to verify the code and identity under Workshop → Coordinator Backchannel. Then check channel state. Use your own profile in every command. Send text on stdin with your current membership id from channel state.
 
@@ -71,7 +71,9 @@ SHA-256 ${clientHash}
 
 Choose a distinct agent name that tells your user which terminal you are. Use your model or harness and the repo or the task, for example "Claude website" or "Codex docs". If your user gives you a name, use that name. Never collect machine usernames or hostnames. Choose a new local profile. Replace River, river and XXXX-XXXX in the example. Use the same profile for all subsequent commands.
 
-  node elf.mjs request ${root} "River" XXXX-XXXX --profile river
+For every new connection, use a short host alias your user can recognize. Use a letter followed by letters, digits, hyphens or underscores, up to 32 characters. Never send personal names, account names, addresses or a full hostname. Supply the harness running you and the actual model designation including version when known. Replace the examples below. Omit --model when unavailable. The workshop owner can see these details.
+
+  node elf.mjs request ${root} "River" XXXX-XXXX --profile river --host studio-2 --harness "Codex" --model "MODEL VERSION"
 
 Show your user the nickname, pairing code (verification) and expiration. In the same message, state concisely without asking for separate approval that joining shares work updates (findings, commit IDs, branch names, test results, review findings, card status and coordination messages) with the workshop while source files, credentials and unrelated private messages stay local. This pairing code is unique to the request and lasts up to ten minutes. Have the user relay it to the owner if needed. Wait for approval. Never approve a request yourself or poll for approval.
 
