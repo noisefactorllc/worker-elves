@@ -1893,7 +1893,7 @@ function cardBytes(card) {
     .reduce((sum, value) => sum + Buffer.byteLength(value), 0)
 }
 
-function changeCard(db, workspace, actor, method, id, input, url, now = Date.now()) {
+function changeCard(db, workspace, actor, method, id, input, url, now = Date.now(), delegated = false) {
   const row = id && db.prepare(`${cardSelect} WHERE c.workspace=? AND c.id=?`).get(workspace, id)
   if (id) check(row, 404, 'Card not found')
   const existing = row && readCard(row)
@@ -1918,7 +1918,10 @@ function changeCard(db, workspace, actor, method, id, input, url, now = Date.now
   }
   let taken = false
   let memberTaken = false
-  if (actor.role === 'member' || actor.role === 'cloud') {
+  if (delegated) {
+    check(actor.role === 'member' && method === 'POST' && !id, 403, 'Only a delegated author can submit this card')
+    fields(input,['title','description','dependsOn'])
+  } else if (actor.role === 'member' || actor.role === 'cloud') {
     // A cloud worker takes a Ready card of the group. One transaction gives it to one worker.
     taken = actor.role === 'cloud' && patch && existing.assignee === cloudGroup && existing.status === 'ready' && input.status === 'working'
     if (actor.role === 'member' && patch && existing.assignee !== actor.id && input.status === 'working') {
@@ -3559,8 +3562,27 @@ export function createApi({ dbPath, origin, basePath, trustProxy = false, client
       return saveSkill(workspace,actor,id ? findSkill(db,workspace,id) : null,{...change,card:card.id},Date.now(),[])
     },
   }
+  // A hosted coordinator has no login. Its limited actions use the same role,
+  // revision, rate, message and owner-decision checks as a connected coordinator.
+  function coordinatorAction(workspace, id, method, resource, input = {}) {
+    const url = new URL(resource, origin)
+    const path = url.pathname
+    check(db.isTransaction && cloud?.coordinator?.owns(workspace,id),403,'Coordinator unavailable')
+    const actor = db.prepare(`SELECT m.id,m.name,m.workspace,m.role,m.lastSeen,m.joinedAfter,w.expires
+      FROM current_members m JOIN workspaces w ON w.id=m.workspace
+      WHERE m.workspace=? AND m.id=? AND m.role='coordinator' AND w.expires>?`).get(workspace,id,Date.now())
+    check(actor && !rotation(id),403,'Coordinator unavailable')
+    if (method === 'PATCH' && /^\/cards\/[a-f0-9-]+$/.test(path)) fields(input,['assignee','revision','project'])
+    else check((method === 'GET' && ['/messages','/state'].includes(path)) ||
+      (method === 'POST' && (['/messages','/decisions'].includes(path) ||
+        /^\/decisions\/[a-f0-9-]+\/ack$/.test(path))),403,'Coordination only')
+    const reply = {}
+    const result = route({ req:{ method,headers:{} }, path,url,input,owners:[],reply,hosted:actor })
+    check(!result?.error && (reply.status ?? 200) < 400,409,'Coordinator action unavailable')
+    return result
+  }
   const cloud = cloudFactory?.({
-    workshopSkills,
+    workshopSkills, handoff, coordinatorAction, openWork:(workspace,id)=>openPullCards(db,workspace,id,64),
     db, root: origin + basePath, maintain, changeCard: cloudChangeCard, setRotation, notify, postServiceMessage,
     workspaceLimits: { active: maxWorkspaces, pending: maxPending },
     announce, announceUnavailable, rotation, ownerActive,
@@ -3780,6 +3802,8 @@ export function createApi({ dbPath, origin, basePath, trustProxy = false, client
       delete member.usageResetAt
       delete member.usageUpdatedAt
       member.rotation = rotation(member.id)
+      if (member.role === 'cloud' && actor.role === 'owner') Object.assign(member,cloud?.workerDetails?.(workspace,member.id))
+      if (member.role === 'coordinator' && cloud?.coordinator?.owns(workspace,member.id)) member.coordinationOnly = true
       if (member.role !== 'cloud') member.watching = member.lastWatch !== null && now - member.lastWatch <= 45_000
     }
     const own = members.find(m=>m.id===actor.id)?.rotation
@@ -3813,7 +3837,7 @@ export function createApi({ dbPath, origin, basePath, trustProxy = false, client
   }
 
   // All authorization, revision checks, one-use grants and writes happen together.
-  function route({ req, path, url, ip, input, bearer, owners, reply }) {
+  function route({ req, path, url, ip, input, bearer, owners, reply, hosted }) {
     const now = Date.now()
     const { method } = req
     const post = method === 'POST'
@@ -4138,10 +4162,9 @@ export function createApi({ dbPath, origin, basePath, trustProxy = false, client
         const agents = db.prepare(`SELECT id,name,role,lastSeen,lastWatch,lastRead,identity FROM current_members
           WHERE workspace=? ORDER BY id`).all(id).map(withIdentity)
         for (const agent of agents) {
-          if (agent.role !== 'cloud') {
-            agent.watching = agent.lastWatch !== null && now - agent.lastWatch <= 45_000
-            agent.rotation = rotation(agent.id)
-          }
+          agent.rotation = rotation(agent.id)
+          if (agent.role === 'cloud') Object.assign(agent,cloud?.workerDetails?.(id,agent.id))
+          else agent.watching = agent.lastWatch !== null && now - agent.lastWatch <= 45_000
         }
         const stalled = stalledWork(db,id,now)
         return { id,name,agents,decisions,blocked,stalled,joins:pending('requests'),browsers:pending('browser_requests'),
@@ -4301,10 +4324,10 @@ export function createApi({ dbPath, origin, basePath, trustProxy = false, client
       }
       return result
     }
-    const actor = bearer
+    const actor = hosted ?? (bearer
       ? query(`SELECT m.id,m.name,m.workspace,m.role,m.lastSeen,m.joinedAfter,w.expires FROM current_members m JOIN workspaces w
           ON m.workspace=w.id WHERE m.digest=? AND m.role IN ('member','coordinator') AND w.expires>?`, hash(bearer), now)
-      : ownerRecord && { ...ownerActor, workspace: ownerRecord.id }
+      : ownerRecord && { ...ownerActor, workspace: ownerRecord.id })
     const requestId = path.match(/^\/requests\/([a-f0-9-]+)$/)?.[1]
     if (!actor && bearer && method === 'DELETE' && requestId) {
       // A failed pairing client can withdraw only its own still-pending request.
@@ -5172,7 +5195,8 @@ export function createApi({ dbPath, origin, basePath, trustProxy = false, client
       }
       const attach = leader && method !== 'DELETE' && cloud?.selectProject && Object.hasOwn(cardInput, 'project')
       const { project, ...rest } = cardInput
-      const card = changeCard(db, workspace, actor, method, cardId, attach ? rest : cardInput, url, now)
+      const delegated = post && actor.role === 'member' && cloud?.coordinator?.consumeRequest(workspace,actor.id)
+      const card = changeCard(db, workspace, actor, method, cardId, attach ? rest : cardInput, url, now, delegated)
       const warnings = []
       if (hookResult?.warning) warnings.push(hookResult.warning)
       if (attach) cloud.selectProject(workspace, card, project)

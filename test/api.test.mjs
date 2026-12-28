@@ -164,6 +164,43 @@ test('agent identity is required on new connections and stays with the owner aft
     { ...other, hint:'session-' + joined.data.id.slice(0,8) })
 })
 
+test('hosted coordination actions are scoped to the active workshop and cannot create cards or submit work',async t=>{
+  let host, lead, scope
+  const { workspace, enroll, send } = await setup(t, { cloudFactory(ctx) {
+    host = ctx
+    return {
+      coordinator: { owns: (ws, id) => ws === scope && id === lead?.id },
+      state() {}, close() {},
+    }
+  } })
+  const cookie = await workspace()
+  lead = await enroll(cookie, 'Cedar', 'coordinator')
+  const author = await enroll(cookie, 'Lake')
+  scope = (await send('GET', '/state', { cookie })).data.workspaceId
+  const outside = (await send('GET', '/state', { cookie: await workspace() })).data.workspaceId
+  const { data: card } = await send('POST', '/cards', { cookie, body: { title: 'Check the package' } })
+  const act = (method, path, body) => host.coordinatorAction(scope, lead.id, method, path, body)
+  assert.throws(() => act('GET', '/state'), /Coordinator unavailable/)
+  host.db.exec('BEGIN IMMEDIATE')
+  try {
+    assert.throws(() => host.coordinatorAction(outside, lead.id, 'GET', '/state'), /Coordinator unavailable/)
+    assert.throws(() => host.coordinatorAction(scope, author.id, 'GET', '/state'), /Coordinator unavailable/)
+    assert.throws(() => act('POST', '/cards', { title: 'Unauthorized' }), /Coordination only/)
+    assert.throws(() => act('DELETE', '/cards/' + card.id), /Coordination only/)
+    assert.throws(() => act('PATCH', '/cards/' + card.id, { revision: card.revision, status: 'done' }), /Unexpected field/)
+    assert.throws(() => act('POST', '/decisions/' + card.id + '/answer'), /Coordination only/)
+    assert.throws(() => act('GET', '/record'), /Coordination only/)
+    const state = act('GET', '/state')
+    assert.equal(state.members.find(m => m.id === lead.id).coordinationOnly, true)
+    assert.equal(state.cards.length, 1)
+    assert.equal(act('PATCH', '/cards/' + card.id, {
+      revision: card.revision, assignee: author.id,
+    }).assignee, author.id)
+  } finally {
+    host.db.exec('ROLLBACK')
+  }
+})
+
 test('Manager pairs once for exactly the issuing browser workshops and loses each revoked grant', async t => {
   const { workspace, enroll, send, reopen, pairing, request:joinRequest, browserCode, signIn, dbPath } = await setup(t)
   const one = await workspace()
