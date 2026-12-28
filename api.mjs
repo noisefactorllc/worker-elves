@@ -446,7 +446,8 @@ const schema = `
     card TEXT PRIMARY KEY REFERENCES cards(id) ON DELETE CASCADE ON UPDATE CASCADE,
     member TEXT NOT NULL,
     at INTEGER NOT NULL,
-    nudgedAt INTEGER
+    nudgedAt INTEGER,
+    lastActivity TEXT NOT NULL DEFAULT ''
   );
   CREATE INDEX IF NOT EXISTS card_progress_by_member ON card_progress(member);
   CREATE TRIGGER IF NOT EXISTS clear_card_progress AFTER UPDATE OF status, assignee ON cards
@@ -2134,9 +2135,13 @@ function changeCard(db, workspace, actor, method, id, input, url, now = Date.now
         ? db.prepare('SELECT role FROM members WHERE workspace=? AND id=?').get(workspace, existing.assignee)
         : null
       if (owner && (owner.role === 'member' || owner.role === 'coordinator')) {
-        db.prepare(`INSERT INTO card_progress(card,member,at,nudgedAt) VALUES(?,?,?,NULL)
-          ON CONFLICT(card) DO UPDATE SET member=excluded.member,at=excluded.at,nudgedAt=NULL`)
-          .run(existing.id, existing.assignee, now)
+        const prevCredited = db.prepare('SELECT lastActivity FROM card_progress WHERE card=? AND member=?')
+          .get(existing.id, existing.assignee)?.lastActivity ?? ''
+        if (nextActivity !== prevCredited) {
+          db.prepare(`INSERT INTO card_progress(card,member,at,nudgedAt,lastActivity) VALUES(?,?,?,NULL,?)
+            ON CONFLICT(card) DO UPDATE SET member=excluded.member,at=excluded.at,nudgedAt=NULL,lastActivity=excluded.lastActivity`)
+            .run(existing.id, existing.assignee, now, nextActivity)
+        }
       }
     } else db.prepare('DELETE FROM card_activity WHERE card=?').run(existing.id)
     const updated = { ...existing, activity: nextActivity, activityAt: nextActivity ? now : null }
@@ -2328,18 +2333,22 @@ function changeCard(db, workspace, actor, method, id, input, url, now = Date.now
     db.prepare('DELETE FROM card_activity WHERE card=?').run(card.id)
   }
   if (card.status === 'working' && assignee && (assignee.role === 'member' || assignee.role === 'coordinator')) {
-    const meaningfulChange = !continuingWork ||
+    const prevCredited = continuingWork
+      ? (db.prepare('SELECT lastActivity FROM card_progress WHERE card=? AND member=?').get(card.id, card.assignee)?.lastActivity ?? '')
+      : ''
+    const activityCredited = Boolean(card.activity) && card.activity !== existing?.activity && card.activity !== prevCredited
+    const otherMeaningful = !continuingWork ||
       card.evidence !== existing.evidence ||
       card.commit !== existing.commit ||
       card.description !== existing.description ||
       card.title !== existing.title ||
       (stage?.id ?? null) !== (existing.stage ?? null) ||
-      (Boolean(card.activity) && card.activity !== existing.activity) ||
       JSON.stringify(card.dependsOn) !== JSON.stringify(existing.dependsOn)
-    if (meaningfulChange) {
-      db.prepare(`INSERT INTO card_progress(card,member,at,nudgedAt) VALUES(?,?,?,NULL)
-        ON CONFLICT(card) DO UPDATE SET member=excluded.member,at=excluded.at,nudgedAt=NULL`)
-        .run(card.id, card.assignee, now)
+    if (otherMeaningful || activityCredited) {
+      const nextLastActivity = card.activity || (continuingWork ? prevCredited : '')
+      db.prepare(`INSERT INTO card_progress(card,member,at,nudgedAt,lastActivity) VALUES(?,?,?,NULL,?)
+        ON CONFLICT(card) DO UPDATE SET member=excluded.member,at=excluded.at,nudgedAt=NULL,lastActivity=excluded.lastActivity`)
+        .run(card.id, card.assignee, now, nextLastActivity)
     }
   } else {
     db.prepare('DELETE FROM card_progress WHERE card=?').run(card.id)
@@ -3202,12 +3211,16 @@ export function createApi({ dbPath, origin, basePath, trustProxy = false, client
     SELECT c.id FROM cards c
     WHERE c.status<>'done' AND c.assignee<>'' AND c.assignee<>'cloud'
       AND (SELECT cc.actor FROM card_changes cc WHERE cc.card=c.id AND cc.assignee IS NOT NULL ORDER BY cc.id DESC LIMIT 1)='Owner';`)
-  db.prepare(`INSERT OR IGNORE INTO card_progress(card, member, at)
+  if (lacks('card_progress', 'lastActivity')) {
+    db.exec("ALTER TABLE card_progress ADD COLUMN lastActivity TEXT NOT NULL DEFAULT ''")
+  }
+  db.prepare(`INSERT OR IGNORE INTO card_progress(card, member, at, lastActivity)
     SELECT c.id, c.assignee,
       coalesce(
         nullif(max(coalesce(ca.at, 0), coalesce((SELECT max(cc.at) FROM card_changes cc WHERE cc.card=c.id), 0)), 0),
         ?
-      )
+      ),
+      coalesce(ca.text, '')
     FROM cards c
     JOIN members m ON m.id=c.assignee AND m.workspace=c.workspace
     LEFT JOIN card_activity ca ON ca.card=c.id
@@ -5338,7 +5351,8 @@ export function createApi({ dbPath, origin, basePath, trustProxy = false, client
                 AND max(coalesce(m.lastSeen,0), coalesce(m.lastWatch,0), coalesce(m.lastRead,0))<=?
               ORDER BY c.rowid`).all(currentActor.workspace, silenceCutoff)
             for (const row of silentCards) {
-              if (run('INSERT OR IGNORE INTO card_silence(card,member,at) VALUES(?,?,?)', row.card, row.member, stamp).changes) {
+              const recentProgress = query('SELECT 1 FROM card_progress WHERE card=? AND nudgedAt>?', row.card, silenceCutoff)
+              if (run('INSERT OR IGNORE INTO card_silence(card,member,at) VALUES(?,?,?)', row.card, row.member, recentProgress ? 0 : stamp).changes && !recentProgress) {
                 run(`INSERT INTO messages(id,workspace,sender,recipient,body,createdAt) VALUES(?,?,'owner',?,?,?)`,
                   messageId('messages', currentActor.workspace), currentActor.workspace, currentActor.id,
                   `Card ${row.card} has been Working with no check-in for 15 minutes. Check its status before reassigning.`, stamp)

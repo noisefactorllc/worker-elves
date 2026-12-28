@@ -9354,16 +9354,56 @@ test('working cards enforce real progress every 15m across passive watches, coor
   assert.equal((await state(lead)).guard.stalledWorking, undefined)
   assert.deepEqual((await state(lead)).guard.issues, [])
 
-  // Repeating identical activity note 10m later must NOT refresh progress (so 5m later it stalls again).
+  // Repeating identical activity note 10m later, or clearing and resending identical activity across both
+  // activity-only and full PATCH paths, must NOT refresh progress (so 15m+1ms after credit it stalls again).
   shift += 10 * 60_000
   assert.equal((await send('PATCH', '/cards/' + card1.id, { ...worker, body: { revision: card1.revision, activity: 'Running focused test suite' } })).status, 200)
-  shift += 5 * 60_000 + 1000
+  shift += 4 * 60_000
+  assert.equal((await send('PATCH', '/cards/' + card1.id, { ...worker, body: { revision: card1.revision, activity: '' } })).status, 200)
+  assert.equal((await send('PATCH', '/cards/' + card1.id, { ...worker, body: { revision: card1.revision, activity: 'Running focused test suite' } })).status, 200)
+  const fullCleared = await send('PATCH', '/cards/' + card1.id, { ...worker, body: { revision: card1.revision, status: 'working', activity: '' } })
+  assert.equal(fullCleared.status, 200)
+  const fullResent = await send('PATCH', '/cards/' + card1.id, { ...worker, body: { revision: fullCleared.data.revision, status: 'working', activity: 'Running focused test suite' } })
+  assert.equal(fullResent.status, 200)
+  shift += 60_000 + 1
   assert.deepEqual((await state(lead)).guard.stalledWorking, [card1.id])
 
+  // Submitting a genuinely distinct non-empty activity note clears stalledWorking.
+  assert.equal((await send('PATCH', '/cards/' + card1.id, { ...worker, body: { revision: fullResent.data.revision, activity: 'Verifying integration assertions' } })).status, 200)
+  assert.equal((await state(lead)).guard.stalledWorking, undefined)
+
   // Moving card1 to review clears card_progress cleanly.
-  assert.equal((await send('PATCH', '/cards/' + card1.id, { ...worker, body: { revision: card1.revision, status: 'review', evidence: 'Verified' } })).status, 200)
+  assert.equal((await send('PATCH', '/cards/' + card1.id, { ...worker, body: { revision: fullResent.data.revision, status: 'review', evidence: 'Verified' } })).status, 200)
   assert.equal((await state(lead)).guard.stalledWorking, undefined)
   assert.equal((await send('POST', '/rotation', { cookie, headers: { 'x-cohort-id': wsId }, body: { memberId: worker.id, draining: false } })).status, 200)
+
+  // Bidirectional dedup: member passive watch at t+60s, coordinator watch at t+15m+1ms (progress alert),
+  // then coordinator watch at t+16m+1ms records card_silence marker without sending a duplicate alert,
+  // and t+30m+1ms still delivers the next scheduled progress alert cleanly.
+  const dedupCard = (await send('POST', '/cards', { ...lead, body: { title: 'DedupSecretTitle', status: 'working', assignee: worker.id } })).data
+  leadCursor = (await send('GET', '/messages?after=0', lead)).data.messages.at(-1)?.id || 0
+  shift += 60_000
+  await send('GET', '/messages?watch=1', worker)
+  shift += 14 * 60_000 + 1
+  const dedup15 = (await send('GET', `/messages?after=${leadCursor}&watch=1`, lead)).data
+  assert.equal(dedup15.messages.filter(m => m.from === 'owner' && m.body.includes(dedupCard.id)).length, 1)
+  leadCursor = dedup15.messages.at(-1).id
+  shift += 60_000
+  const dedup16 = (await send('GET', `/messages?after=${leadCursor}&watch=1`, lead)).data
+  assert.equal(dedup16.messages.filter(m => m.from === 'owner' && m.body.includes(dedupCard.id)).length, 0,
+    'card_silence must not send a second alert in the same 15m interval after card_progress alerted lead')
+  {
+    const db = new DatabaseSync(dbPath)
+    const row = db.prepare('SELECT at FROM card_silence WHERE card=?').get(dedupCard.id)
+    db.close()
+    assert.equal(row?.at, 0, 'suppressed card_silence still records marker so holdMs does not loop')
+  }
+  shift += 14 * 60_000
+  const dedup30 = (await send('GET', `/messages?after=${leadCursor}&watch=1`, lead)).data
+  assert.equal(dedup30.messages.filter(m => m.from === 'owner' && m.body.includes(dedupCard.id)).length, 1,
+    'suppressed card_silence marker must not suppress the next 30m progress alert')
+  leadCursor = dedup30.messages.at(-1).id
+  assert.equal((await send('PATCH', '/cards/' + dedupCard.id, { ...worker, body: { revision: dedupCard.revision, status: 'done' } })).status, 200)
 
   // Coordinator holding its own working card: held watch clamps holdMs and wakes right at 15m!
   const leadCard = (await send('POST', '/cards', { ...lead, body: { title: 'LeadOwnSecretTitle', status: 'working', assignee: lead.id } })).data
