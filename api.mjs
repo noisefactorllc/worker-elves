@@ -3567,13 +3567,15 @@ export function createApi({ dbPath, origin, basePath, trustProxy = false, client
   function coordinatorAction(workspace, id, method, resource, input = {}) {
     const url = new URL(resource, origin)
     const path = url.pathname
-    check(db.isTransaction && cloud?.coordinator?.owns(workspace,id),403,'Coordinator unavailable')
+    check(db.isTransaction && cloud?.coordinator?.owns?.(workspace,id),403,'Coordinator unavailable')
     const actor = db.prepare(`SELECT m.id,m.name,m.workspace,m.role,m.lastSeen,m.joinedAfter,w.expires
       FROM current_members m JOIN workspaces w ON w.id=m.workspace
       WHERE m.workspace=? AND m.id=? AND m.role='coordinator' AND w.expires>?`).get(workspace,id,Date.now())
     check(actor && !rotation(id),403,'Coordinator unavailable')
-    if (method === 'PATCH' && /^\/cards\/[a-f0-9-]+$/.test(path)) fields(input,['assignee','revision','project'])
-    else check((method === 'GET' && ['/messages','/state'].includes(path)) ||
+    if (method === 'PATCH' && /^\/cards\/[a-f0-9-]+$/.test(path)) {
+      fields(input,['assignee','revision','project'])
+      check(input.assignee !== id,403,'Coordination only')
+    } else check((method === 'GET' && ['/messages','/state'].includes(path)) ||
       (method === 'POST' && (['/messages','/decisions'].includes(path) ||
         /^\/decisions\/[a-f0-9-]+\/ack$/.test(path))),403,'Coordination only')
     const reply = {}
@@ -3781,6 +3783,15 @@ export function createApi({ dbPath, origin, basePath, trustProxy = false, client
     }
     return result
   }
+  function memberStatus(workspace, member, owner, now) {
+    member.rotation = rotation(member.id)
+    if (member.role === 'cloud') {
+      if (owner) Object.assign(member,cloud?.workerDetails?.(workspace,member.id))
+    } else {
+      if (member.role === 'coordinator' && cloud?.coordinator?.owns?.(workspace,member.id)) member.coordinationOnly = true
+      member.watching = member.lastWatch !== null && now - member.lastWatch <= 45_000
+    }
+  }
   function inspect(workspace, actor, now, historyPage = 1, reply = null) {
     const { name } = db.prepare('SELECT name FROM workspaces WHERE id=?').get(workspace)
     const members = db.prepare(`SELECT m.id,m.name,m.role,m.lastSeen,m.lastWatch,m.lastRead,coalesce(ml.model,'') AS model,
@@ -3801,10 +3812,7 @@ export function createApi({ dbPath, origin, basePath, trustProxy = false, client
       delete member.usageRemaining
       delete member.usageResetAt
       delete member.usageUpdatedAt
-      member.rotation = rotation(member.id)
-      if (member.role === 'cloud' && actor.role === 'owner') Object.assign(member,cloud?.workerDetails?.(workspace,member.id))
-      if (member.role === 'coordinator' && cloud?.coordinator?.owns(workspace,member.id)) member.coordinationOnly = true
-      if (member.role !== 'cloud') member.watching = member.lastWatch !== null && now - member.lastWatch <= 45_000
+      memberStatus(workspace, member, actor.role === 'owner', now)
     }
     const own = members.find(m=>m.id===actor.id)?.rotation
     const notices = db.prepare("SELECT body FROM messages WHERE workspace=? AND sender='system' AND expiresAt>? ORDER BY id")
@@ -4161,11 +4169,7 @@ export function createApi({ dbPath, origin, basePath, trustProxy = false, client
         const channel = roomFor(id)
         const agents = db.prepare(`SELECT id,name,role,lastSeen,lastWatch,lastRead,identity FROM current_members
           WHERE workspace=? ORDER BY id`).all(id).map(withIdentity)
-        for (const agent of agents) {
-          agent.rotation = rotation(agent.id)
-          if (agent.role === 'cloud') Object.assign(agent,cloud?.workerDetails?.(id,agent.id))
-          else agent.watching = agent.lastWatch !== null && now - agent.lastWatch <= 45_000
-        }
+        for (const agent of agents) memberStatus(id, agent, true, now)
         const stalled = stalledWork(db,id,now)
         return { id,name,agents,decisions,blocked,stalled,joins:pending('requests'),browsers:pending('browser_requests'),
           skills:query("SELECT count(*) AS n FROM skill_changes WHERE workspace=? AND status='pending'",id).n,
@@ -5195,7 +5199,7 @@ export function createApi({ dbPath, origin, basePath, trustProxy = false, client
       }
       const attach = leader && method !== 'DELETE' && cloud?.selectProject && Object.hasOwn(cardInput, 'project')
       const { project, ...rest } = cardInput
-      const delegated = post && actor.role === 'member' && cloud?.coordinator?.consumeRequest(workspace,actor.id)
+      const delegated = post && actor.role === 'member' && cloud?.coordinator?.consumeRequest?.(workspace,actor.id)
       const card = changeCard(db, workspace, actor, method, cardId, attach ? rest : cardInput, url, now, delegated)
       const warnings = []
       if (hookResult?.warning) warnings.push(hookResult.warning)

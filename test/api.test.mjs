@@ -187,6 +187,7 @@ test('hosted coordination actions are scoped to the active workshop and cannot c
     assert.throws(() => host.coordinatorAction(scope, author.id, 'GET', '/state'), /Coordinator unavailable/)
     assert.throws(() => act('POST', '/cards', { title: 'Unauthorized' }), /Coordination only/)
     assert.throws(() => act('DELETE', '/cards/' + card.id), /Coordination only/)
+    assert.throws(() => act('PATCH', '/cards/' + card.id, { revision: card.revision, assignee: lead.id }), /Coordination only/)
     assert.throws(() => act('PATCH', '/cards/' + card.id, { revision: card.revision, status: 'done' }), /Unexpected field/)
     assert.throws(() => act('POST', '/decisions/' + card.id + '/answer'), /Coordination only/)
     assert.throws(() => act('GET', '/record'), /Coordination only/)
@@ -199,6 +200,75 @@ test('hosted coordination actions are scoped to the active workshop and cannot c
   } finally {
     host.db.exec('ROLLBACK')
   }
+})
+
+test('hosted coordination delegates only a Ready card to the requested member once',async t=>{
+  const coordinator = {}
+  const { workspace, enroll, send } = await setup(t, {
+    cloudFactory: () => ({ coordinator, state() {}, close() {} }),
+  })
+  const cookie = await workspace()
+  const lead = await enroll(cookie, 'Cedar', 'coordinator')
+  const author = await enroll(cookie, 'Lake')
+  const other = await enroll(cookie, 'Oak')
+  const post = (agent, extra) => send('POST', '/cards', { token: agent.token, body: { title: 'Check the package', ...extra } })
+  const { workspaceId } = (await send('GET','/state',{ cookie })).data
+  assert.ok(workspaceId)
+  coordinator.owns = (_, id) => id === lead.id
+  assert.equal((await post(author)).status,403)
+  const grant = () => {
+    let issued = true
+    coordinator.consumeRequest = (scope, id) => {
+      if (scope !== workspaceId || id !== author.id || !issued) return false
+      issued = false
+      return true
+    }
+  }
+  for (const invalid of [{ status:'done' }, { assignee:other.id }]) {
+    grant()
+    assert.equal((await post(author, invalid)).status,400)
+  }
+  grant()
+  assert.equal((await post(other)).status,403)
+  const result = await post(author, { description: 'Inspect the package', dependsOn: [] })
+  assert.equal(result.status,201)
+  assert.equal(result.data.status,'ready')
+  assert.equal(result.data.assignee,'')
+  assert.equal((await post(author)).status,403)
+})
+
+test('hosted coordination is visible to the team while cloud locations stay with owners and Managers',async t=>{
+  let db, lead
+  const details = { identity: { host:'lab', harness:'Terminal', hint:'slot-3' }, paused:true }
+  const { workspace, enroll, send } = await setup(t, { cloudFactory(ctx) {
+    db = ctx.db
+    return {
+      coordinator: { owns: (_, id) => id === lead?.id },
+      workerDetails: () => details, state() {}, close() {},
+    }
+  } })
+  const cookie = await workspace()
+  lead = await enroll(cookie,'Cedar','coordinator')
+  const member = await enroll(cookie,'Lake')
+  const roster = async auth => (await send('GET','/state',auth)).data
+  const scope = (await roster({cookie})).workspaceId
+  db.prepare("INSERT INTO members(id,workspace,name,role,lastSeen,digest) VALUES(?,?,'Fern','cloud',?,?)")
+    .run(fresh(),scope,Date.now(),fresh())
+  const headers = { 'x-cohort-id': scope }
+  const { code } = (await send('POST','/managers/code',{cookie,headers,body:{}})).data
+  const token = fresh()
+  const { id, verification } = (await send('POST','/managers/requests',{token,body:{code,name:'Oak',...connection}})).data
+  assert.equal((await send('POST','/managers/requests/'+id,{cookie,headers,body:{verification}})).status,200)
+  const check = (agents, owner) => {
+    assert.equal(agents.find(m=>m.id===lead.id).coordinationOnly,true)
+    const cloud = agents.find(m=>m.role==='cloud')
+    assert.deepEqual(cloud.identity,owner ? details.identity : undefined)
+    assert.equal(cloud.paused,owner ? true : undefined)
+  }
+  check((await roster(member)).members,false)
+  check((await roster(lead)).members,false)
+  check((await roster({cookie})).members,true)
+  check((await send('GET','/manager',{token})).data.workshops[0].agents,true)
 })
 
 test('Manager pairs once for exactly the issuing browser workshops and loses each revoked grant', async t => {
