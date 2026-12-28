@@ -458,8 +458,8 @@ body.modal:has(#desk:not([hidden])) .mast::after{content:"";position:absolute;to
 #dialog .under{margin:var(--hf-space-3-half) 0 0;display:flex;width:fit-content}
 #dialog h3+p{margin-top:var(--hf-space-1)}
 #dialog p{overflow-wrap:anywhere;font-weight:var(--hf-weight-semibold)}
-#dialog .card-id{margin-top:var(--hf-space-4);font-size:var(--hf-size-sm);color:var(--hf-text-muted);font-weight:var(--hf-weight-semibold)}
-#dialog .card-id code{font-family:var(--hf-font-family-mono);font-size:inherit;font-weight:inherit;user-select:all}
+#dialog .card-id,#desk .workspace-id,#dialog .workspace-id{margin-top:var(--hf-space-4);font-size:var(--hf-size-sm);color:var(--hf-text-muted);font-weight:var(--hf-weight-semibold);overflow-wrap:anywhere}
+#dialog .card-id code,.workspace-id code{font-family:var(--hf-font-family-mono);font-size:inherit;font-weight:inherit;user-select:all}
 #dialog .primary{width:fit-content}
 #dialog #edit-skill{margin-top:0}
 #dialog label,#dialog summary{font-weight:var(--hf-weight-action)}

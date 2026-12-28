@@ -4792,3 +4792,92 @@ test('expanded card dialogs show subtle card ID footer without cluttering collap
     assert.equal(await page.eval('document.querySelector("#contents .card-id").textContent.trim()'), 'Card ID 1')
   })
 })
+
+test('workshop UI shows subtle workshop ID in Workshop tab and Settings dialog without cluttering other tabs or demo', async t => {
+  // Register t.after in FIFO teardown order: close browser -> close server.
+  const browser = await launchBrowser(t)
+  const { root } = await startApp(t)
+  await t.test('live Workshop tab, Settings dialog, Board/List exclusion, and demo omission', async st => {
+    const page = await browser.newPage(st)
+    await page.cdp('Emulation.setDeviceMetricsOverride', { width: 1280, height: 800, deviceScaleFactor: 1, mobile: false })
+    await createLiveWorkspace(page, root)
+    const workspaceId = await page.eval(`fetch('${root}/api/state').then(r => r.json()).then(s => s.workspaceId)`)
+    assert.match(workspaceId, /^[0-9a-f-]{36}$/)
+
+    // Workshop tab renders subtle .workspace-id cleanly at 1280px & 320px.
+    await page.eval('document.querySelector(".tabs [data-action=team]").click()')
+    await page.waitFor('document.querySelector("#desk .workspace-id code")')
+    for (const width of [1280, 320]) {
+      await page.cdp('Emulation.setDeviceMetricsOverride', { width, height: 800, deviceScaleFactor: 1, mobile: width < 640 })
+      const metrics = await page.eval(`(() => {
+        const note = document.querySelector('#desk .workspace-id')
+        const code = note.querySelector('code')
+        const noteStyle = getComputedStyle(note)
+        const bodyStyle = getComputedStyle(document.body)
+        return {
+          text: note.textContent.trim(),
+          codeText: code.textContent,
+          dir: code.getAttribute('dir'),
+          noteSize: parseFloat(noteStyle.fontSize),
+          bodySize: parseFloat(bodyStyle.fontSize),
+          userSelect: getComputedStyle(code).userSelect,
+          overflow: document.documentElement.scrollWidth > window.innerWidth,
+        }
+      })()`)
+      assert.equal(metrics.text, 'Workshop ID ' + workspaceId)
+      assert.equal(metrics.codeText, workspaceId)
+      assert.equal(metrics.dir, 'ltr')
+      assert.ok(metrics.noteSize < metrics.bodySize, `expected subtle size (${metrics.noteSize} < ${metrics.bodySize})`)
+      assert.equal(metrics.userSelect, 'all')
+      assert.equal(metrics.overflow, false, `page overflow at ${width}px`)
+    }
+
+    // Board and List tabs stay uncluttered (no .workspace-id).
+    await page.cdp('Emulation.setDeviceMetricsOverride', { width: 1280, height: 800, deviceScaleFactor: 1, mobile: false })
+    await page.eval('document.querySelector(".tabs [data-action=board]").click()')
+    await page.waitFor('document.querySelector(".tabs [data-action=board][aria-pressed=true]")')
+    assert.equal(await page.eval('document.querySelector("#desk .workspace-id")'), null)
+    await page.eval('document.querySelector(".tabs [data-action=list]").click()')
+    await page.waitFor('document.querySelector(".tabs [data-action=list][aria-pressed=true]")')
+    assert.equal(await page.eval('document.querySelector("#desk .workspace-id")'), null)
+
+    // Workshop settings dialog renders subtle .workspace-id right before .form-end at 1280px & 320px.
+    await page.eval('document.querySelector("[data-action=settings]").click()')
+    await page.waitFor('!document.querySelector("#shade").hidden && document.querySelector("#contents .workspace-id code")')
+    for (const width of [1280, 320]) {
+      await page.cdp('Emulation.setDeviceMetricsOverride', { width, height: 800, deviceScaleFactor: 1, mobile: width < 640 })
+      const metrics = await page.eval(`(() => {
+        const dialog = document.querySelector('#dialog')
+        const note = document.querySelector('#contents .workspace-id')
+        const code = note.querySelector('code')
+        const formEnd = document.querySelector('#contents .form-end')
+        const noteStyle = getComputedStyle(note)
+        const bodyStyle = getComputedStyle(document.body)
+        return {
+          text: note.textContent.trim(),
+          codeText: code.textContent,
+          dir: code.getAttribute('dir'),
+          beforeFormEnd: note.nextElementSibling === formEnd,
+          noteSize: parseFloat(noteStyle.fontSize),
+          bodySize: parseFloat(bodyStyle.fontSize),
+          userSelect: getComputedStyle(code).userSelect,
+          overflow: dialog.scrollWidth > dialog.clientWidth,
+        }
+      })()`)
+      assert.equal(metrics.text, 'Workshop ID ' + workspaceId)
+      assert.equal(metrics.codeText, workspaceId)
+      assert.equal(metrics.dir, 'ltr')
+      assert.equal(metrics.beforeFormEnd, true)
+      assert.ok(metrics.noteSize < metrics.bodySize, `expected subtle size (${metrics.noteSize} < ${metrics.bodySize})`)
+      assert.equal(metrics.userSelect, 'all')
+      assert.equal(metrics.overflow, false, `settings dialog overflow at ${width}px`)
+    }
+
+    // Interactive demo omits .workspace-id cleanly.
+    await page.goto(root + '#demo')
+    await page.waitFor('document.querySelector(".tabs [data-action=team]")')
+    await page.eval('document.querySelector(".tabs [data-action=team]").click()')
+    await page.waitFor('document.querySelector(".tabs [data-action=team][aria-pressed=true]")')
+    assert.equal(await page.eval('document.querySelector("#desk .workspace-id")'), null)
+  })
+})

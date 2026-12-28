@@ -851,6 +851,9 @@ function channelPanel() {
     ${rows?'<ul>'+rows+'</ul>':''}
   </section>`
 }
+const workspaceIdNote = () => !demo && workspace?.workspaceId
+  ? `<p class="meta workspace-id">Workshop ID <code dir="ltr">${escape(workspace.workspaceId)}</code></p>`
+  : ''
 function roster() {
   const members = workspace.members.filter(isMember)
   const pending = workspace.invites.map(inv=>`<li class="person">
@@ -865,7 +868,7 @@ function roster() {
     ${electionStatus()}
     ${rotationTools()}
     ${members.length ? '<ul>'+agentList(members)+'</ul>' : !workspace.requests.length ? '<p class="empty">Paste the prompt into a trusted coding agent. Join requests will appear here.</p>':''}
-    ${pending ? '<h3>Invitations</h3><ul>'+pending+'</ul>':''}</section>`+(extension?.panel() || '')+channelPanel()+browserList()+(extension?.footer?.() || '')
+    ${pending ? '<h3>Invitations</h3><ul>'+pending+'</ul>':''}</section>`+(extension?.panel() || '')+channelPanel()+browserList()+(extension?.footer?.() || '')+workspaceIdNote()
 }
 // A stage is a named step inside one status. A card is in a stage only while it has that status.
 function stagesOf(status) {
@@ -1593,7 +1596,8 @@ function settings() {
     <p>This browser holds the owner cookie. A new workspace expires after one hour if nobody uses it. Approve an agent, save a card or save a skill to keep the workspace. Then it does not expire.${extension?.expiryNote || ''} Open the dashboard at least once every 365 days to renew this browser's cookie. Before clearing cookies or switching devices, make a one-time code. Open Dashboard on the new device and choose “Use a transfer code”. Every signed-in browser will lose access.</p>
     <p>Only this workshop moves. Its coordinator leaves the Backchannel. ${workspace.channel?.shared?'Your other workshops keep the room and its history.':'Transfer permanently deletes its hosted Coordinator Backchannel and message history.'}</p>
     ${extension?.transferNote || ''}
-    <button type="button" class="under" data-action="transfer">Create transfer code</button>`,
+    <button type="button" class="under" data-action="transfer">Create transfer code</button>
+    ${workspaceIdNote()}`,
     'Save changes', async data => {
       await api('workspace','PATCH',{name:data.get('name'),previousName})
       await refresh()
