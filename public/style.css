@@ -198,10 +198,10 @@ body:has(#desk:not([hidden])){background:var(--hf-bg-base)}
 .cohorts bdi{overflow-wrap:anywhere}
 .cohorts button[aria-current=true],.cohorts button:hover{background:var(--hf-selected)}
 .cohorts span:not(.notify-dot){margin-left:auto;color:var(--hf-accent);font-size:var(--hf-size-base)}
-.channel,.browsers{margin-top:var(--hf-space-6);overflow-wrap:anywhere}
+.channel,.browsers,.manager{margin-top:var(--hf-space-6);overflow-wrap:anywhere}
 .channel .channel-tools{margin:var(--hf-space-4-half) 0}
-.browsers .channel-tools{margin-top:var(--hf-space-4-half)}
-.channel .pill,.channel .primary,.browsers .pill{font-size:var(--hf-size-md);padding:var(--hf-space-2) var(--hf-space-4)}
+.browsers .channel-tools,.manager .channel-tools{margin-top:var(--hf-space-4-half)}
+.channel .pill,.channel .primary,.browsers .pill,.manager .pill{font-size:var(--hf-size-md);padding:var(--hf-space-2) var(--hf-space-4)}
 .channel-peer{flex-wrap:wrap}
 .channel-peer .flex{row-gap:var(--hf-space-2)}
 .channel-peer strong{color:var(--hf-accent);font-size:var(--hf-size-md);letter-spacing:.05em}

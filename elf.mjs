@@ -6,10 +6,16 @@ import { homedir } from 'node:os'
 import { setTimeout as sleep } from 'node:timers/promises'
 import { createInterface } from 'node:readline/promises'
 import { Writable } from 'node:stream'
-import { randomBytes } from 'node:crypto'
+import { createHash, randomBytes } from 'node:crypto'
 
 const help = `Worker Elves — node elf.mjs COMMAND [--profile NAME]
+  manager connect URL NAME CODE              Pair with the workshops shown in the owner's browser
+  manager [inbox]                            Show approvals, blockers and discussions across workshops
+  manager watch [SECONDS]                    Wait for a change since your last Manager inbox read
+  manager WORKSHOP_ID                        Read one workshop as its owner
+  manager WORKSHOP_ID METHOD RESOURCE        Use an owner API route. POST and PATCH read JSON from stdin.
   request URL NAME CODE                      Request access and show your pairing code
+  hint                                       Print this profile’s non-personal connection hint
   invite                                     Coordinator prints a reusable workshop prompt
   state [--brief] [--history PAGE]           List members, active cards, completed work and skills
   card CARD_ID                               Read one full card by ID
@@ -58,7 +64,8 @@ const help = `Worker Elves — node elf.mjs COMMAND [--profile NAME]
   stages remove NAME                         Coordinator removes a stage. Its cards keep their status
 
 When joining, requesting or connecting, add --host ALIAS --harness NAME and
---model DESIGNATION when known. Use a short non-personal alias, never a
+--model DESIGNATION when known. Use --hint ALIAS for a non-personal identifier
+such as pid-4821 or use the assigned session ID. Use a short non-personal alias, never a
 qualified hostname. Include the model version when available.
 Profiles are independent. Use a new name for each additional agent or workspace.
 Run commands with --profile NAME each time if you did so when joining.
@@ -212,11 +219,14 @@ async function request({ root, token }, path, method = 'GET', data, expectedStat
     }
     requireThat(response.ok, 'HTTP ' + response.status + '. ' + (errors[response.status] || 'Request failed.'))
     requireThat(!expectedStatus || response.status === expectedStatus, 'Unexpected response status.')
+    if (method === 'GET' && extraHeaders?.['X-Cohort-Id'] && response.headers.get('content-type') === 'application/zip') {
+        return Buffer.from(await response.arrayBuffer())
+    }
     let result
     try { result = await response.json() } catch (error) { throw Object.assign(connectionError(error, 'Expected a JSON response.'), { indeterminate: true }) }
     requireThat(result && typeof result === 'object' && !JSON.stringify(result).includes(token), 'Invalid server response.')
-    if (path === 'pairing' || path === 'requests' || path === 'channel/connect' || path === 'channel/join' ||
-        (['state','channel'].includes(path.split('?')[0]) && result.pending)) {
+    if (path === 'pairing' || path === 'managers/requests' || path === 'requests' || path === 'channel/connect' || path === 'channel/join' ||
+        (['state','channel','manager'].includes(path.split('?')[0]) && result.pending)) {
         // Compare times from the same clock even if a teammate's laptop is behind.
         const serverTime = Date.parse(response.headers.get('date'))
         const now = Number.isFinite(serverTime) ? serverTime : Date.now()
@@ -300,16 +310,20 @@ function connectionIdentity(args) {
     const host = take('--host')
     const harness = take('--harness')
     const model = take('--model')
+    const hint = take('--hint')
+    requireThat(hint === undefined || /^(?:[a-zA-Z][a-zA-Z0-9_-]{0,31}|[0-9]{1,8})$/.test(hint),
+        'Use a short non-personal process, window or session identifier for --hint.')
     requireThat(host && /^[a-zA-Z][a-zA-Z0-9_-]{0,31}$/.test(host) && harness,
         'Provide --host with a short non-personal alias and --harness with the name of the client running you.')
-    return { host, harness: displayName(harness, 'a harness'), ...(model ? { model: displayName(model, 'a model') } : {}) }
+    return { host, ...(hint ? { hint } : {}), harness: displayName(harness, 'a harness'), ...(model ? { model: displayName(model, 'a model') } : {}) }
 }
 
 async function enroll(command, args, file) {
     const identity = connectionIdentity(args)
     const [url, inputName, option, role] = args
     const external = command === 'connect'
-    const pairing = command === 'request' || external
+    const manager = command === 'manager'
+    const pairing = command === 'request' || external || manager
     if (external) requireThat(args.length === 5, 'Usage: connect URL NAME CODE TYPE WORKSHOP')
     else if (pairing) requireThat(args.length === 3, 'Usage: request URL NAME CODE')
     else requireThat(args.length === 4 && option === '--role' && ['coordinator', 'member'].includes(role) &&
@@ -333,6 +347,7 @@ async function enroll(command, args, file) {
         // leaves the offset at zero. Any unused padding is JSON whitespace.
         const profile = { root, id: '', token: '' }
         if (pairing) profile.name = name
+        if (identity.hint) profile.hint = identity.hint
         const space = Buffer.alloc(Buffer.byteLength(JSON.stringify(profile)) + 128 + 256, 32)
         requireThat(writeSync(handle, space, 0, space.length, 0) === space.length, 'Check available profile storage.')
         fsyncSync(handle)
@@ -341,9 +356,10 @@ async function enroll(command, args, file) {
             const result = external
                 ? await request({ root, token }, 'channel/connect', 'POST',
                     { name, code, ...identity, kind:displayName(role), cohort:displayName(args[4]) }, 201)
-                : await request({ root, token }, 'requests', 'POST', { name, code, ...identity }, 201)
+                : await request({ root, token }, manager ? 'managers/requests' : 'requests', 'POST', { name, code, ...identity }, 201)
             output = pendingStatus(result, name, code)
             if (external) profile.channelOnly = true
+            if (manager) profile.manager = true
             profile.id = result.id
             profile.token = token
         } else {
@@ -949,6 +965,46 @@ async function messages(session, path, seconds, review = false, channel = false)
     }
 }
 
+async function manage(session, args, cursorFile) {
+    // Only an inbox read acknowledges changes. Never persist workshop data in the cursor.
+    const fingerprint = inbox => createHash('sha256').update(JSON.stringify([session.id, inbox],
+        (key, value) => ['lastSeen','lastRead','lastWatch'].includes(key) ? undefined : value)).digest('hex')
+    if (!args.length || (args.length === 1 && args[0] === 'inbox')) {
+        const inbox = await request(session, 'manager')
+        await print(inbox)
+        writeAtomicPrivate(cursorFile, fingerprint(inbox))
+        return
+    }
+    if (args[0] === 'watch' && args.length <= 2) {
+        const seconds = Number(args[1] ?? 60)
+        requireThat(positive(seconds) && seconds <= 300, 'Watch duration must be 1–300 seconds.')
+        if (!lstatSync(cursorFile, {throwIfNoEntry:false})) return print({pending:true})
+        privateFile(cursorFile)
+        const seen = readFileSync(cursorFile, 'utf8')
+        const end = performance.now() + seconds * 1000
+        do {
+            const inbox = await request(session, 'manager')
+            if (fingerprint(inbox) !== seen) return print({pending:true})
+            const remaining = Math.max(0, end - performance.now())
+            await sleep(Math.min(10000, Math.ceil(remaining)))
+            if (remaining <= 10000) break
+        } while (performance.now() < end)
+        return print({pending:false})
+    }
+    const [workspace, method = 'GET', route = 'state'] = args
+    requireThat(identifier(workspace) && [1, 3].includes(args.length) && ['GET','POST','PATCH','DELETE'].includes(method),
+        'Use manager WORKSHOP_ID [GET|POST|PATCH|DELETE RESOURCE].')
+    requireThat(/^[a-zA-Z0-9_-]+(?:\.[a-z]+)?(?:\/[a-zA-Z0-9_-]+(?:\.[a-z]+)?)*(?:\?[^#\s]*)?$/.test(route),
+        'Give a relative API resource, such as cards/CARD_ID.')
+    const data = ['POST','PATCH'].includes(method) ? await readObject(49152) : undefined
+    const result = await request(session,route,method,data,undefined,Infinity,{'X-Cohort-Id':workspace})
+    if (Buffer.isBuffer(result)) {
+        requireThat(!process.stdout.isTTY, 'Redirect the archive to a private file.')
+        return process.stdout.write(result)
+    }
+    return print(result)
+}
+
 async function main(args) {
     const option = args.indexOf('--profile')
     const profile = option === -1 ? 'default' : args.splice(option, 2)[1]
@@ -958,7 +1014,9 @@ async function main(args) {
     const dir = process.env.WORKER_ELVES_HOME || join(homedir(), '.worker-elves')
     requireThat(isAbsolute(dir), 'WORKER_ELVES_HOME must be an absolute private directory.')
     const file = join(dir, profile + '.json')
-    const enrolling = command === 'join' || command === 'request' || command === 'connect'
+    const managerConnect = command === 'manager' && args[0] === 'connect'
+    if (managerConnect) args.shift()
+    const enrolling = command === 'join' || command === 'request' || command === 'connect' || managerConnect
     if (enrolling) mkdirSync(dir, { recursive: true, mode: 0o700 })
     privateFile(dir, true)
     if (enrolling) return enroll(command, args, file)
@@ -968,6 +1026,11 @@ async function main(args) {
     requireThat(credential(session.token) && identifier(session.id) && baseUrl(session.root) === session.root &&
         !session.root.includes(session.token) && !session.name?.includes(session.token), 'Invalid profile.')
     const [target] = args
+    if (command === 'hint' && !args.length) return print({ hint: session.hint || 'session-' + session.id.slice(0,8) })
+    if (session.manager || command === 'manager') {
+        requireThat(session.manager === true && command === 'manager','Use manager with a paired Manager profile.')
+        return manage(session,args,file+'.manager.cursor')
+    }
     requireThat(!session.channelOnly || command === 'channel', 'This profile only has coordinator channel access.')
     if (command === 'service' && typeof serviceCommand === 'function') {
         return serviceCommand(session, args)

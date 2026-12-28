@@ -2659,6 +2659,45 @@ test('dashboard views, focus restoration and small-screen dialog error visibilit
   })
 })
 
+test('Manager prompt, approval, inbox and removal use the Workshop dashboard', async t => {
+  const browser = await launchBrowser(t)
+  await t.test('Manager uses a separate verification code and browser grant', async st => {
+    const { root } = await startApp(st)
+    const page = await browser.newPage(st)
+    await createLiveWorkspace(page,root)
+    await page.eval('document.querySelector("[data-action=team]").click()')
+    await page.waitFor('document.querySelector("[data-action=connect-manager]")')
+    await page.eval(`Object.defineProperty(navigator,'clipboard',{configurable:true,value:{
+      writeText: async text=>{ window.managerPrompt=text }
+    }})`)
+    await page.cdp('Emulation.setDeviceMetricsOverride',{width:390,height:844,deviceScaleFactor:1,mobile:true})
+    assert.equal(await page.eval('getComputedStyle(document.querySelector(".sheet.manager")).marginTop'),'24px')
+    assert.ok(await page.eval('document.querySelector("[data-action=connect-manager]").getBoundingClientRect().height')>=44)
+    await page.focus('[data-action=connect-manager]')
+    await page.press('Enter')
+    await page.waitFor('document.querySelector("#contents .pairing-code")')
+    const code = await page.eval('document.querySelector("#contents .pairing-code").textContent')
+    assert.match(code,/^[A-Z2-9]{4}-[A-Z2-9]{4}$/)
+    assert.match(await page.eval('window.managerPrompt'),new RegExp('Manager with code '+code+'[.] Verify the client against SHA-256 [0-9a-f]{64}'))
+    await page.eval('document.querySelector("#contents [data-action=cancel]").click()')
+    const headers = { Authorization: 'Bearer '+randomBytes(32).toString('base64url'), 'Content-Type':'application/json' }
+    const pair = await fetch(root+'/api/managers/requests',{method:'POST',headers,
+      body:JSON.stringify({code,name:'Elm',host:'desk',harness:'Terminal'})})
+    assert.equal(pair.status,201)
+    const {verification} = await pair.json()
+    await page.eval('window.dispatchEvent(new Event("visibilitychange"))')
+    await page.waitFor('document.querySelector("[data-action=approve-manager]")')
+    assert.equal(await page.eval('document.querySelector("[data-action=approve-manager]").dataset.verification'),verification)
+    await page.eval('document.querySelector("[data-action=approve-manager]").click()')
+    await page.waitFor('!document.querySelector("[data-action=approve-manager]")')
+    assert.equal((await (await fetch(root+'/api/manager',{headers})).json()).workshops.length,1)
+    await page.eval('document.querySelector("[data-action=team]").click()')
+    await page.waitFor('document.querySelector(".browser .agent-location")')
+    assert.match(await page.eval('document.querySelector(".browser .agent-location").textContent'),/desk · Terminal/)
+    assert.ok(await page.eval('document.querySelector(".browser .agent-location").closest("li").querySelector("[data-action=remove-browser]") !== null'))
+  })
+})
+
 test('live activity on the dashboard', async t => {
   const browser = await launchBrowser(t)
   await t.test('working cards drive the overview, strip, spinner and milestone reactions', async st => {
@@ -3592,7 +3631,7 @@ test('live activity on the dashboard', async t => {
     const { root } = await startApp(st)
     const page = await browser.newPage(st)
     const code = await createLiveWorkspace(page, root)
-    const lead = await submitJoinRequest(root, code, 'Lead', undefined, { model: 'Example <Beta> 2.1' })
+    const lead = await submitJoinRequest(root, code, 'Lead', undefined, { model: 'Example <Beta> 2.1', hint: 'pid-72' })
     const member = await submitJoinRequest(root, code, 'Worker')
     await page.eval('window.dispatchEvent(new Event("visibilitychange"))')
     await page.waitFor(`document.querySelector('[data-action="approve"][data-id="${lead.id}"]')`)
@@ -3601,7 +3640,7 @@ test('live activity on the dashboard', async t => {
         const el = document.querySelector(${JSON.stringify(selector)})?.querySelector('.agent-location')
         return [el?.textContent, el?.querySelectorAll('beta').length]
       })()`)
-      assert.deepEqual(details, ['studio-2 · Terminal · Example <Beta> 2.1', 0])
+      assert.deepEqual(details, ['studio-2 · Terminal · Example <Beta> 2.1 · Additional hint: pid-72', 0])
     }
     await checkLocation(`[data-request-id="${lead.id}"]`)
     await page.eval(`document.querySelector('[data-action="approve"][data-id="${lead.id}"]').click()`)

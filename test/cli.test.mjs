@@ -96,6 +96,36 @@ async function fixture(t, delayed = false) {
     return { home, requests, root, origin, run, enroll, replies }
 }
 
+test('Manager connection keeps its profile private and selects a workshop for owner actions', async t => {
+    const { home, run, root, replies, requests } = await fixture(t)
+    const profile = ['--profile','manager']
+    const id = randomUUID()
+    replies.set('/elves/api/managers/requests', () => ({status:201,data:{
+        pending:true,id,verification:'BCDE-2345',expiresAt:Date.now()+60000
+    }}))
+    const paired = await run(['manager','connect',root,'Sky','ABCD-2345',...connection,...profile])
+    assert.equal(paired.verification,'BCDE-2345')
+    assert.deepEqual(await run(['hint',...profile]),{hint:'session-'+id.slice(0,8)})
+    if (process.platform !== 'win32') assert.equal(statSync(join(home,'manager.json')).mode & 0o777,0o600)
+    replies.set('/elves/api/manager', () => ({status:200,data:{pending:true,id,verification:'BCDE-2345',expiresAt:1}}))
+    await run(['manager','inbox',...profile],'',false)
+    replies.set('/elves/api/manager', () => ({status:200,data:{role:'manager',workshops:[{id:'work'}]}}))
+    assert.equal((await run(['manager','inbox',...profile])).workshops[0].id,'work')
+    await run(['manager','watch','301',...profile],'',false)
+    assert.deepEqual(await run(['manager','watch','1',...profile]),{pending:false})
+    replies.set('/elves/api/manager', () => ({status:200,data:{role:'manager',workshops:[{id:'work',lastMessage:92}]}}))
+    assert.deepEqual(await run(['manager','watch','1',...profile]),{pending:true})
+    assert.deepEqual(await run(['manager','watch','1',...profile]),{pending:true})
+    replies.set('/elves/api/messages', (_,headers) => ({status:201,data:{workspace:headers['x-cohort-id']}}))
+    const body = {to:'all',body:'Hello'}
+    const sent = await run(['manager','work','POST','messages',...profile],JSON.stringify(body))
+    assert.equal(sent.workspace,'work')
+    assert.deepEqual(requests.at(-1).body,body)
+    await run(['manager','work','GET','../state',...profile],'',false)
+    await run(['state',...profile],'',false)
+    assert.equal(requests.length,7)
+})
+
 test('enrollment sends explicit host aliases and harness names without inspecting local hostnames', async t => {
     const { root, requests, run, replies } = await fixture(t)
     const args = ['request', root, 'Sky', 'ABCD-2345', '--host']
@@ -107,8 +137,9 @@ test('enrollment sends explicit host aliases and harness names without inspectin
     replies.set('/elves/api/requests', () => ({ status: 201, data: {
         id: randomUUID(), pending: true, verification: 'BCDE-2345', expiresAt: Date.now() + 60000,
     } }))
-    await run([...args, 'desk', '--harness', 'Example', '--model', 'Model 2.1'])
-    assert.deepEqual(requests[0].body, { name: 'Sky', code: 'ABCD-2345', host: 'desk', harness: 'Example', model: 'Model 2.1' })
+    await run([...args, 'desk', '--harness', 'Example', '--model', 'Model 2.1', '--hint', 'pid-72'])
+    assert.deepEqual(await run(['hint']), {hint:'pid-72'})
+    assert.deepEqual(requests[0].body, { name: 'Sky', code: 'ABCD-2345', host: 'desk', harness: 'Example', model: 'Model 2.1', hint: 'pid-72' })
 })
 
 test('join uses stdin, binds a private profile to one origin and preserves existing credentials', async t => {

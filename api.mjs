@@ -95,14 +95,17 @@ function displayName(value, field, limit) {
   check(scripts.filter(script => script.test(name)).length <= 1, 400, 'Choose a name without mixed scripts')
   return name
 }
-const identityFields = ['host', 'harness', 'model']
-function agentIdentity(input, token) {
+const identityFields = ['host', 'harness', 'model', 'hint']
+function agentIdentity(input, token, id) {
   const { host } = input
   check(typeof host === 'string' && /^[a-zA-Z][a-zA-Z0-9_-]{0,31}$/.test(host), 400, 'Use a short, non-personal host alias')
   const harness = displayName(input.harness, 'harness', 64)
   const model = input.model === undefined ? '' : modelLabel(input.model)
   check(![harness, model].some(value => value.includes(token)), 400, 'Remove credentials from agent details')
-  return JSON.stringify({ host, harness, ...(model ? { model } : {}) })
+  const hint = input.hint === undefined ? 'session-' + id.slice(0, 8) : input.hint
+  check(typeof hint === 'string' && /^(?:[a-zA-Z][a-zA-Z0-9_-]{0,31}|[0-9]{1,8})$/.test(hint), 400,
+    'Use a short non-personal process, window or session identifier')
+  return JSON.stringify({ host, harness, hint, ...(model ? { model } : {}) })
 }
 function withIdentity({ identity, ...row }) {
   return identity ? { ...row, identity: JSON.parse(identity) } : row
@@ -570,6 +573,16 @@ const schema = `
     id TEXT PRIMARY KEY, workspace TEXT NOT NULL REFERENCES workspaces(id) ON DELETE CASCADE,
     name TEXT COLLATE NOCASE, digest TEXT NOT NULL UNIQUE, lastSeen INTEGER NOT NULL, UNIQUE(workspace, name)
   );
+  CREATE TABLE IF NOT EXISTS manager_pairings (
+    id TEXT PRIMARY KEY, issuer TEXT NOT NULL UNIQUE REFERENCES browsers(id) ON DELETE CASCADE,
+    code TEXT UNIQUE, expiresAt INTEGER NOT NULL, scope TEXT NOT NULL,
+    digest TEXT UNIQUE, verification TEXT UNIQUE, name TEXT, identity TEXT
+  );
+  CREATE TABLE IF NOT EXISTS manager_browsers (
+    browser TEXT PRIMARY KEY REFERENCES browsers(id) ON DELETE CASCADE,
+    manager TEXT NOT NULL, digest TEXT NOT NULL, identity TEXT NOT NULL
+  );
+  CREATE INDEX IF NOT EXISTS manager_login ON manager_browsers(digest);
   -- An owner grant records the browser that made it. Removing that browser ends the grant.
   CREATE TABLE IF NOT EXISTS browser_codes (
     workspace TEXT PRIMARY KEY REFERENCES workspaces(id) ON DELETE CASCADE,
@@ -1726,15 +1739,19 @@ function idleMembers(db, workspace, coordinator, now) {
   return { memberIds, work: open.work, storedWork: open.storedWork }
 }
 
-function coordinatorGuard(db, workspace, coordinator, now, root, activeServiceId = null) {
-  const issues = []
-  const stalledRows = db.prepare(`SELECT c.id AS card, m.id AS member, m.role AS role, p.at AS progressAt
+function stalledWork(db, workspace, now) {
+  return db.prepare(`SELECT c.id AS card, m.id AS member, m.role AS role, p.at AS progressAt
     FROM cards c
     JOIN current_members m ON m.id=c.assignee AND m.workspace=c.workspace
     JOIN card_progress p ON p.card=c.id AND p.member=m.id
     WHERE c.workspace=? AND c.status='working' AND m.role IN ('member','coordinator')
       AND p.at<=?
     ORDER BY p.at ASC, c.rowid ASC`).all(workspace, now - workingProgressTimeout)
+}
+
+function coordinatorGuard(db, workspace, coordinator, now, root, activeServiceId = null) {
+  const issues = []
+  const stalledRows = stalledWork(db, workspace, now)
   const stalledMemberDue = new Map()
   for (const row of stalledRows) {
     if (row.role !== 'member') continue
@@ -3803,6 +3820,18 @@ export function createApi({ dbPath, origin, basePath, trustProxy = false, client
     const query = (sql, ...values) => db.prepare(sql).get(...values)
     const run = (sql, ...values) => db.prepare(sql).run(...values)
     const unavailable = 'Invitation invalid or expired'
+    // Each approved workshop has its own revocable browser grant. Resolve only
+    // grants still present in this transaction, including after an owner transfer.
+    const managerKey = bearer
+    const managerGrants = bearer ? db.prepare(`SELECT b.workspace FROM manager_browsers mb
+      JOIN browsers b ON b.id=mb.browser WHERE mb.digest=? ORDER BY b.workspace`).all(hash(bearer)) : []
+    const manager = managerGrants[0]
+    const managerToken = id => createHmac('sha256', managerKey).update('manager:' + id).digest('base64url')
+    if (manager) {
+      check(!JSON.stringify(input).includes(managerKey),400,'Remove credentials before sending')
+      owners = managerGrants.map(g => managerToken(g.workspace))
+      bearer = undefined
+    }
     const available = grants(new Set(owners), now)
     const held = new Set(owners.map(hash))
     // An archive outlives its cohort and keeps the cohort's owner hash. Each
@@ -3847,6 +3876,7 @@ export function createApi({ dbPath, origin, basePath, trustProxy = false, client
         WHERE c.code=? AND c.expiresAt>? AND w.expires>?`, input.code, now, now)
       check(target, 401, invalid)
       const { workspace } = target
+      check(!manager,403,'Use a browser to sign in')
       check(!available.some(w => w.id === workspace), 409, 'This browser is already signed in')
       check(available.length < maxCohorts, 409, 'Browser workshop limit reached')
       // One browser holds one request. A new request replaces it.
@@ -3898,6 +3928,7 @@ export function createApi({ dbPath, origin, basePath, trustProxy = false, client
     if (available.length > 1 && method !== 'GET' && selected === undefined) {
       throw new Problem(409, 'Choose a workshop on the dashboard first.')
     }
+    if (manager && path !== '/manager') check(ownerRecord && selected,403,'Select a workshop')
     const ownerActor = { id: 'owner', role: 'owner' }
     const roomFor = id => query('SELECT room FROM channel_hosts WHERE workspace=?',id)?.room
     function ensureRoom(id) {
@@ -3918,8 +3949,10 @@ export function createApi({ dbPath, origin, basePath, trustProxy = false, client
     function dashboard(id, historyPage) {
       const result = inspect(id, ownerActor, now, historyPage)
       const pendingDecision = db.prepare(`SELECT 1 FROM decisions WHERE workspace=? AND status='open' AND expiresAt>?
-        UNION ALL SELECT 1 FROM requests WHERE workspace=? AND expiresAt>? LIMIT 1`)
-      const needsDecision = workspaceId => Boolean(pendingDecision.get(workspaceId, now, workspaceId, now))
+        UNION ALL SELECT 1 FROM requests WHERE workspace=? AND expiresAt>?
+        UNION ALL SELECT 1 FROM manager_pairings WHERE issuer=? AND verification IS NOT NULL AND expiresAt>? LIMIT 1`)
+      const needsDecision = workspaceId => Boolean(pendingDecision.get(workspaceId, now, workspaceId, now,
+        available.find(g=>g.id===workspaceId)?.browser ?? null, now))
       const cohorts = available.filter(w=>w.id!==id).map(({id:cohortId,name})=>({id:cohortId,name,needsDecision:needsDecision(cohortId)}))
       cohorts.push({id,name:result.name,needsDecision:needsDecision(id)})
       cohorts.sort((a,b)=>a.name.localeCompare(b.name) || a.id.localeCompare(b.id))
@@ -3932,12 +3965,17 @@ export function createApi({ dbPath, origin, basePath, trustProxy = false, client
         FROM channel_peers p JOIN channels c ON c.room=p.room LEFT JOIN workspaces w ON c.issuer=w.id AND c.shared=0
         WHERE p.member=? AND p.room IS NOT ? AND (p.expiresAt IS NULL OR p.expiresAt>?)`,result.leadership.coordinatorId,room,now)
       const shared = !!query('SELECT 1 FROM channel_hosts WHERE room=? AND workspace<>?',room,id)
-      const browsers = db.prepare('SELECT id,name,lastSeen,digest FROM browsers WHERE workspace=? ORDER BY rowid').all(id)
-        .map(({ digest, ...browser }) => ({ ...browser, current: held.has(digest) }))
+      const browsers = db.prepare(`SELECT b.id,b.name,b.lastSeen,b.digest,m.identity FROM browsers b
+        LEFT JOIN manager_browsers m ON m.browser=b.id WHERE b.workspace=? ORDER BY b.rowid`).all(id)
+        .map(({ digest, ...browser }) => ({ ...withIdentity(browser), current: held.has(digest) }))
       const browserRequests = db.prepare(`SELECT id,name,verification,expiresAt FROM browser_requests
         WHERE workspace=? AND expiresAt>? ORDER BY rowid`).all(id, now)
       const feeds = db.prepare('SELECT id,name,lastUsed FROM feeds WHERE workspace=? ORDER BY rowid').all(id)
-      return { ...result, cohorts, browsers, browserRequests, feeds,
+      const managerRequests = db.prepare(`SELECT id,name,identity,verification,expiresAt,scope FROM manager_pairings
+        WHERE issuer=? AND expiresAt>? AND verification IS NOT NULL`).all(available.find(g=>g.id===id)?.browser ?? null,now)
+        .map(({scope,...row})=>({ ...withIdentity(row), workshops:JSON.parse(scope).map(g=>
+          available.find(w=>w.id===g.id && w.browser===g.browser)?.name ?? null) }))
+      return { ...result, cohorts, browsers, browserRequests, feeds, managerRequests,
         channel:{ peers, invitation, visiting, shared }, cloud:cloud?.state(id) }
     }
 
@@ -4016,7 +4054,7 @@ export function createApi({ dbPath, origin, basePath, trustProxy = false, client
       const id = randomUUID()
       const token = issue()
       run('DELETE FROM invites WHERE id=?', invite.id)
-      const assigned = addMember(workspace, id, name, role, hash(token), invite.pending, agentIdentity(input, bearer))
+      const assigned = addMember(workspace, id, name, role, hash(token), invite.pending, agentIdentity(input, bearer, id))
       reply.status = 201
       return { id, token, role, name: assigned }
     }
@@ -4027,8 +4065,9 @@ export function createApi({ dbPath, origin, basePath, trustProxy = false, client
         code = shortCode()
       } while (query(`SELECT 1 FROM pairing WHERE code=? UNION ALL SELECT 1 FROM requests WHERE verification=?
         UNION ALL SELECT 1 FROM channels WHERE code=? UNION ALL SELECT 1 FROM channel_peers WHERE verification=?
-        UNION ALL SELECT 1 FROM browser_codes WHERE code=? UNION ALL SELECT 1 FROM browser_requests WHERE verification=?`,
-        code,code,code,code,code,code))
+        UNION ALL SELECT 1 FROM browser_codes WHERE code=? UNION ALL SELECT 1 FROM browser_requests WHERE verification=?
+        UNION ALL SELECT 1 FROM manager_pairings WHERE code=? OR verification=?`,
+        code,code,code,code,code,code,code,code))
       return code
     }
     function pendingPairing(deadline) {
@@ -4055,9 +4094,65 @@ export function createApi({ dbPath, origin, basePath, trustProxy = false, client
         UNION ALL SELECT 1 FROM requests WHERE digest=$digest
         UNION ALL SELECT 1 FROM channel_peers WHERE digest=$digest
         UNION ALL SELECT 1 FROM browsers WHERE digest=$digest
+        UNION ALL SELECT 1 FROM manager_pairings WHERE digest=$digest
+        UNION ALL SELECT 1 FROM manager_browsers WHERE digest=$digest
         UNION ALL SELECT 1 FROM browser_requests WHERE digest=$digest
         UNION ALL SELECT 1 FROM recent_keys WHERE digest=$digest AND expiresAt>$now`, { digest, now }), 401, invalid)
       return digest
+    }
+    if (post && path === '/managers/requests') {
+      requestLimit(ip)
+      fields(input, ['name', 'code', ...identityFields])
+      const digest = newCredential(unavailable)
+      const name = displayName(input.name, 'name', 54)
+      check(!name.includes(bearer) && typeof input.code === 'string', 401, unavailable)
+      const pair = query('SELECT * FROM manager_pairings WHERE code=? AND expiresAt>?', input.code, now)
+      check(pair, 401, unavailable)
+      const scope = JSON.parse(pair.scope)
+      const request = pendingPairing(pair.expiresAt)
+      for (const item of scope) {
+        check(query('SELECT 1 FROM browsers b JOIN workspaces w ON w.id=b.workspace WHERE b.id=? AND b.workspace=? AND w.expires>?',
+          item.browser,item.id,now),401,unavailable)
+        browserSignIns(item.id)
+        item.digest = hash(managerToken(item.id))
+        remember(item.id, digest)
+      }
+      run(`UPDATE manager_pairings SET id=?,code=NULL,digest=?,name=?,identity=?,scope=?,verification=?,expiresAt=? WHERE id=?`,
+        request.id,digest,name,agentIdentity(input,bearer,request.id),JSON.stringify(scope),request.verification,request.expiresAt,pair.id)
+      reply.status = 201
+      for (const grant of scope) markWake(grant.id)
+      return request
+    }
+    if (method === 'GET' && path === '/manager') {
+      if (!manager) {
+        const pending = bearer && query('SELECT id,verification,expiresAt FROM manager_pairings WHERE digest=? AND expiresAt>?',hash(bearer),now)
+        check(pending,401,'No Manager connection')
+        return { pending:true,...pending }
+      }
+      check(available.length,401,'No Manager connection')
+      const workshops = available.map(({ id, name, browser }) => {
+        const pending = table => query(`SELECT count(*) AS n FROM ${table} WHERE workspace=? AND expiresAt>?`,id,now).n
+        const decisions = db.prepare("SELECT id,title,revision,expiresAt FROM decisions WHERE workspace=? AND status='open' AND expiresAt>? ORDER BY id").all(id,now)
+        const blocked = db.prepare("SELECT id,title,revision,assignee FROM cards WHERE workspace=? AND status='blocked' ORDER BY id").all(id)
+        const channel = roomFor(id)
+        const agents = db.prepare(`SELECT id,name,role,lastSeen,lastWatch,lastRead,identity FROM current_members
+          WHERE workspace=? ORDER BY id`).all(id).map(withIdentity)
+        for (const agent of agents) {
+          if (agent.role !== 'cloud') {
+            agent.watching = agent.lastWatch !== null && now - agent.lastWatch <= 45_000
+            agent.rotation = rotation(agent.id)
+          }
+        }
+        const stalled = stalledWork(db,id,now)
+        return { id,name,agents,decisions,blocked,stalled,joins:pending('requests'),browsers:pending('browser_requests'),
+          skills:query("SELECT count(*) AS n FROM skill_changes WHERE workspace=? AND status='pending'",id).n,
+          peers:channel ? query('SELECT count(*) AS n FROM channel_peers WHERE room=? AND expiresAt>?',channel,now).n : 0,
+          lastMessage:query(`SELECT max(id) AS id FROM messages WHERE workspace=? AND (recipient='all' OR recipient=? OR sender=?)
+            AND (expiresAt IS NULL OR expiresAt>?)`,id,'manager-'+browser,'manager-'+browser,now).id,
+          lastChannelMessage:channel ? channelTail(channel) : null,
+          concierge:cloud?.state(id)?.concierge }
+      })
+      return { role:'manager', workshops }
     }
     if (post && path === '/requests') {
       const invalid = 'Invalid pairing code or request'
@@ -4075,13 +4170,13 @@ export function createApi({ dbPath, origin, basePath, trustProxy = false, client
       const request = pendingPairing(target.expires)
       remember(workspace, digest)
       run('INSERT INTO requests(id,workspace,name,digest,verification,expiresAt,identity) VALUES(?,?,?,?,?,?,?)',
-        request.id, workspace, name, digest, request.verification, request.expiresAt, agentIdentity(input, bearer))
+        request.id, workspace, name, digest, request.verification, request.expiresAt, agentIdentity(input, bearer, request.id))
       reply.status = 201
       return request
     }
 
     if (post && (path === '/workspace' || path === '/recover')) {
-      check(!bearer, 403, 'Use the browser dashboard')
+      check(!bearer && !manager, 403, 'Use the browser dashboard')
       const freshOwner = issue()
       let workspace
       let lifetime = ownerLifetime
@@ -4156,7 +4251,7 @@ export function createApi({ dbPath, origin, basePath, trustProxy = false, client
 
     // An invitation identifies the room. Only a matching verification approved
     // by its owner grants access. A guest credential is never a board identity.
-    function joinChannel(member, digest, cohort, kind, name, identity = null) {
+    function joinChannel(member, digest, cohort, kind, name) {
       check(typeof input.code === 'string' && input.code,400,'Enter the Backchannel invitation code')
       const host = query(`SELECT c.room,w.id,w.expires FROM channels c JOIN workspaces w ON w.id=c.issuer
         WHERE c.code=? AND c.expiresAt>? AND w.expires>?`, input.code, now, now)
@@ -4168,7 +4263,7 @@ export function createApi({ dbPath, origin, basePath, trustProxy = false, client
       const request = pendingPairing(host.expires)
       if (digest) remember(host.id,digest)
       run(`INSERT INTO channel_peers(id,room,member,digest,cohort,kind,name,verification,expiresAt,identity)
-        VALUES(?,?,?,?,?,?,?,?,?,?)`,request.id,host.room,member,digest,cohort,kind,name,request.verification,request.expiresAt,identity)
+        VALUES(?,?,?,?,?,?,?,?,?,?)`,request.id,host.room,member,digest,cohort,kind,name,request.verification,request.expiresAt,digest ? agentIdentity(input,bearer,request.id) : null)
       reply.status = 201
       return request
     }
@@ -4178,7 +4273,7 @@ export function createApi({ dbPath, origin, basePath, trustProxy = false, client
       const digest = newCredential(unavailable)
       const labels = ['cohort','kind','name'].map(k=>displayName(input[k],k,64))
       check(!labels.some(v=>v.includes(bearer)),400,'Invalid guest identity')
-      return joinChannel(null,digest,...labels,agentIdentity(input,bearer))
+      return joinChannel(null,digest,...labels)
     }
 
     // A card key opens this one route. It is no member, so every other route refuses it.
@@ -4754,6 +4849,13 @@ export function createApi({ dbPath, origin, basePath, trustProxy = false, client
       return { ok:true }
     }
     if (path === '/channel' || path === '/channel/messages') {
+      if (manager) {
+        const room = roomFor(workspace)
+        check(room && method!=='DELETE',403,'No workshop channel')
+        const name = query('SELECT name FROM browsers WHERE id=?',ownerRecord.browser).name
+        return channelAccess({ room, id:'manager-'+ownerRecord.browser, name:name ?? 'Manager', kind:'Manager',
+          cohort:ownerRecord.name, verification:null, expiresAt:null, joinedAfter:0, member:null })
+      }
       check(leader,403,'Coordinator only')
       return channelAccess(query('SELECT * FROM channel_peers WHERE member=?',actor.id))
     }
@@ -4783,6 +4885,43 @@ export function createApi({ dbPath, origin, basePath, trustProxy = false, client
       }
       run('DELETE FROM requests WHERE workspace=? AND id=?', workspace, requestId)
       return { ok: true }
+    }
+    if (post && path === '/managers/code') {
+      check(isOwner && !manager && selected === workspace,403,'Select a workshop in the issuing browser')
+      fields(input, [])
+      run('DELETE FROM manager_pairings WHERE expiresAt<=?',now)
+      const active = query('SELECT code,expiresAt FROM manager_pairings WHERE issuer=?',ownerRecord.browser)
+      if (active) check(active.code,409,'Review the pending Manager connection first')
+      if (active) return { ...active, clientHash }
+      const code = newCode()
+      const expiresAt = Math.min(now + 10 * minute,...available.map(w=>w.expires))
+      const scope = available.map(({id,browser})=>({id,browser}))
+      run('INSERT INTO manager_pairings(id,issuer,code,expiresAt,scope) VALUES(?,?,?,?,?)',
+        randomUUID(),ownerRecord.browser,code,expiresAt,JSON.stringify(scope))
+      return { code,expiresAt,clientHash }
+    }
+    const managerRequest = path.match(/^\/managers\/requests\/([a-f0-9-]+)$/)?.[1]
+    if (managerRequest && (post || method === 'DELETE')) {
+      check(isOwner && !manager && selected === workspace,403,'Select a workshop in the issuing browser')
+      const pair = query('SELECT * FROM manager_pairings WHERE issuer=? AND id=? AND verification IS NOT NULL AND expiresAt>?',
+        ownerRecord.browser,managerRequest,now)
+      check(pair,404,'Request not found or expired')
+      if (post) {
+        fields(input,['verification'])
+        verifyPairing(pair)
+        for (const grant of JSON.parse(pair.scope)) {
+          check(available.some(w=>w.id===grant.id && w.browser===grant.browser),403,'Sign in to all requested workshops')
+          const name = 'Manager · ' + pair.name
+          check(!browserNamed(grant.id,name),409,'Choose a different Manager name')
+          check(query('SELECT count(*) AS n FROM browsers WHERE workspace=?',grant.id).n < maxBrowsers,409,'Browser limit reached')
+          const id = randomUUID()
+          run('INSERT INTO browsers(id,workspace,name,digest,lastSeen) VALUES(?,?,?,?,?)',id,grant.id,name,grant.digest,now)
+          run('INSERT INTO manager_browsers(browser,manager,digest,identity) VALUES(?,?,?,?)',id,pair.id,pair.digest,pair.identity)
+          markWake(grant.id)
+        }
+      }
+      run('DELETE FROM manager_pairings WHERE id=?',managerRequest)
+      return {ok:true}
     }
     if (post && path === '/browsers/code') {
       check(isOwner, 403, 'Owner only')
@@ -5108,15 +5247,33 @@ export function createApi({ dbPath, origin, basePath, trustProxy = false, client
       return { ok: true }
     }
     if (path === '/messages') {
-      check(!isOwner, 403, 'Agent access only')
+      check(!isOwner || manager, 403, 'Agent access only')
+      if (manager) {
+        actor.id = 'manager-' + ownerRecord.browser
+        if (method === 'GET') {
+          const after = url.searchParams.get('after') ?? '0'
+          check(/^\d+$/.test(after) && Number.isSafeInteger(Number(after)),400,'Invalid cursor')
+          const messages = db.prepare(`SELECT id,sender AS "from",recipient AS "to",body,createdAt FROM messages
+            WHERE workspace=? AND id>? AND (recipient='all' OR recipient=? OR sender=?)
+              AND (expiresAt IS NULL OR expiresAt>?) ORDER BY id LIMIT 100`).all(workspace,Number(after),actor.id,actor.id,now)
+          return { id:actor.id,messages }
+        }
+      }
       if (post) {
         fields(input, ['to', 'body', 'replyTo'])
         const body = text(input.body, 'message', 4000, true)
         const { to, replyTo } = input
         const toService = Boolean(serviceParticipantId && to === serviceParticipantId && cloud?.serviceParticipant?.active?.(workspace))
         const recipient = typeof to === 'string' && to !== 'all' && !toService && query("SELECT role FROM members WHERE workspace=? AND id=? AND role<>'cloud'", workspace, to)
-        check(to === 'all' || recipient || toService, 400, 'Unknown recipient')
-        if (replyTo !== undefined) {
+        const toManager = typeof to === 'string' && to.startsWith('manager-') && query(`SELECT 1 FROM manager_browsers mb
+          JOIN browsers b ON b.id=mb.browser WHERE b.workspace=? AND b.id=?`,workspace,to.slice(8))
+        check(to === 'all' || recipient || toManager || toService, 400, 'Unknown recipient')
+        if (replyTo !== undefined && toManager) {
+          check(leader,403,'Coordinator only')
+          check(Number.isSafeInteger(replyTo) && replyTo > 0 && query(`SELECT 1 FROM messages
+            WHERE workspace=? AND sender=? AND recipient=? AND id=? AND (expiresAt IS NULL OR expiresAt>?)`,
+            workspace,to,actor.id,replyTo,now),409,'Reply to a direct message from this Manager')
+        } else if (replyTo !== undefined) {
           check(leader, 403, 'Coordinator only')
           check((toService || recipient?.role === 'member') && Number.isSafeInteger(replyTo) && replyTo > 0, 400, 'Invalid reply')
           // A message that arrived after the read must not be cleared by this reply.
@@ -5129,7 +5286,7 @@ export function createApi({ dbPath, origin, basePath, trustProxy = false, client
         }
         const id = messageId('messages', workspace)
         run('INSERT INTO messages(id,workspace,sender,recipient,body,createdAt) VALUES(?,?,?,?,?,?)', id, workspace, actor.id, to, body, now)
-        if (!leader && recipient?.role === 'coordinator') {
+        if (!manager && !leader && recipient?.role === 'coordinator') {
           run('DELETE FROM resend WHERE member=?', actor.id)
           run(`INSERT INTO coordination(member,coordinator,pending,firstId,opened) VALUES(?,?,?,?,?)
             ON CONFLICT(member) DO UPDATE SET pending=excluded.pending,firstId=coalesce(firstId,excluded.firstId),
@@ -5557,6 +5714,7 @@ export function createApi({ dbPath, origin, basePath, trustProxy = false, client
         db.exec(method === 'GET' ? 'BEGIN' : 'BEGIN IMMEDIATE')
         pendingWakes = wakes
         result = route({ req, path, url, ip, input, bearer, owners, reply })
+        if (bearer) delete reply.cookie
         if (legacy) {
           const cookies = [reply.cookie || []].flat()
           const [record] = grants([legacy], Date.now())

@@ -12,7 +12,7 @@ import { createApi, adviseAgentsForCard } from '../api.mjs'
 
 const clientHash = 'a'.repeat(64)
 const fresh = () => randomBytes(32).toString('base64url')
-const connection = { host: 'studio-2', harness: 'Terminal' }
+const connection = { host: 'studio-2', harness: 'Terminal', hint: 'pid-72' }
 const shortCode = /^[A-HJ-NP-Z2-9]{4}-[A-HJ-NP-Z2-9]{4}$/
 
 async function setup(t, { secure = false, trustProxy = false, cloudFactory, maxWatchWaiters, maxMemberWatchWaiters } = {}) {
@@ -137,11 +137,12 @@ test('agent identity is required on new connections and stays with the owner aft
   const { workspace, pairing, send, approve, invite, reopen } = await setup(t)
   const cookie = await workspace()
   const { code } = await pairing(cookie)
-  const identity = { host: 'studio-3', harness: 'Terminal', model: 'Example 2.1' }
+  const identity = { host: 'studio-3', harness: 'Terminal', model: 'Example 2.1', hint: 'window-1' }
   const token = fresh()
   const ask = fields => send('POST', '/requests', { token, body: { name: 'River', code, ...fields } })
   for (const invalid of [{}, { ...identity, harness: '' }, { ...identity, host: 'a.b' },
     { ...identity, host: 'name@example.com' }, { ...identity, host: '1234567890' },
+    { ...identity, hint: 'person@example.com' }, { ...identity, hint: '/home/desk' },
     { ...identity, model: token }, { ...identity, harness: token }]) {
     assert.equal((await ask(invalid)).status, 400)
   }
@@ -159,7 +160,99 @@ test('agent identity is required on new connections and stays with the owner aft
   const other = { host: 'work-2', harness: 'Shell' }
   const joined = await direct(other)
   assert.equal(joined.status, 201)
-  assert.deepEqual((await state({ cookie })).members.find(m => m.id === joined.data.id).identity, other)
+  assert.deepEqual((await state({ cookie })).members.find(m => m.id === joined.data.id).identity,
+    { ...other, hint:'session-' + joined.data.id.slice(0,8) })
+})
+
+test('Manager pairs once for exactly the issuing browser workshops and loses each revoked grant', async t => {
+  const { workspace, enroll, send, reopen, pairing, request:joinRequest, browserCode, signIn, dbPath } = await setup(t)
+  const one = await workspace()
+  const first = await enroll(one, 'Sky', 'coordinator')
+  const two = await workspace()
+  await enroll(two, 'Lake', 'coordinator')
+  const third = await workspace()
+  const id = async cookie => (await send('GET', '/state', { cookie })).data.workspaceId
+  const a = await id(one), b = await id(two), outside = await id(third)
+  const cookie = one + '; ' + two
+  const headers = { 'x-cohort-id': a }
+  const token = fresh()
+  const start = await send('POST', '/managers/code', { cookie, headers, body: {} })
+  assert.equal(start.status, 200)
+  const body = { code: start.data.code, name: 'Cedar', ...connection }
+  const request = await send('POST', '/managers/requests', { token, body })
+  assert.equal(request.status, 201)
+  assert.equal((await send('POST', '/managers/requests', { token: fresh(), body })).status, 401)
+  assert.equal((await send('GET', '/state', { token })).status, 401)
+  assert.equal((await send('GET', '/manager', { token })).data.pending, true)
+  const pending = (await send('GET', '/state', { cookie, headers })).data.managerRequests
+  assert.equal(pending[0].name, 'Cedar')
+  assert.equal(pending[0].workshops.length, 2)
+  const switched = (await send('GET','/state',{cookie,headers:{'x-cohort-id':b}})).data
+  assert.equal(switched.cohorts.find(w => w.id === a).needsDecision, true)
+  assert.equal(switched.cohorts.find(w => w.id === b).needsDecision, false)
+  assert.equal(switched.managerRequests.length, 0)
+  const path = '/managers/requests/' + request.data.id
+  const answer = (cookie, verification) => send('POST', path, { cookie, headers, body: { verification } })
+  assert.equal((await answer(one, request.data.verification)).status, 403)
+  assert.equal((await answer(cookie, 'WRONG')).status, 409)
+  assert.equal((await answer(cookie, request.data.verification)).status, 200)
+  reopen()
+  const list = await send('GET', '/manager', { token })
+  assert.equal(list.setCookie, null)
+  assert.deepEqual(list.data.workshops.map(w => w.id), [a,b].sort())
+  const state = async workspace => send('GET', '/state', { token, headers: { 'x-cohort-id': workspace } })
+  assert.equal((await state(outside)).status, 401)
+  assert.equal((await state(b)).data.role, 'owner')
+  assert.equal((await state(a)).setCookie, null)
+  assert.equal((await state(a)).data.cohorts.find(w => w.id === a).needsDecision, false)
+  for (const page of ['/managers/code','/recover','/workspace']) {
+    assert.equal((await send('POST',page,{token,headers,body:{}})).status,403,page)
+  }
+  assert.equal((await send('POST',path,{token,headers,body:{verification:request.data.verification}})).status,403)
+  assert.equal((await send('POST', '/cards', { token, body: { title: 'Ambiguous' } })).status, 409)
+  assert.equal((await send('POST', '/cards', { token, headers, body: { title: 'Follow up' } })).status, 201)
+  const msg = await send('POST', '/messages', { token, headers, body: { to: first.id, body: 'Check in' } })
+  assert.equal(msg.status, 201)
+  assert.match(msg.data.from, /^manager-/)
+  const reply = id => send('POST','/messages',{token:first.token,body:{to:msg.data.from,body:'Here',replyTo:id}})
+  assert.equal((await reply(msg.data.id+1)).status,409)
+  assert.equal((await reply(msg.data.id)).status,201)
+  const other = await enroll(one,'Stone','member')
+  const privateMsg = await send('POST','/messages',{token:other.token,body:{to:first.id,body:'Coordinator only'}})
+  assert.equal(privateMsg.status,201)
+  assert.equal((await reply(privateMsg.data.id)).status,409)
+  const chat = await send('GET', '/messages', { token, headers })
+  assert.deepEqual(chat.data.messages.slice(-2).map(m => m.body), ['Check in', 'Here'])
+  const room = await send('GET', '/channel', { token, headers })
+  assert.equal(room.status, 200)
+  assert.equal((await send('POST', '/channel/messages', { token, headers, body: { id: room.data.id, body: 'Hello' } })).status, 201)
+  const question = await send('POST','/decisions',{token:first.token,body:{title:'Proceed?',options:['Yes','No']}})
+  const join = await joinRequest((await pairing(two)).code,'Fern')
+  const sign = await signIn((await browserCode(one)).code,'Tablet')
+  const db = new DatabaseSync(dbPath)
+  const expiredId = db.prepare('SELECT max(id)+1 AS id FROM messages').get().id
+  try {
+    db.prepare("INSERT INTO messages(id,workspace,sender,recipient,body,createdAt,expiresAt) VALUES(?,?,'system','all','expired',1,2)").run(expiredId,a)
+  } finally { db.close() }
+  const inbox = (await send('GET','/manager',{token})).data.workshops
+  const own = inbox.find(w=>w.id===a)
+  assert.ok(own.lastChannelMessage>0)
+  assert.ok(own.lastMessage>=msg.data.id && own.lastMessage<expiredId)
+  assert.equal(own.agents.find(m=>m.id===first.id).identity.host,connection.host)
+  assert.equal(own.decisions[0].id,question.data.id)
+  assert.equal(inbox.find(w=>w.id===a).browsers,1)
+  assert.equal(inbox.find(w=>w.id===b).joins,1)
+  assert.equal((await send('POST','/decisions/'+question.data.id+'/answer',{token,headers,
+    body:{choice:1,revision:1,requestId:'manager-answer'}})).status,200)
+  assert.equal((await send('DELETE','/browsers/requests/'+sign.row.id,{token,headers})).status,200)
+  assert.equal((await send('POST','/requests/'+join.row.id,{token,headers:{'x-cohort-id':b},
+    body:{role:'member',verification:join.row.verification}})).status,200)
+  assert.equal((await send('GET','/state',{token:join.token})).data.role,'member')
+  assert.equal((await send('GET','/state',{cookie:sign.cookie})).status,401)
+  const browser = (await state(a)).data.browsers.find(v => v.current)
+  assert.equal((await send('DELETE', '/browsers/' + browser.id, { cookie, headers })).status, 200)
+  assert.equal((await state(a)).status, 401)
+  assert.equal((await state(b)).status, 200)
 })
 
 const digest = cookie => createHash('sha256').update(cookie.split('=')[1]).digest('hex')

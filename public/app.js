@@ -366,7 +366,18 @@ function channelPrompt({code,clientHash,expiresAt}) {
 function expiry(time) {
   return new Date(time).toLocaleTimeString([],{hour:'2-digit',minute:'2-digit',second:'2-digit'})
 }
-function showPrompt({text,short,expiresAt,channel,name},copied,trigger) {
+function showPrompt({text,short,expiresAt,channel,manager,name},copied,trigger) {
+  if (manager) {
+    show(copied?'Manager prompt copied':'Copy the Manager prompt',`
+      <p>Paste the prompt into a trusted local session. After approval it has full owner access to every workshop listed in the request.</p>
+      ${copied?'':'<textarea id="manual" readonly rows="5" aria-label="Manager prompt"></textarea>'}
+      <p>Or give the session this code before ${escape(expiry(expiresAt))}.</p>
+      <p class="pairing-code"><strong>${escape(short)}</strong></p>
+      <p>Match its verification code here before approving. Remove the Manager under Browsers in each workshop to revoke access.</p>
+      <button class="primary" data-action="cancel">Done</button>`,trigger)
+    if (!copied) { $('#manual').value=text; $('#manual').select() }
+    return
+  }
   if (channel) {
     show(copied?'Invitation copied':'Invite a coordinator',`
       <p>${workspace.channel.shared?'Your shared Coordinator Backchannel':`Coordinator Backchannel for <bdi><b>${escape(name)}</b></bdi>`}</p>
@@ -395,7 +406,12 @@ function showPrompt({text,short,expiresAt,channel,name},copied,trigger) {
     $('#manual').select()
   }
 }
-async function issue(version,channel) {
+async function issue(version,channel,manager) {
+  if (manager) {
+    const { code, clientHash, expiresAt } = await api('managers/code','POST',{})
+    const text = `Read ${site}/start and follow Manager connections. Connect as my Worker Elves Manager with code ${code}. Verify the client against SHA-256 ${clientHash}. Show me your verification code and wait for approval.`
+    return { text,short:code,manager,expiresAt }
+  }
   let source = workspace
   if (channel) {
     return {...channelPrompt(await api('channel/invite','POST',{})),channel,name:source.name}
@@ -424,7 +440,7 @@ async function invite(button) {
   button.setAttribute('aria-busy','true')
   try {
     const channel = button.dataset.action==='channel-invite'
-    const pending = issue(version,channel)
+    const pending = issue(version,channel,button.dataset.action==='connect-manager')
     let copied = false
     try {
       if (window.ClipboardItem && navigator.clipboard?.write) {
@@ -618,7 +634,8 @@ function renameControl(m) {
 }
 function agentLocation({ identity, model }) {
   if (!identity) return ''
-  return '<div class="meta agent-location">' + [identity.host, identity.harness, identity.model !== model && identity.model]
+  return '<div class="meta agent-location">' + [identity.host, identity.harness, identity.model !== model && identity.model,
+    identity.hint && 'Additional hint: ' + identity.hint]
     .filter(Boolean).map(value => '<bdi>' + escape(value) + '</bdi>').join(' · ') + '</div>'
 }
 function modelControl(m) {
@@ -772,6 +789,20 @@ function joinRequests() {
       <button class="link danger" data-action="deny" data-id="${escape(r.id)}">Deny</button></div>
     </li>`).join('')}</ul></section>`
 }
+function managerRequests() {
+  const requests = !demo && workspace.managerRequests?.filter(r=>r.expiresAt>Date.now())
+  if (!requests?.length) return ''
+  return `<section class="sheet requests"><h2>Manager access${notifyDot('Decision needed')}</h2>
+    <p>Check the verification code with your local session. Approving grants full owner access to the listed workshops.</p>
+    <ul>${requests.map(r=>`<li class="person" tabindex="-1" data-request-id="${escape(r.id)}">
+      <div><h3><bdi>${escape(r.name)}</bdi></h3>${agentLocation(r)}
+      <div>${r.workshops.map(name=>`<bdi>${escape(name ?? 'Workshop unavailable')}</bdi>`).join(', ')}</div>
+      <span class="meta">Expires at ${escape(expiry(r.expiresAt))}</span></div>
+      <strong>${escape(r.verification)}</strong>
+      <div class="flex"><button class="primary" data-action="approve-manager" data-id="${escape(r.id)}" data-verification="${escape(r.verification)}" ${r.workshops.includes(null)?'disabled':''}>Approve Manager</button>
+      <button class="link danger" data-action="deny-manager" data-id="${escape(r.id)}">Deny</button></div>
+    </li>`).join('')}</ul></section>`
+}
 function browserRequests() {
   if (demo || !workspace.browserRequests?.length) return ''
   return `<section class="sheet requests"><h2>Browser requests</h2>
@@ -840,7 +871,7 @@ function browserList() {
     const age = Math.floor((Date.now()-b.lastSeen)/60000)
     const when = b.current ? 'This browser' : age<1 ? 'Seen just now' : age<60 ? 'Seen '+age+' min ago' : 'Seen '+new Date(b.lastSeen).toLocaleDateString()
     return `<li class="person browser"><div><h3><bdi>${escape(browserName(b))}</bdi></h3>
-      <span class="meta">${when}</span></div>
+      <span class="meta">${when}</span>${agentLocation(b)}</div>
       <div class="agent-actions">${b.current?'<button class="link" data-action="rename-browser">Rename</button>':''}${several?`<button class="link danger" data-action="remove-browser" data-id="${escape(b.id)}">Remove</button>`:''}</div></li>`
   }).join('')
   return `<section class="sheet browsers"><h2>Browsers</h2>
@@ -880,6 +911,9 @@ function roster() {
     <div><strong>Pending ${escape(inv.role)} invitation</strong>
     <p class="meta">Expires at ${new Date(inv.expiresAt).toLocaleTimeString([],{hour:'2-digit',minute:'2-digit'})}</p></div>
     <button class="danger link" data-action="revoke" data-id="${escape(inv.id)}">Revoke</button></li>`).join('')
+  const manager = demo?'':`<section class="sheet manager"><h2>Manager</h2>
+    <p class="meta">Give a trusted local session owner access across your workshops. It can coordinate agents, resolve blockers and handle approvals under your instructions.</p>
+    <div class="channel-tools flex"><button class="pill" data-action="connect-manager">Connect Manager</button></div></section>`
   return `<section class="sheet"><h2>Agents</h2>
     ${!demo ? '<p class="meta">'+startHere+' Use the same prompt on every computer. '+(nextRole()==='member'
       ? 'Select Copy join prompt to invite more agents.'
@@ -888,7 +922,7 @@ function roster() {
     ${electionStatus()}
     ${rotationTools()}
     ${members.length ? '<ul>'+agentList(members)+'</ul>' : !workspace.requests.length ? '<p class="empty">Paste the prompt into a trusted coding agent. Join requests will appear here.</p>':''}
-    ${pending ? '<h3>Invitations</h3><ul>'+pending+'</ul>':''}</section>`+(extension?.panel() || '')+channelPanel()+browserList()+(extension?.footer?.() || '')+workspaceIdNote()
+    ${pending ? '<h3>Invitations</h3><ul>'+pending+'</ul>':''}</section>`+manager+(extension?.panel() || '')+channelPanel()+browserList()+(extension?.footer?.() || '')+workspaceIdNote()
 }
 // A stage is a named step inside one status. A card is in a stage only while it has that status.
 function stagesOf(status) {
@@ -1495,6 +1529,7 @@ function render() {
       ${showingCards?'<button class="primary" data-action="new">+ Add card</button>':''}
     </div></div>
     ${joinRequests()}
+    ${managerRequests()}
     ${browserRequests()}
     ${decisionCards()}
     ${!demo && showingCards && !workspace.members.length && !workspace.requests.length ? '<div class="nudge"><span>'+startHere+' Select Copy join prompt and paste it into each agent. Join requests will appear here.</span></div>':''}`
@@ -2207,13 +2242,14 @@ async function decide(button) {
   const list = () => [...container.querySelectorAll('.requests li')].filter(li=>li.querySelector(`[data-action="${action}"]`))
   const rowIndex = list().indexOf(button.closest('li'))
   const browser = action.endsWith('-browser')
-  const path = (browser?'browsers/requests/':'requests/')+encodeURIComponent(id)
+  const manager = action.endsWith('-manager')
+  const path = (manager?'managers/requests/':browser?'browsers/requests/':'requests/')+encodeURIComponent(id)
   const version = generation
   let ok = false
   busy = true
   requestId++
   try {
-    if (action.startsWith('approve')) await api(path,'POST',browser?{verification}:{role,verification})
+    if (action.startsWith('approve')) await api(path,'POST',browser||manager?{verification}:{role,verification})
     else await api(path,'DELETE')
     ok = true
   } finally {
@@ -2419,8 +2455,8 @@ async function action(button) {
       break
     }
     case 'settings': settings();break
-    case 'invite': await invite(button);break
-    case 'approve': case 'deny': case 'approve-browser': case 'deny-browser': await decide(button);break
+    case 'connect-manager': case 'invite': await invite(button);break
+    case 'approve-manager': case 'deny-manager': case 'approve': case 'deny': case 'approve-browser': case 'deny-browser': await decide(button);break
     case 'answer-decision': case 'cancel-decision': await handleDecision(button);break
     case 'write-decision': writeDecision(id);break
     case 'view-decision': viewDecision(id);break

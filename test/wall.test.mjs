@@ -35,6 +35,7 @@ const AUDITED_READ_ROUTES = Object.freeze([
   '/channel',
   '/channel/messages',
   '/feed',
+  '/manager',
 ])
 
 const MUTATION_ONLY_ROUTES = Object.freeze([
@@ -48,6 +49,8 @@ const MUTATION_ONLY_ROUTES = Object.freeze([
   '/channel/peers/:id',
   '/pairing',
   '/browsers/code',
+  '/managers/code',
+  '/managers/requests/:id',
   '/browsers/self',
   '/browsers/:id',
   '/recovery',
@@ -79,6 +82,7 @@ const PUBLIC_OR_BOOTSTRAP_ROUTES = Object.freeze([
   '/workspace',
   '/recover',
   '/channel/connect',
+  '/managers/requests',
 ])
 
 function readZipEntries(buf) {
@@ -736,6 +740,27 @@ test('Epic 1 Card 1: cross-workshop isolation wall blocks every GET route, searc
   assert.equal(feedLookupB.status, 200)
   assert.equal(feedLookupB.json.result, 'unknown')
   assertNoMarkers(feedLookupB.buf, markersB, 'feedA GET /feed?key=B')
+
+  exercised.add('/manager')
+  const managerToken = randomBytes(32).toString('base64url')
+  const offer = await req('POST','/managers/code',{cookie:wsA.cookie,cohort:wsA.id,body:{}})
+  const pairing = await req('POST','/managers/requests',{token:managerToken,body:{
+    name:'Forest',host:'desk',harness:'Terminal',code:offer.json.code
+  }})
+  assert.equal(pairing.status,201)
+  const admitManager = await req('POST','/managers/requests/'+pairing.json.id,{
+    cookie:wsA.cookie,cohort:wsA.id,body:{verification:pairing.json.verification}
+  })
+  assert.equal(admitManager.status,200)
+  const inbox = await req('GET','/manager',{token:managerToken})
+  assert.equal(inbox.status,200)
+  assertNoMarkers(inbox.buf,markersB,'Manager A inbox')
+  for (const path of ['/state','/messages','/channel/messages','/cloud/chat/messages']) {
+    const denied = await req('GET',path,{token:managerToken,cohort:wsB.id})
+    assert.equal(denied.status,401)
+    assertNoMarkers(denied.buf,markersB,'Manager A cannot select B')
+  }
+  assert.equal((await req('GET','/manager',{token:wsA.coord.token})).status,401)
 
   for (const r of AUDITED_READ_ROUTES) {
     assert.ok(exercised.has(r), `Audited read route ${r} was not exercised by wall test`)
