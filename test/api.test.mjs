@@ -9238,3 +9238,159 @@ test('held member watch wakes once per card when 5 minutes end without looping a
   assert.ok(watchMed < 25, `watch on 3000 cards should stay fast (<25ms median), got ${watchMed.toFixed(2)}ms`)
   assert.ok(guardMed < 250, `member guard/state on 3000 cards should stay fast (<250ms median), got ${guardMed.toFixed(2)}ms`)
 })
+
+test('working cards enforce real progress every 15m across passive watches, coordinators, drains, multiple working cards, and upgrade backfill', async t => {
+  let shift = 0
+  const realNow = Date.now.bind(Date)
+  t.mock.method(Date, 'now', () => realNow() + shift)
+  const { send, workspace, enroll, reopen, dbPath } = await setup(t)
+  const cookie = await workspace()
+  const lead = await enroll(cookie, 'Lead', 'coordinator')
+  const worker = await enroll(cookie, 'Worker')
+  const state = async who => (await send('GET', '/state', who)).data
+  const secretTitle = 'SecretWorkingProgressTitle-991'
+
+  // Establish initial direct contact so routine 2h watch check-in is not due.
+  await send('GET', '/messages?watch=1', worker)
+  await send('POST', '/messages', { ...lead, body: { to: worker.id, body: 'Start assigned work' } })
+  await send('GET', '/messages', worker)
+  assert.deepEqual((await state(lead)).guard.issues, [])
+
+  const card1 = (await send('POST', '/cards', { ...lead, body: { title: secretTitle, status: 'working', assignee: worker.id } })).data
+  const card2 = (await send('POST', '/cards', { ...lead, body: { title: 'Second working card', status: 'working', assignee: worker.id } })).data
+
+  // Multiple working cards on one member all surface in memberGuard.
+  assert.deepEqual((await state(worker)).memberGuard.issues, [
+    { action: 'workCard', cardId: card1.id },
+    { action: 'workCard', cardId: card2.id },
+  ])
+  // Move card2 back to ready to focus stall checks on card1 first.
+  await send('PATCH', '/cards/' + card2.id, { ...worker, body: { revision: card2.revision, status: 'ready' } })
+
+  // Seed a cloud working card to verify cloud workers stay excluded from card_progress.
+  const wsId = (await state({ cookie })).workspaceId
+  const cloudId = crypto.randomUUID()
+  const cloudCardId = crypto.randomUUID()
+  reopen(() => {
+    const db = new DatabaseSync(dbPath)
+    const oldTs = Date.now() - 40 * 60_000
+    db.prepare("INSERT INTO members(id,workspace,name,role,lastSeen,lastWatch,lastRead,digest) VALUES(?,?,?,'cloud',?,?,?,?)")
+      .run(cloudId, wsId, 'CloudSlot', oldTs, oldTs, oldTs, fresh())
+    db.prepare(`INSERT INTO cards(id,workspace,title,description,status,assignee,dependsOn,revision,evidence,"commit")
+      VALUES(?,?,?,'','working',?,'[]',1,'','')`).run(cloudCardId, wsId, 'CloudTask', cloudId)
+    db.close()
+  })
+
+  let leadCursor = (await send('GET', '/messages?after=0', lead)).data.messages.at(-1)?.id || 0
+  let workerCursor = (await send('GET', '/messages?after=0', worker)).data.messages.at(-1)?.id || 0
+
+  // Passive watch/read polls keep lastWatch fresh (so card_silence never fires), and repeating/clearing
+  // activity does NOT reset progress.
+  shift += 5 * 60_000
+  await send('GET', `/messages?after=${workerCursor}&watch=1`, worker)
+  shift += 5 * 60_000
+  await send('GET', `/messages?after=${workerCursor}&watch=1`, worker)
+  await send('PATCH', '/cards/' + card1.id, { ...worker, body: { revision: card1.revision, activity: '' } })
+  shift += 4 * 60_000 + 59_000
+  await send('GET', `/messages?after=${workerCursor}&watch=1`, worker)
+  assert.equal((await state(lead)).guard.stalledWorking, undefined)
+  assert.deepEqual((await state(lead)).guard.issues, [])
+
+  // guard=1 read must never write nudgedAt or create hidden stall alerts even past 15m.
+  shift += 2000
+  const guardOnly = (await send('GET', '/messages?after=0&guard=1', lead)).data
+  assert.equal(guardOnly.messages.filter(m => m.body.includes(card1.id)).length, 0)
+  {
+    const db = new DatabaseSync(dbPath)
+    assert.equal(db.prepare('SELECT nudgedAt FROM card_progress WHERE card=?').get(card1.id).nudgedAt, null)
+    db.close()
+  }
+
+  // At 15m01s: coordinator guard surfaces stalledWorking + backward-compatible checkIn (even while watching!).
+  const leadGuard15 = (await state(lead)).guard
+  assert.deepEqual(leadGuard15.stalledWorking, [card1.id])
+  assert.deepEqual(leadGuard15.issues, [{ memberId: worker.id, action: 'checkIn' }])
+
+  // Watch wakes BOTH worker and coordinator once with card ID and NO secret title; no replyRequired; no cloud alert.
+  const leadWatch15 = (await send('GET', `/messages?after=${leadCursor}&watch=1`, lead)).data
+  const leadAlerts1 = leadWatch15.messages.filter(m => m.from === 'owner' && m.body.includes(card1.id))
+  assert.equal(leadAlerts1.length, 1)
+  assert.ok(!leadAlerts1[0].body.includes(secretTitle), 'stall alert must never leak card title')
+  assert.equal(leadWatch15.replyRequired, undefined)
+  assert.equal(leadWatch15.messages.filter(m => m.body.includes(cloudCardId)).length, 0)
+  leadCursor = leadWatch15.messages.at(-1).id
+
+  const workerRead15 = (await send('GET', `/messages?after=${workerCursor}`, worker)).data
+  const workerAlerts1 = workerRead15.messages.filter(m => m.from === 'owner' && m.body.includes(card1.id))
+  assert.equal(workerAlerts1.length, 1)
+  assert.ok(!workerAlerts1[0].body.includes(secretTitle))
+  workerCursor = workerRead15.messages.at(-1).id
+
+  // Repeated watches in the same 15m window do not spam duplicate alerts.
+  const leadRepeat = (await send('GET', `/messages?after=${leadCursor}&watch=1`, lead)).data
+  assert.equal(leadRepeat.messages.filter(m => m.body.includes(card1.id)).length, 0)
+
+  // Direct coordinator check-in clears checkIn for this 15m cycle while stalledWorking remains.
+  await send('POST', '/messages', { ...lead, body: { to: worker.id, body: 'Progress check on ' + card1.id } })
+  assert.deepEqual((await state(lead)).guard.issues, [])
+  assert.deepEqual((await state(lead)).guard.stalledWorking, [card1.id])
+  workerCursor = (await send('GET', `/messages?after=${workerCursor}`, worker)).data.messages.at(-1).id
+
+  // Still zero progress at 30m: re-alerts BOTH worker and coordinator and re-triggers checkIn, even if draining.
+  assert.equal((await send('POST', '/rotation', { cookie, headers: { 'x-cohort-id': wsId }, body: { memberId: worker.id, draining: true } })).status, 200)
+  shift += 15 * 60_000
+  await send('GET', `/messages?after=${workerCursor}&watch=1`, worker)
+  assert.deepEqual((await state(lead)).guard.issues, [{ memberId: worker.id, action: 'checkIn' }])
+  const leadWatch30 = (await send('GET', `/messages?after=${leadCursor}&watch=1`, lead)).data
+  assert.equal(leadWatch30.messages.filter(m => m.from === 'owner' && m.body.includes(card1.id)).length, 1)
+  leadCursor = leadWatch30.messages.at(-1).id
+  const workerWatch30 = (await send('GET', `/messages?after=${workerCursor}`, worker)).data
+  assert.equal(workerWatch30.messages.filter(m => m.from === 'owner' && m.body.includes(card1.id)).length, 1)
+  workerCursor = workerWatch30.messages.at(-1).id
+
+  // Distinct non-empty activity note resets progress and clears stalledWorking + checkIn!
+  const act1 = await send('PATCH', '/cards/' + card1.id, { ...worker, body: { revision: card1.revision, activity: 'Running focused test suite' } })
+  assert.equal(act1.status, 200)
+  assert.equal((await state(lead)).guard.stalledWorking, undefined)
+  assert.deepEqual((await state(lead)).guard.issues, [])
+
+  // Repeating identical activity note 10m later must NOT refresh progress (so 5m later it stalls again).
+  shift += 10 * 60_000
+  assert.equal((await send('PATCH', '/cards/' + card1.id, { ...worker, body: { revision: card1.revision, activity: 'Running focused test suite' } })).status, 200)
+  shift += 5 * 60_000 + 1000
+  assert.deepEqual((await state(lead)).guard.stalledWorking, [card1.id])
+
+  // Moving card1 to review clears card_progress cleanly.
+  assert.equal((await send('PATCH', '/cards/' + card1.id, { ...worker, body: { revision: card1.revision, status: 'review', evidence: 'Verified' } })).status, 200)
+  assert.equal((await state(lead)).guard.stalledWorking, undefined)
+  assert.equal((await send('POST', '/rotation', { cookie, headers: { 'x-cohort-id': wsId }, body: { memberId: worker.id, draining: false } })).status, 200)
+
+  // Coordinator holding its own working card: held watch clamps holdMs and wakes right at 15m!
+  const leadCard = (await send('POST', '/cards', { ...lead, body: { title: 'LeadOwnSecretTitle', status: 'working', assignee: lead.id } })).data
+  const preEvents = (await send('GET', '/messages?after=0&watch=1', lead)).data
+  const afterEvent = preEvents.events?.at(-1)?.id || 0
+  if (afterEvent) await send('GET', `/messages?after=0&watch=1&afterEvent=${afterEvent}`, lead)
+  leadCursor = (await send('GET', '/messages?after=0', lead)).data.messages.at(-1)?.id || 0
+  shift += 15 * 60_000 - 30
+  const tStart = performance.now()
+  const leadWoke = await send('GET', `/messages?after=${leadCursor}&watch=1&wait=5000&afterEvent=${afterEvent}`, lead)
+  const elapsed = performance.now() - tStart
+  assert.equal(leadWoke.status, 200)
+  assert.equal(leadWoke.data.held, true)
+  assert.ok(elapsed < 1500, `held watch should wake near 15m progress boundary, took ${elapsed.toFixed(1)}ms`)
+  const leadSelfAlerts = leadWoke.data.messages.filter(m => m.from === 'owner' && m.body.includes(leadCard.id))
+  assert.equal(leadSelfAlerts.length, 1)
+  assert.ok(!leadSelfAlerts[0].body.includes('LeadOwnSecretTitle'))
+  assert.deepEqual((await state(lead)).guard.stalledWorking, [leadCard.id])
+
+  // Upgrade backfill restores card_progress from max(card_activity.at, card_changes.at) on reopen.
+  const backfilledTs = Date.now() - 20 * 60_000
+  reopen(() => {
+    const db = new DatabaseSync(dbPath)
+    db.prepare('DELETE FROM card_progress WHERE card=?').run(leadCard.id)
+    db.prepare('INSERT OR REPLACE INTO card_activity(card,text,at) VALUES(?,?,?)').run(leadCard.id, 'Old step', backfilledTs)
+    db.prepare('UPDATE card_changes SET at=? WHERE card=?').run(backfilledTs - 60_000, leadCard.id)
+    db.close()
+  })
+  assert.deepEqual((await state(lead)).guard.stalledWorking, [leadCard.id])
+})

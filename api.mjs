@@ -14,6 +14,7 @@ const retention = 30 * day
 // passes the role each time one of two agents is busy.
 const coordinatorTimeout = 15 * minute
 const unattendedTimeout = 15 * minute
+const workingProgressTimeout = 15 * minute
 const votingWindow = 30_000
 // Members can keep a board active while its owner is away. Keep the
 // existing browser credential lifetime independent of server-side expiry.
@@ -438,6 +439,19 @@ const schema = `
   CREATE TRIGGER IF NOT EXISTS clear_card_activity AFTER UPDATE OF status, assignee ON cards
     WHEN OLD.status='working' AND (NEW.status<>'working' OR NEW.assignee<>OLD.assignee) BEGIN
     DELETE FROM card_activity WHERE card=NEW.id;
+  END;
+  -- Last real progress on each Working card (entry, edits, evidence, commit, or distinct non-empty activity),
+  -- independent of passive watch/read heartbeats, so stalled Working cards are surfaced and nudged every 15 minutes.
+  CREATE TABLE IF NOT EXISTS card_progress (
+    card TEXT PRIMARY KEY REFERENCES cards(id) ON DELETE CASCADE ON UPDATE CASCADE,
+    member TEXT NOT NULL,
+    at INTEGER NOT NULL,
+    nudgedAt INTEGER
+  );
+  CREATE INDEX IF NOT EXISTS card_progress_by_member ON card_progress(member);
+  CREATE TRIGGER IF NOT EXISTS clear_card_progress AFTER UPDATE OF status, assignee ON cards
+    WHEN OLD.status='working' AND (NEW.status<>'working' OR NEW.assignee<>OLD.assignee) BEGIN
+    DELETE FROM card_progress WHERE card=NEW.id;
   END;
   -- Optional card classification outside cards so traits never alter card revision or board layout.
   CREATE TABLE IF NOT EXISTS card_traits (
@@ -1701,6 +1715,21 @@ function idleMembers(db, workspace, coordinator, now) {
 
 function coordinatorGuard(db, workspace, coordinator, now, root, activeServiceId = null) {
   const issues = []
+  const stalledRows = db.prepare(`SELECT c.id AS card, m.id AS member, m.role AS role, p.at AS progressAt
+    FROM cards c
+    JOIN current_members m ON m.id=c.assignee AND m.workspace=c.workspace
+    JOIN card_progress p ON p.card=c.id AND p.member=m.id
+    WHERE c.workspace=? AND c.status='working' AND m.role IN ('member','coordinator')
+      AND p.at<=?
+    ORDER BY p.at ASC, c.rowid ASC`).all(workspace, now - workingProgressTimeout)
+  const stalledMemberDue = new Map()
+  for (const row of stalledRows) {
+    if (row.role !== 'member') continue
+    const cycles = Math.floor((now - row.progressAt) / workingProgressTimeout)
+    const dueAt = row.progressAt + cycles * workingProgressTimeout
+    const prev = stalledMemberDue.get(row.member)
+    if (prev === undefined || dueAt > prev) stalledMemberDue.set(row.member, dueAt)
+  }
   const members = db.prepare(`SELECT m.id,m.lastWatch,m.lastRead,c.contacted,c.pending,c.firstId,c.opened,
       msg.id IS NULL AS expired,
       (c.firstId IS NOT NULL AND firstMsg.id IS NULL) AS firstPruned,
@@ -1714,12 +1743,18 @@ function coordinatorGuard(db, workspace, coordinator, now, root, activeServiceId
     if (pending) issues.push({ memberId:id, action:expired ? 'askToResend' : 'reply',
       messageId:pending, waitingSeconds:Math.max(0, Math.floor((now - opened) / 1000)),
       ...(!expired && firstPruned ? { historyPruned: true } : {}) })
-    if (draining) continue
-    const watching = lastWatch !== null && now - lastWatch <= 30_000
-    const reading = lastRead !== null && now - lastRead <= 15 * minute
-    if (!watching && !reading) continue
-    if (contacted === null || now - contacted >= (watching ? 2 * hour : 30 * minute)) {
-      issues.push({ memberId:id, action:watching ? 'checkIn' : 'restartWatch' })
+    let prompted = false
+    if (!draining) {
+      const watching = lastWatch !== null && now - lastWatch <= 30_000
+      const reading = lastRead !== null && now - lastRead <= 15 * minute
+      if ((watching || reading) && (contacted === null || now - contacted >= (watching ? 2 * hour : 30 * minute))) {
+        issues.push({ memberId:id, action:watching ? 'checkIn' : 'restartWatch' })
+        prompted = true
+      }
+    }
+    const stalledDue = stalledMemberDue.get(id)
+    if (!prompted && stalledDue !== undefined && (contacted === null || contacted < stalledDue)) {
+      issues.push({ memberId:id, action:'checkIn' })
     }
   }
   const serviceIssues = []
@@ -1741,10 +1776,12 @@ function coordinatorGuard(db, workspace, coordinator, now, root, activeServiceId
       })
     }
   }
+  const stalledWorking = stalledRows.map(row => row.card)
   return {
     instruction: `${coordinatorRoutine} Before ending each turn, run node elf.mjs guard with your coordinator profile. See ${root}/start for the verified client and how to resolve issues.`,
     issues,
     ...(serviceIssues.length ? { serviceIssues } : {}),
+    ...(stalledWorking.length ? { stalledWorking } : {}),
   }
 }
 
@@ -1771,11 +1808,13 @@ function memberGuard(db, workspace, memberId, now, own, root) {
     WHERE c.workspace=? AND c.assignee=? AND c.status IN ('working','ready')
     ORDER BY CASE c.status WHEN 'working' THEN 0 ELSE 1 END, c.rowid`).all(workspace, memberId)
   const drainCards = own?.status === 'draining' ? new Set(own.cards) : null
-  const activeCard = assigned.find(c =>
-    (c.status === 'working' && (!drainCards || drainCards.has(c.id))) ||
-    (c.status === 'ready' && c.ready && (!own || (drainCards && drainCards.has(c.id)))))
-  if (activeCard) {
-    issues.push({ action: 'workCard', cardId: activeCard.id })
+  const activeWorking = assigned.filter(c => c.status === 'working' && (!drainCards || drainCards.has(c.id)))
+  const activeReady = activeWorking.length ? null
+    : assigned.find(c => c.status === 'ready' && c.ready && (!own || (drainCards && drainCards.has(c.id))))
+  if (activeWorking.length) {
+    for (const c of activeWorking) issues.push({ action: 'workCard', cardId: c.id })
+  } else if (activeReady) {
+    issues.push({ action: 'workCard', cardId: activeReady.id })
   } else if (!own) {
     const { coordinator: syncedLead } = syncFreeMembers(db, workspace, now)
     const pullOffer = offeredSelfPullCard(db, workspace, memberId, now, syncedLead)
@@ -2089,8 +2128,17 @@ function changeCard(db, workspace, actor, method, id, input, url, now = Date.now
       if (summary) unchanged.review = summary
       return unchanged
     }
-    if (nextActivity) db.prepare('INSERT OR REPLACE INTO card_activity(card,text,at) VALUES(?,?,?)').run(existing.id, nextActivity, now)
-    else db.prepare('DELETE FROM card_activity WHERE card=?').run(existing.id)
+    if (nextActivity) {
+      db.prepare('INSERT OR REPLACE INTO card_activity(card,text,at) VALUES(?,?,?)').run(existing.id, nextActivity, now)
+      const owner = existing.assignee
+        ? db.prepare('SELECT role FROM members WHERE workspace=? AND id=?').get(workspace, existing.assignee)
+        : null
+      if (owner && (owner.role === 'member' || owner.role === 'coordinator')) {
+        db.prepare(`INSERT INTO card_progress(card,member,at,nudgedAt) VALUES(?,?,?,NULL)
+          ON CONFLICT(card) DO UPDATE SET member=excluded.member,at=excluded.at,nudgedAt=NULL`)
+          .run(existing.id, existing.assignee, now)
+      }
+    } else db.prepare('DELETE FROM card_activity WHERE card=?').run(existing.id)
     const updated = { ...existing, activity: nextActivity, activityAt: nextActivity ? now : null }
     const { summary } = loadCardReviews(db, workspace, updated)
     if (summary) updated.review = summary
@@ -2278,6 +2326,23 @@ function changeCard(db, workspace, actor, method, id, input, url, now = Date.now
     }
   } else {
     db.prepare('DELETE FROM card_activity WHERE card=?').run(card.id)
+  }
+  if (card.status === 'working' && assignee && (assignee.role === 'member' || assignee.role === 'coordinator')) {
+    const meaningfulChange = !continuingWork ||
+      card.evidence !== existing.evidence ||
+      card.commit !== existing.commit ||
+      card.description !== existing.description ||
+      card.title !== existing.title ||
+      (stage?.id ?? null) !== (existing.stage ?? null) ||
+      (Boolean(card.activity) && card.activity !== existing.activity) ||
+      JSON.stringify(card.dependsOn) !== JSON.stringify(existing.dependsOn)
+    if (meaningfulChange) {
+      db.prepare(`INSERT INTO card_progress(card,member,at,nudgedAt) VALUES(?,?,?,NULL)
+        ON CONFLICT(card) DO UPDATE SET member=excluded.member,at=excluded.at,nudgedAt=NULL`)
+        .run(card.id, card.assignee, now)
+    }
+  } else {
+    db.prepare('DELETE FROM card_progress WHERE card=?').run(card.id)
   }
   if (reviewRequired) db.prepare('INSERT OR IGNORE INTO card_review_policy(card) VALUES(?)').run(card.id)
   else db.prepare('DELETE FROM card_review_policy WHERE card=?').run(card.id)
@@ -3137,6 +3202,16 @@ export function createApi({ dbPath, origin, basePath, trustProxy = false, client
     SELECT c.id FROM cards c
     WHERE c.status<>'done' AND c.assignee<>'' AND c.assignee<>'cloud'
       AND (SELECT cc.actor FROM card_changes cc WHERE cc.card=c.id AND cc.assignee IS NOT NULL ORDER BY cc.id DESC LIMIT 1)='Owner';`)
+  db.prepare(`INSERT OR IGNORE INTO card_progress(card, member, at)
+    SELECT c.id, c.assignee,
+      coalesce(
+        nullif(max(coalesce(ca.at, 0), coalesce((SELECT max(cc.at) FROM card_changes cc WHERE cc.card=c.id), 0)), 0),
+        ?
+      )
+    FROM cards c
+    JOIN members m ON m.id=c.assignee AND m.workspace=c.workspace
+    LEFT JOIN card_activity ca ON ca.card=c.id
+    WHERE c.status='working' AND m.role IN ('member','coordinator')`).run(Date.now())
   db.exec(`INSERT OR IGNORE INTO member_history(workspace, member, name) SELECT workspace, id, name FROM members;
     INSERT OR IGNORE INTO member_history(workspace, member, name)
       SELECT workspace, reviewerId, reviewer FROM card_reviews ORDER BY createdAt DESC, rowid DESC;`)
@@ -4993,6 +5068,7 @@ export function createApi({ dbPath, origin, basePath, trustProxy = false, client
       remember(workspace, removed.digest)
       run('DELETE FROM invites WHERE workspace=? AND issuer=?', workspace, memberId)
       run('DELETE FROM card_silence WHERE member=?', memberId)
+      run('DELETE FROM card_progress WHERE member=?', memberId)
       const blockedCards = db.prepare("SELECT id, revision + 1 AS revision FROM cards WHERE workspace=? AND assignee=? AND status='working'").all(workspace, memberId)
       run("DELETE FROM watch_events WHERE workspace=? AND card IN (SELECT id FROM cards WHERE workspace=? AND assignee=? AND status IN ('working','review'))", workspace, workspace, memberId)
       run(`UPDATE cards SET assignee='',revision=revision+1,
@@ -5269,6 +5345,52 @@ export function createApi({ dbPath, origin, basePath, trustProxy = false, client
               }
             }
           }
+          if (!review) {
+            const progressCutoff = stamp - workingProgressTimeout
+            const stalledDue = isLead
+              ? db.prepare(`SELECT c.id AS card, m.id AS member, m.role AS role, p.at AS progressAt
+                  FROM cards c
+                  JOIN current_members m ON m.id=c.assignee AND m.workspace=c.workspace
+                  JOIN card_progress p ON p.card=c.id AND p.member=m.id
+                  WHERE c.workspace=? AND c.status='working' AND m.role IN ('member','coordinator')
+                    AND p.at<=? AND (p.nudgedAt IS NULL OR p.nudgedAt<=?)
+                  ORDER BY p.at ASC, c.rowid ASC`).all(currentActor.workspace, progressCutoff, progressCutoff)
+              : db.prepare(`SELECT c.id AS card, m.id AS member, m.role AS role, p.at AS progressAt
+                  FROM cards c
+                  JOIN current_members m ON m.id=c.assignee AND m.workspace=c.workspace
+                  JOIN card_progress p ON p.card=c.id AND p.member=m.id
+                  WHERE c.workspace=? AND c.status='working' AND m.id=? AND m.role='member'
+                    AND p.at<=? AND (p.nudgedAt IS NULL OR p.nudgedAt<=?)
+                  ORDER BY p.at ASC, c.rowid ASC`).all(currentActor.workspace, currentActor.id, progressCutoff, progressCutoff)
+            if (stalledDue.length) {
+              const leadId = isLead ? currentActor.id
+                : (query("SELECT id FROM members WHERE workspace=? AND role='coordinator'", currentActor.workspace)?.id ?? null)
+              let wokeOther = false
+              for (const row of stalledDue) {
+                const claimed = run(`UPDATE card_progress SET nudgedAt=?
+                  WHERE card=? AND member=? AND at=? AND (nudgedAt IS NULL OR nudgedAt<=?)`,
+                  stamp, row.card, row.member, row.progressAt, progressCutoff)
+                if (!claimed.changes) continue
+                const mins = Math.max(15, Math.floor((stamp - row.progressAt) / minute))
+                run(`INSERT INTO messages(id,workspace,sender,recipient,body,createdAt) VALUES(?,?,'owner',?,?,?)`,
+                  messageId('messages', currentActor.workspace), currentActor.workspace, row.member,
+                  `Card ${row.card} has been In progress (working) with no recorded progress for ${mins} minutes. Agents are banned from holding working cards without active progress: work it now and record a concrete activity, evidence, commit, or status update, or return it to ready immediately.`,
+                  stamp)
+                if (row.member !== currentActor.id) wokeOther = true
+                if (row.role === 'member' && leadId) {
+                  const recentSilence = query('SELECT 1 FROM card_silence WHERE card=? AND at>?', row.card, progressCutoff)
+                  if (!recentSilence) {
+                    run(`INSERT INTO messages(id,workspace,sender,recipient,body,createdAt) VALUES(?,?,'owner',?,?,?)`,
+                      messageId('messages', currentActor.workspace), currentActor.workspace, leadId,
+                      `Card ${row.card} has been In progress (working) under ${row.member} with no recorded progress for ${mins} minutes. Holding working cards without active progress is banned: check progress now, force active work, return it to ready, or reassign it.`,
+                      stamp)
+                    if (leadId !== currentActor.id) wokeOther = true
+                  }
+                }
+              }
+              if (wokeOther) markWake(currentActor.workspace)
+            }
+          }
           if (watching && !serviceWatch && activeServiceId) {
             if (run(`UPDATE service_coordination SET reminded=firstId
               WHERE coordinator=? AND service=? AND pending IS NOT NULL AND seen=pending
@@ -5425,6 +5547,14 @@ export function createApi({ dbPath, origin, basePath, trustProxy = false, client
             if (oldestWorking !== null && oldestWorking !== undefined) {
               holdMs = Math.min(holdMs, Math.max(0, oldestWorking + 15 * minute - now))
             }
+            const nextProgressDue = query(`SELECT min(max(p.at, coalesce(p.nudgedAt, 0))) + ? AS due
+              FROM cards c JOIN current_members m ON m.id=c.assignee AND m.workspace=c.workspace
+              JOIN card_progress p ON p.card=c.id AND p.member=m.id
+              WHERE c.workspace=? AND c.status='working' AND m.role IN ('member','coordinator')`,
+              workingProgressTimeout, workspace)?.due
+            if (nextProgressDue !== null && nextProgressDue !== undefined) {
+              holdMs = Math.min(holdMs, Math.max(0, nextProgressDue - now))
+            }
           }
           if (leader && !serviceWatch) {
             const activeServiceId = activeService(workspace)
@@ -5437,6 +5567,13 @@ export function createApi({ dbPath, origin, basePath, trustProxy = false, client
             }
           }
           if (!leader) {
+            const ownProgressDue = query(`SELECT min(max(p.at, coalesce(p.nudgedAt, 0))) + ? AS due
+              FROM cards c JOIN card_progress p ON p.card=c.id AND p.member=c.assignee
+              WHERE c.workspace=? AND c.assignee=? AND c.status='working'`,
+              workingProgressTimeout, workspace, actor.id)?.due
+            if (ownProgressDue !== null && ownProgressDue !== undefined) {
+              holdMs = Math.min(holdMs, Math.max(0, ownProgressDue - now))
+            }
             const freeRow = query('SELECT since FROM member_free_since WHERE member=?', actor.id)
             if (freeRow) {
               const pullAt = freeRow.since + selfPullDelay

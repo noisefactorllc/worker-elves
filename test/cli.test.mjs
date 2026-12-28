@@ -2228,3 +2228,53 @@ test('unchanged installed elf.mjs client accepts 5-minute self-pull workCard gua
     assert.equal(takenCard.status, 'working')
     assert.equal(takenCard.evidence, 'taken by River, no card was handed out for 5 minutes')
 })
+
+test('guide bans holding working cards without progress and coordinator guard validates stalledWorking', async t => {
+    const { guide, coordinatorRoutine, memberRoutine, wrapUp } = await import('../guide.mjs')
+    const text = guide('https://example.org/office')
+    for (const surface of [coordinatorRoutine, memberRoutine, text]) {
+        assert.match(surface, /Every In progress \(working\) card must be actively worked/i)
+        assert.match(surface, /banned from holding .*working card/i)
+    }
+    assert.match(wrapUp, /Actively work every underway working card without holding it idle/)
+    assert.ok(text.includes('stalledWorking'))
+
+    const { run, enroll, replies } = await fixture(t)
+    await enroll(undefined, true, 'lead')
+    const profile = ['--profile', 'lead']
+    const base = {
+        id: 'agent-a', role: 'coordinator',
+        members: [{ id: 'agent-a', role: 'coordinator' }, { id: 'agent-b', role: 'member' }],
+        cards: [
+            { id: 'card-member', status: 'working', assignee: 'agent-b' },
+            { id: 'card-self', status: 'working', assignee: 'agent-a' },
+        ],
+    }
+    // Stalled member card surfaces in stalledWorking alongside checkIn (exit 2).
+    replies.set('/elves/api/state', () => ({ status: 200, data: {
+        ...base, guard: { issues: [{ memberId: 'agent-b', action: 'checkIn' }], stalledWorking: ['card-member', 'card-member'] }
+    } }))
+    assert.deepEqual(await run(['guard', ...profile], '', 2), {
+        clear: false,
+        issues: [{ memberId: 'agent-b', action: 'checkIn' }],
+        stalledWorking: ['card-member'],
+    })
+
+    // Coordinator's own stalled working card emits workCard (exit 2) even when guard.issues is empty.
+    replies.set('/elves/api/state', () => ({ status: 200, data: {
+        ...base, guard: { issues: [], stalledWorking: ['card-self'] }
+    } }))
+    assert.deepEqual(await run(['guard', ...profile], '', 2), {
+        clear: false,
+        issues: [{ action: 'workCard', cardId: 'card-self' }],
+        stalledWorking: ['card-self'],
+    })
+
+    // Invalid stalledWorking entries are rejected locally (exit 1).
+    for (const bad of ['card-self', ['bad id'], Array.from({ length: 201 }, (_, i) => 'c' + i)]) {
+        replies.set('/elves/api/state', () => ({ status: 200, data: {
+            ...base, guard: { issues: [], stalledWorking: bad }
+        } }))
+        assert.match((await run(['guard', ...profile], '', false)).error, /Invalid guard stalled cards/)
+    }
+})

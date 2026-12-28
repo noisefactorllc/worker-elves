@@ -550,9 +550,22 @@ async function state(session, guard, page, brief = false) {
             return { cardId, phase, agents: cleanAgents }
         })
     }
+    let stalledWorking
+    if (result.guard.stalledWorking !== undefined) {
+        requireThat(Array.isArray(result.guard.stalledWorking) && result.guard.stalledWorking.length <= 200 &&
+            result.guard.stalledWorking.every(id => identifier(id)), 'Invalid guard stalled cards.')
+        stalledWorking = [...new Set(result.guard.stalledWorking)]
+        for (const cardId of stalledWorking) {
+            const card = cards.find(c => c.id === cardId)
+            if (card?.status === 'working' && card.assignee === session.id) {
+                actions.push({ action: 'workCard', cardId })
+            }
+        }
+    }
     const reminders = {
         ...(unassignedReady.length ? {unassignedReady} : {}),
         ...(inReview.length ? {inReview} : {}),
+        ...(stalledWorking?.length ? {stalledWorking} : {}),
         ...(unackedDecisions.length ? {unackedDecisions} : {}),
         ...(advice?.length ? {advice} : {}),
     }
