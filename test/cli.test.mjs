@@ -1372,6 +1372,9 @@ test('the guide tells the coordinator to use stages for a step that no status na
 test('the guide gives the workshop working procedure for decisions, review, reports, shared machines and delegation', async () => {
     const { guide } = await import('../guide.mjs')
     const text = guide('https://example.org/office')
+    const hosted = guide('https://example.org/office', 'Hosted workshops')
+    assert.doesNotMatch(hosted, /Concierge/)
+    assert.match(hosted, /GET cloud\/chat\/messages/)
     const sections = text.split('\n').filter(line => line && !/^[ •]/.test(line) && line.length < 60)
     for (const title of ['Set your goal', 'Who decides', 'Report with evidence', 'Share machines and service quotas', 'Delegate to a subagent']) {
         assert.ok(sections.includes(title), title)

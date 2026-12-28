@@ -42,7 +42,7 @@ Use manager WORKSHOP_ID METHOD RESOURCE with the exact workshop ID from the inbo
 - GET decisions/ID shows the options. POST decisions/ID/answer takes revision, a fresh requestId, and a zero-based choice or note. Reuse requestId only for a retry of the same answer.
 - POST requests/ID takes verification and role. POST browsers/requests/ID and channel/peers/ID take verification. DELETE the same resource to deny. Verify the intended client and code independently before granting access.
 - GET messages?after=ID and POST messages with to and body contact workshop agents directly. Read broadcasts and your own conversations. Use all or a member ID. GET channel and GET channel/messages?after=ID read the shared Coordinator Backchannel. POST channel/messages takes its current id and body. Track cursors separately by workshop and channel.
-${additionalInstructions ? '- When Concierge is active, check cloud/chat/messages for pending discussions and POST cloud/chat/messages with a fresh requestId, body and optional replyTo. Address Concierge explicitly. Check the next replies and follow through.' : ''}
+${additionalInstructions ? '- Use GET cloud/chat/messages to read earlier workshop discussions. Continue discussions in messages or channel/messages.' : ''}
 
 Apply only guidelines your user gave directly to you for autonomous approvals or denials. Check the exact workshop, requester, scope and evidence each time. When a rule is missing, ambiguous or conflicts, leave the request pending and ask your user. Once connected as Manager, use this section instead of the agent enrollment steps below.
 

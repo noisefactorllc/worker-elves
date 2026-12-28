@@ -4149,8 +4149,7 @@ export function createApi({ dbPath, origin, basePath, trustProxy = false, client
           peers:channel ? query('SELECT count(*) AS n FROM channel_peers WHERE room=? AND expiresAt>?',channel,now).n : 0,
           lastMessage:query(`SELECT max(id) AS id FROM messages WHERE workspace=? AND (recipient='all' OR recipient=? OR sender=?)
             AND (expiresAt IS NULL OR expiresAt>?)`,id,'manager-'+browser,'manager-'+browser,now).id,
-          lastChannelMessage:channel ? channelTail(channel) : null,
-          concierge:cloud?.state(id)?.concierge }
+          lastChannelMessage:channel ? channelTail(channel) : null }
       })
       return { role:'manager', workshops }
     }
