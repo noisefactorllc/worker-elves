@@ -3384,6 +3384,23 @@ export function createApi({ dbPath, origin, basePath, trustProxy = false, client
     }
     return card
   }
+  function rotationMessage(workspace, to, body, now) {
+    // Owner messages wake the Backchannel without consuming maintenance notice slots.
+    db.prepare(`INSERT INTO messages(id,workspace,sender,recipient,body,createdAt)
+      VALUES(?,?,'owner',?,?,?)`).run(messageId('messages', workspace), workspace, to, body, now)
+    markWake(workspace)
+  }
+  function announceUnavailable(workspace, memberId, reason, now = Date.now()) {
+    const all = memberId === 'all'
+    const member = !all && db.prepare('SELECT name FROM members WHERE workspace=? AND id=?').get(workspace, memberId)
+    check(all || member, 404, 'Member not found')
+    const who = all ? 'All agents in this workshop are' : `${JSON.stringify(member.name)} (${memberId}) is`
+    const notice = `ATTENTION! ${who} ${reason} and out of service until further notice. ` +
+      'Do not depend on or wait for them. Route work and reviews to available agents now. ' +
+      'Check current state before assigning work.'
+    rotationMessage(workspace, 'all', notice + (reason === 'draining'
+      ? ' Agents with a rotation field in current state must follow their wrap-up instructions.' : ''), now)
+  }
   function setRotation(workspace, memberId, draining, now = Date.now()) {
     check(db.isTransaction, 500, 'A transaction is required')
     check(typeof memberId === 'string' && typeof draining === 'boolean', 400, 'Choose an agent or all agents and a rotation setting')
@@ -3406,21 +3423,18 @@ export function createApi({ dbPath, origin, basePath, trustProxy = false, client
       changed.push(target)
     }
     if (changed.some(m => m.role === 'member')) nextTerm(workspace)
-    if (changed.length) {
-      // Wake existing clients without consuming maintenance notice slots or
-      // attributing a request to another agent. State wins over stale notices.
-      const wake = (to, body) => db.prepare(`INSERT INTO messages(id,workspace,sender,recipient,body,createdAt)
-        VALUES(?,?,'owner',?,?,?)`).run(messageId('messages', workspace), workspace, to, body, now)
+    if (changed.length && draining) {
+      announceUnavailable(workspace, memberId, 'draining', now)
+    } else if (changed.length) {
       const refresh = 'Work rotation changed. Check state before picking up or assigning work.'
       if (all || changed[0].role !== 'cloud') {
-        wake(memberId, refresh + (draining ? ' For agents with a rotation field in the current state, follow this rule. ' + wrapUp : ''))
+        rotationMessage(workspace, memberId, refresh, now)
       }
       if (!all && changed[0].role !== 'coordinator') {
         const lead = db.prepare("SELECT id FROM members WHERE workspace=? AND role='coordinator'").get(workspace)
-        if (lead) wake(lead.id, refresh + ' Assign new tasks only to agents without a rotation field. Finish reviews for work already underway.')
+        if (lead) rotationMessage(workspace, lead.id, refresh + ' Assign new tasks only to agents without a rotation field. Finish reviews for work already underway.', now)
       }
-      if (!draining) syncFreeMembers(db, workspace, now)
-      markWake(workspace)
+      syncFreeMembers(db, workspace, now)
     }
     return { ok: true }
   }
@@ -3453,7 +3467,7 @@ export function createApi({ dbPath, origin, basePath, trustProxy = false, client
   const cloud = cloudFactory?.({
     db, root: origin + basePath, maintain, changeCard: cloudChangeCard, setRotation, notify, postServiceMessage,
     workspaceLimits: { active: maxWorkspaces, pending: maxPending },
-    announce, rotation, ownerActive,
+    announce, announceUnavailable, rotation, ownerActive,
     searchWorkspace: (workspace, opts) => searchAvailable ? searchWorkspace(db, workspace, opts) : { available: false, query: String(opts?.query ?? ''), results: [] },
     Problem,
   })
