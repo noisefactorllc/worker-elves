@@ -11,7 +11,7 @@ import { startApp, launchBrowser, createLiveWorkspace, submitJoinRequest } from 
 test('dashboard views, focus restoration and small-screen dialog error visibility', async t => {
   const browser = await launchBrowser(t)
 
-  await t.test('shared links load lazily on Links tab and fit 6-tab mobile viewports without extra polls',async t=>{
+  await t.test('Record and Skills live behind the hamburger menu, Links is removed, and card dialogs preview evidence links',async t=>{
     const {root} = await startApp(t)
     const page = await browser.newPage(t)
     const code = await createLiveWorkspace(page,root)
@@ -25,60 +25,137 @@ test('dashboard views, focus restoration and small-screen dialog error visibilit
       assert.equal(response.status,201)
       return response.json()
     }
-    const card = (await post('cards',{title:'Choose a cover',status:'working',assignee:id,
-      evidence:'https://example.org/report?x=1&y=2'})).id
-    const pin = await post('skills',{name:'workshop-resources',description:'Pinned workshop guides',
-      body:'- [Design guide](https://example.org/guide)'})
-    assert.equal(await page.eval(`(async()=>{
-      const {workspaceId}=await fetch('${root}/api/state').then(r=>r.json())
-      return (await fetch('${root}/api/skill-changes/${pin.id}',{method:'POST',
-        headers:{'Content-Type':'application/json','X-Cohort-Id':workspaceId},
-        body:JSON.stringify({verdict:'approved',checks:'Checked the guide.'})})).status
-    })()`),200)
+    await post('cards',{title:'Choose a cover',status:'working',assignee:id,
+      evidence:'https://example.org/report?x=1&y=2'})
+    await post('skills',{name:'check-report',description:'Check reports',body:'Verify links in dialogs.'})
     await page.goto(root+'#home')
     await page.goto(root+'#dashboard')
-    await page.waitFor('document.querySelector("[data-action=links]")')
+    await page.waitFor('document.querySelector("#more-views-trigger")')
     const click = selector=>page.eval(`document.querySelector('${selector}').click()`)
     const fits = async selector=>assert.equal(await page.eval(`document.querySelector('${selector}').scrollWidth <= document.querySelector('${selector}').clientWidth`),true,selector)
-    // Visiting Board/List/Workshop never fetches /api/links.
+    // Links tab is completely removed and /api/links is never fetched.
+    assert.equal(await page.eval('document.querySelector("[data-action=links]")'), null)
     assert.equal(await page.eval('performance.getEntriesByType("resource").some(r=>r.name.includes("/api/links"))'),false)
+    assert.deepEqual(
+      await page.eval('[...document.querySelectorAll(".tabs button")].map(b=>b.dataset.action)'),
+      ['board','list','team'],
+    )
+    assert.deepEqual(
+      await page.eval('[...document.querySelectorAll("#more-views-menu button")].map(b=>[b.dataset.action,b.getAttribute("role"),b.getAttribute("aria-checked")])'),
+      [['record','menuitemradio','false'],['skills','menuitemradio','false']],
+    )
+    // Trigger semantics: commandfor/command without legacy popovertarget/aria-details, immediate popover sibling, and pending skill dot.
+    const triggerMeta = await page.eval(`(() => {
+      const t = document.querySelector('#more-views-trigger')
+      const m = document.querySelector('#more-views-menu')
+      return {
+        nextIsMenu: t.nextElementSibling === m,
+        haspopup: t.getAttribute('aria-haspopup'),
+        expanded: t.getAttribute('aria-expanded'),
+        commandfor: t.getAttribute('commandfor'),
+        command: t.getAttribute('command'),
+        hasPopovertarget: t.hasAttribute('popovertarget') || t.hasAttribute('popovertargetaction'),
+        hasAriaDetails: t.hasAttribute('aria-details'),
+        hasTriggerDot: Boolean(t.querySelector('.tab-badge.notify-dot')),
+        hasSkillDot: Boolean(m.querySelector('[data-action=skills] .tab-badge.notify-dot')),
+      }
+    })()`)
+    assert.deepEqual(triggerMeta, {
+      nextIsMenu: true,
+      haspopup: 'menu',
+      expanded: 'false',
+      commandfor: 'more-views-menu',
+      command: 'toggle-popover',
+      hasPopovertarget: false,
+      hasAriaDetails: false,
+      hasTriggerDot: true,
+      hasSkillDot: true,
+    })
+
+    // Keyboard open (Enter) focuses Record; ArrowDown/Up/Home/End move & wrap; Escape closes and returns focus to trigger.
+    await page.focus('#more-views-trigger')
+    await page.press('Enter')
+    await page.waitFor('document.querySelector("#more-views-menu:popover-open") && document.querySelector("#more-views-trigger").getAttribute("aria-expanded") === "true"')
+    assert.equal((await page.active()).action, 'record')
+    await page.press('ArrowDown')
+    assert.equal((await page.active()).action, 'skills')
+    await page.press('ArrowDown')
+    assert.equal((await page.active()).action, 'record')
+    await page.press('End')
+    assert.equal((await page.active()).action, 'skills')
+    await page.press('Home')
+    assert.equal((await page.active()).action, 'record')
+    await page.press('Escape')
+    await page.waitFor('!document.querySelector("#more-views-menu:popover-open") && document.querySelector("#more-views-trigger").getAttribute("aria-expanded") === "false"')
+    assert.equal((await page.active()).id, 'more-views-trigger')
+
+    // ArrowDown on closed trigger opens and enters Record; ArrowUp enters Skills; Tab closes without trapping focus.
+    await page.press('ArrowUp')
+    await page.waitFor('document.querySelector("#more-views-menu:popover-open") && document.activeElement?.dataset?.action === "skills"')
+    assert.equal((await page.active()).action, 'skills')
+    await page.press('Escape')
+    await page.waitFor('!document.querySelector("#more-views-menu:popover-open") && document.querySelector("#more-views-trigger").getAttribute("aria-expanded") === "false"')
+    assert.equal((await page.active()).id, 'more-views-trigger')
+    await page.press('ArrowDown')
+    await page.waitFor('document.querySelector("#more-views-menu:popover-open") && document.activeElement?.dataset?.action === "record"')
+    assert.equal((await page.active()).action, 'record')
+    await page.press('Tab')
+    await page.waitFor('!document.querySelector("#more-views-menu:popover-open")')
+    assert.notEqual(await page.eval('Boolean(document.activeElement?.closest("#more-views-menu"))'), true)
+
+    // Real pointer click opens menu without entering an item; ArrowDown enters; live refresh keeps menu open & focused.
+    const pt = await page.eval(`(() => { const r = document.querySelector('#more-views-trigger').getBoundingClientRect(); return { x: r.left + r.width / 2, y: r.top + r.height / 2 } })()`)
+    await page.cdp('Input.dispatchMouseEvent', { type: 'mousePressed', x: pt.x, y: pt.y, button: 'left', clickCount: 1 })
+    await page.cdp('Input.dispatchMouseEvent', { type: 'mouseReleased', x: pt.x, y: pt.y, button: 'left', clickCount: 1 })
+    await page.waitFor('document.querySelector("#more-views-menu:popover-open") && document.querySelector("#more-views-trigger").getAttribute("aria-expanded") === "true"')
+    assert.equal(await page.eval('Boolean(document.activeElement?.closest("#more-views-menu"))'), false)
+    await page.focus('#more-views-trigger')
+    await page.press('ArrowDown')
+    assert.equal((await page.active()).action, 'record')
+    await page.press('ArrowDown')
+    assert.equal((await page.active()).action, 'skills')
+    await post('cards', { title: 'Live poll while menu open', status: 'ready' })
+    await page.eval('window.dispatchEvent(new Event("visibilitychange"))')
+    await page.waitFor('document.querySelectorAll(".card").length >= 2')
+    assert.equal(await page.eval('Boolean(document.querySelector("#more-views-menu:popover-open"))'), true)
+    assert.equal((await page.active()).action, 'skills')
+    // Select Skills via Enter -> closes menu, activates Skills view, highlights trigger, restores focus to trigger.
+    await page.press('Enter')
+    await page.waitFor('document.querySelector(".sheet.skills") && !document.querySelector("#more-views-menu:popover-open")')
+    assert.equal(await page.eval('document.querySelector("#more-views-trigger").dataset.active'), 'true')
+    assert.equal(await page.eval('document.querySelector("#more-views-menu [data-action=skills]").getAttribute("aria-checked")'), 'true')
+    assert.equal((await page.active()).id, 'more-views-trigger')
+
+    // Fit & positioning across desktop and mobile viewports (including narrow 320px/390px edge flip).
     await page.eval('window.initialCount=performance.getEntriesByType("resource").filter(r=>r.name.includes("/api/state")).length')
     for (const [width,height] of [[1440,900],[382,580],[594,368],[669,867],[951,585],[390,844],[320,568]]) {
       await page.cdp('Emulation.setDeviceMetricsOverride',{width,height,deviceScaleFactor:1,mobile:width<1000})
       await click('[data-action=board]')
       await fits('html')
-      if (width > 690) {
-        await fits('.tabs')
-      } else {
-        const tabCheck = await page.eval(`(() => {
-          const tabsEl = document.querySelector('.tabs')
-          const tabs = tabsEl.getBoundingClientRect()
-          const btns = [...tabsEl.querySelectorAll('button')]
-          const tops = new Set(btns.map(b => Math.round(b.getBoundingClientRect().top)))
-          const active = tabsEl.querySelector('[aria-pressed="true"]').getBoundingClientRect()
-          const overflows = tabsEl.scrollWidth > tabsEl.clientWidth + 1
-          return {
-            inViewport: tabs.right <= window.innerWidth + 1,
-            singleRow: tops.size === 1,
-            allBtnsOk: btns.every(b => b.getBoundingClientRect().height >= 44 && b.scrollWidth <= b.clientWidth + 1),
-            activeVisible: active.left >= tabs.left - 1 && active.right <= tabs.right + 1,
-            overflowCue: !overflows || tabsEl.hasAttribute('data-more-start') || tabsEl.hasAttribute('data-more-end'),
-          }
-        })()`)
-        assert.deepEqual(tabCheck, { inViewport: true, singleRow: true, allBtnsOk: true, activeVisible: true, overflowCue: true }, `6-tab mobile fit failed at ${width}px: ${JSON.stringify(tabCheck)}`)
-      }
-      await click('[data-action=links]')
-      await page.waitFor('document.querySelector(".pinned-links strong")')
+      await click('#more-views-trigger')
+      await page.waitFor('document.querySelector("#more-views-menu:popover-open")')
+      const menuFit = await page.eval(`(() => {
+        const tabsEl = document.querySelector('.tabs')
+        const tr = document.querySelector('#more-views-trigger').getBoundingClientRect()
+        const mr = document.querySelector('#more-views-menu').getBoundingClientRect()
+        const items = [...document.querySelectorAll('#more-views-menu button')]
+        return {
+          tabsRight: tabsEl.getBoundingClientRect().right <= window.innerWidth + 1,
+          triggerOk: tr.width >= 44 && tr.height >= 44 && tr.right <= window.innerWidth + 1,
+          menuInViewport: mr.left >= 0 && mr.right <= window.innerWidth + 1 && mr.top >= 0 && mr.bottom <= window.innerHeight + 1,
+          itemsOk: items.length === 2 && items.every(b => b.getBoundingClientRect().height >= 44),
+        }
+      })()`)
+      assert.deepEqual(menuFit, { tabsRight: true, triggerOk: true, menuInViewport: true, itemsOk: true }, `menu fit failed at ${width}px: ${JSON.stringify(menuFit)}`)
+      await click('#more-views-menu [data-action=record]')
+      await page.waitFor('document.querySelector(".sheet.record")')
       await fits('html')
-      await fits('.shared-links')
-      await fits('.pinned-links')
-      assert.equal(await page.eval('document.querySelector(".pinned-links strong").textContent'),'Design guide')
-      assert.deepEqual(await page.eval('[...document.querySelectorAll(".shared-links a")].map(a=>[a.href,a.rel])'),
-        [['https://example.org/guide','noopener noreferrer'],['https://example.org/report?x=1&y=2','noopener noreferrer']])
+      assert.equal(await page.eval('document.querySelector("#more-views-trigger").dataset.active'), 'true')
       await click('[data-action=list]')
     }
     assert.equal(await page.eval('performance.getEntriesByType("resource").filter(r=>r.name.includes("/api/state")).length-initialCount'),0)
-    // Client resultsPreview and server GET /links extract identical addresses from Markdown-delimited text.
+
+    // Client resultsPreview extracts clean addresses from Markdown-delimited text in card dialogs.
     const parityText = [
       '`https://example.org/p/1`',
       '**https://example.org/p/2**',
@@ -94,20 +171,20 @@ test('dashboard views, focus restoration and small-screen dialog error visibilit
     await page.eval(`document.querySelector('[data-action=edit][data-id="${parityCard.id}"]').click()`)
     await page.waitFor('document.querySelector(".results-preview a")')
     const previewHrefs = await page.eval('[...document.querySelectorAll(".results-preview a")].map(a=>a.href)')
-    const expectedHrefs = [
+    assert.deepEqual(previewHrefs, [
       'https://example.org/p/1',
       'https://example.org/p/2',
       'https://example.org/p/3',
       'https://example.org/p/4',
       'https://example.org/p/wiki_(ok)'
-    ]
-    assert.deepEqual(previewHrefs, expectedHrefs)
+    ])
     await page.press('Escape')
     await page.waitFor('document.querySelector("#shade").hidden')
-    await click('[data-action=links]')
-    await page.waitFor('document.querySelector(".shared-links a[href=\\"https://example.org/p/1\\"]")')
-    const tabHrefs = await page.eval('[...document.querySelectorAll(".shared-links > ul a")].map(a=>a.href).filter(h=>h.startsWith("https://example.org/p/"))')
-    assert.deepEqual([...tabHrefs].sort(), [...expectedHrefs].sort())
+    // Demo mode omits the hamburger menu entirely.
+    await page.goto(root+'#demo')
+    await page.waitFor('document.querySelector(".lanes .card")')
+    assert.equal(await page.eval('document.querySelector("#more-views-trigger")'), null)
+    assert.equal(await page.eval('document.querySelector("#more-views-menu")'), null)
   })
 
   await t.test('blocked cards keep board and list clean while card dialog previews evidence links',async t=>{
@@ -298,7 +375,12 @@ test('dashboard views, focus restoration and small-screen dialog error visibilit
     await page.waitFor(banner)
     await page.cdp('Emulation.setDeviceMetricsOverride', { width:320, height:568, deviceScaleFactor:1, mobile:true })
     for (const tab of ['board','list','team','skills']) {
-      await page.eval(`document.querySelector('.tabs [data-action=${tab}]').click()`)
+      if (tab === 'skills') {
+        await page.eval('document.querySelector("#more-views-trigger").click()')
+        await page.eval('document.querySelector("#more-views-menu [data-action=skills]").click()')
+      } else {
+        await page.eval(`document.querySelector('.tabs [data-action=${tab}]').click()`)
+      }
       assert.equal(await page.eval(banner + '.querySelector("bdi").textContent'), body)
       assert.equal(await page.eval(banner + '.querySelector("b")'), null)
       assert.ok(await page.eval(banner + '.scrollWidth <= ' + banner + '.clientWidth'))
@@ -346,7 +428,12 @@ test('dashboard views, focus restoration and small-screen dialog error visibilit
     await page.waitFor(banner+'?.textContent.includes("full")')
     await page.cdp('Emulation.setDeviceMetricsOverride',{width:320,height:568,deviceScaleFactor:1,mobile:true})
     for (const tab of ['board','list','team','skills']) {
-      await page.eval(`document.querySelector('.tabs [data-action=${tab}]').click()`)
+      if (tab === 'skills') {
+        await page.eval('document.querySelector("#more-views-trigger").click()')
+        await page.eval('document.querySelector("#more-views-menu [data-action=skills]").click()')
+      } else {
+        await page.eval(`document.querySelector('.tabs [data-action=${tab}]').click()`)
+      }
       assert.equal(await page.eval(banner+'.querySelectorAll("span").length'),3)
       assert.equal(await page.eval(banner+'.scrollWidth<='+banner+'.clientWidth'),true)
     }
@@ -483,7 +570,7 @@ test('dashboard views, focus restoration and small-screen dialog error visibilit
 
     await page.eval('document.querySelector(".board > [data-action=record]").click()')
     await page.waitFor('document.querySelectorAll(".record .row").length===50')
-    assert.equal(await page.eval('document.activeElement.dataset.action'),'record')
+    assert.equal(await page.eval('document.activeElement.id'),'more-views-trigger')
     assert.match(await page.eval('document.querySelector(".record .row").textContent'),/^\s*Begun first/)
     await page.eval('document.querySelector("[data-action=older]").click()')
     // The chart, its table and the reading of one band.
@@ -605,7 +692,8 @@ test('dashboard views, focus restoration and small-screen dialog error visibilit
       document.querySelector('#contents form').requestSubmit()`)
     await page.waitFor('document.querySelector("#shade").hidden && document.querySelector("#skill-library [data-action=skill]")')
     assert.equal(await page.eval('document.querySelector("[data-action=skills] .notify-dot")'),null)
-    assert.equal((await page.active()).action,'skills')
+    assert.equal(await page.eval('document.querySelector("#more-views-trigger .notify-dot")'),null)
+    assert.equal((await page.active()).id,'more-views-trigger')
     await click('.skills details summary')
     await click('.skills details [data-action=skill-change]')
     await page.waitFor('document.querySelector("#contents").textContent.includes("Compared the export.")')
@@ -621,8 +709,11 @@ test('dashboard views, focus restoration and small-screen dialog error visibilit
       await page.focus(selector)
       await page.press('Enter')
     }
-    await press('.tabs [data-action=skills]')
-    assert.equal((await page.active()).action, 'skills')
+    await press('#more-views-trigger')
+    await page.waitFor('document.querySelector("#more-views-menu:popover-open") && document.activeElement?.dataset?.action === "record"')
+    await page.press('ArrowDown')
+    await page.press('Enter')
+    assert.equal((await page.active()).id, 'more-views-trigger')
     await press('[data-action=new-skill]')
     const body = '\n## Compare\n\n</textarea><img src=x><a href="/">run</a>\n' + 'x'.repeat(200)
     await page.eval(`(() => {
@@ -672,7 +763,7 @@ test('dashboard views, focus restoration and small-screen dialog error visibilit
     await press('#remove-skill')
     await press('#contents form .primary')
     await page.waitFor('document.querySelector("#shade").hidden && !document.querySelector("[data-action=skill]")')
-    assert.equal((await page.active()).action, 'skills')
+    assert.equal((await page.active()).id, 'more-views-trigger')
   })
 
   await t.test('Board and Workshop tab switches return focus to the activated tab button', async st => {
@@ -1994,7 +2085,7 @@ test('dashboard views, focus restoration and small-screen dialog error visibilit
     })()`)
     await page.waitFor('document.querySelector("#shade").hidden')
     assert.equal((await ownerCall('/members/' + reviewer.id, { model: '' }, 'PATCH')).status, 200)
-    await page.eval('document.querySelector(".tabs [data-action=record]").click()')
+    await page.eval('document.querySelector("#more-views-trigger").click(); document.querySelector("#more-views-menu [data-action=record]").click()')
     await page.waitFor(`document.querySelector('.record [data-action=finished][data-id="${cardId}"]')`)
     await page.eval(`document.querySelector('.record [data-action=finished][data-id="${cardId}"]').click()`)
     await page.waitFor('!document.querySelector("#shade").hidden && document.querySelector("#reviews .changes li")?.textContent.includes("Approved · Current")')
@@ -2006,7 +2097,7 @@ test('dashboard views, focus restoration and small-screen dialog error visibilit
     const page = await browser.newPage(st)
     await page.cdp('Emulation.setDeviceMetricsOverride', { width: 1280, height: 800, deviceScaleFactor: 1, mobile: false })
     await createLiveWorkspace(page, root)
-    await page.eval('document.querySelector(".tabs [data-action=skills]").click()')
+    await page.eval('document.querySelector("#more-views-trigger").click(); document.querySelector("#more-views-menu [data-action=skills]").click()')
     await page.waitFor('document.querySelector("[data-action=new-skill]")')
     await page.eval('document.querySelector("[data-action=new-skill]").click()')
     await page.waitFor('!document.querySelector("#shade").hidden && document.querySelector("#contents input[name=name]")')
@@ -2331,7 +2422,9 @@ test('dashboard views, focus restoration and small-screen dialog error visibilit
     }
 
     await page.eval('window.dispatchEvent(new Event("visibilitychange"))')
-    await page.focus('.tabs [data-action=record]')
+    await page.focus('#more-views-trigger')
+    await page.press('Enter')
+    await page.waitFor('document.querySelector("#more-views-menu:popover-open") && document.activeElement?.dataset?.action === "record"')
     await page.press('Enter')
     await page.waitFor('document.querySelector("#record-search") && document.querySelector("[data-action=record-archive]")')
 
@@ -2492,29 +2585,35 @@ test('dashboard views, focus restoration and small-screen dialog error visibilit
     await extPage.waitFor('document.querySelector(".tabs [data-action=ext-tab][data-id=room]")')
     assert.deepEqual(
       await extPage.eval('[...document.querySelectorAll(".tabs button")].map(b => b.dataset.id || b.dataset.action)'),
-      ['board', 'list', 'room', 'team', 'record', 'skills', 'links'],
+      ['board', 'list', 'room', 'team'],
       'extension tab with after:"list" renders right after List',
     )
-    // Verify 7-tab mobile fit at 320px and 390px: no page sideways scroll, single-line scrolling .tabs with edge cue, >=44px touch targets, no cut labels.
+    assert.deepEqual(
+      await extPage.eval('[...document.querySelectorAll("#more-views-menu button")].map(b => b.dataset.action)'),
+      ['record', 'skills'],
+      'Record and Skills sit behind the hamburger menu',
+    )
+    // Verify 4-tab + hamburger mobile fit at 320px and 390px: no page sideways scroll, single-line .tabs with edge cue when overflowing, >=44px touch targets, no cut labels.
     for (const [width, height] of [[320, 568], [390, 844]]) {
       await extPage.cdp('Emulation.setDeviceMetricsOverride', { width, height, deviceScaleFactor: 1, mobile: true })
       await extPage.waitFor('document.querySelector(".tabs").hasAttribute("data-more-end") || document.querySelector(".tabs").scrollWidth <= document.querySelector(".tabs").clientWidth + 1')
-      assert.equal(await extPage.eval('document.documentElement.scrollWidth <= document.documentElement.clientWidth'), true, `7-tab page width ${width}`)
+      assert.equal(await extPage.eval('document.documentElement.scrollWidth <= document.documentElement.clientWidth'), true, `4-tab+menu page width ${width}`)
       const ok = await extPage.eval(`(() => {
         const tabsEl = document.querySelector('.tabs')
         const tabs = tabsEl.getBoundingClientRect()
+        const trigger = document.querySelector('#more-views-trigger').getBoundingClientRect()
         const btns = [...tabsEl.querySelectorAll('button')]
         const tops = new Set(btns.map(b => Math.round(b.getBoundingClientRect().top)))
         const active = tabsEl.querySelector('[aria-pressed="true"]').getBoundingClientRect()
         return {
-          inViewport: tabs.right <= window.innerWidth + 1,
-          singleRow: tops.size === 1,
-          allBtnsOk: btns.every(b => b.getBoundingClientRect().height >= 44 && b.scrollWidth <= b.clientWidth + 1),
+          inViewport: tabs.right <= window.innerWidth + 1 && trigger.right <= window.innerWidth + 1,
+          singleRow: tops.size === 1 && Math.abs((trigger.top + trigger.height / 2) - (tabs.top + tabs.height / 2)) <= 4,
+          allBtnsOk: trigger.width >= 44 && trigger.height >= 44 && btns.every(b => b.getBoundingClientRect().height >= 44 && b.scrollWidth <= b.clientWidth + 1),
           activeVisible: active.left >= tabs.left - 1 && active.right <= tabs.right + 1,
           overflowCue: tabsEl.scrollWidth <= tabsEl.clientWidth + 1 || (tabsEl.hasAttribute('data-more-end') && getComputedStyle(tabsEl).maskImage !== 'none'),
         }
       })()`)
-      assert.deepEqual(ok, { inViewport: true, singleRow: true, allBtnsOk: true, activeVisible: true, overflowCue: true }, `7-tab mobile bar at ${width}px: ${JSON.stringify(ok)}`)
+      assert.deepEqual(ok, { inViewport: true, singleRow: true, allBtnsOk: true, activeVisible: true, overflowCue: true }, `4-tab+menu mobile bar at ${width}px: ${JSON.stringify(ok)}`)
     }
     await extPage.cdp('Emulation.setDeviceMetricsOverride', { width: 1280, height: 800, deviceScaleFactor: 1, mobile: false })
     await extPage.focus('.tabs [data-action=ext-tab][data-id=room]')
@@ -3576,13 +3675,21 @@ test('live activity on the dashboard', async t => {
 
     assert.equal(await page.eval('getComputedStyle(document.documentElement).scrollbarGutter'), 'stable')
 
-    const tabs = ['board', 'list', 'record', 'skills', 'links', 'team']
+    const openView = async view => {
+      if (view === 'record' || view === 'skills') {
+        await page.eval(`document.querySelector('#more-views-trigger').click(); document.querySelector('#more-views-menu [data-action=${view}]').click()`)
+        await page.waitFor(`document.querySelector('#more-views-trigger[data-active="true"]') && document.querySelector('#more-views-menu [data-action=${view}][aria-checked="true"]')`)
+      } else {
+        await page.eval(`document.querySelector('.tabs [data-action=${view}]').click()`)
+        await page.waitFor(`document.querySelector('.tabs [data-action=${view}][aria-pressed="true"]')`)
+      }
+    }
+    const tabs = ['board', 'list', 'record', 'skills', 'team']
     for (const [width, height] of [[1920, 1080], [1440, 900], [1280, 800], [768, 900], [390, 844], [320, 568]]) {
       await page.cdp('Emulation.setDeviceMetricsOverride', { width, height, deviceScaleFactor: 1, mobile: width < 1000 })
       const snapshots = []
       for (const view of tabs) {
-        await page.eval(`document.querySelector('[data-action=${view}]').click()`)
-        await page.waitFor(`document.querySelector('[data-action=${view}][aria-pressed="true"]')`)
+        await openView(view)
         const m = await page.eval(`(() => {
           const brand = document.querySelector('.mast .brand').getBoundingClientRect()
           const h1 = document.querySelector('#desk h1').getBoundingClientRect()
@@ -3629,11 +3736,10 @@ test('live activity on the dashboard', async t => {
     }
 
     // Modal scrollbar-gutter check: with visible desktop scrollbar at 1440x900, opening a dialog on
-    // both a short tab (Links) and a long tab (Board) stretches #shade to innerWidth with <=0.5px layout shift.
+    // both a short view (Skills) and a long tab (Board) stretches #shade to innerWidth with <=0.5px layout shift.
     await page.cdp('Emulation.setDeviceMetricsOverride', { width: 1440, height: 900, deviceScaleFactor: 1, mobile: false })
-    for (const view of ['links', 'board']) {
-      await page.eval(`document.querySelector('[data-action=${view}]').click()`)
-      await page.waitFor(`document.querySelector('[data-action=${view}][aria-pressed="true"]')`)
+    for (const view of ['skills', 'board']) {
+      await openView(view)
       const measure = () => page.eval(`(() => {
         const nav = document.querySelector('.mast nav').getBoundingClientRect()
         const tabs = document.querySelector('.tabs').getBoundingClientRect()
@@ -3852,8 +3958,13 @@ test('live activity on the dashboard', async t => {
     for (const [width, height, minH] of [[1440, 900, 24], [390, 844, 44], [320, 568, 44]]) {
       await page.cdp('Emulation.setDeviceMetricsOverride', { width, height, deviceScaleFactor: 1, mobile: width < 640 })
       for (const view of ['board', 'team', 'record']) {
-        await page.eval(`document.querySelector('[data-action=${view}]').click()`)
-        await page.waitFor(`document.querySelector('[data-action=${view}][aria-pressed="true"]')`)
+        if (view === 'record') {
+          await page.eval('document.querySelector("#more-views-trigger").click(); document.querySelector("#more-views-menu [data-action=record]").click()')
+          await page.waitFor('document.querySelector("#more-views-trigger[data-active=true]")')
+        } else {
+          await page.eval(`document.querySelector('.tabs [data-action=${view}]').click()`)
+          await page.waitFor(`document.querySelector('.tabs [data-action=${view}][aria-pressed="true"]')`)
+        }
         const report = await page.eval(`(() => {
           const sels = '.link, .task-link, .under, .plain, .weekly summary'
           const items = [...document.querySelectorAll(sels)]
@@ -4004,12 +4115,14 @@ test('live activity on the dashboard', async t => {
         ['record', '.sheet.weekly > h2'],
         ['record', '.sheet.record > h2'],
         ['skills', '.sheet.skills > h2'],
-        ['links', '.sheet.shared-links > h2'],
       ]
       for (const [view, sel] of checks) {
-        await page.eval(`document.querySelector('[data-action=${view}]').click()`)
+        if (view === 'record' || view === 'skills') {
+          await page.eval(`document.querySelector('#more-views-trigger').click(); document.querySelector('#more-views-menu [data-action=${view}]').click()`)
+        } else {
+          await page.eval(`document.querySelector('.tabs [data-action=${view}]').click()`)
+        }
         await page.waitFor(`document.querySelector(${JSON.stringify(sel)})`)
-        if (view === 'links') await page.waitFor('document.querySelector(".shared-links h3")')
         const h = await page.eval(`(() => {
           const el = document.querySelector(${JSON.stringify(sel)})
           const s = getComputedStyle(el)
@@ -4034,7 +4147,7 @@ test('live activity on the dashboard', async t => {
               }
             })
           })()`)
-          if (['board', 'team', 'links'].includes(view)) {
+          if (['board', 'team'].includes(view)) {
             assert.ok(subheadings.length > 0, `C1 expected visible #desk h3 on ${view} at 390px`)
           }
           for (const sub of subheadings) {
@@ -4094,7 +4207,7 @@ test('live activity on the dashboard', async t => {
     await page.waitFor('document.querySelector("#shade").hidden')
 
     // C3 & C4 on Record: Weekly flow colors match lane hues, and "Show the numbers" uses .section-arrow.
-    await page.eval('document.querySelector("[data-action=record]").click()')
+    await page.eval('document.querySelector("#more-views-trigger").click(); document.querySelector("#more-views-menu [data-action=record]").click()')
     await page.waitFor('document.querySelector(".weekly details summary")')
     const recordChecks = await page.eval(`(() => {
       const rgb = cls => {
@@ -4279,7 +4392,7 @@ test('live activity on the dashboard', async t => {
     await page.press('Escape')
     await page.waitFor('document.querySelector("#shade").hidden')
 
-    // D5: Single-line horizontally scrollable tabs at 390px and 320px with edge cues and selected tab always in view.
+    // D5: Single-line mobile tabs + hamburger trigger at 390px and 320px with edge-aware popover and unclipped focus rings.
     for (const [width, height] of [[390, 844], [320, 568]]) {
       await page.cdp('Emulation.setDeviceMetricsOverride', { width, height, deviceScaleFactor: 1, mobile: true })
       await page.eval('document.querySelector(".tabs [data-action=board]").click()')
@@ -4287,19 +4400,17 @@ test('live activity on the dashboard', async t => {
       const boardState = await page.eval(`(() => {
         const tabsEl = document.querySelector('.tabs')
         const tr = tabsEl.getBoundingClientRect()
+        const trig = document.querySelector('#more-views-trigger').getBoundingClientRect()
         const btns = [...tabsEl.querySelectorAll('button')]
         const tops = new Set(btns.map(b => Math.round(b.getBoundingClientRect().top)))
         const active = tabsEl.querySelector('[aria-pressed="true"]').getBoundingClientRect()
         const firstCard = document.querySelector('.card')?.getBoundingClientRect()
+        const overflows = tabsEl.scrollWidth > tabsEl.clientWidth + 1
         return {
-          singleRow: tops.size === 1,
+          singleRow: tops.size === 1 && Math.abs((trig.top + trig.height / 2) - (tr.top + tr.height / 2)) <= 4,
           tabsHeight: Math.round(tr.height),
-          overflows: tabsEl.scrollWidth > tabsEl.clientWidth + 1,
-          moreStart: tabsEl.hasAttribute('data-more-start'),
-          moreEnd: tabsEl.hasAttribute('data-more-end'),
-          maskImage: getComputedStyle(tabsEl).maskImage,
-          fadeStart: parseFloat(getComputedStyle(tabsEl).getPropertyValue('--tab-fade-start')),
-          fadeEnd: parseFloat(getComputedStyle(tabsEl).getPropertyValue('--tab-fade-end')),
+          triggerInViewport: trig.width >= 44 && trig.height >= 44 && trig.right <= window.innerWidth + 1,
+          overflowCueOk: !overflows || tabsEl.hasAttribute('data-more-start') || tabsEl.hasAttribute('data-more-end'),
           activeVisible: active.left >= tr.left - 1 && active.right <= tr.right + 1,
           cardTop: firstCard ? Math.round(firstCard.top) : null,
           docOverflow: document.documentElement.scrollWidth > document.documentElement.clientWidth,
@@ -4307,40 +4418,27 @@ test('live activity on the dashboard', async t => {
       })()`)
       assert.equal(boardState.singleRow, true, `D5 tabs wrapped at ${width}px: ${JSON.stringify(boardState)}`)
       assert.ok(boardState.tabsHeight <= 60, `D5 tabs height expected single row <=60px at ${width}px: ${JSON.stringify(boardState)}`)
-      assert.equal(boardState.overflows, true, `D5 expected horizontal scroll on 6 tabs at ${width}px: ${JSON.stringify(boardState)}`)
-      assert.equal(boardState.moreStart, false, JSON.stringify(boardState))
-      assert.equal(boardState.moreEnd, true, `D5 expected right-edge overflow cue on Board at ${width}px: ${JSON.stringify(boardState)}`)
-      assert.notEqual(boardState.maskImage, 'none', `D5 expected edge fade mask at ${width}px: ${JSON.stringify(boardState)}`)
-      assert.equal(boardState.fadeStart, 0, `D5 left fade should be 0 at start on ${width}px: ${JSON.stringify(boardState)}`)
-      assert.ok(boardState.fadeEnd >= 16, `D5 right fade should be visible at start on ${width}px: ${JSON.stringify(boardState)}`)
+      assert.equal(boardState.triggerInViewport, true, `D5 hamburger trigger clipped at ${width}px: ${JSON.stringify(boardState)}`)
+      assert.equal(boardState.overflowCueOk, true, JSON.stringify(boardState))
       assert.equal(boardState.activeVisible, true, JSON.stringify(boardState))
       assert.equal(boardState.docOverflow, false, JSON.stringify(boardState))
       if (width === 390) {
         assert.ok(boardState.cardTop !== null && boardState.cardTop < 760, `D5 first card should appear well above fold at 390px: ${JSON.stringify(boardState)}`)
       }
 
-      // Click last tab (Links): scrolls into view, left cue appears, right cue clears.
-      await page.eval('document.querySelector(".tabs [data-action=links]").click()')
-      await page.waitFor('document.querySelector(".tabs [data-action=links][aria-pressed=true]") && document.querySelector(".shared-links h3")')
-      const linksState = await page.eval(`(() => {
-        const tabsEl = document.querySelector('.tabs')
-        const tr = tabsEl.getBoundingClientRect()
-        const active = tabsEl.querySelector('[aria-pressed="true"]').getBoundingClientRect()
-        return {
-          activeVisible: active.left >= tr.left - 1 && active.right <= tr.right + 1,
-          moreStart: tabsEl.hasAttribute('data-more-start'),
-          moreEnd: tabsEl.hasAttribute('data-more-end'),
-          fadeStart: parseFloat(getComputedStyle(tabsEl).getPropertyValue('--tab-fade-start')),
-          fadeEnd: parseFloat(getComputedStyle(tabsEl).getPropertyValue('--tab-fade-end')),
-        }
+      // Open hamburger menu and choose Skills -> menu stays inside viewport and Skills activates cleanly.
+      await page.eval('document.querySelector("#more-views-trigger").click()')
+      await page.waitFor('document.querySelector("#more-views-menu:popover-open")')
+      const menuRect = await page.eval(`(() => {
+        const mr = document.querySelector('#more-views-menu').getBoundingClientRect()
+        return { left: mr.left, right: mr.right, top: mr.top, bottom: mr.bottom, vw: window.innerWidth, vh: window.innerHeight }
       })()`)
-      assert.equal(linksState.activeVisible, true, `D5 Links tab not scrolled into view at ${width}px: ${JSON.stringify(linksState)}`)
-      assert.equal(linksState.moreStart, true, `D5 expected left-edge cue on Links at ${width}px: ${JSON.stringify(linksState)}`)
-      assert.equal(linksState.moreEnd, false, `D5 right-edge cue should clear at end on Links at ${width}px: ${JSON.stringify(linksState)}`)
-      assert.ok(linksState.fadeStart >= 16, `D5 left fade should be visible on Links at ${width}px: ${JSON.stringify(linksState)}`)
-      assert.equal(linksState.fadeEnd, 0, `D5 right fade should be 0 on Links at ${width}px: ${JSON.stringify(linksState)}`)
+      assert.ok(menuRect.left >= 0 && menuRect.right <= menuRect.vw + 1 && menuRect.top >= 0 && menuRect.bottom <= menuRect.vh + 1,
+        `D5 hamburger menu overflowed viewport at ${width}px: ${JSON.stringify(menuRect)}`)
+      await page.eval('document.querySelector("#more-views-menu [data-action=skills]").click()')
+      await page.waitFor('document.querySelector("#more-views-trigger[data-active=true]") && document.querySelector(".sheet.skills")')
 
-      // Focus ring on first and last tab lies fully inside .tabs without clipping on top, bottom, or outer sides.
+      // Focus ring on first tab, last tab, and hamburger trigger lies fully unclipped.
       if (width === 390) {
         const tabTo = async selector => {
           await page.focus('.heading .switch')
@@ -4373,6 +4471,7 @@ test('live activity on the dashboard', async t => {
               barRight: tr.right,
               barTop: tr.top,
               barBottom: tr.bottom,
+              vw: window.innerWidth,
             }
           })()`)
         }
@@ -4387,6 +4486,11 @@ test('live activity on the dashboard', async t => {
           assert.ok(r.ringTop >= r.barTop - 0.5, `D5 ${label} tab focus ring clipped on top: ${JSON.stringify(r)}`)
           assert.ok(r.ringBottom <= r.barBottom + 0.5, `D5 ${label} tab focus ring clipped on bottom: ${JSON.stringify(r)}`)
         }
+        const trigRing = await tabTo('#more-views-trigger')
+        assert.equal(trigRing.focused, true, `D5 trigger did not focus: ${JSON.stringify(trigRing)}`)
+        assert.equal(trigRing.focusVisible, true, `D5 trigger did not match :focus-visible: ${JSON.stringify(trigRing)}`)
+        assert.equal(trigRing.outlineStyle, 'solid', `D5 trigger missing solid focus ring: ${JSON.stringify(trigRing)}`)
+        assert.ok(trigRing.ringLeft >= 0 && trigRing.ringRight <= trigRing.vw + 0.5, `D5 trigger ring clipped horizontally: ${JSON.stringify(trigRing)}`)
       }
     }
   })
@@ -4800,7 +4904,7 @@ test('expanded card dialogs show subtle card ID footer without cluttering collap
       form.requestSubmit()
     })()`)
     await page.waitFor('document.querySelector("#shade").hidden')
-    await page.eval('document.querySelector(".tabs [data-action=record]").click()')
+    await page.eval('document.querySelector("#more-views-trigger").click(); document.querySelector("#more-views-menu [data-action=record]").click()')
     await page.waitFor(`document.querySelector('.record [data-action=finished][data-id="${cardId}"]')`)
     await page.eval(`document.querySelector('.record [data-action=finished][data-id="${cardId}"]').click()`)
     await page.waitFor('!document.querySelector("#shade").hidden && document.querySelector("#contents .card-id code")')

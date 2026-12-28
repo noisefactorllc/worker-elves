@@ -1537,18 +1537,21 @@ test('invalid pairing fields, unsafe names and failed writeback cannot leak or r
     }
 })
 
-test('share posts card-scoped input through the active profile',async t=>{
-    const {enroll,run,requests,replies}=await fixture(t)
+test('share command and Links tab documentation are removed', async t => {
+    const { enroll, run } = await fixture(t)
     await enroll()
-    for (const [command,path,input,body] of [
-        ['share','links','https://example.org/report\n',{url:'https://example.org/report'}]
-    ]) {
-        replies.set('/elves/api/'+path,()=>({status:201,data:{ok:true}}))
-        await run([command,'card-1'],input)
-        assert.deepEqual(requests.at(-1),{method:'POST',url:'/elves/api/'+path,valid:true,body:{card:'card-1',...body}})
-    }
-    replies.set('/elves/api/links',()=>({status:413,data:{error:'Workshop link storage is full.'}}))
-    assert.match((await run(['share','card-1'],'https://example.org/full\n',false)).error,/Workshop link storage is full\./)
+    const res = await run(['share', 'card-1'], 'https://example.org/report\n', false)
+    assert.match(res.error, /Unknown command/)
+    const help = await new Promise(resolve => {
+        const proc = spawn(process.execPath, [client, '--help'])
+        let out = ''
+        proc.stdout.on('data', chunk => { out += chunk })
+        proc.on('close', () => resolve(out))
+    })
+    assert.doesNotMatch(help, /\bshare CARD_ID\b/)
+    const { guide } = await import('../guide.mjs')
+    const text = guide('https://example.org/office')
+    assert.doesNotMatch(text, /Share a link|elf\.mjs share|Links tab|workshop-resources/)
 })
 
 test('review and reviews subcommands submit and read card verdicts and appear in help and guide', async t => {

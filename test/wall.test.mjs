@@ -20,7 +20,6 @@ const AUDITED_READ_ROUTES = Object.freeze([
   '/record/agents',
   '/record/advice',
   '/record/archive.zip',
-  '/links',
   '/search',
   '/cards/:id',
   '/cards/:id/changes',
@@ -530,18 +529,6 @@ test('Epic 1 Card 1: cross-workshop isolation wall blocks every GET route, searc
   })
   assert.equal(changeB.status, 200)
 
-  const linkShareB = await req('POST', '/links', {
-    token: wsB.coord.token,
-    body: { card: cardB.json.id, url: 'https://wsb-mark-link-730.example/secret' },
-  })
-  assert.equal(linkShareB.status, 201)
-  const pinSkillB = await req('POST', '/skills', {
-    cookie: wsB.cookie,
-    cohort: wsB.id,
-    body: { name: 'workshop-resources', description: 'Pinned B', body: '- [WSB_MARK_PIN_731](https://wsb-mark-pin-731.example/doc)' },
-  })
-  assert.equal(pinSkillB.status, 201)
-
   // Open decision in B
   const decB = await req('POST', '/decisions', {
     token: wsB.coord.token,
@@ -649,10 +636,7 @@ test('Epic 1 Card 1: cross-workshop isolation wall blocks every GET route, searc
     'WSB_MARK_BROWSER_727',
     'WSB_MARK_SYSNOTICE_728',
     'WSB_MARK_WAITBROWSER_729',
-    'wsb-mark-link-730.example',
     'WSB_MARK_MODEL_731',
-    'WSB_MARK_PIN_731',
-    'wsb-mark-pin-731.example',
     wsB.id,
     cardB.json.id,
     doneCardB.json.id,
@@ -682,7 +666,6 @@ test('Epic 1 Card 1: cross-workshop isolation wall blocks every GET route, searc
     { route: '/record/agents', path: '/record/agents', ok: [200] },
     { route: '/record/advice', path: '/record/advice', ok: [200, 403] },
     { route: '/record/archive.zip', path: '/record/archive.zip', ok: [200, 403] },
-    { route: '/links', path: '/links?page=1', ok: [200, 403] },
     { route: '/search', path: '/search?q=WSB_MARK&type=all', ok: [200] },
     { route: '/search', path: '/search?q=WSB_MARK_CARD_705&type=cards', ok: [200] },
     { route: '/search', path: '/search?q=wsb-mark-skill-712&type=skills', ok: [200] },
@@ -734,15 +717,6 @@ test('Epic 1 Card 1: cross-workshop isolation wall blocks every GET route, searc
         assert.equal(r.json.total, 0, `${actor.name} GET /record total must be strictly Workshop A (0)`)
         assert.equal(r.json.cards.length, 0)
       }
-      if (probe.path === '/links?page=1') {
-        if (actor.name === 'ownerA') {
-          assert.equal(r.status, 200)
-          assert.deepEqual(r.json.links, [])
-          assert.deepEqual(r.json.resources, [])
-        } else {
-          assert.equal(r.status, 403, `${actor.name} GET /links must be refused`)
-        }
-      }
       if (probe.path === '/record/flow' && r.status === 200) {
         assert.equal(r.json.weeks.length, 1, `${actor.name} GET /record/flow must have 1 active week for A`)
         assert.deepEqual(r.json.weeks[0].cards, { ready: 1 }, `${actor.name} GET /record/flow counts must match A only`)
@@ -768,7 +742,7 @@ test('Epic 1 Card 1: cross-workshop isolation wall blocks every GET route, searc
   }
 
   // 3. Spoofed X-Cohort-Id pointing to Workshop B using Owner A's cookie fails closed with zero B markers.
-  for (const spoofPath of ['/state', '/links?page=1', '/search?q=WSB_MARK&type=all', '/record/agents', '/record/advice', '/record/archive.zip', '/skills.zip']) {
+  for (const spoofPath of ['/state', '/search?q=WSB_MARK&type=all', '/record/agents', '/record/advice', '/record/archive.zip', '/skills.zip']) {
     const spoofed = await req('GET', spoofPath, { cookie: wsA.cookie, cohort: wsB.id })
     assert.ok([401, 403, 404].includes(spoofed.status), `Spoofed GET ${spoofPath} returned ${spoofed.status}`)
     assertNoMarkers(spoofed.buf, markersB, `ownerA spoofed cohort B GET ${spoofPath}`)
@@ -834,44 +808,14 @@ test('Epic 1 Card 1: cross-workshop isolation wall blocks every GET route, searc
   })
   assert.equal(answerDecB.status, 404)
 
-  // Cross-workshop and role enforcement on POST /links (owner, feed, unassigned member refused; coordinator allowed).
-  const crossLinkB = await req('POST', '/links', {
-    token: wsA.coord.token,
-    body: { card: cardB.json.id, url: 'https://example.org/cross' },
-  })
-  assert.equal(crossLinkB.status, 404)
-  assert.equal((await req('POST', '/links', {
-    token: wsA.feed.token,
-    body: { card: cardA.json.id, url: 'https://example.org/feed-link' },
-  })).status, 401)
-  assert.equal((await req('GET', '/links', { token: wsA.feed.token })).status, 401)
-  assert.equal((await req('POST', '/links', {
-    cookie: wsA.cookie,
-    cohort: wsA.id,
-    body: { card: cardA.json.id, url: 'https://example.org/owner-link' },
-  })).status, 403)
-  assert.equal((await req('POST', '/links', {
-    token: wsA.member.token,
-    body: { card: cardA.json.id, url: 'https://example.org/unassigned-link' },
-  })).status, 403)
-  assert.equal((await req('POST', '/links', {
-    token: wsA.coord.token,
-    body: { card: cardA.json.id, url: 'https://example.org/alpha-link' },
-  })).status, 201)
-  const memberCardA = await req('POST', '/cards', {
-    token: wsA.coord.token,
-    body: { title: 'Alpha member card', assignee: wsA.member.id, status: 'working' },
-  })
-  assert.equal(memberCardA.status, 201)
-  assert.equal((await req('POST', '/links', {
-    token: wsA.member.token,
-    body: { card: memberCardA.json.id, url: 'https://example.org/member-link' },
-  })).status, 201)
-  // Clean up extra cardA test card so subsequent counts/archive assertions stay unchanged.
-  assert.equal((await req('DELETE', `/cards/${memberCardA.json.id}?revision=1`, {
-    cookie: wsA.cookie,
-    cohort: wsA.id,
-  })).status, 200)
+  // Removed /links routes return 404 without leaking data.
+  for (const r of [
+    await req('GET', '/links?page=1', { cookie: wsA.cookie, cohort: wsA.id }),
+    await req('POST', '/links', { token: wsA.coord.token, body: { card: cardA.json.id, url: 'https://example.org/a' } }),
+  ]) {
+    assert.equal(r.status, 404)
+    assertNoMarkers(r.buf, markersB, 'removed /links')
+  }
 
   // 5. Verify ZIP archive & skills.zip contained real Workshop A entries without any B marker.
   const zipA = await req('GET', '/record/archive.zip', { cookie: wsA.cookie, cohort: wsA.id })

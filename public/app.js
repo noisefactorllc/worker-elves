@@ -45,7 +45,7 @@ function setSectionOpen(name, open) {
   sectionPrefs.delete(name)
   try { localStorage.setItem(sectionKey(name), value) } catch { sectionPrefs.set(name, value) }
 }
-let selected, skillSearch = '', recordSearch = '', recordComposing = false, searchResults = null, searchError = null, searchRequest = 0, searchTimer = null, record, flow, flowCards, linksData = null
+let selected, skillSearch = '', recordSearch = '', recordComposing = false, searchResults = null, searchError = null, searchRequest = 0, searchTimer = null, record, flow, flowCards
 const latestDone = 10
 try { selected = sessionStorage.getItem(selectionKey) } catch {}
 function selectCohort(id) {
@@ -60,7 +60,7 @@ function selectCohort(id) {
     searchRequest++
     clearTimeout(searchTimer)
     searchTimer = null
-    record = flow = linksData = null
+    record = flow = null
     previousWorkspace = null
   }
   selected = id
@@ -175,15 +175,26 @@ function captureFocus(el) {
   if (!el || el === document.body) return null
   if (!desk.contains(el)) return {el}
   const {action, id} = el.dataset
+  const elId = el.id || ''
   const surface = surfaceOf(el)
   const root = surface ? desk.querySelector(surface) : desk
   const same = action && root ? [...root.querySelectorAll('button')].filter(item => item.dataset.action === action) : []
-  return {el, inDesk:true, action, id, surface, index:same.indexOf(el)}
+  return {el, elId, inDesk:true, action, id, surface, index:same.indexOf(el)}
+}
+function activeTabControl() {
+  return desk.querySelector('.tabs [aria-pressed="true"], #more-views-trigger[data-active="true"]')
 }
 function findOpener(target) {
   if (!target) return null
   if (target.el?.isConnected && !target.el.disabled && !target.el.closest('[hidden]')) return target.el
-  if (!target.inDesk || desk.hidden || !target.action) return null
+  if (!target.inDesk || desk.hidden) return null
+  if (!target.action) {
+    if (target.elId) {
+      const byId = desk.querySelector('#' + CSS.escape(target.elId))
+      if (byId && !byId.disabled && !byId.closest('[hidden]')) return byId
+    }
+    return null
+  }
   const root = target.surface ? desk.querySelector(target.surface) : desk
   const same = root ? [...root.querySelectorAll('button')].filter(item => item.dataset.action === target.action) : []
   if (target.id !== undefined) {
@@ -191,7 +202,7 @@ function findOpener(target) {
     if (exact) return exact
   }
   if (same.length) return same[Math.min(Math.max(target.index, 0), same.length - 1)]
-  return desk.querySelector('.tabs [aria-pressed="true"]')
+  return activeTabControl()
 }
 // A browser that waits for approval shows its pairing code in a dialog.
 // It withdraws the request when that dialog closes.
@@ -277,8 +288,10 @@ function syncTabsStrip(tabsEl, prevLeft) {
 window.addEventListener('resize', () => {
   syncModalGutter()
   syncTabsStrip(desk.querySelector('.tabs'))
+  repositionMoreViewsMenu()
   syncNoticePosition()
 })
+window.addEventListener('scroll', () => { repositionMoreViewsMenu() }, { passive: true })
 $('#dialog')?.addEventListener('scroll', () => { if (!$('#notice').hidden) syncNoticePosition() }, { passive: true })
 $('#dialog')?.addEventListener('toggle', () => { if (!$('#notice').hidden) syncNoticePosition() }, true)
 function close(restore = true) {
@@ -1267,49 +1280,166 @@ function sharedAnchor(value) {
   const url = safeWebUrl(value)
   return url ? webAnchor(url, 'under shared-url') : ''
 }
-function sharedTime(time) {
-  if (!time) return 'Earlier card'
-  const date = new Date(time)
-  return `<time datetime="${date.toISOString()}">${escape(date.toLocaleString([], {dateStyle:'medium',timeStyle:'short'}))}</time>`
+const supportsPopover = Object.hasOwn(HTMLElement.prototype, 'popover')
+const supportsAnchorArea = typeof CSS !== 'undefined' && typeof CSS.supports === 'function' && CSS.supports('position-area: block-end')
+const supportsFocusGroup = 'focusGroup' in HTMLElement.prototype
+let moreViewsEnter = null, moreViewsPointer = false
+function moreViewsEls() {
+  return {
+    trigger: desk.querySelector('#more-views-trigger'),
+    menu: desk.querySelector('#more-views-menu'),
+  }
 }
-let linksRequest = 0, linksWaiting = 0
-async function loadLinks(page = 1) {
-  const cohort = workspace.workspaceId
-  const request = ++linksRequest
-  linksWaiting++
-  try {
-    const next = await api('links?page=' + page, 'GET', undefined, cohort)
-    if (cohort === selected && request === linksRequest) linksData = next
-  } finally { linksWaiting-- }
+function isMoreViewsOpen(menu = desk.querySelector('#more-views-menu')) {
+  if (!menu) return false
+  return supportsPopover ? menu.matches(':popover-open') : menu.classList.contains(':popover-open')
 }
-function sharedLinks() {
-  if (!linksData) return '<section class="sheet shared-links" aria-labelledby="links-title"><h2 id="links-title">Workshop links</h2><p role="status">Loading links…</p></section>'
-  const {resources=[],links=[],linkPage=1,moreLinks} = linksData
-  return `<section class="sheet shared-links" aria-labelledby="links-title">
-    <h2 id="links-title">Workshop links</h2>
-    ${resources.length?`<section class="pinned-links" aria-labelledby="resources-title">
-      <h3 id="resources-title">Resources</h3>
-      <ul>${resources.map(item=>`<li><strong><bdi>${escape(item.title)}</bdi></strong>${sharedAnchor(item.url)}</li>`).join('')}</ul>
-    </section>`:''}
-    <h3>Recent links</h3>
-    <p class="meta">Newest first · Includes completed cards. Private messages stay private.</p>
-    <ul>${links.map(item=>`<li>${sharedAnchor(item.url)}
-      <div><bdi>${escape(item.title)}</bdi> · ${escape(states[item.status])}</div>
-      <div class="meta">${item.source==='share'?'Shared by an agent':'From card'} · ${sharedTime(item.createdAt)}</div>
-    </li>`).join('')}</ul>
-    ${!links.length?'<p>No shared links here yet.</p>':''}
-    ${linkPage>1 || moreLinks?`<nav class="history flex" aria-label="Shared links">
-      <button class="link" data-action="links-newer" ${linkPage===1?'disabled':''}>Newer</button>
-      Page ${linkPage}
-      <button class="link" data-action="links-older" ${moreLinks?'':'disabled'}>Older</button></nav>`:''}
-  </section>`
+function moreViewsItems(menu = desk.querySelector('#more-views-menu')) {
+  if (!menu) return []
+  return [...menu.querySelectorAll('[focusgroup~="menu"] button')]
+    .filter(item => !item.disabled && item.getAttribute('aria-disabled') !== 'true')
+}
+function focusMoreViewsItem(which = 'first', menu = desk.querySelector('#more-views-menu')) {
+  const items = moreViewsItems(menu)
+  if (!items.length) return
+  const target = which === 'last' ? items[items.length - 1] : items[0]
+  target.focus({ preventScroll: true })
+}
+function positionMoreViewsMenu(trigger, menu) {
+  if (!trigger || !menu || supportsAnchorArea) return
+  const tr = trigger.getBoundingClientRect()
+  const mr = menu.getBoundingClientRect()
+  const pad = 8
+  const gap = 6
+  const vw = window.innerWidth
+  const vh = window.innerHeight
+  let left = tr.left
+  if (left + mr.width > vw - pad) left = tr.right - mr.width
+  left = Math.max(pad, Math.min(left, vw - mr.width - pad))
+  let top = tr.bottom + gap
+  if (top + mr.height > vh - pad && tr.top - gap - mr.height >= pad) top = tr.top - gap - mr.height
+  top = Math.max(pad, Math.min(top, vh - mr.height - pad))
+  menu.style.left = Math.round(left) + 'px'
+  menu.style.top = Math.round(top) + 'px'
+}
+function repositionMoreViewsMenu() {
+  const { trigger, menu } = moreViewsEls()
+  if (trigger && menu && isMoreViewsOpen(menu)) positionMoreViewsMenu(trigger, menu)
+}
+function syncMoreViewsOpen(open, trigger, menu) {
+  if (trigger) trigger.setAttribute('aria-expanded', String(open))
+  if (open && trigger && menu) {
+    positionMoreViewsMenu(trigger, menu)
+    if (moreViewsEnter) {
+      const which = moreViewsEnter
+      moreViewsEnter = null
+      focusMoreViewsItem(which, menu)
+    }
+  } else {
+    moreViewsEnter = null
+  }
+}
+function openMoreViewsMenu(enter = null) {
+  const { trigger, menu } = moreViewsEls()
+  if (!trigger || !menu || isMoreViewsOpen(menu)) return
+  moreViewsEnter = enter
+  if (supportsPopover) {
+    try { menu.showPopover({ source: trigger }) } catch { menu.showPopover() }
+  } else {
+    menu.classList.add(':popover-open')
+    syncMoreViewsOpen(true, trigger, menu)
+  }
+}
+function closeMoreViewsMenu(restoreFocus = false) {
+  const { trigger, menu } = moreViewsEls()
+  if (!menu) return
+  const wasOpen = isMoreViewsOpen(menu)
+  moreViewsEnter = null
+  if (wasOpen) {
+    if (supportsPopover) {
+      try { menu.hidePopover() } catch {}
+    } else {
+      menu.classList.remove(':popover-open')
+      syncMoreViewsOpen(false, trigger, menu)
+    }
+  }
+  if (restoreFocus && trigger) trigger.focus({ preventScroll: true })
+}
+function wireMoreViewsMenu() {
+  const { trigger, menu } = moreViewsEls()
+  if (!trigger || !menu || menu._wired) return
+  menu._wired = true
+  const group = menu.querySelector('[focusgroup~="menu"]')
+  if (group && !supportsFocusGroup) group.setAttribute('role', 'menu')
+  if (!('CommandEvent' in window) && supportsPopover) {
+    trigger.setAttribute('popovertarget', menu.id)
+    trigger.setAttribute('popovertargetaction', 'toggle')
+  }
+  trigger.addEventListener('pointerdown', () => { moreViewsPointer = true })
+  trigger.addEventListener('pointercancel', () => { moreViewsPointer = false })
+  trigger.addEventListener('click', e => {
+    const pointer = moreViewsPointer || e.detail > 0
+    moreViewsPointer = false
+    if (!pointer && !isMoreViewsOpen(menu) && !moreViewsEnter) moreViewsEnter = 'first'
+    if (!supportsPopover) {
+      if (isMoreViewsOpen(menu)) closeMoreViewsMenu(false)
+      else openMoreViewsMenu(moreViewsEnter)
+    }
+  })
+  trigger.addEventListener('keydown', e => {
+    if (e.key === 'Enter' || e.key === ' ') { moreViewsPointer = false; return }
+    if (e.key !== 'ArrowDown' && e.key !== 'ArrowUp') return
+    e.preventDefault()
+    const which = e.key === 'ArrowUp' ? 'last' : 'first'
+    if (isMoreViewsOpen(menu)) {
+      focusMoreViewsItem(which, menu)
+    } else {
+      moreViewsEnter = which
+      moreViewsPointer = false
+      trigger.click()
+    }
+  })
+  menu.addEventListener('toggle', e => {
+    if (!menu.isConnected) return
+    const open = e.newState === 'open'
+    syncMoreViewsOpen(open, trigger, menu)
+  })
+  menu.addEventListener('keydown', e => {
+    if (e.key === 'Escape') {
+      e.preventDefault()
+      e.stopPropagation()
+      closeMoreViewsMenu(true)
+      return
+    }
+    if (e.key === 'Tab') {
+      closeMoreViewsMenu(false)
+      return
+    }
+    if (!['ArrowDown', 'ArrowUp', 'Home', 'End'].includes(e.key)) return
+    if (supportsFocusGroup && (e.key === 'ArrowDown' || e.key === 'ArrowUp')) return
+    const items = moreViewsItems(menu)
+    if (!items.length) return
+    const current = items.indexOf(document.activeElement)
+    const next = e.key === 'Home' ? 0
+      : e.key === 'End' ? items.length - 1
+      : current < 0 ? (e.key === 'ArrowUp' ? items.length - 1 : 0)
+      : (current + (e.key === 'ArrowUp' ? -1 : 1) + items.length) % items.length
+    e.preventDefault()
+    e.stopImmediatePropagation()
+    items[next].focus({ preventScroll: true })
+  }, true)
+  menu.addEventListener('pointermove', e => {
+    const item = e.target?.closest?.('[focusgroup~="menu"] button')
+    if (!item || !menu.contains(item) || item.disabled || item.getAttribute('aria-disabled') === 'true') return
+    if (document.activeElement !== item) item.focus({ preventScroll: true })
+  })
 }
 let drawnFlow
 function render() {
   if (!workspace) return
   const extTabs = extensionTabs()
   const activeExt = !demo && extTabs.some(t => t.id === tab)
-  if (!activeExt && !['board','list','team','record','skills','links'].includes(tab)) tab = 'board'
+  if (!activeExt && !['board','list','team','record','skills'].includes(tab)) tab = 'board'
   const showingCards = tab==='board' || tab==='list'
   const scrollLeft = previous && desk.querySelector('.lanes')?.scrollLeft
   const tabsLeft = previous && desk.querySelector('.tabs')?.scrollLeft
@@ -1327,11 +1457,14 @@ function render() {
   membersById = new Map(workspace.members.map(m=>[m.id,m]))
   cardsById = new Map(workspace.cards.map(c=>[c.id,c]))
   for (const c of workspace.history?.dependencies || []) cardsById.set(c.id,{...c,status:'done'})
-  const tabSlots = new Set(['board','list','team','record','skills','links'])
+  const tabSlots = new Set(['board','list','team'])
   const renderExtTabs = slot => extTabs
     .filter(t => slot ? t.after === slot : !tabSlots.has(t.after))
-    .map(t=>`<button data-action="ext-tab" data-id="${escape(t.id)}" aria-pressed="${tab===t.id}"><bdi>${escape(t.label)}</bdi>${t.badge?notifyDot(t.badgeLabel||'Unread','tab-badge'):''}</button>`)
+    .map(t=>`<button type="button" data-action="ext-tab" data-id="${escape(t.id)}" aria-pressed="${tab===t.id}"><bdi>${escape(t.label)}</bdi>${t.badge?notifyDot(t.badgeLabel||'Unread','tab-badge'):''}</button>`)
     .join('')
+  const pendingSkills = !demo && Boolean(workspace.skillChanges?.some(c => c.status === 'pending'))
+  const inMoreViews = !demo && (tab === 'record' || tab === 'skills')
+  const moreViewsMarkup = demo ? '' : `<button type="button" id="more-views-trigger" class="tabs-menu-trigger" aria-haspopup="menu" aria-expanded="false" aria-label="More views"${inMoreViews?' data-active="true"':''} commandfor="more-views-menu" command="toggle-popover"><svg width="18" height="18" viewBox="0 0 24 24" aria-hidden="true"><path d="M4 7h16M4 12h16M4 17h16"/></svg>${pendingSkills?notifyDot('Skill review needed','tab-badge'):''}</button><div id="more-views-menu" class="tabs-menu" popover="auto"><div focusgroup="menu nomemory" aria-labelledby="more-views-trigger"><div role="group" aria-label="More views"><button type="button" role="menuitemradio" data-action="record" aria-checked="${tab==='record'}"><span>Record</span></button><button type="button" role="menuitemradio" data-action="skills" aria-checked="${tab==='skills'}"><span>Skills</span>${pendingSkills?notifyDot('Skill review needed','tab-badge'):''}</button></div></div></div>`
   const otherWorkshopNeedsDecision = !demo && (workspace.cohorts || []).some(c => c.id !== workspace.workspaceId && c.needsDecision)
   const beforeMarkup = `
     ${demo?`<div class="ribbon">Interactive demo · Changes stay in this tab. <a class="under" href="#home">Start your own workshop →</a></div>`:''}
@@ -1339,15 +1472,12 @@ function render() {
     ${demo ? '' : '<div class="cohort-tools flex"><button class="link" data-action="create">+ New workshop</button><button class="link" data-action="settings">Settings</button></div>'}</div>
     ${(workspace.notices || []).map(body => `<p class="ribbon" role="status"><span><strong>System notice</strong> · <bdi>${escape(body)}</bdi></span></p>`).join('')}
     ${capacityWarning(workspace.capacity)}
-    <div class="tools flex"><div class="tabs" role="group" aria-label="Workshop view">
-      <button data-action="board" aria-pressed="${tab==='board'}">Board</button>${renderExtTabs('board')}
-      <button data-action="list" aria-pressed="${tab==='list'}">List</button>${renderExtTabs('list')}
-      <button data-action="team" aria-pressed="${tab==='team'}">Workshop</button>${renderExtTabs('team')}
-      ${demo?'':`<button data-action="record" aria-pressed="${tab==='record'}">Record</button>${renderExtTabs('record')}`}
-      ${demo?'':`<button data-action="skills" aria-pressed="${tab==='skills'}">Skills${workspace.skillChanges?.some(c=>c.status==='pending')?notifyDot('Skill review needed','tab-badge'):''}</button>${renderExtTabs('skills')}`}
-      ${demo?'':`<button data-action="links" aria-pressed="${tab==='links'}">Links</button>${renderExtTabs('links')}`}
+    <div class="tools flex"><div class="tabs-nav"><div class="tabs" role="group" aria-label="Workshop view">
+      <button type="button" data-action="board" aria-pressed="${tab==='board'}">Board</button>${renderExtTabs('board')}
+      <button type="button" data-action="list" aria-pressed="${tab==='list'}">List</button>${renderExtTabs('list')}
+      <button type="button" data-action="team" aria-pressed="${tab==='team'}">Workshop</button>${renderExtTabs('team')}
       ${renderExtTabs(null)}
-    </div>
+    </div>${moreViewsMarkup}</div>
     <div class="cohort-tools flex">
       ${tab==='skills'?`<button class="link" data-action="skills-zip">Download ZIP</button>
         <button class="primary" data-action="new-skill">+ Add skill</button>`
@@ -1383,11 +1513,12 @@ function render() {
   } else {
     notifyExtensionTab(null)
     desk.innerHTML = `${beforeMarkup}
-      ${showingCards?agentOverview()+recentActivity()+board():tab==='record'?recordView():tab==='skills'?skillLibrary():tab==='links'?sharedLinks():roster()}
+      ${showingCards?agentOverview()+recentActivity()+board():tab==='record'?recordView():tab==='skills'?skillLibrary():roster()}
       ${extraLink}`
   }
   const lanes = desk.querySelector('.lanes')
   syncTabsStrip(desk.querySelector('.tabs'), tabsLeft)
+  wireMoreViewsMenu()
   if (tab==='skills') filterSkills()
   if (lanes && scrollLeft) lanes.scrollLeft = scrollLeft
   const idleRow = desk.querySelector('.overview-idle')
@@ -1485,7 +1616,7 @@ async function readSkillChange(button) {
       skillSearch=''
       await refresh()
       if (cohort===selected && contents.contains(reviewForm)) {
-        focusBack = captureFocus(desk.querySelector('.skills > ul [data-action=skill-change]') || desk.querySelector('.tabs [data-action=skills]'))
+        focusBack = captureFocus(desk.querySelector('.skills > ul [data-action=skill-change]') || activeTabControl())
       }
     })
   const reviewForm = contents.querySelector('form')
@@ -2053,7 +2184,7 @@ async function handleDecision(button) {
         const same = !ok && [...desk.querySelectorAll('.decisions button')].find(item =>
           item.dataset.id === id && item.dataset.action === action && item.dataset.choice === choice)
         const row = remaining.length ? remaining[Math.min(Math.max(rowIndex, 0), remaining.length - 1)] : null
-        const next = same || row || desk.querySelector('.tabs [aria-pressed="true"]')
+        const next = same || row || activeTabControl()
         next?.focus()
       }
     }
@@ -2096,7 +2227,7 @@ async function decide(button) {
         const remaining = list()
         const same = !ok && [...desk.querySelectorAll('.requests button')].find(item => item.dataset.id===id && item.dataset.action===action)
         const row = remaining.length ? remaining[Math.min(Math.max(rowIndex, 0), remaining.length - 1)] : null
-        const next = same || row || desk.querySelector('.tabs [aria-pressed="true"]')
+        const next = same || row || activeTabControl()
         next?.focus()
       }
     }
@@ -2189,29 +2320,21 @@ async function action(button) {
       break
     }
     case 'cancel': close();break
-    case 'links-older': case 'links-newer': {
-      await loadLinks((linksData?.linkPage || 1)+(action==='links-older'?1:-1))
-      if (tab!=='links') break
+    case 'board': case 'list': case 'team':
+      closeMoreViewsMenu()
+      tab = action
       render()
-      const focus = desk.querySelector('.history button[data-action="'+action+'"]:enabled') || desk.querySelector('.history button:enabled')
-      focus?.focus()
+      desk.querySelector(`.tabs [data-action="${action}"]`)?.focus()
       break
-    }
-    case 'links': {
-      tab = 'links'
+    case 'skills':
+      closeMoreViewsMenu()
+      tab = 'skills'
       render()
-      desk.querySelector('.tabs [data-action="links"]')?.focus()
-      await loadLinks(1)
-      if (tab==='links') {
-        const keepTab = !document.activeElement || document.activeElement === document.body || document.activeElement.dataset?.action === 'links'
-        render()
-        if (keepTab) desk.querySelector('.tabs [data-action="links"]')?.focus()
-      }
+      desk.querySelector('#more-views-trigger')?.focus()
       break
-    }
-    case 'board': case 'list': case 'team': case 'skills': tab=action;render();desk.querySelector(`.tabs [data-action="${action}"]`)?.focus();break
     case 'ext-tab':
       if (!demo && isExtensionTab(id)) {
+        closeMoreViewsMenu()
         tab = id
         render()
         desk.querySelector(`.tabs [data-action="ext-tab"][data-id="${CSS.escape(id)}"]`)?.focus()
@@ -2244,14 +2367,15 @@ async function action(button) {
       break
     }
     case 'record': {
+      closeMoreViewsMenu()
       tab = 'record'
       render()
-      desk.querySelector('.tabs [data-action="record"]')?.focus()
+      desk.querySelector('#more-views-trigger')?.focus()
       await loadRecord()
       if (tab==='record') {
         const focused = document.activeElement
         if (focused?.id === 'record-search') renderRecordSearchPreserveFocus()
-        else { render(); desk.querySelector('.tabs [data-action="record"]')?.focus() }
+        else { render(); desk.querySelector('#more-views-trigger')?.focus() }
       }
       break
     }
@@ -2400,7 +2524,17 @@ async function action(button) {
 }
 // A poll can replace an entire row between pressing and releasing the pointer.
 let pressedRequest
-document.addEventListener('pointerdown',e=>{pressedRequest=e.target.closest('.requests button,.decisions button')})
+document.addEventListener('pointerdown',e=>{
+  pressedRequest=e.target.closest('.requests button,.decisions button')
+  if (!supportsPopover) {
+    const { trigger, menu } = moreViewsEls()
+    if (menu && isMoreViewsOpen(menu) && !menu.contains(e.target) && !trigger?.contains(e.target)) closeMoreViewsMenu(false)
+  }
+})
+document.addEventListener('focusin',e=>{
+  const { trigger, menu } = moreViewsEls()
+  if (menu && isMoreViewsOpen(menu) && !menu.contains(e.target) && !trigger?.contains(e.target)) closeMoreViewsMenu(false)
+})
 document.addEventListener('command',event=>{
   if (event.command==='--copy') copyFrom(event.source,event.target)
 },true)
@@ -2541,7 +2675,7 @@ const memberView = m => {
   const read = m.lastRead ? (readAge<1 ? 'now' : readAge<60 ? readAge : new Date(m.lastRead).toLocaleDateString()) : 'never'
   return { ...m, lastSeen:seen, lastWatch:Boolean(m.lastWatch), lastRead:read }
 }
-const view = () => JSON.stringify([workspace && { ...workspace, members:(workspace.members || []).map(memberView) }, tab==='record' ? [record,flow,recordSearch,searchResults,searchError] : tab==='links' ? linksData : null])
+const view = () => JSON.stringify([workspace && { ...workspace, members:(workspace.members || []).map(memberView) }, tab==='record' ? [record,flow,recordSearch,searchResults,searchError] : null])
 let requestId=0
 async function refresh() {
   if (demo || desk.hidden) return
@@ -2570,16 +2704,13 @@ async function refresh() {
         if (weekly) { flow = weekly; flowCards = cards }
       }
     }
-    if (tab==='links' && !linksWaiting) {
-      const request = linksRequest
-      const page = linksData?.linkPage || 1
-      const fresh = await api('links?page='+page,'GET',undefined,next.workspaceId)
-      if (id!==requestId) return
-      if (request===linksRequest && tab==='links') linksData = fresh
-    }
     if (previous!==view() && !(recordComposing && document.activeElement?.id==='record-search')) {
       // Heartbeats must not destroy keyboard focus on otherwise unchanged controls.
       const focused = document.activeElement
+      const menuOpen = isMoreViewsOpen()
+      const pendingMenuEnter = menuOpen ? moreViewsEnter : null
+      const focusedMenuAction = menuOpen && focused?.closest?.('#more-views-menu') ? focused.dataset.action || null : null
+      const focusedTrigger = focused?.id === 'more-views-trigger'
       const inExtHost = extensionHost.contains(focused)
       const focusedSection = !inExtHost && focused?.tagName === 'SUMMARY' ? focused.dataset.section || null : null
       const focusedRowAttr = !inExtHost && !focusedSection && focused?.tagName === 'LI' && focused.hasAttribute('tabindex')
@@ -2587,16 +2718,21 @@ async function refresh() {
           : focused.dataset.decisionId ? ['data-decision-id', focused.dataset.decisionId] : null)
         : null
       const row = inExtHost || focusedSection || focusedRowAttr ? null : ['edit','skill','skill-change','finished','search-card','show-card'].includes(focused.dataset.action) ? captureFocus(focused) : null
-      const at = (inExtHost || focusedSection || focusedRowAttr || row) ? -1 : [...desk.querySelectorAll('button,a,select,summary')].indexOf(focused)
+      const at = (inExtHost || focusedSection || focusedRowAttr || row || focusedMenuAction || focusedTrigger) ? -1 : [...desk.querySelectorAll('button,a,select,summary')].indexOf(focused)
       render()
+      if (menuOpen) openMoreViewsMenu(pendingMenuEnter)
       if (inExtHost) {
         // Extension tab host DOM is preserved across render(); keep its focus untouched.
+      } else if (focusedMenuAction) {
+        desk.querySelector(`#more-views-menu [data-action="${CSS.escape(focusedMenuAction)}"]`)?.focus({preventScroll:true})
+      } else if (focusedTrigger && !pendingMenuEnter) {
+        desk.querySelector('#more-views-trigger')?.focus({preventScroll:true})
       } else if (focusedSection) {
         const sameSummary = desk.querySelector(`summary[data-section="${CSS.escape(focusedSection)}"]`)
-        ;(sameSummary || desk.querySelector('.tabs [aria-pressed=true]'))?.focus({preventScroll:true})
+        ;(sameSummary || activeTabControl())?.focus({preventScroll:true})
       } else if (focusedRowAttr) {
         const sameRow = desk.querySelector(`li[${focusedRowAttr[0]}="${CSS.escape(focusedRowAttr[1])}"]`)
-        ;(sameRow || desk.querySelector('.tabs [aria-pressed=true]'))?.focus({preventScroll:true})
+        ;(sameRow || activeTabControl())?.focus({preventScroll:true})
       } else if (row) {
         findOpener(row)?.focus({preventScroll:true})
       } else if (focused.id==='skill-search' || focused.id==='record-search') {
@@ -2604,7 +2740,7 @@ async function refresh() {
         if (input) {
           input.focus({preventScroll:true})
           input.setSelectionRange(focused.selectionStart,focused.selectionEnd)
-        } else desk.querySelector('.tabs [aria-pressed=true]')?.focus()
+        } else activeTabControl()?.focus()
       } else if (at >= 0) {
         const replacement = desk.querySelectorAll('button,a,select,summary')[at]
         if (replacement && replacement.dataset.id===focused.dataset.id &&
