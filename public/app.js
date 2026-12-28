@@ -21,7 +21,7 @@ const startHere = 'Start each trusted coding agent in its own copy of your share
 let workspace, sampleWorkspace, demo, tab, sortBy = 'status', generation = 0, timer, polling, previous, previousWorkspace = null, focusBack, opener, busy = false
 // Selection is per tab. Only the independent HttpOnly grants convey access.
 const selectionKey = 'elves.cohort.' + base
-const sectionNames = new Set(['decisions','overview','recent'])
+const sectionNames = new Set(['overview','recent'])
 const sectionKey = name => 'elves.section.' + base + '.' + name
 const sectionArrow = '<svg class="section-arrow" width="22" height="22" viewBox="0 0 24 24" aria-hidden="true"><path d="m5 9 7 7 7-7"/></svg>'
 function notifyDot(label, extraClass = '') {
@@ -200,6 +200,7 @@ function findOpener(target) {
   if (target.id !== undefined) {
     const exact = same.find(item => item.dataset.id === target.id)
     if (exact) return exact
+    if (['write-decision','view-decision'].includes(target.action)) return $('#decisions-trigger')
   }
   if (same.length) return same[Math.min(Math.max(target.index, 0), same.length - 1)]
   return activeTabControl()
@@ -330,7 +331,13 @@ function show(title, markup, trigger) {
 $('#close').onclick = () => close()
 shade.onclick = e => { if (e.target === shade) close() }
 document.addEventListener('keydown', event => {
-  if (shade.hidden) return
+  if (shade.hidden) {
+    if (event.key === 'Escape' && !desk.hidden && desk.querySelector('.decisions[open]')) {
+      event.preventDefault()
+      closeDecisions(true)
+    }
+    return
+  }
   if (event.key === 'Escape') close()
   if (event.key !== 'Tab') return
   const list = [...shade.querySelectorAll('button,a,input,textarea,select,summary')].filter(el=>el.getClientRects().length)
@@ -816,10 +823,13 @@ function browserRequests() {
       <button class="link danger" data-action="deny-browser" data-id="${escape(r.id)}">Deny</button></div>
     </li>`).join('')}</ul></section>`
 }
-function decisionCards() {
-  if (demo) return ''
-  const items = (workspace.decisions || []).filter(d => d.status === 'open' || d.status === 'answered' || d.status === 'seen')
-  if (!items.length) return ''
+function decisionTray(open) {
+  const now = Date.now()
+  const items = (workspace.decisions || []).filter(d => d.status === 'open'
+    ? !d.expiresAt || d.expiresAt > now
+    : d.status === 'answered' || d.status === 'seen')
+  items.sort((a,b) => Number(b.status === 'open') - Number(a.status === 'open'))
+  const pending = items.filter(d => d.status === 'open').length
   const rows = items.map(d => {
     const linked = d.card && cardsById.get(d.card)?.title
     if (d.status !== 'open') {
@@ -854,13 +864,27 @@ function decisionCards() {
         <button class="link danger" data-action="cancel-decision" data-id="${escape(d.id)}" data-revision="${d.revision}">Cancel</button>
       </div></li>`
   }).join('')
-  const openCount = items.filter(d => d.status === 'open' && (!d.expiresAt || d.expiresAt > Date.now())).length
-  return `<section class="decisions" aria-labelledby="decisions-title">
-    <details class="section-toggle" data-section="decisions"${sectionOpen('decisions')?' open':''}>
-      <summary data-section="decisions">${sectionArrow}<h2 id="decisions-title">Decisions</h2>${openCount?`${notifyDot('Decision needed')}<span class="section-count"> · ${openCount}</span>`:''}</summary>
-      <ul class="sheet">${rows}</ul>
-    </details>
-  </section>`
+  return `<details class="decisions" data-section="decisions" data-workshop="${escape(workspace.workspaceId)}"${open?' open':''}>
+    <summary id="decisions-trigger" data-section="decisions" aria-label="Decisions${pending?', '+pending+' pending':''}" title="Decisions" aria-controls="decision-tray">
+      <svg width="22" height="22" viewBox="0 0 24 24" aria-hidden="true"><path d="M18 10a6 6 0 0 0-12 0c0 5-2 5-2 7h16c0-2-2-2-2-7M10 20a2.5 2.5 0 0 0 4 0M12 2v2"/></svg>
+      ${pending?notifyDot('Decision needed'):''}
+    </summary>
+    <section class="decision-tray" id="decision-tray" aria-labelledby="decisions-title">
+      <div class="flex"><h2 id="decisions-title">Decisions</h2>${pending?`<span class="meta">${pending} pending</span>`:''}
+        <button type="button" class="link" data-action="close-decisions" aria-label="Close decisions">Close</button>
+      </div>
+      ${rows?`<ul>${rows}</ul>`:'<p class="meta">No decisions yet.</p>'}
+    </section>
+  </details>`
+}
+function closeDecisions(restore = false) {
+  const tray = desk.querySelector('.decisions[open]')
+  if (!tray) return
+  tray.open = false
+  if (restore) tray.querySelector('summary').focus()
+}
+function dismissOutsideDecisions(target) {
+  if (shade.hidden && !target?.closest?.('.decisions')) closeDecisions()
 }
 function browserName(b) {
   return b.name ?? 'First browser'
@@ -1485,6 +1509,9 @@ function render() {
   const showingCards = tab==='board' || tab==='list'
   const scrollLeft = previous && desk.querySelector('.lanes')?.scrollLeft
   const tabsLeft = previous && desk.querySelector('.tabs')?.scrollLeft
+  const tray = previous && desk.querySelector('.decisions[open]')
+  const trayOpen = tray && tray.dataset.workshop === workspace.workspaceId
+  const trayScroll = trayOpen && tray.querySelector('ul')?.scrollTop
   const idleLeft = previous && desk.querySelector('.overview-idle')?.scrollLeft
   const recentLeft = previous && desk.querySelector('.recent-strip')?.scrollLeft
   const overviewScrolls = previous ? new Map(
@@ -1511,7 +1538,7 @@ function render() {
   const beforeMarkup = `
     ${demo?`<div class="ribbon">Interactive demo · Changes stay in this tab. <a class="under" href="#home">Start your own workshop →</a></div>`:''}
     <div class="heading flex"><h1>${demo?escape(workspace.name):`<button class="switch" data-action="cohorts" aria-label="Switch workshop, current workshop ${escape(workspace.name)}${otherWorkshopNeedsDecision?', decision needed':''}" aria-haspopup="dialog"><bdi>${escape(workspace.name)}</bdi><span class="switch-icon"><svg width="22" height="22" viewBox="0 0 24 24" aria-hidden="true"><path d="m5 9 7 7 7-7"/></svg>${otherWorkshopNeedsDecision?notifyDot('Decision needed'):''}</span></button>`}</h1>
-    ${demo ? '' : '<div class="cohort-tools flex"><button class="link" data-action="create">+ New workshop</button><button class="link" data-action="settings">Settings</button></div>'}</div>
+    ${demo ? '' : `<div class="cohort-tools flex"><button class="link" data-action="create">+ New workshop</button><button class="link" data-action="settings">Settings</button>${decisionTray(trayOpen)}</div>`}</div>
     ${(workspace.notices || []).map(body => `<p class="ribbon" role="status"><span><strong>System notice</strong> · <bdi>${escape(body)}</bdi></span></p>`).join('')}
     ${capacityWarning(workspace.capacity)}
     <div class="tools flex"><div class="tabs-nav"><div class="tabs" role="group" aria-label="Workshop view">
@@ -1532,7 +1559,6 @@ function render() {
     ${joinRequests()}
     ${managerRequests()}
     ${browserRequests()}
-    ${decisionCards()}
     ${!demo && showingCards && !workspace.members.length && !workspace.requests.length ? '<div class="nudge"><span>'+startHere+' Select Copy join prompt and paste it into each agent. Join requests will appear here.</span></div>':''}`
   if (activeExt) {
     // Keep one persistent host element so state refreshes never destroy live extension tab DOM or focus.
@@ -1562,6 +1588,8 @@ function render() {
   const lanes = desk.querySelector('.lanes')
   syncTabsStrip(desk.querySelector('.tabs'), tabsLeft)
   wireMoreViewsMenu()
+  const trayList = trayScroll && desk.querySelector('.decision-tray ul')
+  if (trayList) trayList.scrollTop = trayScroll
   if (tab==='skills') filterSkills()
   if (lanes && scrollLeft) lanes.scrollLeft = scrollLeft
   const idleRow = desk.querySelector('.overview-idle')
@@ -2227,8 +2255,7 @@ async function handleDecision(button) {
         const same = !ok && [...desk.querySelectorAll('.decisions button')].find(item =>
           item.dataset.id === id && item.dataset.action === action && item.dataset.choice === choice)
         const row = remaining.length ? remaining[Math.min(Math.max(rowIndex, 0), remaining.length - 1)] : null
-        const next = same || row || activeTabControl()
-        next?.focus()
+        if (desk.querySelector('.decisions[open]')) (same || row || $('#decisions-trigger'))?.focus()
       }
     }
   }
@@ -2458,6 +2485,7 @@ async function action(button) {
     case 'settings': settings();break
     case 'connect-manager': case 'invite': await invite(button);break
     case 'approve-manager': case 'deny-manager': case 'approve': case 'deny': case 'approve-browser': case 'deny-browser': await decide(button);break
+    case 'close-decisions': closeDecisions(true);break
     case 'answer-decision': case 'cancel-decision': await handleDecision(button);break
     case 'write-decision': writeDecision(id);break
     case 'view-decision': viewDecision(id);break
@@ -2569,11 +2597,16 @@ async function action(button) {
 // A poll can replace an entire row between pressing and releasing the pointer.
 let pressedRequest
 document.addEventListener('pointerdown',e=>{
+  dismissOutsideDecisions(e.target)
   pressedRequest=e.target.closest('.requests button,.decisions button')
   if (!supportsPopover) {
     const { trigger, menu } = moreViewsEls()
     if (menu && isMoreViewsOpen(menu) && !menu.contains(e.target) && !trigger?.contains(e.target)) closeMoreViewsMenu(false)
   }
+})
+// A redraw can restore focus elsewhere without the user ever leaving the tray.
+desk.addEventListener('focusout',e=>{
+  if (e.relatedTarget && e.target.closest('.decisions')) dismissOutsideDecisions(e.relatedTarget)
 })
 document.addEventListener('focusin',e=>{
   const { trigger, menu } = moreViewsEls()
@@ -2755,6 +2788,7 @@ async function refresh() {
       const pendingMenuEnter = menuOpen ? moreViewsEnter : null
       const focusedMenuAction = menuOpen && focused?.closest?.('#more-views-menu') ? focused.dataset.action || null : null
       const focusedTrigger = focused?.id === 'more-views-trigger'
+      const trayItem = focused?.closest?.('.decision-tray [data-decision-id]')
       const inExtHost = extensionHost.contains(focused)
       const focusedSection = !inExtHost && focused?.tagName === 'SUMMARY' ? focused.dataset.section || null : null
       const focusedRowAttr = !inExtHost && !focusedSection && focused?.tagName === 'LI' && focused.hasAttribute('tabindex')
@@ -2767,6 +2801,14 @@ async function refresh() {
       if (menuOpen) openMoreViewsMenu(pendingMenuEnter)
       if (inExtHost) {
         // Extension tab host DOM is preserved across render(); keep its focus untouched.
+      } else if (focused.dataset.action === 'close-decisions') {
+        desk.querySelector('.decisions[open] [data-action="close-decisions"]')?.focus({preventScroll:true})
+      } else if (trayItem && desk.querySelector('.decisions[open]')) {
+        const item = desk.querySelector(`.decision-tray [data-decision-id="${CSS.escape(trayItem.dataset.decisionId)}"]`)
+        const control = item && [...item.querySelectorAll('button,a')].find(el => el.tagName === focused.tagName &&
+          el.dataset.action === focused.dataset.action && el.dataset.choice === focused.dataset.choice && el.href === focused.href)
+        const fallback = item?.hasAttribute('tabindex') ? item : $('#decisions-trigger')
+        ;(control || fallback)?.focus({preventScroll:true})
       } else if (focusedMenuAction) {
         desk.querySelector(`#more-views-menu [data-action="${CSS.escape(focusedMenuAction)}"]`)?.focus({preventScroll:true})
       } else if (focusedTrigger && !pendingMenuEnter) {

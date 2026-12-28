@@ -2164,11 +2164,12 @@ test('dashboard views, focus restoration and small-screen dialog error visibilit
 
     await page.eval('window.dispatchEvent(new Event("visibilitychange"))')
     await page.waitFor(`document.querySelector('.decisions [data-decision-id="${d1.id}"]')`)
+    await page.eval('document.querySelector("#decisions-trigger").click()')
     // Verify HTML is safely escaped, 80-char options wrap without clipping at 320px, expiry includes date, and tap target >= 44px.
     assert.equal(await page.eval('document.querySelectorAll(".decisions img").length'), 0)
-    assert.equal(await page.eval('document.querySelector(".decisions").scrollWidth <= document.querySelector(".decisions").clientWidth'), true)
+    assert.equal(await page.eval('document.querySelector(".decision-tray").scrollWidth <= document.querySelector(".decision-tray").clientWidth'), true)
     assert.equal(await page.eval(`(() => {
-      const sheet = document.querySelector('.decisions').getBoundingClientRect()
+      const sheet = document.querySelector('.decision-tray').getBoundingClientRect()
       return [...document.querySelectorAll('.decisions .decision-options button')].every(b => b.getBoundingClientRect().right <= sheet.right + 1)
     })()`), true)
     assert.match(await page.eval(`document.querySelector('[data-decision-id="${d1.id}"] .meta').textContent`), /Expires .*,/)
@@ -2205,11 +2206,12 @@ test('dashboard views, focus restoration and small-screen dialog error visibilit
     await new Promise(r => setTimeout(r, 150))
     assert.equal(await page.eval(`Boolean(document.querySelector('[data-decision-id="${d2.id}"]:not(.decision-recorded) [data-action="answer-decision"]'))`), true)
 
-    // Cancel second (last open) decision -> removed, notice shown, focus moves to active tab (not body).
+    // Cancel second (last open) decision -> removed, notice shown, focus moves to the tray trigger.
     await page.eval(`document.querySelector('[data-decision-id="${d2.id}"] [data-action="cancel-decision"]').click()`)
     await page.waitFor(`!document.querySelector('[data-decision-id="${d2.id}"]')`)
     assert.equal(await page.eval('document.querySelector("#notice").textContent'), 'Decision cancelled.')
-    assert.equal(await page.eval('document.activeElement?.getAttribute("aria-pressed")'), 'true')
+    assert.equal(await page.eval('document.activeElement?.id'), 'decisions-trigger')
+    assert.equal(await page.eval('document.querySelector(".decisions .notify-dot")'), null)
 
     // Coordinator acks d1 -> dashboard updates to Seen by River.
     const ack = await fetch(root + '/api/decisions/' + d1.id + '/ack', {
@@ -2263,10 +2265,11 @@ test('dashboard views, focus restoration and small-screen dialog error visibilit
 
     const statePolls = () => page.eval('performance.getEntriesByType("resource").filter(r => r.name.includes("/api/state")).length')
     const beforePolls = await statePolls()
+    await page.eval('document.querySelector("#decisions-trigger").click()')
     for (const [width, height] of [[1440, 900], [390, 844], [320, 568]]) {
       await page.cdp('Emulation.setDeviceMetricsOverride', { width, height, deviceScaleFactor: 1, mobile: width < 1000 })
       assert.equal(await page.eval('document.documentElement.scrollWidth <= document.documentElement.clientWidth'), true, `page width ${width}`)
-      assert.equal(await page.eval('document.querySelector(".decisions").scrollWidth <= document.querySelector(".decisions").clientWidth'), true, `decisions width ${width}`)
+      assert.equal(await page.eval('document.querySelector(".decision-tray").scrollWidth <= document.querySelector(".decision-tray").clientWidth'), true, `decisions width ${width}`)
       const writeBtnH = await page.eval(`document.querySelector('[data-decision-id="${writtenOnly.id}"] [data-action="write-decision"]').getBoundingClientRect().height`)
       assert.ok(writeBtnH >= 44, `Write button touch target at ${width}: ${writeBtnH}`)
       await page.eval(`document.querySelector('[data-decision-id="${optioned.id}"] [data-action="write-decision"]').click()`)
@@ -2310,7 +2313,7 @@ test('dashboard views, focus restoration and small-screen dialog error visibilit
     await page.waitFor(`document.querySelector("#shade").hidden && /Recorded · waiting for coordinator/.test(document.querySelector('[data-decision-id="${optioned.id}"] .meta')?.textContent || '')`)
     const rowHeight = await page.eval(`document.querySelector('[data-decision-id="${optioned.id}"]').getBoundingClientRect().height`)
     assert.ok(rowHeight < 150, `Expected compact recorded row < 150px at 390px, got ${rowHeight}`)
-    assert.equal(await page.eval('document.querySelector(".decisions").scrollWidth <= document.querySelector(".decisions").clientWidth'), true)
+    assert.equal(await page.eval('document.querySelector(".decision-tray").scrollWidth <= document.querySelector(".decision-tray").clientWidth'), true)
     assert.equal(await page.eval('document.querySelectorAll(".decisions img").length'), 0)
 
     await page.eval(`document.querySelector('[data-decision-id="${optioned.id}"] [data-action="view-decision"]').click()`)
@@ -3029,35 +3032,32 @@ test('live activity on the dashboard', async t => {
     await refresh()
     await page.waitFor('document.querySelector(".decisions summary") && document.querySelector(".overview summary") && document.querySelector(".recent summary") && document.querySelector(".requests:not(.decisions)")')
 
-    // All three sections default open with >=44px summary height and >=16px SVG disclosure arrow; Join requests stays uncollapsible.
+    // The tray starts closed. Board sections default open with >=44px summary height and >=16px SVG disclosure arrow; Join requests stays uncollapsible.
     const initial = await page.eval(`(() => ({
       decisionsOpen: document.querySelector('details[data-section="decisions"]').open,
       overviewOpen: document.querySelector('details[data-section="overview"]').open,
       recentOpen: document.querySelector('details[data-section="recent"]').open,
       joinInsideDetails: Boolean(document.querySelector('.requests:not(.decisions) details')),
-      heights: ['decisions','overview','recent'].map(s => Math.round(document.querySelector('summary[data-section="'+s+'"]').getBoundingClientRect().height)),
-      arrows: ['decisions','overview','recent'].map(s => {
+      heights: ['overview','recent'].map(s => Math.round(document.querySelector('summary[data-section="'+s+'"]').getBoundingClientRect().height)),
+      arrows: ['overview','recent'].map(s => {
         const r = document.querySelector('summary[data-section="'+s+'"] svg.section-arrow').getBoundingClientRect()
         return { w: Math.round(r.width), h: Math.round(r.height) }
       }),
-      countHiddenWhenOpen: getComputedStyle(document.querySelector('.decisions .section-count')).display,
       firstCardTopOpen: Math.round(document.querySelector('.board .card').getBoundingClientRect().top)
     }))()`)
-    assert.equal(initial.decisionsOpen, true)
+    assert.equal(initial.decisionsOpen, false)
     assert.equal(initial.overviewOpen, true)
     assert.equal(initial.recentOpen, true)
     assert.equal(initial.joinInsideDetails, false)
     assert.ok(initial.heights.every(h => h >= 44), `summary heights must be >=44px: ${JSON.stringify(initial.heights)}`)
     assert.ok(initial.arrows.every(a => a.w >= 16 && a.h >= 16), `1280px arrows must be >=16px: ${JSON.stringify(initial.arrows)}`)
-    assert.equal(initial.countHiddenWhenOpen, 'none')
 
     // Deny the temporary join request so we can measure exact closed-section cardTop <=500px at 1280px.
     await page.eval('document.querySelector(".requests:not(.decisions) [data-action=deny]").click()')
     await page.waitFor('!document.querySelector(".requests:not(.decisions)")')
     const openTopWithoutJoin = await page.eval('Math.round(document.querySelector(".board .card").getBoundingClientRect().top)')
 
-    // Collapse Decisions via mouse click, Agent status via Enter, Recent activity via Space.
-    await page.eval('document.querySelector("summary[data-section=decisions]").click()')
+    // Collapse Agent status via Enter and Recent activity via Space.
     await page.focus('summary[data-section="overview"]')
     await page.press('Enter')
     await page.focus('summary[data-section="recent"]')
@@ -3067,26 +3067,22 @@ test('live activity on the dashboard', async t => {
       decisionsOpen: document.querySelector('details[data-section="decisions"]').open,
       overviewOpen: document.querySelector('details[data-section="overview"]').open,
       recentOpen: document.querySelector('details[data-section="recent"]').open,
-      countText: document.querySelector('.decisions .section-count')?.textContent?.trim(),
-      countDisplay: getComputedStyle(document.querySelector('.decisions .section-count')).display,
-      stored: ['decisions','overview','recent'].map(s => localStorage.getItem('elves.section..' .replace('..', '.' + document.documentElement.dataset.base + '.') + s)),
+      stored: ['overview','recent'].map(s => localStorage.getItem('elves.section..' .replace('..', '.' + document.documentElement.dataset.base + '.') + s)),
       firstCardTopClosed: Math.round(document.querySelector('.board .card').getBoundingClientRect().top)
     }))()`)
     assert.equal(closedState.decisionsOpen, false)
     assert.equal(closedState.overviewOpen, false)
     assert.equal(closedState.recentOpen, false)
-    assert.equal(closedState.countText, '· 1')
-    assert.notEqual(closedState.countDisplay, 'none')
-    assert.deepEqual(closedState.stored, ['closed', 'closed', 'closed'])
+    assert.deepEqual(closedState.stored, ['closed', 'closed'])
     assert.ok(closedState.firstCardTopClosed < openTopWithoutJoin - 80,
       `closing all top sections should raise first board card (${closedState.firstCardTopClosed} vs ${openTopWithoutJoin})`)
     assert.ok(closedState.firstCardTopClosed <= 500,
-      `all three closed at 1280px must place first board card <=500px (got ${closedState.firstCardTopClosed})`)
+      `board sections closed at 1280px must place first board card <=500px (got ${closedState.firstCardTopClosed})`)
 
-    // New decision + redraw never auto-opens closed sections and updates closed open count.
+    // A new decision updates the pending count without opening the tray.
     await agentCall(lead.token, 'decisions', { title: 'Second open question?', options: ['Yes', 'No'] })
     await refresh()
-    await page.waitFor('document.querySelector(".decisions .section-count")?.textContent?.includes("2")')
+    await page.waitFor('document.querySelector("#decisions-trigger")?.getAttribute("aria-label").includes("2")')
     assert.equal(await page.eval('document.querySelector("details[data-section=decisions]").open'), false)
     assert.equal(await page.eval('document.querySelector("details[data-section=overview]").open'), false)
     assert.equal(await page.eval('document.querySelector("details[data-section=recent]").open'), false)
@@ -3101,9 +3097,17 @@ test('live activity on the dashboard', async t => {
     await refresh()
     await page.waitFor('/Checking temp open survival/.test(document.querySelector(".recent")?.textContent || "")')
     assert.equal(await page.eval('document.querySelector("details[data-section=decisions]").open'), true)
-    assert.equal(await page.eval('localStorage.getItem("elves.section." + document.documentElement.dataset.base + ".decisions")'), 'closed')
+    assert.equal(await page.eval('localStorage.getItem("elves.section." + document.documentElement.dataset.base + ".decisions")'), null)
 
-    // Leaving and returning to dashboard clears visit-only temp-open, and full reload restores saved closed state.
+    assert.equal(await page.eval('document.activeElement.dataset.section'), 'recent')
+    await page.eval('document.activeElement.blur()')
+    await page.press('Escape')
+    assert.equal(await page.eval('document.querySelector(".decisions").open'), false)
+    assert.equal(await page.eval('document.activeElement.id'), 'decisions-trigger')
+    await page.press('Enter')
+    assert.equal(await page.eval('document.querySelector(".decisions").open'), true)
+
+    // Returning to the dashboard or reloading closes the tray.
     await page.goto(root + '#home')
     await page.goto(root + '#dashboard')
     await page.waitFor('document.querySelector("details[data-section=decisions]") && document.querySelector("details[data-section=overview]") && document.querySelector("details[data-section=recent]")')
@@ -3133,14 +3137,14 @@ test('live activity on the dashboard', async t => {
     assert.equal(reactionInfo.inBoardCard, true)
     assert.equal(reactionInfo.liveText, 'Ship expandable sections: In review.')
 
-    // T3: focus on Agent status summary survives Decisions disappearing above it; Recent activity disappearing falls back to active tab.
+    // Focus on Agent status survives decisions clearing. Removing Recent activity returns focus to the active tab.
     await page.focus('summary[data-section="overview"]')
     const decs = await page.eval(`fetch('${root}/api/state').then(r=>r.json()).then(s=>s.decisions)`)
     for (const d of decs) {
       await page.eval(`fetch('${root}/api/decisions/${d.id}/cancel',{method:'POST',headers:{'Content-Type':'application/json'},body:JSON.stringify({revision:${d.revision}})})`)
     }
     await refresh()
-    await page.waitFor('!document.querySelector(".decisions")')
+    await page.waitFor('!document.querySelector(".decisions .decision-card")')
     assert.equal(await page.eval('document.activeElement?.tagName'), 'SUMMARY')
     assert.equal(await page.eval('document.activeElement?.dataset?.section'), 'overview')
 
@@ -3313,7 +3317,7 @@ test('live activity on the dashboard', async t => {
     }
   })
 
-  await t.test('Decisions header matches Agent status and Recent activity flat style at 1280px and 390px, open and closed', async st => {
+  await t.test('Decisions tray follows Settings, keeps keyboard focus on redraw and overlays the board without shifting it', async st => {
     const { root } = await startApp(st)
     const page = await browser.newPage(st)
     const code = await createLiveWorkspace(page, root)
@@ -3340,6 +3344,11 @@ test('live activity on the dashboard', async t => {
     }
     const lead = await join('River', 'coordinator')
     const worker = await join('Lake', 'member')
+    assert.equal(await page.eval('!!document.querySelector(".heading [data-action=settings] + .decisions > #decisions-trigger")'), true)
+    await page.eval('document.querySelector("#decisions-trigger").click()')
+    assert.match(await page.eval('document.querySelector(".decision-tray").textContent'), /No decisions/)
+    await page.eval('document.querySelector("[data-action=close-decisions]").click()')
+    assert.equal(await page.eval('document.activeElement.id'), 'decisions-trigger')
     const card = await call('cards', { title: 'Align section headers', assignee: worker.id, status: 'working' })
     await agentCall(worker.token, 'cards/' + card.id, { revision: card.revision, activity: 'Checking layout' }, 'PATCH')
     await agentCall(lead.token, 'decisions', { title: 'First open choice', options: ['Ship', 'Hold'], rationale: 'Ready' })
@@ -3347,118 +3356,51 @@ test('live activity on the dashboard', async t => {
     await submitJoinRequest(root, code, 'PendingElf', randomBytes(32).toString('base64url'))
     await page.eval('window.dispatchEvent(new Event("visibilitychange"))')
     await page.waitFor('document.querySelectorAll(".decisions .decision-card").length === 2 && document.querySelector(".overview summary") && document.querySelector(".recent summary")')
-
-    // Join requests stays in a sheet box outside collapsible headers.
-    assert.equal(await page.eval('Boolean(document.querySelector(".sheet.requests h2"))'), true)
-    assert.equal(await page.eval('document.querySelector(".decisions").classList.contains("sheet")'), false)
-    assert.equal(await page.eval('document.querySelector(".decisions").classList.contains("requests")'), false)
-
-    const measure = (sections) => page.eval(`(() => {
-      document.body.getBoundingClientRect()
-      for (const a of document.getAnimations()) {
-        if (Number.isFinite(a.effect?.getComputedTiming?.().endTime)) a.finish()
-      }
-      const names = ${JSON.stringify(sections)}
-      const rows = names.map(name => {
-        const sum = document.querySelector('summary[data-section="' + name + '"]')
-        const arrow = sum.querySelector('svg.section-arrow')
-        const h2 = sum.querySelector('h2')
-        const sr = sum.getBoundingClientRect()
-        const ar = arrow.getBoundingClientRect()
-        const hs = getComputedStyle(h2)
-        const ss = getComputedStyle(sum)
-        return {
-          name,
-          arrowLeft: Math.round(ar.left),
-          fontSize: hs.fontSize,
-          letterSpacing: hs.letterSpacing,
-          height: Math.round(sr.height),
-          top: Math.round(sr.top),
-          bottom: Math.round(sr.bottom),
-          marginTop: ss.marginTop,
-          marginBottom: ss.marginBottom,
-        }
-      })
-      const decSum = document.querySelector('summary[data-section="decisions"]')
-      let borderedAncestor = false
-      for (let el = decSum; el && el.id !== 'desk'; el = el.parentElement) {
-        const s = getComputedStyle(el)
-        if (parseFloat(s.borderTopWidth) > 0 || parseFloat(s.borderLeftWidth) > 0 || parseFloat(s.borderRightWidth) > 0 || parseFloat(s.borderBottomWidth) > 0) {
-          borderedAncestor = true
-        }
-      }
-      const list = document.querySelector('.decisions ul.sheet')
-      const listStyle = getComputedStyle(list)
-      const listRect = list.getBoundingClientRect()
-      const decSecRect = document.querySelector('.decisions').getBoundingClientRect()
-      const count = document.querySelector('.decisions .section-count')
-      return {
-        rows,
-        borderedAncestor,
-        docFits: document.documentElement.scrollWidth <= document.documentElement.clientWidth,
-        sectionHeight: Math.round(decSecRect.height),
-        listHasBox: parseFloat(listStyle.borderTopWidth) > 0 && parseFloat(listStyle.paddingTop) > 0 && listStyle.backgroundColor !== 'rgba(0, 0, 0, 0)',
-        listVisible: list.checkVisibility ? list.checkVisibility() : listRect.height > 0,
-        listHeight: Math.round(listRect.height),
-        listTop: Math.round(listRect.top),
-        countText: count?.textContent?.trim(),
-        countDisplay: getComputedStyle(count).display,
-      }
-    })()`)
-
-    for (const [width, height, sections] of [[1280, 800, ['decisions', 'overview', 'recent']], [390, 844, ['decisions', 'overview']]]) {
+    const trigger = '#decisions-trigger'
+    const opened = () => page.eval('document.querySelector(".decisions").open')
+    for (const [width, height] of [[1280,800], [390,844], [320,568]]) {
       await page.cdp('Emulation.setDeviceMetricsOverride', { width, height, deviceScaleFactor: 1, mobile: width < 1000 })
-      // Open state.
-      const openM = await measure(sections)
-      assert.equal(openM.docFits, true, `open overflow at ${width}px`)
-      assert.equal(openM.borderedAncestor, false, `Decisions header must have no bordered wrapper when open at ${width}px`)
-      assert.equal(openM.listHasBox, true, `Decisions list body must keep sheet box when open at ${width}px`)
-      assert.equal(openM.listVisible, true, `Decisions list must be visible when open at ${width}px`)
-      assert.ok(openM.listHeight > 40, `Decisions list must have height when open at ${width}px`)
-      assert.ok(openM.listTop >= openM.rows[0].bottom - 9, `Decisions list sits below header at ${width}px`)
-      assert.ok(openM.rows[1].top >= openM.listTop + openM.listHeight, `Agent status header must not overlap open Decisions box at ${width}px`)
-      for (const r of openM.rows) {
-        assert.equal(r.arrowLeft, openM.rows[0].arrowLeft, `open arrow left mismatch at ${width}px: ${JSON.stringify(openM.rows)}`)
-        assert.equal(r.fontSize, openM.rows[0].fontSize, `open h2 fontSize mismatch at ${width}px: ${JSON.stringify(openM.rows)}`)
-        assert.equal(r.letterSpacing, openM.rows[0].letterSpacing, `open h2 letterSpacing mismatch at ${width}px: ${JSON.stringify(openM.rows)}`)
-        assert.equal(r.height, 44, `open summary height must be 44px at ${width}px: ${JSON.stringify(openM.rows)}`)
-        assert.equal(r.marginBottom, openM.rows[0].marginBottom, `open summary marginBottom mismatch at ${width}px`)
-      }
-
-      // Close all collapsible sections.
-      for (const s of ['decisions', 'overview', 'recent']) {
-        const isOpen = await page.eval(`document.querySelector('details[data-section="${s}"]').open`)
-        if (isOpen) await page.eval(`document.querySelector('summary[data-section="${s}"]').click()`)
-      }
-      const closedM = await measure(sections)
-      assert.equal(closedM.docFits, true, `closed overflow at ${width}px`)
-      assert.equal(closedM.borderedAncestor, false, `Decisions header must have no bordered wrapper when closed at ${width}px`)
-      assert.equal(closedM.listVisible, false, `closed Decisions must hide list box (no empty box) at ${width}px`)
-      assert.equal(closedM.sectionHeight, 44, `closed Decisions section must collapse to header height 44px at ${width}px`)
-      assert.equal(closedM.countText, '· 2', `closed count suffix at ${width}px`)
-      assert.notEqual(closedM.countDisplay, 'none', `closed count visible at ${width}px`)
-      for (const r of closedM.rows) {
-        assert.equal(r.arrowLeft, closedM.rows[0].arrowLeft, `closed arrow left mismatch at ${width}px: ${JSON.stringify(closedM.rows)}`)
-        assert.equal(r.fontSize, closedM.rows[0].fontSize, `closed h2 fontSize mismatch at ${width}px: ${JSON.stringify(closedM.rows)}`)
-        assert.equal(r.letterSpacing, closedM.rows[0].letterSpacing, `closed h2 letterSpacing mismatch at ${width}px: ${JSON.stringify(closedM.rows)}`)
-        assert.equal(r.height, 44, `closed summary height must be 44px at ${width}px: ${JSON.stringify(closedM.rows)}`)
-      }
-      const gaps = []
-      for (let i = 1; i < closedM.rows.length; i++) {
-        const gap = closedM.rows[i].top - closedM.rows[i - 1].bottom
-        assert.ok(gap >= 0, `closed summaries must not overlap at ${width}px: ${JSON.stringify(closedM.rows)}`)
-        gaps.push(gap)
-      }
-      for (const g of gaps) {
-        assert.ok(Math.abs(g - gaps[0]) <= 1, `distance between closed headers must be equal at ${width}px: ${JSON.stringify(gaps)}`)
-      }
-
-      // Re-open all for next width check.
-      for (const s of ['decisions', 'overview', 'recent']) {
-        const isOpen = await page.eval(`document.querySelector('details[data-section="${s}"]').open`)
-        if (!isOpen) await page.eval(`document.querySelector('summary[data-section="${s}"]').click()`)
-      }
+      assert.equal(await opened(), false)
+      await page.focus(trigger)
+      const top = await page.eval('document.querySelector(".overview").offsetTop')
+      await page.press('Enter')
+      assert.equal(await opened(), true)
+      const bounds = await page.eval(`(() => {
+        const box = sel => document.querySelector(sel).getBoundingClientRect()
+        const tray = box('.decision-tray'), bell = box('#decisions-trigger'), settings = box('[data-action=settings]')
+        return { left: tray.left, right: tray.right, bottom: tray.bottom, below: tray.top >= bell.bottom,
+          beside: bell.left >= settings.right && bell.top < settings.bottom, tap: Math.min(bell.width,bell.height),
+          top: document.querySelector('.overview').offsetTop, fits: document.documentElement.scrollWidth <= innerWidth }
+      })()`)
+      assert.ok(bounds.beside && bounds.below && bounds.tap >= 44 && bounds.fits, JSON.stringify(bounds))
+      assert.ok(bounds.left >= 0 && bounds.right <= width && bounds.bottom <= height, JSON.stringify(bounds))
+      assert.equal(bounds.top, top)
+      await page.press('Tab')
+      assert.equal(await page.eval('document.activeElement.dataset.action'), 'close-decisions')
+      await page.press('Escape')
+      assert.equal(await opened(), false)
+      assert.equal(await page.eval('document.activeElement.id'), 'decisions-trigger')
     }
+    await page.press('Space')
+    await page.press('Tab')
+    await agentCall(worker.token, 'cards/' + card.id, { revision: card.revision, activity: 'Refresh while open' }, 'PATCH')
+    await page.eval('window.dispatchEvent(new Event("visibilitychange"))')
+    await page.waitFor('document.querySelector(".recent")?.textContent.includes("Refresh while open")')
+    assert.equal(await page.eval('document.activeElement.dataset.action'), 'close-decisions')
+    const choice = '.decision-card [data-action=answer-decision][data-choice="1"]'
+    await page.focus(choice)
+    const focusedId = await page.eval('document.activeElement.dataset.id')
+    const scrollTop = await page.eval('document.querySelector(".decision-tray ul").scrollTop')
+    await agentCall(lead.token, 'decisions', { title: 'Third question', options: ['Yes','No'] })
+    await page.eval('window.dispatchEvent(new Event("visibilitychange"))')
+    await page.waitFor('document.querySelectorAll(".decision-card").length === 3')
+    assert.equal(await opened(), true)
+    assert.deepEqual(await page.eval('[document.activeElement.dataset.id, document.activeElement.dataset.choice]'), [focusedId, '1'])
+    assert.equal(await page.eval('document.querySelector(".decision-tray ul").scrollTop'), scrollTop)
+    await page.focus('.tabs [data-action=board]')
+    assert.equal(await opened(), false)
+    await page.eval('document.querySelector("#decisions-trigger").click(); document.querySelector(".overview").dispatchEvent(new PointerEvent("pointerdown",{bubbles:true}))')
+    assert.equal(await opened(), false)
   })
 
   await t.test('Switch workshop dialog aligns links across viewports and provides a phone sign-in QR flow', async st => {
@@ -3875,6 +3817,7 @@ test('live activity on the dashboard', async t => {
     await page.eval('window.dispatchEvent(new Event("visibilitychange"))')
     await page.waitFor('document.querySelector(".decisions .decision-options .primary") && document.querySelector(".overview .task-link")')
 
+    await page.eval('document.querySelector("#decisions-trigger").click()')
     // B1: Decision primary and secondary buttons are 48px high on both 1440px and 390px.
     for (const [width, height] of [[1440, 900], [390, 844]]) {
       await page.cdp('Emulation.setDeviceMetricsOverride', { width, height, deviceScaleFactor: 1, mobile: width < 640 })
@@ -3969,35 +3912,21 @@ test('live activity on the dashboard', async t => {
     // B5: 390px vertical rhythm — 8px below section headers, 24px between boxes across tabs.
     await page.cdp('Emulation.setDeviceMetricsOverride', { width: 390, height: 844, deviceScaleFactor: 1, mobile: true })
     await page.eval('document.querySelector("[data-action=board]").click()')
-    await page.waitFor('document.querySelector(".decisions ul.sheet") && document.querySelector(".overview")')
+    await page.waitFor('document.querySelector(".decision-tray") && document.querySelector(".overview")')
     const boardRhythm = await page.eval(`(() => {
-      const decSum = document.querySelector('.decisions summary').getBoundingClientRect()
-      const decBox = document.querySelector('.decisions ul.sheet').getBoundingClientRect()
-      const ovSec = document.querySelector('.overview').getBoundingClientRect()
       const ovSum = document.querySelector('.overview summary').getBoundingClientRect()
       const ovList = document.querySelector('.overview .overview-list').getBoundingClientRect()
-      return {
-        decHeaderGap: Math.round(decBox.top - decSum.bottom),
-        decToOverview: Math.round(ovSec.top - decBox.bottom),
-        ovHeaderGap: Math.round(ovList.top - ovSum.bottom),
-      }
+      return { ovHeaderGap: Math.round(ovList.top - ovSum.bottom) }
     })()`)
-    assert.ok(Math.abs(boardRhythm.decHeaderGap - 8) <= 1, `B5 Decisions header gap at 390px: ${JSON.stringify(boardRhythm)}`)
     assert.ok(Math.abs(boardRhythm.ovHeaderGap - 8) <= 1, `B5 Overview header gap at 390px: ${JSON.stringify(boardRhythm)}`)
-    assert.ok(Math.abs(boardRhythm.decToOverview - 24) <= 1, `B5 Decisions->Overview box gap at 390px: ${JSON.stringify(boardRhythm)}`)
 
     await page.eval('document.querySelector("[data-action=team]").click()')
     await page.waitFor('document.querySelector("li.person.agent")')
     const teamRhythm = await page.eval(`(() => {
-      const decBox = document.querySelector('.decisions ul.sheet').getBoundingClientRect()
       const agents = [...document.querySelectorAll('#desk > section.sheet')]
       const boxGaps = agents.slice(1).map((el, i) => Math.round(el.getBoundingClientRect().top - agents[i].getBoundingClientRect().bottom))
-      return {
-        decToAgents: Math.round(agents[0].getBoundingClientRect().top - decBox.bottom),
-        boxGaps,
-      }
+      return { boxGaps }
     })()`)
-    assert.ok(Math.abs(teamRhythm.decToAgents - 24) <= 1, `B5 Decisions->Agents gap at 390px: ${JSON.stringify(teamRhythm)}`)
     for (const g of teamRhythm.boxGaps) {
       assert.ok(Math.abs(g - 24) <= 1, `B5 Workshop box gap expected 24px at 390px: ${JSON.stringify(teamRhythm)}`)
     }
@@ -4156,7 +4085,7 @@ test('live activity on the dashboard', async t => {
     for (const [width, height, expectedSize] of [[1440, 900, 18], [390, 844, 16]]) {
       await page.cdp('Emulation.setDeviceMetricsOverride', { width, height, deviceScaleFactor: 1, mobile: width < 640 })
       const checks = [
-        ['board', '.decisions summary h2'],
+        ['board', '#decisions-title'],
         ['board', '.overview summary h2'],
         ['list', '.sheet.board .sort'],
         ['team', '.sheet > h2'],
@@ -4171,6 +4100,7 @@ test('live activity on the dashboard', async t => {
           await page.eval(`document.querySelector('.tabs [data-action=${view}]').click()`)
         }
         await page.waitFor(`document.querySelector(${JSON.stringify(sel)})`)
+        if (sel === '#decisions-title') await page.eval('document.querySelector("#decisions-trigger").click()')
         const h = await page.eval(`(() => {
           const el = document.querySelector(${JSON.stringify(sel)})
           const s = getComputedStyle(el)
@@ -4725,6 +4655,7 @@ test('red notification dot appears across decisions, join requests, other worksh
   }).then(r => r.json())
   await refreshPage(pageA)
   await pageA.waitFor('document.querySelector(".decisions summary .notify-dot")')
+  await pageA.eval('document.querySelector("#decisions-trigger").click()')
   const decOpenRect = await pageA.eval(`(() => { const h = document.querySelector('#decisions-title').getBoundingClientRect(); const s = document.querySelector('.decisions summary').getBoundingClientRect(); return { hw: h.width, hh: h.height, sw: s.width, sh: s.height } })()`)
   const decDotOpen = await measureDot(pageA, '.decisions summary .notify-dot')
   assert.equal(decDotOpen.label, 'Decision needed')
@@ -4738,6 +4669,7 @@ test('red notification dot appears across decisions, join requests, other worksh
   await pageA.eval('document.querySelector(".decisions summary").click()')
   await refreshPage(pageB)
   await pageB.waitFor(`document.querySelector('[data-decision-id="${decWs1.id}"] [data-action="answer-decision"][data-choice="0"]')`)
+  await pageB.eval('document.querySelector("#decisions-trigger").click()')
   await pageB.eval(`document.querySelector('[data-decision-id="${decWs1.id}"] [data-action="answer-decision"][data-choice="0"]').click()`)
   await pageB.waitFor(`!document.querySelector('.decisions summary .notify-dot')`)
   await refreshPage(pageA)
