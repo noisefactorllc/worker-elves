@@ -3572,10 +3572,20 @@ export function createApi({ dbPath, origin, basePath, trustProxy = false, client
     db.prepare(`INSERT INTO leadership(workspace,term,activeAt) VALUES(?,1,0)
       ON CONFLICT(workspace) DO UPDATE SET term=term+1,candidate=NULL,deadline=NULL`).run(workspace)
   }
+  function channelTail(room) {
+    return db.prepare('SELECT coalesce(max(id),0) AS cursor FROM channel_messages WHERE room=?').get(room).cursor
+  }
+  function syncChannelName(member, name) {
+    db.prepare('UPDATE channel_peers SET name=? WHERE member=?').run(name, member)
+    // A room that the agent is not in keeps the name that it saw.
+    db.prepare(`UPDATE channel_messages SET name=? WHERE member=? AND room=
+      (SELECT room FROM channel_peers WHERE member=? AND joinedAfter IS NOT NULL)`).run(name, member, member)
+  }
   function handoff(workspace, successor, now, retired = null) {
     const previous = db.prepare("SELECT id FROM members WHERE workspace=? AND role='coordinator'").get(workspace)
     if (previous) {
-      db.prepare('DELETE FROM channel_peers WHERE member=?').run(previous.id)
+      // Keep the owner's approval bound to this member. Unverified requests lapse.
+      db.prepare('DELETE FROM channel_peers WHERE member=? AND verification IS NOT NULL').run(previous.id)
       // Ask senders to resend outstanding requests. Never redirect private history.
       db.prepare('INSERT OR IGNORE INTO resend SELECT member FROM coordination WHERE coordinator=? AND pending IS NOT NULL').run(previous.id)
       db.prepare('DELETE FROM coordination WHERE coordinator=?').run(previous.id)
@@ -3588,8 +3598,14 @@ export function createApi({ dbPath, origin, basePath, trustProxy = false, client
       db.prepare("UPDATE members SET role='member' WHERE id=?").run(previous.id)
     }
     if (successor) {
-      const promoted = db.prepare("UPDATE members SET role='coordinator' WHERE workspace=? AND id=? AND role='member'").run(workspace, successor)
-      check(promoted.changes && previous?.id !== successor, 409, 'Choose a current member')
+      const promoted = db.prepare("UPDATE members SET role='coordinator' WHERE workspace=? AND id=? AND role='member' RETURNING name").get(workspace, successor)
+      check(promoted && previous?.id !== successor, 409, 'Choose a current member')
+      const peer = db.prepare('SELECT room,name FROM channel_peers WHERE member=? AND joinedAfter IS NOT NULL').get(successor)
+      if (peer) {
+        // Resume at the room's tail. Messages sent outside this term stay private.
+        db.prepare('UPDATE channel_peers SET joinedAfter=? WHERE member=?').run(channelTail(peer.room), successor)
+        if (peer.name !== promoted.name) syncChannelName(successor, promoted.name)
+      }
       db.prepare('DELETE FROM resend WHERE member=?').run(successor)
       db.prepare("DELETE FROM invites WHERE workspace=? AND role='coordinator'").run(workspace)
       const vacantEvents = db.prepare(`SELECT e.card,e.revision,e.kind,e.createdAt,c.status
@@ -4142,9 +4158,6 @@ export function createApi({ dbPath, origin, basePath, trustProxy = false, client
       reply.status = 201
       return request
     }
-    function channelTail(id) {
-      return query('SELECT coalesce(max(id),0) AS cursor FROM channel_messages WHERE room=?',id).cursor
-    }
     if (post && path === '/channel/connect') {
       requestLimit(ip)
       fields(input,['code','cohort','kind','name'])
@@ -4211,7 +4224,9 @@ export function createApi({ dbPath, origin, basePath, trustProxy = false, client
         403,'Wait for channel approval')
       if (method === 'GET' && path === '/channel') {
         const participants = db.prepare(`SELECT id,cohort,kind,name,member IS NULL AS external FROM channel_peers
-          WHERE room=? AND verification IS NULL AND expiresAt IS NULL AND joinedAfter IS NOT NULL ORDER BY rowid`).all(room)
+          WHERE room=? AND verification IS NULL AND expiresAt IS NULL AND joinedAfter IS NOT NULL
+            AND (member IS NULL OR EXISTS (SELECT 1 FROM members WHERE id=channel_peers.member AND role='coordinator'))
+          ORDER BY rowid`).all(room)
         const host = query('SELECT w.name FROM channels c JOIN workspaces w ON w.id=c.issuer WHERE c.room=? AND c.shared=0',room)
         return { id:peer.id, host:host?.name ?? 'Coordinator Backchannel', participants }
       }
@@ -4873,7 +4888,8 @@ export function createApi({ dbPath, origin, basePath, trustProxy = false, client
     if (method === 'PATCH' && memberId) {
       const self = actor.id === memberId && ['coordinator','member'].includes(actor.role)
       check(self || (isOwner && selected === workspace), 403, 'Select the workshop as its owner or rename yourself')
-      check(query('SELECT 1 FROM members WHERE workspace=? AND id=?',workspace,memberId),404,'Agent not found')
+      const member = query('SELECT role FROM members WHERE workspace=? AND id=?',workspace,memberId)
+      check(member,404,'Agent not found')
       fields(input, ['name', 'model'])
       const hasName = Object.hasOwn(input, 'name')
       const hasModel = Object.hasOwn(input, 'model')
@@ -4900,10 +4916,7 @@ export function createApi({ dbPath, origin, basePath, trustProxy = false, client
         run('UPDATE card_reviews SET reviewer=? WHERE workspace=? AND reviewerId=?', name, workspace, memberId)
         run('UPDATE decisions SET author=? WHERE workspace=? AND authorId=?', name, workspace, memberId)
         run('UPDATE decisions SET seenByName=? WHERE workspace=? AND seenBy=?', name, workspace, memberId)
-        run('UPDATE channel_peers SET name=? WHERE member=?', name, memberId)
-        // A room that the agent is not in keeps the name that it saw.
-        run(`UPDATE channel_messages SET name=? WHERE member=? AND room=
-          (SELECT room FROM channel_peers WHERE member=? AND joinedAfter IS NOT NULL)`, name, memberId, memberId)
+        if (member.role === 'coordinator') syncChannelName(memberId, name)
       }
       if (hasModel) {
         if (model) run('INSERT OR REPLACE INTO member_labels(member,model) VALUES(?,?)', memberId, model)

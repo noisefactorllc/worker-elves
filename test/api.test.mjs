@@ -588,8 +588,24 @@ test('only opted-in coordinators exchange channel messages and old memberships c
   const handoff = async who=>send('POST','/coordinator',{cookie:b,body:{memberId:who.id,term:(await state(b)).leadership.term}})
   assert.equal((await handoff(member)).status,200)
   assert.equal((await read(lead)).status,403)
+  assert.equal((await say(lead,request.id,'Not coordinator')).status,403)
   assert.equal((await read(member)).status,401)
+  const participants = async ()=>(await send('GET','/channel',host)).data.participants.map(p=>p.id)
+  assert.deepEqual(await participants(),[home.id])
+  assert.equal((await send('PATCH','/members/'+lead.id,{...lead,body:{name:'Returning'}})).status,200)
+  const approvedName = async ()=>(await state(a)).channel.peers.find(p=>p.id===request.id)?.name
+  assert.equal(await approvedName(),'Lead')
+  assert.equal((await say(host,home.id,'During handoff')).status,201)
+  reopen()
   assert.equal((await handoff(lead)).status,200)
+  assert.equal(await approvedName(),'Returning')
+  assert.equal((await send('GET','/channel',lead)).data.id,request.id)
+  assert.deepEqual(await participants(),[home.id,request.id])
+  assert.deepEqual((await read(lead)).data.messages,[])
+  assert.equal((await say(host,home.id,'After return')).status,201)
+  assert.deepEqual((await read(lead)).data.messages.map(m=>m.body),['After return'])
+  assert.equal((await say(lead,request.id,'Received')).status,201)
+  assert.equal((await send('DELETE','/channel',lead)).status,200)
   assert.equal((await read(lead)).status,401)
   const again = (await join(lead,{code})).data
   assert.equal((await approve(a,again)).status,200)
@@ -606,6 +622,40 @@ test('only opted-in coordinators exchange channel messages and old memberships c
   assert.equal((await read(host)).status,403)
   assert.equal((await approve(a,retry)).status,200)
   assert.deepEqual((await read(host)).data.messages,[])
+})
+
+test('Backchannel approvals survive an expired invitation and re-election, but not revocation or an unverified handoff',async t=>{
+  t.mock.timers.enable({apis:['Date'],now:Date.now()})
+  const {send,workspace,enroll,reopen} = await setup(t)
+  const cookie = await workspace()
+  const lead = await enroll(cookie,'Lead','coordinator')
+  const other = await enroll(cookie,'Other')
+  const state = async ()=>(await send('GET','/state',{cookie})).data
+  const handoff = async who=>send('POST','/coordinator',{cookie,body:{memberId:who.id,term:(await state()).leadership.term}})
+  const channel = who=>send('GET','/channel',who)
+  const {code,expiresAt} = (await send('POST','/channel/invite',{cookie,body:{}})).data
+  const join = who=>send('POST','/channel/join',{...who,body:{code}})
+  const approve = ({id,verification})=>send('POST','/channel/peers/'+id,{cookie,body:{verification}})
+  const peer = (await join(lead)).data
+  assert.equal((await approve(peer)).status,200)
+  assert.equal((await handoff(other)).status,200)
+  const pending = (await join(other)).data
+  assert.ok(pending.pending)
+  const {term} = (await state()).leadership
+  const vacant = await send('POST','/step-down',{...other,body:{term}})
+  assert.equal(vacant.status,200)
+  assert.equal((await approve(pending)).status,404)
+  assert.deepEqual((await state()).channel.peers.map(p=>p.id),[peer.id])
+  t.mock.timers.tick(expiresAt-Date.now()+1)
+  reopen()
+  assert.equal((await send('POST','/votes',{...lead,body:{term:vacant.data.term,candidate:lead.id}})).status,200)
+  assert.equal((await channel(lead)).data.id,peer.id)
+  assert.equal((await handoff(other)).status,200)
+  assert.equal((await channel(other)).status,401)
+  assert.equal((await join(other)).status,401)
+  assert.equal((await send('DELETE','/channel/peers/'+peer.id,{cookie})).status,200)
+  assert.equal((await handoff(lead)).status,200)
+  assert.equal((await channel(lead)).status,401)
 })
 
 test('an external coordinator needs verified channel access, never a board or an Elves credential',async t=>{
