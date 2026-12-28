@@ -3508,7 +3508,7 @@ test('workspace settings describe the board deadlines and owner cookie in the RE
   const settings = app.match(/^function settings\(\) \{[\s\S]*?^\}/m)[0]
   let markup
   runInNewContext(settings + '\nsettings()', {
-    workspace: { name: 'Example' }, extension: null, escape: String,
+    workspace: { name: 'Example' }, extension: null, escape: String, workspaceIdNote: () => '',
     form(title, fields) { markup = fields }
   })
   const paragraph = markup.match(/<h3>Move dashboard access<\/h3>\s*<p>(.*?)<\/p>/s)[1]
