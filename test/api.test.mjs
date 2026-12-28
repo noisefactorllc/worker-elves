@@ -9336,17 +9336,17 @@ test('working cards enforce real progress every 15m across passive watches, coor
   assert.deepEqual((await state(lead)).guard.stalledWorking, [card1.id])
   workerCursor = (await send('GET', `/messages?after=${workerCursor}`, worker)).data.messages.at(-1).id
 
-  // Still zero progress at 30m: re-alerts BOTH worker and coordinator and re-triggers checkIn, even if draining.
+  // Still zero progress at 30m: member's own watch triggers the 30m wake for BOTH worker and coordinator
+  // (even while draining and without coordinator watching first), and re-triggers checkIn.
   assert.equal((await send('POST', '/rotation', { cookie, headers: { 'x-cohort-id': wsId }, body: { memberId: worker.id, draining: true } })).status, 200)
   shift += 15 * 60_000
-  await send('GET', `/messages?after=${workerCursor}&watch=1`, worker)
-  assert.deepEqual((await state(lead)).guard.issues, [{ memberId: worker.id, action: 'checkIn' }])
-  const leadWatch30 = (await send('GET', `/messages?after=${leadCursor}&watch=1`, lead)).data
-  assert.equal(leadWatch30.messages.filter(m => m.from === 'owner' && m.body.includes(card1.id)).length, 1)
-  leadCursor = leadWatch30.messages.at(-1).id
-  const workerWatch30 = (await send('GET', `/messages?after=${workerCursor}`, worker)).data
+  const workerWatch30 = (await send('GET', `/messages?after=${workerCursor}&watch=1`, worker)).data
   assert.equal(workerWatch30.messages.filter(m => m.from === 'owner' && m.body.includes(card1.id)).length, 1)
-  workerCursor = workerWatch30.messages.at(-1).id
+  workerCursor = (await send('GET', `/messages?after=${workerCursor}`, worker)).data.messages.at(-1).id
+  assert.deepEqual((await state(lead)).guard.issues, [{ memberId: worker.id, action: 'checkIn' }])
+  const leadRead30 = (await send('GET', `/messages?after=${leadCursor}`, lead)).data
+  assert.equal(leadRead30.messages.filter(m => m.from === 'owner' && m.body.includes(card1.id)).length, 1)
+  leadCursor = leadRead30.messages.at(-1).id
 
   // Distinct non-empty activity note resets progress and clears stalledWorking + checkIn!
   const act1 = await send('PATCH', '/cards/' + card1.id, { ...worker, body: { revision: card1.revision, activity: 'Running focused test suite' } })

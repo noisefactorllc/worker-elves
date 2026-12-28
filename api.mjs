@@ -5345,7 +5345,7 @@ export function createApi({ dbPath, origin, basePath, trustProxy = false, client
               }
             }
           }
-          if (!review) {
+          if (watchFlag && !review) {
             const progressCutoff = stamp - workingProgressTimeout
             const stalledDue = isLead
               ? db.prepare(`SELECT c.id AS card, m.id AS member, m.role AS role, p.at AS progressAt
