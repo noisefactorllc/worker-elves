@@ -4347,6 +4347,7 @@ test('shared skills require an independent worker and current source evidence fo
   const cookie=await workspace()
   const ws=(await send('GET','/state',{cookie})).data.workspaceId
   const {db,workshopSkills:skills}=host
+  assert.match(skills.reviewFormat,/two string fields, "verdict" and "checks"/)
   db.exec('BEGIN IMMEDIATE')
   try {
     for(const id of ['writer','checker']) db.prepare(`INSERT INTO members(id,workspace,name,role,lastSeen,digest)

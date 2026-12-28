@@ -4,7 +4,7 @@ import { isIP } from 'node:net'
 import { DatabaseSync } from 'node:sqlite'
 import { pipeline } from 'node:stream'
 import { crc32 } from 'node:zlib'
-import { contributeSkill, coordinatorRoutine, memberRoutine, wrapUp } from './guide.mjs'
+import { contributeSkill, coordinatorRoutine, memberRoutine, skillReviewFormat, wrapUp } from './guide.mjs'
 
 const minute = 60_000
 const hour = 60 * minute
@@ -3608,6 +3608,7 @@ export function createApi({ dbPath, origin, basePath, trustProxy = false, client
     return skillChange(db,workspace,change.id)
   }
   const workshopSkills = {
+    reviewFormat:skillReviewFormat,
     candidate(workspace, reviewerId, changeId) {
       const source = db.prepare(`SELECT c.id AS card,c.title,c.description,c.evidence,c.revision FROM skill_changes p
         JOIN cards c ON c.id=p.card AND c.workspace=p.workspace
