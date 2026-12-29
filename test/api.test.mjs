@@ -6615,6 +6615,27 @@ test('per-member watch waiter cap prevents one member from starving another work
   assert.equal(again.data.held, true)
 })
 
+test('cloud and local monitors share pending work and send a single alert', async t => {
+  t.mock.timers.enable({apis:['Date','setInterval'],now:Date.now()})
+  let host
+  const {send,workspace,enroll} = await setup(t,{cloudFactory(ctx){host=ctx;return {state(){},close(){}}}})
+  const cookie = await workspace()
+  const lead = await enroll(cookie,'Lead','coordinator')
+  const id = (await send('GET','/state',lead)).data.workspaceId
+  const card = (await send('POST','/cards',{...lead,body:{title:'Needs work',status:'blocked'}})).data
+  const runtime = host.pendingWork(id,Date.now())
+  assert.deepEqual(runtime.criticalBlocked,[card.id])
+  const counts = {criticalReviews:0,criticalBlocked:0,escalated:0}
+  const events = []
+  host.alertPendingWork(id,Date.now(),counts,runtime,lead.id,{run(...args){events.push(args)}})
+  assert.deepEqual(counts,{criticalReviews:0,criticalBlocked:1,escalated:1})
+  assert.deepEqual(events[0].slice(1,5),[id,lead.id,'blocked',card.id])
+  t.mock.timers.tick(60_000)
+  const wake = (await send('GET','/messages?watch=1',lead)).data
+  assert.equal(wake.messages.filter(m=>m.body===events[0][5]).length,1)
+  assert.ok(wake.events.some(e=>e.cardId===card.id && e.kind==='blocked'))
+})
+
 test('review and blocker transitions wake eligible agents, preserve holds and require verified closure', async t => {
   t.mock.timers.enable({apis:['Date','setInterval'],now:Date.now()})
   const {send,workspace,enroll,dbPath} = await setup(t)

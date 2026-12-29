@@ -3699,6 +3699,7 @@ export function createApi({ dbPath, origin, basePath, trustProxy = false, client
     return result
   }
   const cloud = cloudFactory?.({
+    pendingWork, alertPendingWork,
     workshopSkills, handoff, coordinatorAction, openWork:(workspace,id)=>openPullCards(db,workspace,id,64),
     db, root: origin + basePath, maintain, changeCard: cloudChangeCard, setRotation, notify, postServiceMessage,
     workspaceLimits: { active: maxWorkspaces, pending: maxPending },
