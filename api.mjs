@@ -4048,7 +4048,7 @@ export function createApi({ dbPath, origin, basePath, trustProxy = false, client
       mu.remaining AS usageRemaining,mu.resetAt AS usageResetAt,mu.updatedAt AS usageUpdatedAt
       FROM current_members m LEFT JOIN member_labels ml ON ml.member=m.id
       LEFT JOIN member_usage mu ON mu.member=m.id
-      WHERE m.workspace=? ORDER BY m.role,m.name`).all(Number(actor.role === 'owner'), actor.id, workspace).map(withIdentity)
+      WHERE m.workspace=? ORDER BY m.role,m.name`).all(Number(actor.role === 'owner'), actor.id ?? null, workspace).map(withIdentity)
     for (const member of members) {
       if (!member.model) delete member.model
       if (member.usageRemaining !== null && member.usageRemaining !== undefined) {
