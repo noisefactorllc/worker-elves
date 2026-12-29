@@ -460,6 +460,45 @@ async function poll(session, path, watch) {
     return result
 }
 
+function requireRemediation(result, actions) {
+    if (result.rotation?.status === 'drained') return
+    const guard = result.role === 'member' ? result.memberGuard : result.guard
+    const byId = new Map((result.cards ?? []).map(c => [c?.id, c]))
+    const targets = new Map(actions.filter(a=>a.action === 'workCard').map(a=>[a.cardId,a]))
+    const responsible = new Set(targets.keys())
+    for (const [field, status] of [['criticalBlocked','blocked'], ['criticalReviews','review']]) {
+        const ids = guard[field] ?? []
+        requireThat(Array.isArray(ids) && ids.every(id => identifier(id) && byId.get(id)?.status === status),
+            'Invalid critical cards.')
+        if (ids.length && !ids.some(id=>targets.has(id))) {
+            const item = {action:'workCard',cardId:ids[0]}
+            targets.set(item.cardId,item)
+            actions.push(item)
+        }
+    }
+    for (const [cardId,item] of targets) {
+        const card = byId.get(cardId)
+        if (!card) continue
+        if (card.status === 'blocked') item.remedy = 'unblock'
+        if (card.status === 'review') {
+            item.remedy = card.review?.state === 'approved' ? 'verify'
+                : card.review?.state === 'changes_requested' ? 'correct'
+                : responsible.has(cardId) && card.assignee !== result.id ? 'review' : 'escalate'
+        }
+    }
+    if (result.role === 'coordinator' && Array.isArray(guard.criticalIdle)) {
+        for (const memberId of guard.criticalIdle) {
+            requireThat(identifier(memberId) && result.members.some(m => m.id === memberId && !m.rotation && m.id !== result.id),
+                'Invalid idle agent.')
+            if (!actions.some(a=>a.action === 'assign' && a.memberId === memberId)) actions.push({action:'assign',memberId})
+        }
+    } else if (result.role === 'member' && guard.criticalIdle === true && !actions.length) {
+        const lead = result.members.find(m=>m.role === 'coordinator' && !m.rotation)
+        if (lead) requireThat(identifier(lead.id), 'Invalid guard coordinator.')
+        actions.push(lead ? {action:'requestCard',coordinatorId:lead.id} : {action:'watch'})
+    }
+}
+
 async function state(session, guard, page, brief = false) {
     const query = new URLSearchParams()
     if (page) query.set('history', page)
@@ -501,6 +540,7 @@ async function state(session, guard, page, brief = false) {
             }
             throw new ClientError('Invalid guard action.')
         })
+        requireRemediation(result, actions)
         actions.push(...skillReviews)
         const memberWatchRequired = result.memberGuard.watchRequired === true
         if (!actions.length && memberWatchRequired) actions.push({ action: 'watch' })
@@ -558,7 +598,6 @@ async function state(session, guard, page, brief = false) {
         for (const memberId of memberIds) actions.push(members.includes(memberId) ? { memberId, action:'assign' } : { memberId, action:'assign', revision,
             ...(needsNext.includes(memberId) ? {next:true} : {}) })
     }
-    // Card reminders must not keep the stop hook open while people are busy.
     // Only print identifiers from the authenticated state, never task text.
     const cards = result.cards ?? []
     requireThat(Array.isArray(cards) && cards.every(c => identifier(c?.id)), 'Invalid guard cards.')
@@ -611,6 +650,7 @@ async function state(session, guard, page, brief = false) {
         ...(unackedDecisions.length ? {unackedDecisions} : {}),
         ...(advice?.length ? {advice} : {}),
     }
+    requireRemediation(result, actions)
     actions.push(...skillReviews)
     const leadWatchRequired = result.guard.watchRequired === true
     if (!actions.length && leadWatchRequired) actions.push({action:'watch'})

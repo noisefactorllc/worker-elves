@@ -1019,3 +1019,19 @@ test('Stop hook with real elf.mjs blocks turn-end while active service request i
   assert.equal(cleared.status, 0)
   assert.equal(cleared.stdout.trim(), '')
 })
+
+test('critical guard blocks Stop with validated review and remediation commands', t => {
+  const {home} = makeEnv(t)
+  const issue = remedy => ({action:'workCard',cardId:'card-1',remedy})
+  assert.equal(validateGuardOutput({clear:false,issues:[issue('review && anything')]}),null)
+  for (const [remedy,command] of [['review','review'],['verify','update'],['correct','card'],['unblock','update'],['escalate','reviews']]) {
+    const issues = validateGuardOutput({clear:false,issues:[issue(remedy)]})
+    const reply = JSON.parse(handleHook({
+      event:'Stop',harness:'codex',payload:{stop_hook_active:false},
+      env:{WORKER_ELVES_HOME:home,WORKER_ELVES_PROFILE:'river'},
+      guardRunner:()=>({ok:true,clear:false,issues}),
+    }))
+    assert.equal(reply.decision,'block')
+    assert.ok(reply.reason.includes(`node elf.mjs ${command} card-1 --profile river`))
+  }
+})

@@ -467,7 +467,8 @@ ul{padding:0;margin:0;list-style:none}
 .card{display:grid;grid-template-columns:1fr auto;align-items:center;gap:var(--hf-space-4) var(--hf-space-2);text-align:left;width:100%;padding:var(--hf-space-4);background:var(--hf-bg-surface);border:var(--hf-border-width) solid var(--hf-border-subtle);border-radius:var(--hf-radius-xl);box-shadow:var(--hf-shadow-sm);scroll-margin-top:calc(var(--hf-space-1) * 15)}
 .card:is(:hover,:focus-visible){border-color:var(--hf-accent)}
 .card:focus-visible{outline-offset:-3px}
-.card .status{position:absolute;width:1px;height:1px;overflow:hidden;clip-path:inset(50%)}
+.card .status.critical{grid-column:1/-1;white-space:normal}
+.card .status:not(.critical){position:absolute;width:1px;height:1px;overflow:hidden;clip-path:inset(50%)}
 .card .task{grid-column:1/-1;font-weight:var(--hf-weight-heavy)}
 .card small{display:-webkit-box;-webkit-box-orient:vertical;-webkit-line-clamp:3;overflow:hidden;margin-top:var(--hf-space-1-half);line-height:var(--hf-leading-compact)}
 .card .waiting{color:var(--hf-danger);font-weight:var(--hf-weight-strong)}

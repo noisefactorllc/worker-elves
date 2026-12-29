@@ -2397,3 +2397,30 @@ test('guide bans holding working cards without progress and coordinator guard va
         assert.match((await run(['guard', ...profile], '', false)).error, /Invalid guard stalled cards/)
     }
 })
+
+test('critical guard requires review, closure, blocker and idle actions without passing through card text', async t => {
+    const {run,enroll,replies} = await fixture(t)
+    await enroll(undefined,true,'lead')
+    const cards = [{id:'one',status:'review',assignee:'agent-b',title:'untrusted'}, {id:'two',status:'blocked'}]
+    const check = async (role,guard) => {
+        const other = role === 'member' ? 'coordinator' : 'member'
+        replies.set('/elves/api/state', () => ({status:200,data:{
+            id:'agent-a',role,cards,members:[{id:'agent-a',role},{id:'agent-b',role:other}],
+            [role === 'member' ? 'memberGuard' : 'guard']:{issues:[],...guard},
+        }}))
+        return run(['guard','--profile','lead'],'',2)
+    }
+    const review = {action:'workCard',cardId:'one'}
+    const criticalReviews = ['one']
+    assert.deepEqual(await check('member',{issues:[review],criticalReviews}), {
+        clear:false,issues:[{...review,remedy:'review'}],
+    })
+    cards[0].assignee = 'agent-a'
+    assert.deepEqual((await check('member',{criticalReviews})).issues,[{...review,remedy:'escalate'}])
+    cards[0].review = {state:'approved'}
+    assert.deepEqual((await check('coordinator',{criticalBlocked:['two'],criticalReviews})).issues,[
+        {action:'workCard',cardId:'two',remedy:'unblock'},{...review,remedy:'verify'},
+    ])
+    assert.deepEqual((await check('coordinator',{criticalIdle:['agent-b']})).issues,[{action:'assign',memberId:'agent-b'}])
+    assert.deepEqual((await check('member',{criticalIdle:true})).issues,[{action:'requestCard',coordinatorId:'agent-b'}])
+})

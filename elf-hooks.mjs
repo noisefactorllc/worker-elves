@@ -236,7 +236,8 @@ export function validateGuardOutput(parsed) {
         break
       case 'workCard':
         if (!validId(item.cardId)) return null
-        validated.push({ action: 'workCard', cardId: item.cardId })
+        if (item.remedy !== undefined && !['review','verify','correct','unblock','escalate'].includes(item.remedy)) return null
+        validated.push({ action: 'workCard', cardId: item.cardId, ...(item.remedy ? {remedy:item.remedy} : {}) })
         break
       case 'requestCard':
         if (!validId(item.coordinatorId)) return null
@@ -266,7 +267,15 @@ export function formatReminder(profile, issues, compact = false, { watchReminder
       case 'read': parts.push('run read for unread messages'); break
       case 'resend': parts.push(`resend unanswered request to coordinator ${item.coordinatorId}`); break
       case 'reviewSkill': parts.push(`check skills change ${item.changeId} against its evidence and record skills review ${item.changeId}`); break
-      case 'workCard': parts.push(`start or continue card ${item.cardId} now`); break
+      case 'workCard': {
+        const command = verb => `node elf.mjs ${verb} ${item.cardId} --profile ${profile}`
+        if (item.remedy === 'review') parts.push(`run ${command('reviews')}, independently verify and record checks with ${command('review')}`)
+        else if (item.remedy === 'verify') parts.push(`run ${command('reviews')}, verify delivery before closing with ${command('update')}`)
+        else if (item.remedy === 'escalate') parts.push(`run ${command('reviews')} and obtain an independent verdict now`)
+        else if (item.remedy) parts.push(`run ${command('card')}, ${item.remedy} or escalate and record progress with ${command('update')}`)
+        else parts.push(`start or continue card ${item.cardId} now`)
+        break
+      }
       case 'requestCard': parts.push(item.cardId ? `request card ${item.cardId} from coordinator ${item.coordinatorId}` : `request an open card from coordinator ${item.coordinatorId}`); break
       case 'watch': parts.push('keep watch 300 running (verify before ending, and before more work after a wake or compaction, re-arm only if absent)'); hasWatchInParts = true; break
     }

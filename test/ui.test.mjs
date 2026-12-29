@@ -2706,7 +2706,8 @@ test('Manager prompt, approval, inbox and removal use the Workshop dashboard', a
 test('live activity on the dashboard', async t => {
   const browser = await launchBrowser(t)
   await t.test('working cards drive the overview, strip, spinner and milestone reactions', async st => {
-    const { root } = await startApp(st)
+    let database
+    const { root } = await startApp(st, '/elves', ({db}) => { database = db })
     const page = await browser.newPage(st)
     await page.cdp('Emulation.setDeviceMetricsOverride', { width: 1440, height: 900, deviceScaleFactor: 1, mobile: false })
     const code = await createLiveWorkspace(page, root)
@@ -2809,6 +2810,18 @@ test('live activity on the dashboard', async t => {
     }
     await page.cdp('Emulation.setDeviceMetricsOverride', { width: 1440, height: 900, deviceScaleFactor: 1, mobile: false })
 
+    await page.eval('document.querySelector(".tabs [data-action=team]").click()')
+    await page.eval(`document.querySelector('.agent [data-action=drain][data-id="${member}"]').click()`)
+    await page.waitFor('document.querySelector(".agent [data-action=allow-work]")')
+    const draining = await page.eval('document.querySelector(".agent:has([data-action=allow-work])").textContent')
+    assert.match(draining,/Draining.*Working.*Build dashboard/s)
+    assert.doesNotMatch(draining,/Draining.*Draining/s)
+    await page.eval('document.querySelector(".agent [data-action=allow-work]").click()')
+    await page.waitFor('!document.querySelector(".agent [data-action=allow-work]")')
+    await page.eval('document.querySelector(".tabs [data-action=board]").click()')
+    await refresh()
+    await page.waitFor('document.querySelector(".overview .status")?.textContent==="Working"')
+
     // A milestone moves the card out of Working, briefly reacts on the elf and is announced politely.
     await page.cdp('Emulation.setEmulatedMedia', { features: [{ name: 'prefers-reduced-motion', value: 'reduce' }] })
     const review = await memberCall('cards/' + card.id, { revision: stamped.revision, status: 'review', evidence: 'Checks passed' })
@@ -2829,11 +2842,21 @@ test('live activity on the dashboard', async t => {
     await page.cdp('Emulation.setEmulatedMedia', { features: [{ name: 'prefers-reduced-motion', value: 'no-preference' }] })
     await page.waitFor('!document.querySelector(".overview-agent .elf-reaction")', 5000)
 
+    database.prepare("UPDATE card_changes SET at=? WHERE card=? AND status='review'").run(Date.now()-3_600_001,card.id)
+    await refresh()
+    await page.waitFor('document.querySelector(".card .status.critical")?.textContent==="Critical: Review >1h"')
+    assert.equal(await page.eval('document.querySelectorAll(".idle-alert[role=alert]").length'), 1)
+    assert.ok(await page.eval('!!document.querySelector(\'.card .status.critical svg[aria-hidden="true"]\')'))
     const done = await memberCall('cards/' + card.id, { revision: review.revision, status: 'done', evidence: 'Checks passed' })
     assert.equal(done.status, 'done')
     await refresh()
     await page.waitFor('document.querySelector(".overview-agent .elf-reaction")?.textContent === "🎉"')
     assert.equal(await page.eval('document.querySelector("#live-updates").textContent'), 'Build dashboard: Done.')
+
+    await memberCall('cards/' + card.id, { revision: done.revision, status: 'blocked' })
+    await refresh()
+    await page.waitFor('document.querySelector(".card .status.critical")?.textContent==="Critical: Blocked"')
+    assert.equal(await page.eval('document.querySelectorAll(".idle-alert[role=alert]").length'), 1)
   })
 
   await t.test('recent activity focus survives reorder and removal, and live region stays mounted', async st => {

@@ -675,8 +675,11 @@ function workStatus(m) {
   const custom = extension?.workStatus?.(m)
   if (custom != null) return custom
   const state = agentState(m)
-  const cards = state.cards.filter(c=>c.status==='working')
-  if (!cards.length || m.rotation) return `<div class="activity">${statusBadge(state)}</div>`
+  const cards = m.rotation?.status==='draining'
+    ? workspace.cards.filter(c=>c.assignee===m.id && c.status==='working')
+    : state.cards.filter(c=>c.status==='working')
+  if (!cards.length && m.rotation) return ''
+  if (!cards.length) return `<div class="activity">${statusBadge(state)}</div>`
   return cards.map(c=>{
     const stage = stageOf(c)
     const note = c.activity ? `<span class="work-note"> · ${escape(c.activity)}${c.activityAt?' · '+timeTag(c.activityAt):''}</span>` : ''
@@ -698,6 +701,7 @@ function agentState(m) {
       : { label:'Coordinating', tone:'', cards:pending }
   }
   if (m.paused) return { label:'Paused', tone:'', cards:[] }
+  if (workspace.fsm?.workers.some(w=>w.id===m.id && w.state==='reviewing')) return { label:'Reviewing', tone:'review', cards:pending }
   return { label:'Critical: Idle', tone:'critical', cards:pending }
 }
 function memberName(m) {
@@ -706,9 +710,11 @@ function memberName(m) {
 }
 function agentOverview() {
   const members = workspace.members.filter(m => !m.coordinationOnly && (isMember(m) || m.role === 'cloud'))
-  if (!members.length) return ''
+  const urgent = workspace.criticalReviews?.length || workspace.criticalBlocked?.length
   const entries = members.map(m => ({ m, state: agentState(m) }))
-  const critical = entries.some(e => e.state.tone === 'critical')
+  const critical = urgent || entries.some(e => e.state.tone === 'critical')
+  const alert = critical ? `<div class="idle-alert" role="alert">${urgent?'Check reviews and blockers.':'Check agent assignments.'}</div>` : ''
+  if (!members.length) return alert
   const needsAttention = critical || entries.some(e => e.state.cards.some(c=>c.status==='blocked'))
   const active = entries.filter(e => e.state.cards.length)
   const idle = entries.filter(e => !e.state.cards.length)
@@ -731,7 +737,7 @@ function agentOverview() {
   return `<section class="overview" aria-labelledby="agent-overview-title">
     <details class="section-toggle" data-section="overview"${sectionOpen('overview')?' open':''}>
       <summary data-section="overview">${sectionArrow}<h2 id="agent-overview-title">Agent status</h2>${needsAttention?notifyDot('Needs attention','section-closed-dot'):''}</summary>
-      ${critical ? '<div class="idle-alert" role="alert">Check agent assignments.</div>' : ''}
+      ${alert}
       ${active.length ? `<ul class="overview-list">${active.map(renderActive).join('')}</ul>` : ''}
       ${idle.length ? `<ul class="overview-idle">${idle.map(renderIdle).join('')}</ul>` : ''}
     </details>
@@ -1007,13 +1013,15 @@ function cardRow(c) {
   const stage = stageOf(c)
   const pending = waiting(c)
   const columns = tab==='board'
+  const urgent = workspace.criticalBlocked?.includes(c.id) ? 'Critical: Blocked'
+    : workspace.criticalReviews?.includes(c.id) ? c.review?.state==='approved' ? 'Critical: Verify delivery' : 'Critical: Review >1h' : ''
   let note = columns ? c.description : ''
   if (pending.length) {
     note = columns ? 'Waiting on “'+cardsById.get(pending[0]).title+'”'+(pending.length>1?' and '+(pending.length-1)+' more':'')
       : 'Waiting on prerequisites'
   }
   return `<li><button data-action="edit" data-id="${escape(c.id)}" class="${columns?'card':'row'}">
-    <span class="status ${c.status}${stage?' staged':''}">${states[c.status]}${stage?' · <bdi>'+escape(stage.name)+'</bdi>':''}</span>
+    ${urgent ? statusBadge({label:urgent,tone:'critical'}) : `<span class="status ${c.status}${stage?' staged':''}">${states[c.status]}${stage?' · <bdi>'+escape(stage.name)+'</bdi>':''}</span>`}
     <span class="task">${escape(c.title)}${note?`<small class="${pending.length?'waiting':''}">${escape(note)}</small>`:''}${liveLine(c)}</span>
     <span class="owner">${avatarSlot(c.assignee)}${escape(agent?.name||'Unassigned')}</span>
     <span class="chevron" aria-hidden="true">›</span></button></li>`
