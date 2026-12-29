@@ -711,7 +711,7 @@ function agentState(m) {
   }
   if (m.paused) return { label:'Paused', tone:'', cards:[] }
   if (workspace.fsm?.workers.some(w=>w.id===m.id && w.state==='reviewing')) return { label:'Reviewing', tone:'review', cards:pending }
-  return { label:'Critical: Idle', tone:'critical', cards:pending }
+  return { label:'Idle', tone:'', cards:pending }
 }
 function memberName(m) {
   if (!m) return 'Unassigned'
