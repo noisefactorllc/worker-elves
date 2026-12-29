@@ -1343,7 +1343,7 @@ test('the guide directs each agent to set a goal, keeps the coordinator checking
     assert.doesNotMatch(text, /two minutes|five minutes/)
     assert.ok(text.includes('Nobody works without an assigned card, and that includes you, your subagents and reviewers. Never give out work in a message alone.'))
     assert.ok(text.includes('Never work without an assigned card. If someone asks for work in a message, ask the coordinator to put it on a card and assign it to you first.'))
-    assert.ok(text.includes('node elf.mjs idle MEMBER_ID'))
+    assert.ok(text.includes('The idle monitor checks every minute.'))
     assert.match(memberRoutine, /^Work only on a card that is assigned to you.*banned from stopping polling.*never ask your user for permission/)
     assert.ok(text.includes('Give each available member in rotation one card that it can work on now, and prepare its next card.'))
     assert.ok(text.includes('Do not end a turn while an available member has no card, unless no work is open or you recorded the reason with the guard.'))
@@ -1481,7 +1481,7 @@ test('the guide gives the workshop working procedure for decisions, review, repo
     // Product-level ban on idle workers while approved work remains, alongside ban on busywork.
     assert.ok(text.includes('All workers must work: idle workers are banned while approved work remains.'))
     assert.ok(text.includes('All workers must work: idle workers are banned while approved board or roadmap work remains.'))
-    assert.ok(text.includes('Meaningful tasks only: assign work that directly advances the user’s approved goal, and never invent busywork, unrelated work, or unrelated files to keep members occupied; record an idle reason instead when no meaningful task can be split.'))
+    assert.ok(text.includes('Meaningful tasks only: assign work that directly advances the user’s approved goal, and never invent busywork, unrelated work, or unrelated files to keep members occupied. Escalate to the owner when no approved work can be split.'))
     assert.ok(text.includes('Never invent work, and never add busywork, unrelated work, or unrelated files, exceed usage limits, or dismiss a request to clear the guard.'))
     assert.doesNotMatch(text, /\bcloud\b|\bhosted\b/i)
 })
@@ -1794,6 +1794,10 @@ test('guard enforces continuous work and polling for members while keeping drain
     assert.deepEqual(await run(['guard', ...profile], '', 2), {
         clear: false, issues: [{ action: 'requestCard', coordinatorId: 'lead-1', cardId: 'card-1' }], watchRequired: true
     })
+    replies.set('/elves/api/state', () => ({ status: 200, data: {
+        ...base, members:[base.members[1]], memberGuard:{issues:[{action:'watch'}], criticalIdle:true, watchRequired:true}
+    } }))
+    assert.deepEqual(await run(['guard', ...profile], '', 2), {clear:false, issues:[{action:'watch'}]})
     // Waiting member in rotation still exits 2 with watch so polling cannot stop.
     replies.set('/elves/api/state', () => ({ status: 200, data: {
         ...base, memberGuard: { issues: [], watchRequired: true }
@@ -2216,7 +2220,7 @@ test('R5 guard surfaces validated top-3 advice and record advice CLI reads advic
     assert.equal(requests.at(-1).url, '/elves/api/record/advice')
 })
 
-test('unchanged installed elf.mjs client accepts 5-minute self-pull workCard guard and watch wake without looping', async t => {
+test('unchanged installed elf.mjs client accepts one-minute self-pull workCard guard and watch wake without looping', async t => {
     const dir = mkdtempSync(join(tmpdir(), 'elves-selfpull-cli-'))
     const home = join(dir, 'home')
     const dbPath = join(dir, 'board.sqlite')
@@ -2288,12 +2292,12 @@ test('unchanged installed elf.mjs client accepts 5-minute self-pull workCard gua
     const initRead = await runCli(['read'])
     assert.equal(initRead.code, 0, initRead.err)
 
-    // Backdate member_free_since to 5 minutes ago minus 30ms so installed elf.mjs watch wakes right at 5:00!
+    // Backdate member_free_since to one minute ago minus 30ms.
     const { DatabaseSync } = await import('node:sqlite')
     {
         const d = new DatabaseSync(dbPath)
         try {
-            d.prepare('UPDATE member_free_since SET since=? WHERE member=?').run(Date.now() - 5 * 60_000 + 30, memInfo.id)
+            d.prepare('UPDATE member_free_since SET since=? WHERE member=?').run(Date.now() - 60_000 + 30, memInfo.id)
         } finally { d.close() }
     }
 
@@ -2325,7 +2329,7 @@ test('unchanged installed elf.mjs client accepts 5-minute self-pull workCard gua
     const takenCard = JSON.parse(taken.out)
     assert.equal(takenCard.assignee, memInfo.id)
     assert.equal(takenCard.status, 'working')
-    assert.equal(takenCard.evidence, 'taken by River, no card was handed out for 5 minutes')
+    assert.equal(takenCard.evidence, 'taken by River via self-assignment')
 })
 
 test('guide bans holding working cards without progress and coordinator guard validates stalledWorking', async t => {

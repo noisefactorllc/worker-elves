@@ -33,7 +33,6 @@ const help = `Worker Elves — node elf.mjs COMMAND [--profile NAME]
   send MEMBER_ID|SERVICE_ID|all              Read message text from stdin
   send ID --reply-to MESSAGE_ID              Answer through the latest direct message after reading
   dismiss ID MESSAGE_ID                      Close read notices only, with a reason on stdin
-  idle MEMBER_ID                             Say why an available member has no card, with a reason on stdin
   read                                       Print new messages and save the cursor
   read --guard                               Reopen outstanding coordinator messages without moving the cursor
   watch [SECONDS]                            Wait 1–300 seconds for messages, board events or a new coordinator
@@ -195,7 +194,7 @@ async function request({ root, token }, path, method = 'GET', data, expectedStat
         errors[409] = 'This workshop already has a stage with that name, or it has the limit of up to 16 stages. Run stages list.'
     }
     if (data?.stage) errors[400] = 'Check the fields. The stage belongs to the status that stages list shows.'
-    if (path === 'guard/idle') errors[409] = 'Run guard again. This member is not waiting for a card.'
+    if (path === 'guard/idle') errors[409] = 'Run guard again. Assign work or ask the owner to drain the member.'
     if (path === 'guard/defer') errors[409] = 'Check the dispatch reason and run guard again for the current assignments.'
     if (method === 'POST' && path === 'step-down') {
         errors[409] = 'Run state and check your role and the current leadership term before stepping down.'

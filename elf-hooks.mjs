@@ -266,7 +266,7 @@ export function formatReminder(profile, issues, compact = false, { watchReminder
       case 'read': parts.push('run read for unread messages'); break
       case 'resend': parts.push(`resend unanswered request to coordinator ${item.coordinatorId}`); break
       case 'reviewSkill': parts.push(`check skills change ${item.changeId} against its evidence and record skills review ${item.changeId}`); break
-      case 'workCard': parts.push(`continue assigned card ${item.cardId}`); break
+      case 'workCard': parts.push(`start or continue card ${item.cardId} now`); break
       case 'requestCard': parts.push(item.cardId ? `request card ${item.cardId} from coordinator ${item.coordinatorId}` : `request an open card from coordinator ${item.coordinatorId}`); break
       case 'watch': parts.push('keep watch 300 running (verify before ending, and before more work after a wake or compaction, re-arm only if absent)'); hasWatchInParts = true; break
     }

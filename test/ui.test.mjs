@@ -1215,7 +1215,7 @@ test('dashboard views, focus restoration and small-screen dialog error visibilit
       row.querySelector('h3').textContent,
       ...[...row.querySelectorAll('.activity')].map(el=>el.textContent.replace(/\\s+/g,' ').trim())
     ])`
-    assert.deepEqual(await page.eval(activity),[['River','Idle'],['Lake','Working '+title+' · Checking output']])
+    assert.deepEqual(await page.eval(activity),[['River','Coordinating'],['Lake','Working '+title+' · Checking output']])
     assert.match(await page.eval('document.querySelector(".agent .meta").textContent'),/Coordinator · Checked in/)
     assert.equal(await page.eval('document.querySelector(".activity b")'),null)
     await page.cdp('Emulation.setDeviceMetricsOverride',{width:320,height:568,deviceScaleFactor:1,mobile:true})
@@ -1225,12 +1225,12 @@ test('dashboard views, focus restoration and small-screen dialog error visibilit
     await call('cards',{title:'Map',assignee:lead,status:'working'})
     await refresh()
     await page.waitFor('document.querySelectorAll(".agent:first-child .working").length===2')
-    assert.deepEqual(await page.eval(activity),[['River','Working Chart · Checking output','Working Map'],['Lake','Idle']])
+    assert.deepEqual(await page.eval(activity),[['River','Working Chart · Checking output','Working Map'],['Lake','Critical: Idle']])
     assert.equal((await page.active()).action,'delegate')
     await call('cards/'+card.id,{revision:moved.revision,status:'review'},'PATCH')
     await refresh()
     await page.waitFor('document.querySelectorAll(".agent .working").length===1')
-    assert.deepEqual(await page.eval(activity),[['River','Working Map'],['Lake','Idle']])
+    assert.deepEqual(await page.eval(activity),[['River','Working Map'],['Lake','Critical: Idle']])
     await page.focus('.agent [data-action=rename]')
     await page.press('Enter')
     assert.equal(await page.eval('document.querySelector("#contents input").value'),'River')
@@ -1238,7 +1238,7 @@ test('dashboard views, focus restoration and small-screen dialog error visibilit
     await page.press('Enter')
     await page.waitFor('document.querySelector("#shade").hidden && document.querySelector(".agent h3").textContent==="Lead"')
     assert.equal((await page.active()).action,'rename')
-    assert.deepEqual(await page.eval(activity),[['Lead','Working Map'],['Lake','Idle']])
+    assert.deepEqual(await page.eval(activity),[['Lead','Working Map'],['Lake','Critical: Idle']])
   })
 
   await t.test('Drain and Allow work update the roster, bulk controls and assignment choices on mobile',async st=>{
@@ -2740,7 +2740,7 @@ test('live activity on the dashboard', async t => {
     await page.waitFor('document.querySelector(".overview .overview-agent") && document.querySelector(".card")')
     assert.deepEqual(await page.eval(`[...document.querySelectorAll('.overview-agent')].map(row => [
       row.querySelector('.overview-name').textContent, row.querySelector('.status').textContent
-    ])`), [['Lake', 'Working'], ['River', 'Idle']])
+    ])`), [['Lake', 'Working'], ['River', 'Coordinating']])
     assert.equal(await page.eval('document.querySelector(".card .live-line")'), null)
     assert.equal(await page.eval('document.querySelector(".recent")'), null)
 
@@ -2818,6 +2818,11 @@ test('live activity on the dashboard', async t => {
     assert.equal(await page.eval('document.querySelector(".elf-reaction").getAttribute("aria-hidden")'), 'true')
     assert.equal(await page.eval('getComputedStyle(document.querySelector(".elf-reaction")).animationName'), 'none')
     assert.equal(await page.eval('document.querySelector("#live-updates").textContent'), 'Build dashboard: In review.')
+    assert.equal(await page.eval('document.querySelector(".overview .status.critical").textContent'), 'Critical: Idle')
+    assert.ok(await page.eval('!!document.querySelector(\'.overview .status.critical svg[aria-hidden="true"]\')'))
+    assert.ok(await page.eval('!!document.querySelector(".overview [role=alert]")'))
+    await page.cdp('Emulation.setEmulatedMedia', { features:[{name:'forced-colors',value:'active'}] })
+    assert.equal(await page.eval('getComputedStyle(document.querySelector(".status.critical")).borderStyle'), 'solid')
     assert.equal(await page.eval('document.querySelector("#live-updates").getAttribute("aria-live")'), 'polite')
     assert.equal(await page.eval('document.querySelector(".live-line")'), null)
     assert.equal(await page.eval('document.querySelector(".recent")'), null)
@@ -3584,7 +3589,8 @@ test('live activity on the dashboard', async t => {
         const el = document.querySelector(${JSON.stringify(selector)})?.querySelector('.agent-location')
         return [el?.textContent, el?.querySelectorAll('beta').length]
       })()`)
-      assert.deepEqual(details, ['studio-2 · Terminal · Example <Beta> 2.1 · Additional hint: pid-72', 0])
+      assert.deepEqual(details, ['studio-2 · Terminal · Example <Beta> 2.1', 0])
+      assert.doesNotMatch(await page.eval(`document.querySelector(${JSON.stringify(selector)}).textContent`), /Additional hint|pid-72/)
     }
     await checkLocation(`[data-request-id="${lead.id}"]`)
     await page.eval(`document.querySelector('[data-action="approve"][data-id="${lead.id}"]').click()`)

@@ -44,7 +44,7 @@ export function applyLandingBlocks(html, blocks = {}) {
   return out
 }
 
-export function makeServer({ origin, basePath = '', dbPath, version = 'local', trustProxy = false, cloudFactory }) {
+export function makeServer({ origin, basePath = '', dbPath, version = 'local', trustProxy = false, cloudFactory, idleMonitorInterval }) {
   const url = new URL(origin)
   if (url.origin !== origin || (url.protocol !== 'https:' &&
     !(url.protocol === 'http:' && ['127.0.0.1', 'localhost', '[::1]'].includes(url.hostname)))) {
@@ -82,7 +82,7 @@ export function makeServer({ origin, basePath = '', dbPath, version = 'local', t
     .replaceAll('@@EXTRA_VIDEO@@', extra?.video || ''))
   add('/up', 'application/json', JSON.stringify({status:'ok', service:'agent-channel-public', version}), 'no-store')
   if (dbPath !== ':memory:') mkdirSync(dirname(dbPath), {recursive:true, mode:0o700})
-  const api = createApi({ dbPath, origin, basePath, trustProxy, clientHash:digest(client), cloudFactory })
+  const api = createApi({ dbPath, origin, basePath, trustProxy, clientHash:digest(client), cloudFactory, idleMonitorInterval })
   const server = createServer({ requestTimeout: 15000, headersTimeout: 10000, maxHeaderSize: 12288 }, async (req,res) => {
     res.setHeader('X-Content-Type-Options', 'nosniff')
     res.setHeader('Referrer-Policy', 'no-referrer')

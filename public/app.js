@@ -507,7 +507,7 @@ const extensionHost = document.createElement('div')
 extensionHost.className = 'extension-tab-host'
 const extension = extraLink ? (await import('./extension.js')).default({
   base, escape, show, form, avatar, renderPeople, api, refresh, profile, nextRole, notice, options, expiry,
-  rotationControl, rotationLabel, renameControl, workStatus, agentLocation,
+  rotationControl, rotationLabel, renameControl, workStatus, statusBadge, agentLocation,
   get workspace() { return workspace },
   get current() { return !desk.hidden && !demo && workspace },
   get generation() { return generation },
@@ -634,16 +634,16 @@ function waiting(card) {
   return card.dependsOn.filter(id=>cardsById.get(id)?.status!=='done')
 }
 function rotationLabel(m) {
-  return m.rotation ? m.rotation.status==='draining' ? 'Wrapping up' : 'Drained' : ''
+  return m.rotation ? m.rotation.status==='draining' ? 'Draining' : 'Drained' : ''
 }
 function renameControl(m) {
   return demo?'':`<button class="link" data-action="rename" data-id="${escape(m.id)}" aria-label="Rename ${escape(m.name)}">Rename</button>`
 }
 function agentLocation({ identity, model }) {
   if (!identity) return ''
-  return '<div class="meta agent-location">' + [identity.host, identity.harness, identity.model !== model && identity.model,
-    identity.hint && 'Additional hint: ' + identity.hint]
-    .filter(Boolean).map(value => '<bdi>' + escape(value) + '</bdi>').join(' · ') + '</div>'
+  const parts = [identity.host, identity.harness, identity.model !== model && identity.model].filter(Boolean)
+  return parts.length ? '<div class="meta agent-location">' +
+    parts.map(value => '<bdi>' + escape(value) + '</bdi>').join(' · ') + '</div>' : ''
 }
 function modelControl(m) {
   if (demo) return ''
@@ -667,10 +667,16 @@ function rotationTools() {
     </div>
   </div>`
 }
+function statusBadge({label,tone}) {
+  const icon = tone === 'critical' ? '<svg aria-hidden="true" viewBox="0 0 16 16" width="14" height="14" fill="currentColor"><path fill-rule="evenodd" d="M8 0 16 15H0ZM7 5v5h2V5Zm0 6v2h2v-2Z"/></svg>' : ''
+  return `<span class="status ${escape(tone)}">${icon}${escape(label)}</span>`
+}
 function workStatus(m) {
-  if (m.coordinationOnly) return '<div class="activity"><span class="status">Coordination only</span></div>'
-  const cards = workspace.cards.filter(c=>c.assignee===m.id && c.status==='working')
-  if (!cards.length) return '<div class="activity"><span class="status">Idle</span></div>'
+  const custom = extension?.workStatus?.(m)
+  if (custom != null) return custom
+  const state = agentState(m)
+  const cards = state.cards.filter(c=>c.status==='working')
+  if (!cards.length || m.rotation) return `<div class="activity">${statusBadge(state)}</div>`
   return cards.map(c=>{
     const stage = stageOf(c)
     const note = c.activity ? `<span class="work-note"> · ${escape(c.activity)}${c.activityAt?' · '+timeTag(c.activityAt):''}</span>` : ''
@@ -680,12 +686,19 @@ function workStatus(m) {
 }
 function agentState(m) {
   if (m.rotation) return { label:rotationLabel(m), tone:'', cards:[] }
+  const custom = extension?.agentState?.(m)
+  if (custom) return custom
   const cards = workspace.cards.filter(c=>c.assignee===m.id)
-  for (const status of ['working','blocked','review']) {
-    const matching = cards.filter(c=>c.status===status)
-    if (matching.length) return { label:status==='working'?'Working':states[status], tone:status, cards:matching }
+  const working = cards.filter(c=>c.status==='working')
+  if (working.length) return { label:'Working', tone:'working', cards:working }
+  const pending = cards.filter(c=>['review','blocked'].includes(c.status))
+  if (m.role === 'coordinator') {
+    if (m.coordinationOnly) return { label:'Coordination only', tone:'', cards:[] }
+    return m.unresponsive ? { label:'Critical: Unresponsive', tone:'critical', cards:pending }
+      : { label:'Coordinating', tone:'', cards:pending }
   }
-  return { label:'Idle', tone:'', cards:[] }
+  if (m.paused) return { label:'Paused', tone:'', cards:[] }
+  return { label:'Critical: Idle', tone:'critical', cards:pending }
 }
 function memberName(m) {
   if (!m) return 'Unassigned'
@@ -695,7 +708,8 @@ function agentOverview() {
   const members = workspace.members.filter(m => !m.coordinationOnly && (isMember(m) || m.role === 'cloud'))
   if (!members.length) return ''
   const entries = members.map(m => ({ m, state: agentState(m) }))
-  const needsAttention = entries.some(e => e.state.tone === 'blocked')
+  const critical = entries.some(e => e.state.tone === 'critical')
+  const needsAttention = critical || entries.some(e => e.state.cards.some(c=>c.status==='blocked'))
   const active = entries.filter(e => e.state.cards.length)
   const idle = entries.filter(e => !e.state.cards.length)
   const renderActive = ({ m, state }) => {
@@ -706,17 +720,18 @@ function agentOverview() {
     return `<li class="overview-agent" data-member="${escape(m.id)}">
       ${avatarSlot(m.id)}
       <div class="overview-body">
-        <div class="overview-head"><bdi class="overview-name">${escape(memberName(m))}</bdi><span class="status ${state.tone}">${escape(state.label)}</span></div>
+        <div class="overview-head"><bdi class="overview-name">${escape(memberName(m))}</bdi>${statusBadge(state)}</div>
         ${detail}
       </div>
     </li>`
   }
   const renderIdle = ({ m, state }) => `<li class="overview-agent overview-compact" data-member="${escape(m.id)}">
-    ${avatarSlot(m.id)}<bdi class="overview-name">${escape(memberName(m))}</bdi><span class="status ${state.tone}">${escape(state.label)}</span>
+    ${avatarSlot(m.id)}<bdi class="overview-name">${escape(memberName(m))}</bdi>${statusBadge(state)}
   </li>`
   return `<section class="overview" aria-labelledby="agent-overview-title">
     <details class="section-toggle" data-section="overview"${sectionOpen('overview')?' open':''}>
       <summary data-section="overview">${sectionArrow}<h2 id="agent-overview-title">Agent status</h2>${needsAttention?notifyDot('Needs attention','section-closed-dot'):''}</summary>
+      ${critical ? '<div class="idle-alert" role="alert">Check agent assignments.</div>' : ''}
       ${active.length ? `<ul class="overview-list">${active.map(renderActive).join('')}</ul>` : ''}
       ${idle.length ? `<ul class="overview-idle">${idle.map(renderIdle).join('')}</ul>` : ''}
     </details>

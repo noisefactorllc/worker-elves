@@ -406,6 +406,7 @@ test('guard actions, ID boundary lengths 1 and 128, and canary leakage preventio
   ]
   const validated = validateGuardOutput({ clear: false, issues: cases, extraTop: 'CANARY_TOP' })
   assert.equal(validated.length, cases.length)
+  assert.match(formatReminder('river', validated), /start or continue card .* now/)
 
   const out = handleHook({
     event: 'Stop',
