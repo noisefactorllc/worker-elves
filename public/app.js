@@ -667,6 +667,15 @@ function rotationTools() {
     </div>
   </div>`
 }
+function autoAssignTools() {
+  if (demo || !workspace.autoAssign) return ''
+  const a = workspace.autoAssign
+  if (!a.enabled && !a.eligible) return ''
+  return `<div class="rotation flex">
+    <p class="meta">${a.enabled ? 'Automatic card assignment is on.' : 'Automatic card assignment is ready to turn on for this workshop.'}</p>
+    <div class="cohort-tools flex"><button class="link${a.enabled?' danger':''}" data-action="auto-assign-${a.enabled?'off':'on'}">${a.enabled?'Turn off automatic assignment':'Enable automatic assignment'}</button></div>
+  </div>`
+}
 function statusBadge({label,tone}) {
   const icon = tone === 'critical' ? '<svg aria-hidden="true" viewBox="0 0 16 16" width="14" height="14" fill="currentColor"><path fill-rule="evenodd" d="M8 0 16 15H0ZM7 5v5h2V5Zm0 6v2h2v-2Z"/></svg>' : ''
   return `<span class="status ${escape(tone)}">${icon}${escape(label)}</span>`
@@ -967,6 +976,7 @@ function roster() {
     ${!demo && members.length>1 ? '<p class="meta">If the coordinator leaves or stops responding, a majority of the members in rotation can elect a replacement. Keep their clients up to date and watching the Backchannel.</p>' : ''}
     ${electionStatus()}
     ${rotationTools()}
+    ${autoAssignTools()}
     ${members.length ? '<ul>'+agentList(members)+'</ul>' : !workspace.requests.length ? '<p class="empty">Paste the prompt into a trusted coding agent. Join requests will appear here.</p>':''}
     ${pending ? '<h3>Invitations</h3><ul>'+pending+'</ul>':''}</section>`+manager+(extension?.panel() || '')+channelPanel()+browserList()+(extension?.footer?.() || '')+workspaceIdNote()
 }
@@ -2510,6 +2520,20 @@ async function action(button) {
     case 'write-decision': writeDecision(id);break
     case 'view-decision': viewDecision(id);break
     case 'explain': explain();break
+    case 'auto-assign-on': case 'auto-assign-off': {
+      if (demo || busy || !desk.contains(button)) break
+      const version = generation
+      busy = true
+      requestId++
+      try {
+        await api('auto-assign', 'PATCH', { enabled: action === 'auto-assign-on' })
+        if (version === generation) show(action === 'auto-assign-on' ? 'Automatic card assignment enabled.' : 'Automatic card assignment turned off.')
+      } finally {
+        busy = false
+        if (version === generation) await refresh()
+      }
+      break
+    }
     case 'drain': case 'allow-work': {
       if (demo || busy || !desk.contains(button)) break
       const version = generation

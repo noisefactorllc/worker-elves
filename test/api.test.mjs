@@ -8,7 +8,7 @@ import { runInNewContext } from 'node:vm'
 import { join } from 'node:path'
 import { tmpdir } from 'node:os'
 import { DatabaseSync } from 'node:sqlite'
-import { createApi, adviseAgentsForCard } from '../api.mjs'
+import { createApi, adviseAgentsForCard, wilsonLower95 } from '../api.mjs'
 
 const clientHash = 'a'.repeat(64)
 const fresh = () => randomBytes(32).toString('base64url')
@@ -9753,4 +9753,192 @@ test('working cards enforce real progress every 15m across passive watches, coor
     db.close()
   })
   assert.deepEqual((await state(lead)).guard.stalledWorking, [leadCard.id])
+})
+
+test('automatic assignment checks agreement and first-round approvals and respects the owner switch', async t => {
+  t.mock.timers.enable({apis:['Date','setInterval'],now:Date.now()})
+  assert.equal(wilsonLower95(0, 0), 0)
+  assert.ok(wilsonLower95(170, 200) <= 0.80, '170/200 (85%) has Wilson lower95 ~0.794 <= 0.80')
+  assert.ok(wilsonLower95(175, 200) > 0.80, '175/200 (87.5%) has Wilson lower95 ~0.822 > 0.80')
+
+  const { send, workspace, enroll, dbPath } = await recordSetup(t)
+  const cookie = await workspace()
+  const lead = await enroll(cookie, 'Lead', 'coordinator')
+  const a1 = await enroll(cookie, 'Alpha')
+  const a2 = await enroll(cookie, 'Beta')
+  const wsId = (await send('GET', '/state', { cookie })).data.workspaceId
+  const owner = { cookie, headers: { 'X-Cohort-Id': wsId } }
+
+  assert.equal((await send('PATCH', '/auto-assign', { ...lead, body: { enabled: true } })).status, 403)
+  assert.equal((await send('PATCH', '/auto-assign', { ...a1, body: { enabled: false } })).status, 403)
+  const tooEarly = await send('PATCH', '/auto-assign', { ...owner, body: { enabled: true } })
+  assert.equal(tooEarly.status, 409)
+  assert.match(tooEarly.data.error, /200 judged shadow cards/)
+
+  const db = new DatabaseSync(dbPath)
+  t.after(() => db.close())
+  const now = Date.now()
+  const seedReviewedCard = (id, authorId, reviewerId, firstRound, advisedRec = null, chosen = null) => {
+    db.prepare(`INSERT INTO cards(id,workspace,title,description,status,assignee,dependsOn,revision,evidence,"commit",finishedAt)
+      VALUES(?,?,?,?,?,'', '[]', 2, 'ok', '', ?)`).run(id, wsId, 'T ' + id, 'D', 'done', now)
+    db.prepare('INSERT INTO card_authors(card,actor) VALUES(?,?)').run(id, authorId)
+    if (!firstRound) {
+      db.prepare(`INSERT INTO card_reviews(id,workspace,card,reviewerId,reviewer,verdict,model,checks,"commit",criteriaHash,evidenceHash,cardRevision,createdAt)
+        VALUES(?,?,?,?,?,'changes_requested','','fix','', 'h1','h2',1,?)`).run('r1-' + id, wsId, id, reviewerId, 'Rev', now - 10)
+    }
+    db.prepare(`INSERT INTO card_reviews(id,workspace,card,reviewerId,reviewer,verdict,model,checks,"commit",criteriaHash,evidenceHash,cardRevision,createdAt)
+      VALUES(?,?,?,?,?,'approved','','ok','', 'h1','h2',2,?)`).run('r2-' + id, wsId, id, reviewerId, 'Rev', now)
+    if (advisedRec) {
+      db.prepare(`INSERT INTO card_advice(workspace,card,cardRevision,phase,kind,recommended,topMember,advisedAt,chosenAssignee,chosenAt)
+        VALUES(?,?,1,'assign','code',?,?,?,?,?)`)
+        .run(wsId, id, JSON.stringify(advisedRec), advisedRec[0].memberId, now - 20, chosen, now - 15)
+    }
+  }
+
+  db.exec('BEGIN IMMEDIATE')
+  for (let i = 0; i < 10; i++) seedReviewedCard(`base-${i}`, a1.id, a2.id, i < 9)
+  for (let i = 0; i < 199; i++) {
+    seedReviewedCard(`sh-${i}`, a1.id, a2.id, true, [{ memberId: a1.id, reason: 'r' }], a1.id)
+  }
+  db.exec('COMMIT')
+  const at199 = await send('PATCH', '/auto-assign', { ...owner, body: { enabled: true } })
+  assert.equal(at199.status, 409)
+  assert.match(at199.data.error, /currently 199/)
+
+  db.exec('BEGIN IMMEDIATE')
+  seedReviewedCard('sh-199', a1.id, a2.id, true, [{ memberId: a1.id, reason: 'r' }], a2.id)
+  for (let i = 0; i < 29; i++) {
+    db.prepare('UPDATE card_advice SET chosenAssignee=? WHERE card=?').run(a2.id, `sh-${i}`)
+  }
+  db.exec('COMMIT')
+  const lowWilson = await send('PATCH', '/auto-assign', { ...owner, body: { enabled: true } })
+  assert.equal(lowWilson.status, 409)
+  assert.match(lowWilson.data.error, /lower bound must exceed 80%/)
+
+  db.exec('BEGIN IMMEDIATE')
+  for (let i = 0; i < 20; i++) {
+    db.prepare('UPDATE card_advice SET chosenAssignee=? WHERE card=?').run(a1.id, `sh-${i}`)
+  }
+  for (let i = 0; i < 40; i++) {
+    db.prepare(`INSERT INTO card_reviews(id,workspace,card,reviewerId,reviewer,verdict,model,checks,"commit",criteriaHash,evidenceHash,cardRevision,createdAt)
+      VALUES(?,?,?,?,?,'changes_requested','','rework','', 'h1','h2',1,?)`).run('drop-' + i, wsId, `sh-${i}`, a2.id, 'Rev', now - 10)
+  }
+  db.exec('COMMIT')
+  const fellFirstRound = await send('PATCH', '/auto-assign', { ...owner, body: { enabled: true } })
+  assert.equal(fellFirstRound.status, 409)
+  assert.match(fellFirstRound.data.error, /First-round approvals fell/)
+
+  db.prepare("DELETE FROM card_reviews WHERE id LIKE 'drop-%'").run()
+  assert.equal((await send('PATCH', `/members/${a1.id}/usage`, { ...a1, body: { remaining: 92 } })).status, 200)
+  assert.equal((await send('PATCH', `/members/${a2.id}/usage`, { ...a2, body: { remaining: 40 } })).status, 200)
+
+  const pendingCard = (await send('POST', '/cards', { ...lead, body: { title: 'Ready task', kind: 'code' } })).data
+  assert.equal(pendingCard.assignee, '')
+  const enabled = await send('PATCH', '/auto-assign', { ...owner, body: { enabled: true } })
+  assert.equal(enabled.status, 200)
+  assert.equal(enabled.data.enabled, true)
+  assert.equal(enabled.data.eligible, true)
+  assert.equal(enabled.data.assigned.length, 1)
+  assert.equal(enabled.data.assigned[0].cardId, pendingCard.id)
+  assert.equal(enabled.data.assigned[0].assignee, a1.id)
+
+  const secondCard = (await send('POST', '/cards', { ...lead, body: { title: 'Second task', kind: 'code' } })).data
+  assert.equal(secondCard.assignee,a2.id)
+  const wake = (await send('GET','/messages?watch=1',a1)).data
+  assert.ok(wake.events.some(e=>e.cardId===pendingCard.id && e.kind==='assigned' && e.revision===pendingCard.revision+1))
+  const queued = (await send('POST','/cards',{...lead,body:{title:'Next available member'}})).data
+  assert.equal(queued.assignee,'')
+  const next = await enroll(cookie,'Next')
+  db.prepare('INSERT INTO drains(member) VALUES(?)').run(next.id)
+  const blocker = (await send('POST','/cards',{...lead,body:{title:'Fix source',assignee:a2.id,status:'blocked'}})).data
+  db.prepare("UPDATE cards SET status='done' WHERE id=?").run(secondCard.id)
+  const assignee = () => db.prepare('SELECT assignee FROM cards WHERE id=?').get(queued.id).assignee
+  t.mock.timers.tick(60_000)
+  assert.equal(assignee(),'')
+  db.prepare("UPDATE cards SET status='done' WHERE id=?").run(blocker.id)
+  t.mock.timers.tick(60_000)
+  assert.equal(assignee(),a2.id)
+  assert.equal(db.prepare('SELECT autoAssigned FROM idle_monitor_ticks ORDER BY rowid DESC LIMIT 1').get().autoAssigned,1)
+  db.prepare('DELETE FROM drains WHERE member=?').run(next.id)
+
+  const off = await send('PATCH', '/auto-assign', { ...owner, body: { enabled: false } })
+  assert.equal(off.status, 200)
+  assert.equal(off.data.enabled, false)
+  const thirdCard = (await send('POST', '/cards', { ...lead, body: { title: 'Manual task', kind: 'code' } })).data
+  assert.equal(thirdCard.assignee, '')
+})
+
+test('automatic assignment caches readiness on owner polls and refreshes on switch changes', async t => {
+  let clockOffset = 0
+  const realNow = Date.now
+  t.mock.method(Date, 'now', () => realNow() + clockOffset)
+  const { send, workspace, enroll, dbPath } = await recordSetup(t)
+  const cookie = await workspace()
+  const lead = await enroll(cookie, 'Lead', 'coordinator')
+  const agents = []
+  for (let i = 0; i < 19; i++) agents.push(await enroll(cookie, `Agent${i}`))
+  const wsId = (await send('GET', '/state', { cookie })).data.workspaceId
+  const owner = { cookie, headers: { 'X-Cohort-Id': wsId } }
+
+  const db = new DatabaseSync(dbPath)
+  t.after(() => db.close())
+  const t0 = realNow()
+  db.exec('BEGIN IMMEDIATE')
+  const insCard = db.prepare(`INSERT INTO cards(id,workspace,title,description,status,assignee,dependsOn,revision,evidence,"commit",finishedAt)
+    VALUES(?,?,?,?,?,'', '[]', 2, 'ok', '', ?)`)
+  const insAuth = db.prepare('INSERT INTO card_authors(card,actor) VALUES(?,?)')
+  const insRev = db.prepare(`INSERT INTO card_reviews(id,workspace,card,reviewerId,reviewer,verdict,model,checks,"commit",criteriaHash,evidenceHash,cardRevision,createdAt)
+    VALUES(?,?,?,?,?,'approved','','ok','','h1','h2',2,?)`)
+  const insAdv = db.prepare(`INSERT INTO card_advice(workspace,card,cardRevision,phase,kind,recommended,topMember,advisedAt,chosenAssignee,chosenAt)
+    VALUES(?,?,1,'assign','code',?,?,?,?,?)`)
+  for (let i = 0; i < 4900; i++) {
+    const cid = `done-${i}`
+    const a = agents[i % agents.length]
+    const r = agents[(i + 1) % agents.length]
+    insCard.run(cid, wsId, `Done ${i}`, 'desc', 'done', t0 - 1000)
+    insAuth.run(cid, a.id)
+    insRev.run(`rev-${i}`, wsId, cid, r.id, `Agent${(i + 1) % agents.length}`, t0 - 500)
+    if (i < 210) {
+      insAdv.run(wsId, cid, JSON.stringify([{ memberId: a.id, reason: 'r' }]), a.id, t0 - 900, a.id, t0 - 800)
+    }
+  }
+  db.exec('COMMIT')
+
+  clockOffset += 31_000
+  const cold = await send('GET', '/state', owner)
+  assert.equal(cold.status, 200)
+  assert.equal(cold.data.autoAssign.judged, 210)
+  assert.equal(cold.data.autoAssign.eligible, true)
+  assert.equal(cold.data.autoAssign.enabled, false)
+
+  const times = []
+  for (let i = 0; i < 7; i++) {
+    const s = performance.now()
+    const st = await send('GET', '/state', owner)
+    times.push(performance.now() - s)
+    assert.equal(st.status, 200)
+    assert.equal(st.data.autoAssign.judged, 210)
+  }
+  const med = [...times].sort((a, b) => a - b)[Math.floor(times.length / 2)]
+  assert.ok(med < 25, `Cached owner GET /state median (${med.toFixed(2)}ms) should stay fast without rescanning 4,900 cards`)
+
+  db.exec('BEGIN IMMEDIATE')
+  insCard.run('done-extra', wsId, 'Extra', 'desc', 'done', t0)
+  insAuth.run('done-extra', agents[0].id)
+  insRev.run('rev-extra', wsId, 'done-extra', agents[1].id, 'Agent1', t0)
+  insAdv.run(wsId, 'done-extra', JSON.stringify([{ memberId: agents[0].id, reason: 'r' }]), agents[0].id, t0, agents[0].id, t0)
+  db.exec('COMMIT')
+  assert.equal((await send('GET', '/state', owner)).data.autoAssign.judged, 210)
+  clockOffset += 31_000
+  assert.equal((await send('GET', '/state', owner)).data.autoAssign.judged, 211)
+
+  const on = await send('PATCH', '/auto-assign', { ...owner, body: { enabled: true } })
+  assert.equal(on.status, 200)
+  assert.equal(on.data.enabled, true)
+  assert.equal((await send('GET', '/state', owner)).data.autoAssign.enabled, true)
+
+  const off = await send('PATCH', '/auto-assign', { ...owner, body: { enabled: false } })
+  assert.equal(off.status, 200)
+  assert.equal(off.data.enabled, false)
+  assert.equal((await send('GET', '/state', owner)).data.autoAssign.enabled, false)
 })

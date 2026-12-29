@@ -319,6 +319,11 @@ const schema = `
   );
   CREATE INDEX IF NOT EXISTS card_advice_by_workspace ON card_advice(workspace, id DESC);
   CREATE INDEX IF NOT EXISTS card_advice_by_card_phase ON card_advice(workspace, card, phase, id DESC);
+  CREATE TABLE IF NOT EXISTS workspace_auto_assign (
+    workspace TEXT PRIMARY KEY REFERENCES workspaces(id) ON DELETE CASCADE,
+    enabled INTEGER NOT NULL DEFAULT 0,
+    updatedAt INTEGER NOT NULL
+  );
   CREATE TABLE IF NOT EXISTS cards (
     id TEXT PRIMARY KEY, workspace TEXT NOT NULL REFERENCES workspaces(id),
     title TEXT NOT NULL, description TEXT NOT NULL, status TEXT NOT NULL, assignee TEXT NOT NULL,
@@ -730,6 +735,11 @@ const schema = `
   CREATE TRIGGER IF NOT EXISTS advice_epoch_drain_all_del AFTER DELETE ON drain_all BEGIN
     INSERT INTO workspace_advice_epoch(workspace, epoch)
       SELECT id, 1 FROM workspaces WHERE id=OLD.workspace
+      ON CONFLICT(workspace) DO UPDATE SET epoch=epoch+1;
+  END;
+  CREATE TRIGGER IF NOT EXISTS advice_epoch_chosen_upd AFTER UPDATE OF chosenAssignee ON card_advice
+    WHEN NEW.chosenAssignee IS NOT OLD.chosenAssignee BEGIN
+    INSERT INTO workspace_advice_epoch(workspace, epoch) VALUES(NEW.workspace, 1)
       ON CONFLICT(workspace) DO UPDATE SET epoch=epoch+1;
   END;
 `
@@ -2658,7 +2668,7 @@ export function adviseAgentsForCard({
   return candidates.slice(0, 3).map(({ memberId, reason }) => ({ memberId, reason }))
 }
 
-function buildGuardAdvice(db, workspace, members, now) {
+function buildGuardAdvice(db, workspace, members, now, available = null) {
   const activeCards = db.prepare(`SELECT c.id, c.status, c.assignee, c.dependsOn, c.revision, coalesce(ct.kind,'') AS kind
     FROM cards c LEFT JOIN card_traits ct ON ct.card=c.id
     WHERE c.workspace=? AND c.status<>'done' ORDER BY c.rowid`).all(workspace)
@@ -2667,6 +2677,7 @@ function buildGuardAdvice(db, workspace, members, now) {
   const candidates = []
   for (const c of activeCards) {
     if (c.status === 'ready' && c.assignee === '') {
+      if (available && !isOpenPullCard(db,workspace,c.id,now)) continue
       let deps = []
       if (c.dependsOn && c.dependsOn !== '[]') {
         try { deps = JSON.parse(c.dependsOn) } catch {}
@@ -2679,10 +2690,10 @@ function buildGuardAdvice(db, workspace, members, now) {
         if (!deps.every(id => doneIds.has(id))) continue
       }
       candidates.push({ ...c, phase: 'assign' })
-    } else if (c.status === 'review') {
+    } else if (!available && c.status === 'review') {
       candidates.push({ ...c, phase: 'review' })
     }
-    if (candidates.length >= 20) break
+    if (!available && candidates.length >= 20) break
   }
   if (!candidates.length) return []
   const { agents } = agentResults(db, workspace, { role: 'coordinator' })
@@ -2702,9 +2713,11 @@ function buildGuardAdvice(db, workspace, members, now) {
       activeCards,
       authors: authorsByCard.get(c.id) || [],
       agentRecords: recordsMap,
+      allowedMemberIds: available,
       now,
     })
     if (recommended.length) {
+      if (available) available.delete(recommended[0].memberId)
       advice.push({
         cardId: c.id,
         cardRevision: c.revision,
@@ -2712,9 +2725,88 @@ function buildGuardAdvice(db, workspace, members, now) {
         kind: c.kind || 'unspecified',
         agents: recommended,
       })
+      if (available?.size === 0) break
     }
   }
   return advice
+}
+
+const autoAssignMinJudged = 200
+const autoAssignMinLower95 = 0.8
+
+export function wilsonLower95(successes, total) {
+  if (!Number.isSafeInteger(total) || total <= 0) return 0
+  const p = Math.max(0, Math.min(1, successes / total))
+  const z = 1.959963984540054
+  const z2 = z * z
+  const denom = 1 + z2 / total
+  const center = p + z2 / (2 * total)
+  const margin = z * Math.sqrt((p * (1 - p) + z2 / (4 * total)) / total)
+  return Math.max(0, (center - margin) / denom)
+}
+
+export function evaluateAutoAssignGate(db, workspace) {
+  const row = db.prepare('SELECT enabled, updatedAt FROM workspace_auto_assign WHERE workspace=?').get(workspace)
+  const enabled = Boolean(row?.enabled)
+  const authorsByCard = new Map()
+  for (const r of db.prepare("SELECT ca.card, ca.actor FROM card_authors ca JOIN cards c ON c.id=ca.card WHERE c.workspace=? AND c.status='done'").iterate(workspace)) {
+    let set = authorsByCard.get(r.card)
+    if (!set) authorsByCard.set(r.card, set = new Set())
+    set.add(r.actor)
+  }
+  const reviewedDone = new Map()
+  for (const r of db.prepare("SELECT cr.card, cr.reviewerId, cr.verdict FROM card_reviews cr JOIN cards c ON c.id=cr.card WHERE c.workspace=? AND c.status='done'").iterate(workspace)) {
+    if (authorsByCard.get(r.card)?.has(r.reviewerId)) continue
+    let info = reviewedDone.get(r.card)
+    if (!info) reviewedDone.set(r.card, info = { firstRound: true })
+    if (r.verdict === 'changes_requested') info.firstRound = false
+  }
+  const adviceByCard = new Map()
+  for (const r of db.prepare(`SELECT a.card, a.recommended, a.chosenAssignee
+    FROM card_advice a JOIN cards c ON c.id=a.card
+    WHERE a.workspace=? AND a.phase='assign' AND a.chosenAssignee IS NOT NULL AND c.status='done'
+    ORDER BY a.id ASC`).iterate(workspace)) {
+    if (!reviewedDone.has(r.card)) continue
+    adviceByCard.set(r.card, r)
+  }
+  let judged = 0
+  let agreed = 0
+  let advisedFirstRound = 0
+  for (const [cardId, adv] of adviceByCard) {
+    judged++
+    let rec = []
+    try { rec = JSON.parse(adv.recommended) } catch {}
+    if (Array.isArray(rec) && rec.some(item => item?.memberId === adv.chosenAssignee)) agreed++
+    if (reviewedDone.get(cardId)?.firstRound) advisedFirstRound++
+  }
+  let baselineCount = 0
+  let baselineFirstRound = 0
+  for (const [cardId, rev] of reviewedDone) {
+    if (adviceByCard.has(cardId)) continue
+    baselineCount++
+    if (rev.firstRound) baselineFirstRound++
+  }
+  const lower95 = wilsonLower95(agreed, judged)
+  const advisedFirstRoundRate = judged > 0 ? Math.round((advisedFirstRound / judged) * 10000) / 10000 : null
+  const baselineFirstRoundRate = baselineCount > 0 ? Math.round((baselineFirstRound / baselineCount) * 10000) / 10000 : null
+  const firstRoundDidNotFall = advisedFirstRound * baselineCount >= baselineFirstRound * judged
+  const blockers = []
+  if (judged < autoAssignMinJudged) blockers.push(`Need at least ${autoAssignMinJudged} judged shadow cards (currently ${judged})`)
+  if (judged === 0 || lower95 <= autoAssignMinLower95) blockers.push(`95% confidence lower bound must exceed 80% (currently ${Math.round(lower95 * 1000) / 10}%)`)
+  if (!firstRoundDidNotFall) blockers.push(`First-round approvals fell (${Math.round(advisedFirstRoundRate * 1000) / 10}% vs ${Math.round(baselineFirstRoundRate * 1000) / 10}% baseline)`)
+  return {
+    enabled,
+    eligible: blockers.length === 0,
+    judged,
+    required: autoAssignMinJudged,
+    agreed,
+    lower95,
+    advisedFirstRoundRate,
+    baselineFirstRoundRate,
+    baselineCount,
+    firstRoundDidNotFall,
+    blockers,
+  }
 }
 
 function adviceSummary(db, workspace) {
@@ -2736,6 +2828,7 @@ function adviceSummary(db, workspace) {
     totalChosen: totals?.totalChosen ?? 0,
     followedTop: totals?.followedTop ?? 0,
     followedAny,
+    autoAssign: evaluateAutoAssignGate(db, workspace),
     entries: rows.map(r => {
       let recommended = []
       try { recommended = JSON.parse(r.recommended) } catch {}
@@ -3166,7 +3259,7 @@ export function createApi({ dbPath, origin, basePath, trustProxy = false, client
         }
       }
       db.exec('COMMIT')
-      for (const id of expiredIds) { wakeWorkspace(id); watchEpochs.delete(id); adviceCache.delete(id) }
+      for (const id of expiredIds) { wakeWorkspace(id); watchEpochs.delete(id); adviceCache.delete(id); autoAssignCache.delete(id) }
       nextFlush = now + minute
     } catch (error) {
       if (db.isTransaction) db.exec('ROLLBACK')
@@ -3516,13 +3609,37 @@ export function createApi({ dbPath, origin, basePath, trustProxy = false, client
       alert(coordinator,id,action)
     }
   }
+  function assignRecommended(workspace, now, runtime, checked = false) {
+    if (!readAutoAssignState.get(workspace)?.enabled ||
+        db.prepare('SELECT 1 FROM drain_all WHERE workspace=?').get(workspace)) return []
+    const {reviewWork,blockedWork} = runtime ?? pendingWork(workspace,now)
+    const available = new Set(idleMembers(db,workspace,now)
+      .filter(m=>!m.stale && !m.ready && !reviewWork.has(m.id) && !blockedWork.has(m.id)).map(m=>m.id))
+    if (!available.size) return []
+    if (!checked && !cachedAutoAssignGate(workspace,now,true).eligible) {
+      db.prepare('UPDATE workspace_auto_assign SET enabled=0,updatedAt=? WHERE workspace=?').run(now,workspace)
+      return []
+    }
+    const actor = {role:'monitor',name:'Automatic assignment'}
+    const advice = buildGuardAdvice(db, workspace, workshopMembers(workspace,actor,now), now, available)
+    const assigned = []
+    for (const {cardId,cardRevision,agents} of advice) {
+      const {memberId:assignee,reason} = agents[0]
+      const card = cloudChangeCard(db,workspace,actor,'PATCH',cardId,{revision:cardRevision,assignee},null)
+      assigned.push({cardId,assignee,reason,revision:card.revision})
+    }
+    return assigned
+  }
   function monitorWorkspace(workspace, now, counts) {
     const runtime = pendingWork(workspace, now)
+    const assignments = assignRecommended(workspace, now, runtime)
+    counts.autoAssigned += assignments.length
     const idle = idleMembers(db, workspace, now).filter(m=>!runtime.reviewWork.has(m.id))
     const { coordinator, freeIds } = syncFreeMembers(db, workspace, now, idle)
     counts.criticalIdle += idle.length
     const alertLead = coordinator && !rotation(coordinator)
     const log = db.prepare('INSERT INTO idle_monitor_events(createdAt,workspace,member,kind,card,detail) VALUES(?,?,?,?,?,?)')
+    for (const {assignee,cardId,revision} of assignments) log.run(now,workspace,assignee,'assigned',cardId,`revision ${revision}`)
     alertPendingWork(workspace, now, counts, runtime, alertLead ? coordinator : null, log)
     for (const member of idle) {
       if (runtime.blockedWork.has(member.id)) continue
@@ -3843,10 +3960,26 @@ export function createApi({ dbPath, origin, basePath, trustProxy = false, client
     serviceParticipantId && cloud?.serviceParticipant?.active?.(workspace) ? serviceParticipantId : null
   const adviceCooldownMs = 30_000
   const adviceCache = new Map()
+  const autoAssignCache = new Map()
   const readAdviceEpoch = db.prepare('SELECT epoch FROM workspace_advice_epoch WHERE workspace=?')
+  const readAutoAssignState = db.prepare('SELECT enabled, updatedAt FROM workspace_auto_assign WHERE workspace=?')
   const latestCardAdvice = db.prepare('SELECT recommended, chosenAssignee FROM card_advice WHERE workspace=? AND card=? AND phase=? ORDER BY id DESC LIMIT 1')
   const insertCardAdvice = db.prepare(`INSERT OR IGNORE INTO card_advice(workspace,card,cardRevision,phase,kind,recommended,topMember,advisedAt)
     VALUES(?,?,?,?,?,?,?,?)`)
+  function cachedAutoAssignGate(workspace, now, force = false) {
+    const epoch = readAdviceEpoch.get(workspace)?.epoch ?? 0
+    const row = readAutoAssignState.get(workspace)
+    const enabled = Boolean(row?.enabled)
+    const updatedAt = row?.updatedAt ?? 0
+    let entry = autoAssignCache.get(workspace)
+    if (force || !entry || entry.enabled !== enabled || entry.updatedAt !== updatedAt ||
+      (entry.epoch !== epoch && now - entry.computedAt >= adviceCooldownMs)) {
+      const gate = evaluateAutoAssignGate(db, workspace)
+      entry = { epoch, enabled, updatedAt, computedAt: now, gate }
+      autoAssignCache.set(workspace, entry)
+    }
+    return entry.gate
+  }
   function guard(workspace, coordinator, now, roster, members, alerts, reply = null) {
     const result = coordinatorGuard(db, workspace, coordinator, now, origin + basePath, activeService(workspace))
     result.watchRequired = roster.some(m => m.role === 'member' && m.rotation?.status !== 'drained')
@@ -3909,8 +4042,7 @@ export function createApi({ dbPath, origin, basePath, trustProxy = false, client
       member.watching = member.lastWatch !== null && now - member.lastWatch <= 45_000
     }
   }
-  function inspect(workspace, actor, now, historyPage = 1, reply = null) {
-    const { name } = db.prepare('SELECT name FROM workspaces WHERE id=?').get(workspace)
+  function workshopMembers(workspace, actor, now) {
     const members = db.prepare(`SELECT m.id,m.name,m.role,m.lastSeen,m.lastWatch,m.lastRead,coalesce(ml.model,'') AS model,
       CASE WHEN ? OR m.id=? THEN m.identity END AS identity,
       mu.remaining AS usageRemaining,mu.resetAt AS usageResetAt,mu.updatedAt AS usageUpdatedAt
@@ -3931,6 +4063,11 @@ export function createApi({ dbPath, origin, basePath, trustProxy = false, client
       delete member.usageUpdatedAt
       memberStatus(workspace, member, actor.role === 'owner', now)
     }
+    return members
+  }
+  function inspect(workspace, actor, now, historyPage = 1, reply = null) {
+    const { name } = db.prepare('SELECT name FROM workspaces WHERE id=?').get(workspace)
+    const members = workshopMembers(workspace, actor, now)
     const changes = skillChanges(db,workspace,actor.role==='owner')
     if (changes.length && (actor.role==='member' || actor.role==='coordinator')) {
       const reviewers = skillReviewers(workspace,now)
@@ -3965,6 +4102,7 @@ export function createApi({ dbPath, origin, basePath, trustProxy = false, client
       ...(actor.role === 'member' ? { memberGuard:memberGuard(db, workspace, actor.id, now, own, origin + basePath, runtime) } : {}),
       ...(actor.role === 'member' && !own ? { instruction:memberRoutine } : {}),
       members, drainAll:!!db.prepare('SELECT 1 FROM drain_all WHERE workspace=?').get(workspace),
+      ...(actor.role === 'owner' ? { autoAssign: cachedAutoAssignGate(workspace, now) } : {}),
       ...(own ? { rotation:{ ...own, instruction:wrapUp } } : {}),
       ...board,
       stages: listStages(db, workspace), skills: listSkills(db, workspace),
@@ -4595,6 +4733,20 @@ export function createApi({ dbPath, origin, basePath, trustProxy = false, client
       check(['owner', 'coordinator', 'member', 'cloud'].includes(actor.role), 403, 'Not allowed')
       flowCalls(workspace)
       return agentResults(db, workspace, actor)
+    }
+    if (method === 'PATCH' && path === '/auto-assign') {
+      check(isOwner && selected === workspace, 403, 'Select a workshop as its owner')
+      fields(input, ['enabled'])
+      check(typeof input.enabled === 'boolean', 400, 'Specify enabled as true or false')
+      if (!input.enabled) {
+        run('INSERT OR REPLACE INTO workspace_auto_assign(workspace,enabled,updatedAt) VALUES(?,0,?)', workspace, now)
+        return cachedAutoAssignGate(workspace, now, true)
+      }
+      const gate = cachedAutoAssignGate(workspace, now, true)
+      check(gate.eligible, 409, 'Auto-assign is not ready: ' + gate.blockers.join('; '))
+      run('INSERT OR REPLACE INTO workspace_auto_assign(workspace,enabled,updatedAt) VALUES(?,1,?)', workspace, now)
+      const assigned = assignRecommended(workspace, now, null, true)
+      return { ...cachedAutoAssignGate(workspace, now, true), assigned }
     }
     if (method === 'GET' && path === '/record/advice') {
       check(!isOwner || selected === workspace, 403, 'Select a workshop as its owner')
@@ -5349,6 +5501,13 @@ export function createApi({ dbPath, origin, basePath, trustProxy = false, client
       }
       if (warnings.length) card.warning = warnings.join(' ')
       syncCardWatchEvents(workspace, actor, method, prior, card, now)
+      if ((post && card.status === 'ready' && !card.assignee) || (method === 'PATCH' && card?.status === 'done')) {
+        const picked = assignRecommended(workspace,now).find(a=>a.cardId===card.id)
+        if (picked) {
+          card.assignee = picked.assignee
+          card.revision = picked.revision
+        }
+      }
       syncFreeMembers(db, workspace, now)
       if (post && ownerRecord?.pending) {
         // No agent has joined yet. Count one day from creation, not from this card.
@@ -5881,6 +6040,7 @@ export function createApi({ dbPath, origin, basePath, trustProxy = false, client
       if (reply.deletedWorkspace) {
         watchEpochs.delete(reply.deletedWorkspace)
         adviceCache.delete(reply.deletedWorkspace)
+        autoAssignCache.delete(reply.deletedWorkspace)
       }
       if (reply.afterCommit) {
         try { Promise.resolve(reply.afterCommit()).catch(() => {}) } catch {}

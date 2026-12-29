@@ -4842,6 +4842,91 @@ test('red notification dot appears across decisions, join requests, other worksh
   await refreshPage(pageA)
   await pageA.waitFor('document.querySelectorAll(".person.agent .usage-line").length === 0')
   })
+
+  await t.test('automatic assignment stays hidden until eligible and uses plain language', async st => {
+    const aaDir = await mkdtemp(join(tmpdir(), 'worker-elves-r6-ui-'))
+    const aaDb = join(aaDir, 'board.sqlite')
+    const { root: aaRoot } = await startApp(st, '/elves', undefined, aaDb)
+    st.after(() => rm(aaDir, { recursive: true, force: true }))
+    const page = await browser.newPage(st)
+    const code = await createLiveWorkspace(page, aaRoot)
+    const wsInelig = await page.eval(`fetch('${aaRoot}/api/state').then(r => r.json()).then(s => s.workspaceId)`)
+    const leadTok = randomBytes(32).toString('base64url')
+    const leadReq = await submitJoinRequest(aaRoot, code, 'LeadAA', leadTok)
+    assert.equal(await page.eval(`fetch('${aaRoot}/api/requests/${leadReq.id}', { method: 'POST', headers: { 'Content-Type': 'application/json', 'X-Cohort-Id': '${wsInelig}' }, body: JSON.stringify({ role: 'coordinator', verification: '${leadReq.verification}' }) }).then(r => r.status)`), 200)
+    const workerTok = randomBytes(32).toString('base64url')
+    const workerReq = await submitJoinRequest(aaRoot, code, 'WorkerAA', workerTok)
+    assert.equal(await page.eval(`fetch('${aaRoot}/api/requests/${workerReq.id}', { method: 'POST', headers: { 'Content-Type': 'application/json', 'X-Cohort-Id': '${wsInelig}' }, body: JSON.stringify({ role: 'member', verification: '${workerReq.verification}' }) }).then(r => r.status)`), 200)
+
+    const seedAutoAssign = (wsId, count) => {
+      const db = new DatabaseSync(aaDb)
+      try {
+        const now = Date.now()
+        db.exec('BEGIN IMMEDIATE')
+        const insCard = db.prepare(`INSERT INTO cards(id,workspace,title,description,status,assignee,dependsOn,revision,evidence,"commit",finishedAt)
+          VALUES(?,?,?,?,?,'', '[]', 2, 'ok', '', ?)`)
+        const insAuth = db.prepare('INSERT INTO card_authors(card,actor) VALUES(?,?)')
+        const insRev = db.prepare(`INSERT INTO card_reviews(id,workspace,card,reviewerId,reviewer,verdict,model,checks,"commit",criteriaHash,evidenceHash,cardRevision,createdAt)
+          VALUES(?,?,?,?,?,'approved','','ok','','h1','h2',2,?)`)
+        const insAdv = db.prepare(`INSERT INTO card_advice(workspace,card,cardRevision,phase,kind,recommended,topMember,advisedAt,chosenAssignee,chosenAt)
+          VALUES(?,?,1,'assign','code',?,?,?,?,?)`)
+        for (let i = 0; i < count; i++) {
+          const cid = `aa-${wsId.slice(0, 8)}-${i}`
+          insCard.run(cid, wsId, `Card ${i}`, 'd', 'done', now - 1000)
+          insAuth.run(cid, workerReq.id)
+          insRev.run(`rev-${cid}`, wsId, cid, leadReq.id, 'LeadAA', now - 500)
+          insAdv.run(wsId, cid, JSON.stringify([{ memberId: workerReq.id, reason: 'r' }]), workerReq.id, now - 900, workerReq.id, now - 800)
+        }
+        db.exec('COMMIT')
+      } finally { db.close() }
+    }
+
+    const wsInelig2 = (await page.eval(`fetch('${aaRoot}/api/workspace', { method: 'POST', headers: { 'Content-Type': 'application/json' }, body: JSON.stringify({ name: 'Ineligible Workshop' }) }).then(r => r.json())`)).workspaceId
+    seedAutoAssign(wsInelig2, 12)
+    const ineligGate = await page.eval(`fetch('${aaRoot}/api/auto-assign', { method: 'PATCH', headers: { 'Content-Type': 'application/json', 'X-Cohort-Id': '${wsInelig2}' }, body: JSON.stringify({ enabled: false }) }).then(r => r.json())`)
+    assert.equal(ineligGate.judged, 12)
+    assert.equal(ineligGate.eligible, false)
+    await page.eval(`sessionStorage.setItem('elves.cohort./elves', '${wsInelig2}')`)
+    await page.goto('about:blank')
+    await page.goto(aaRoot + '#dashboard')
+    await page.waitFor('document.querySelector(".tabs [data-action=\\"team\\"]")')
+    await page.eval('document.querySelector(".tabs [data-action=\\"team\\"]").click()')
+    await page.waitFor('document.querySelector("section.sheet h2")?.textContent === "Agents"')
+    const ineligText = await page.eval('document.querySelector("section.sheet").textContent')
+    assert.equal(await page.eval('document.querySelector("[data-action=auto-assign-on], [data-action=auto-assign-off]")'), null)
+    assert.doesNotMatch(ineligText, /shadow|judged|lower bound|auto-assign|automatic card assignment/i)
+
+    const page2 = await browser.newPage(st)
+    const code2 = await createLiveWorkspace(page2, aaRoot)
+    const wsElig = await page2.eval(`fetch('${aaRoot}/api/state').then(r => r.json()).then(s => s.workspaceId)`)
+    const lead2Req = await submitJoinRequest(aaRoot, code2, 'LeadElig', randomBytes(32).toString('base64url'))
+    assert.equal(await page2.eval(`fetch('${aaRoot}/api/requests/${lead2Req.id}', { method: 'POST', headers: { 'Content-Type': 'application/json', 'X-Cohort-Id': '${wsElig}' }, body: JSON.stringify({ role: 'coordinator', verification: '${lead2Req.verification}' }) }).then(r => r.status)`), 200)
+    const wsElig2 = (await page2.eval(`fetch('${aaRoot}/api/workspace', { method: 'POST', headers: { 'Content-Type': 'application/json' }, body: JSON.stringify({ name: 'Eligible Workshop' }) }).then(r => r.json())`)).workspaceId
+    seedAutoAssign(wsElig2, 200)
+    const eligGate = await page2.eval(`fetch('${aaRoot}/api/auto-assign', { method: 'PATCH', headers: { 'Content-Type': 'application/json', 'X-Cohort-Id': '${wsElig2}' }, body: JSON.stringify({ enabled: false }) }).then(r => r.json())`)
+    assert.equal(eligGate.judged, 200)
+    assert.equal(eligGate.eligible, true)
+    await page2.eval(`sessionStorage.setItem('elves.cohort./elves', '${wsElig2}')`)
+    await page2.goto('about:blank')
+    await page2.goto(aaRoot + '#dashboard')
+    await page2.waitFor('document.querySelector(".tabs [data-action=\\"team\\"]")')
+    await page2.eval('document.querySelector(".tabs [data-action=\\"team\\"]").click()')
+    await page2.waitFor('document.querySelector("[data-action=auto-assign-on]")')
+    const eligRowText = await page2.eval('document.querySelector("[data-action=auto-assign-on]").closest(".rotation").textContent')
+    assert.match(eligRowText, /Automatic card assignment is ready to turn on for this workshop\./)
+    assert.match(eligRowText, /Enable automatic assignment/)
+    assert.doesNotMatch(eligRowText, /shadow|judged|lower bound|\d/i)
+
+    await page2.eval('document.querySelector("[data-action=auto-assign-on]").click()')
+    await page2.waitFor('document.querySelector("[data-action=auto-assign-off]")')
+    const onRowText = await page2.eval('document.querySelector("[data-action=auto-assign-off]").closest(".rotation").textContent')
+    assert.match(onRowText, /Automatic card assignment is on\./)
+    assert.match(onRowText, /Turn off automatic assignment/)
+    assert.doesNotMatch(onRowText, /shadow|judged|lower bound|\d/i)
+
+    await page2.eval('document.querySelector("[data-action=auto-assign-off]").click()')
+    await page2.waitFor('document.querySelector("[data-action=auto-assign-on]")')
+  })
 })
 
 test('expanded card dialogs show subtle card ID footer without cluttering collapsed cards or new-card form', async t => {

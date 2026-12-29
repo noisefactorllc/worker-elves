@@ -41,6 +41,7 @@ const AUDITED_READ_ROUTES = Object.freeze([
 const MUTATION_ONLY_ROUTES = Object.freeze([
   '/workspace/delete',
   '/rotation',
+  '/auto-assign',
   '/coordinator',
   '/step-down',
   '/votes',
@@ -457,6 +458,8 @@ test('Epic 1 Card 1: cross-workshop isolation wall blocks every GET route, searc
   // Cross-workshop actors cannot write or clear Workshop B member's usage.
   assert.equal((await req('PATCH', `/members/${wsB.member.id}/usage`, { token: wsA.member.token, body: { remaining: 10 } })).status, 404)
   assert.equal((await req('DELETE', `/members/${wsB.member.id}/usage`, { cookie: wsA.cookie, cohort: wsA.id })).status, 404)
+  assert.equal((await req('PATCH', '/auto-assign', { token: wsA.coord.token, body: { enabled: true } })).status, 403)
+  assert.ok([401, 403].includes((await req('PATCH', '/auto-assign', { cookie: wsA.cookie, cohort: wsB.id, body: { enabled: false } })).status))
 
   // Real system notice via announce() (976cb668 O1: api.mjs:2317) + pending browser request (976cb668 O2: api.mjs:2477).
   announceNotice(wsB.id, 'WSB_MARK_SYSNOTICE_728')
