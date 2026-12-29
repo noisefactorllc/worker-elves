@@ -6720,7 +6720,7 @@ test('immediate review routing spreads cards across members, gates ready-to-work
   // Two fresh non-reviewRequired cards authored by Author enter review immediately.
   const first = await add({title:'First change',status:'review',assignee:author.id,commit:'1111111'})
   const second = await add({title:'Second change',status:'review',assignee:author.id,evidence:'Tests passed'})
-  const readyA = await add({title:'Next for A',status:'ready',assignee:revA.id})
+  let readyA = await add({title:'Next for A',status:'ready',assignee:revA.id})
   const readyOwn = await add({title:'Next for Author',status:'ready',assignee:author.id})
   const cloudCard = await add({title:'Cloud fresh',status:'review',assignee:author.id,commit:'2222222'})
   const db = new DatabaseSync(dbPath)
@@ -6751,8 +6751,9 @@ test('immediate review routing spreads cards across members, gates ready-to-work
   // Once revA reviews both waiting cards, revA is allowed to start readyA (fresh cloudCard does not block).
   assert.equal((await send('POST','/cards/'+first.id+'/reviews',{...revA,body:{revision:first.revision,verdict:'approved',checks:'OK'}})).status,201)
   assert.equal((await send('POST','/cards/'+second.id+'/reviews',{...revB,body:{revision:second.revision,verdict:'changes_requested',checks:'Fix edge case'}})).status,201)
-  assert.equal((await patch(revA,readyA,{status:'working'})).status,200)
-  // Coordinator receives immediate Verify delivery + Return for corrections digests and ONE capped digest for 10 overdue reviews.
+  readyA = (await patch(revA,readyA,{status:'working'})).data
+  assert.equal(readyA.status,'working')
+  // Coordinator receives ONE consolidated prioritized review digest with counts and per-card idle_monitor_events rows.
   const overdue = []
   for (let i = 0; i < 10; i++) {
     const c = await add({title:`Overdue ${i}`,status:'review',assignee:author.id,commit:`aaa000${i}`})
@@ -6762,22 +6763,32 @@ test('immediate review routing spreads cards across members, gates ready-to-work
   await send('GET','/messages',lead)
   t.mock.timers.tick(60_000)
   const leadMsgs = (await send('GET','/messages',lead)).data.messages.filter(m=>m.from==='system')
-  assert.equal(leadMsgs.filter(m=>m.body.includes('Verify delivery')).length,1)
-  assert.ok(leadMsgs.some(m=>m.body.includes('Verify delivery') && m.body.includes(first.id)))
-  assert.equal(leadMsgs.filter(m=>m.body.includes('Return for corrections')).length,1)
-  assert.ok(leadMsgs.some(m=>m.body.includes('Return for corrections') && m.body.includes(second.id)))
-  const arrangeMsgs = leadMsgs.filter(m=>m.body.includes('Arrange independent review'))
-  assert.equal(arrangeMsgs.length,1)
-  assert.match(arrangeMsgs[0].body,/\(\+2 more\)/)
+  const reviewDigests = leadMsgs.filter(m=>m.body.includes('Arrange independent review'))
+  assert.equal(reviewDigests.length,1)
+  assert.ok(reviewDigests[0].body.includes('Verify delivery') && reviewDigests[0].body.includes(first.id))
+  assert.ok(reviewDigests[0].body.includes('Return for corrections') && reviewDigests[0].body.includes(second.id))
+  assert.match(reviewDigests[0].body,/Arrange independent review now \(10\):.*\(\+2 more\)/)
+  const loggedCards = new Set(db.prepare("SELECT card FROM idle_monitor_events WHERE member=? AND kind='review'").all(lead.id).map(r=>r.card))
+  for (const c of [first,second,...overdue]) assert.ok(loggedCards.has(c.id))
   // Held cards never trigger the ready->working gate.
   const held = await add({title:'Held',status:'review',assignee:author.id,commit:'3333333'})
   db.prepare('INSERT INTO card_holds(card,at) VALUES(?,?)').run(held.id,Date.now())
   const revC = await enroll(cookie,'ReviewerC')
-  const readyC = await add({title:'Next for C',status:'ready',assignee:revC.id})
+  let readyC = await add({title:'Next for C',status:'ready',assignee:revC.id})
   for (const c of overdue) {
     assert.equal((await send('POST','/cards/'+c.id+'/reviews',{...revC,body:{revision:c.revision,verdict:'approved',checks:'OK'}})).status,201)
   }
-  assert.equal((await patch(revC,readyC,{status:'working'})).status,200)
+  readyC = (await patch(revC,readyC,{status:'working'})).data
+  assert.equal(readyC.status,'working')
+  // Overlapping eligibility: oldest eligible for [revA, revB], second eligible for [revA] only -> B takes oldest, A takes second.
+  const overlap1 = await add({title:'Overlap oldest',status:'review',assignee:author.id,commit:'4444444'})
+  const overlap2 = await add({title:'Overlap constrained',status:'review',assignee:revB.id,commit:'5555555'})
+  assert.equal((await patch(revA,readyA,{status:'ready'})).status,200)
+  assert.equal((await send('POST','/rotation',{...owner,body:{memberId:revC.id,draining:true}})).status,200)
+  const oGuardA = (await state(revA)).memberGuard
+  const oGuardB = (await state(revB)).memberGuard
+  assert.equal(oGuardA.issues.find(i=>i.action==='workCard')?.cardId,overlap2.id)
+  assert.equal(oGuardB.issues.find(i=>i.action==='workCard')?.cardId,overlap1.id)
   // Ensure owner state remains valid.
   assert.equal((await state(owner)).criticalBlocked.length,0)
 })

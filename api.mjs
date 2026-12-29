@@ -3602,11 +3602,21 @@ export function createApi({ dbPath, origin, basePath, trustProxy = false, client
         .filter(member => member.role === 'member' && !working.has(member.id) && member.id !== card.assignee)
       if (eligibleMembers.length) reviewQueue.push({id,eligibleMembers})
     }
-    // Spread distinct waiting review cards 1-to-1 across available members before assigning overflow peers.
-    for (const {id,eligibleMembers} of reviewQueue) {
-      const pick = eligibleMembers.find(member => !reviewWork.has(member.id))
-      if (pick) reviewWork.set(pick.id,id)
+    // Maximum bipartite matching (oldest review cards first) so flexible cards yield to constrained cards.
+    const matchedCard = new Map()
+    const tryMatch = (cardIdx, visited) => {
+      for (const member of reviewQueue[cardIdx].eligibleMembers) {
+        if (visited.has(member.id)) continue
+        visited.add(member.id)
+        if (!matchedCard.has(member.id) || tryMatch(matchedCard.get(member.id), visited)) {
+          matchedCard.set(member.id, cardIdx)
+          return true
+        }
+      }
+      return false
     }
+    for (let i = 0; i < reviewQueue.length; i++) tryMatch(i, new Set())
+    for (const [memberId, cardIdx] of matchedCard) reviewWork.set(memberId, reviewQueue[cardIdx].id)
     for (const {id,eligibleMembers} of reviewQueue) {
       for (const member of eligibleMembers) {
         if (!reviewWork.has(member.id)) reviewWork.set(member.id,id)
@@ -3650,18 +3660,26 @@ export function createApi({ dbPath, origin, basePath, trustProxy = false, client
       }
     }
     if (!coordinator) return
-    function alertGroup(ids, kind, prefix) {
-      if (!ids.length) return
+    const formatSection = (ids, prefix) => {
       const limit = 8
       const shown = ids.slice(0,limit).map(id=>`Card ${id} revision ${byId.get(id).revision}`).join(', ')
       const extra = ids.length > limit ? ` (+${ids.length - limit} more)` : ''
-      const body = `${prefix} ${shown}${extra}.`
+      return ids.length === 1 ? `${prefix}. ${shown}.` : `${prefix} (${ids.length}): ${shown}${extra}.`
+    }
+    function alertDigest(sections, kind) {
+      const active = sections.filter(s => s.ids.length)
+      if (!active.length) return
+      const body = active.map(s => formatSection(s.ids, s.prefix)).join(' | ')
       if (!idleAlert(workspace,coordinator,body,now)) return
-      for (const id of ids) recordWatchEvent(workspace,coordinator,id,byId.get(id).revision,kind,now)
-      log.run(now,workspace,coordinator,kind,ids[0],body)
+      for (const {ids} of active) {
+        for (const id of ids) {
+          recordWatchEvent(workspace,coordinator,id,byId.get(id).revision,kind,now)
+          log.run(now,workspace,coordinator,kind,id,body)
+        }
+      }
       counts.escalated++
     }
-    alertGroup(criticalBlocked,'blocked','Critical: Blocked. Unblock, split or request cancellation now.')
+    alertDigest([{ids:criticalBlocked,prefix:'Critical: Blocked. Unblock, split or request cancellation now'}],'blocked')
     const verifyIds = [], returnIds = [], arrangeIds = []
     for (const {id,state} of runtime.fsm.reviews) {
       const card = byId.get(id)
@@ -3669,9 +3687,11 @@ export function createApi({ dbPath, origin, basePath, trustProxy = false, client
       else if (card.review?.state === 'changes_requested') returnIds.push(id)
       else if (state === 'critical_review' || card.reviewRequired) arrangeIds.push(id)
     }
-    alertGroup(verifyIds,'review','Approved. Verify delivery and close now.')
-    alertGroup(returnIds,'review','Return for corrections now.')
-    alertGroup(arrangeIds,'review','Arrange independent review now.')
+    alertDigest([
+      {ids:verifyIds,prefix:'Approved. Verify delivery and close now'},
+      {ids:returnIds,prefix:'Return for corrections now'},
+      {ids:arrangeIds,prefix:'Arrange independent review now'},
+    ],'review')
   }
   function assignRecommended(workspace, now, runtime, checked = false) {
     if (!readAutoAssignState.get(workspace)?.enabled ||
