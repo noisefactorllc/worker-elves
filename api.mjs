@@ -1796,6 +1796,30 @@ function webLink(value) {
   if (!url.username && !url.password && url.href.length <= 2048) return url.href
 }
 
+function pendingReviewForMember(db, workspace, memberId, now) {
+  const rows = db.prepare(`SELECT c.id, c.revision, c.assignee, c."commit", c.evidence, c.description,
+    (p.card IS NOT NULL) AS reviewRequired,
+    (SELECT at FROM card_changes ch WHERE ch.card=c.id AND ch.status='review' ORDER BY id DESC LIMIT 1) AS since
+    FROM cards c LEFT JOIN card_review_policy p ON p.card=c.id
+    WHERE c.workspace=? AND c.status='review'
+      AND (c."commit"<>'' OR c.evidence<>'')
+      AND NOT EXISTS (SELECT 1 FROM card_holds h WHERE h.card=c.id)
+    ORDER BY since, c.rowid`).all(workspace)
+  if (!rows.length) return null
+  const cloudMembers = new Set(db.prepare("SELECT id FROM members WHERE workspace=? AND role='cloud'")
+    .all(workspace).map(m => m.id))
+  for (const row of rows) {
+    const critical = row.since === null || now - row.since >= hour
+    if (!critical && (row.assignee === cloudGroup || cloudMembers.has(row.assignee))) continue
+    if (row.assignee === memberId) continue
+    const { authors, state, items } = loadCardReviews(db, workspace, { ...row, reviewRequired: Boolean(row.reviewRequired) })
+    if (!authors.size || authors.has(memberId) || items.length >= maxReviewsPerCard) continue
+    if (state === 'approved' || state === 'changes_requested') continue
+    return row
+  }
+  return null
+}
+
 function cardBytes(card) {
   return cardOverhead + [card.title, card.description, card.evidence, card.commit, JSON.stringify(card.dependsOn)]
     .reduce((sum, value) => sum + Buffer.byteLength(value), 0)
@@ -2074,6 +2098,14 @@ function changeCard(db, workspace, actor, method, id, input, url, now = Date.now
     }
   }
   const addedAuthors = collectAuthors(existing, card, actor)
+  if (patch && actor.role === 'member' && existing.status === 'ready' && card.status === 'working' &&
+      !db.prepare('SELECT 1 FROM drains WHERE member=?').get(actor.id)) {
+    const waiting = pendingReviewForMember(db, workspace, actor.id, now)
+    if (waiting) {
+      throw new Problem(409,
+        `Review waiting card ${waiting.id} (revision ${waiting.revision}) first before starting new work. Run node elf.mjs card ${waiting.id} and node elf.mjs review ${waiting.id}.`)
+    }
+  }
   if (reviewRequired && card.status === 'done') {
     const { state } = loadCardReviews(db, workspace, { ...card, reviewRequired }, addedAuthors)
     if (state !== 'approved') {
@@ -3542,7 +3574,10 @@ export function createApi({ dbPath, origin, basePath, trustProxy = false, client
       ORDER BY since,c.rowid`).all(workspace)
     const byId = new Map(cards.map(c=>[c.id,c]))
     const roster = activeReviewers(workspace, now)
+    const working = new Set(db.prepare("SELECT DISTINCT assignee FROM cards WHERE workspace=? AND status='working'").all(workspace).map(c=>c.assignee))
+    const cloudMembers = new Set(db.prepare("SELECT id FROM members WHERE workspace=? AND role='cloud'").all(workspace).map(m=>m.id))
     const authors = db.prepare('SELECT actor FROM card_authors WHERE card=?')
+    const reviewQueue = []
     for (const {id,since} of transitions) {
       const card = byId.get(id)
       if (card.status === 'blocked') {
@@ -3559,14 +3594,24 @@ export function createApi({ dbPath, origin, basePath, trustProxy = false, client
       if (critical) criticalReviews.push(id)
       fsm.reviews.push({id,reviewSince:since,state:critical ? 'critical_review' : 'review_pending'})
       if (approved || card.review?.state === 'changes_requested' || !(card.commit || card.evidence) ||
-          (!critical && !card.reviewRequired)) continue
+          (card.review?.count ?? 0) >= maxReviewsPerCard) continue
+      if (!critical && (card.assignee === cloudGroup || cloudMembers.has(card.assignee))) continue
       const writers = new Set(authors.all(id).map(a=>a.actor))
       if (!writers.size) continue
-      for (const member of reviewCandidates(card,writers,roster).eligible) {
-        if (member.role === 'member' && !reviewWork.has(member.id)) reviewWork.set(member.id,id)
+      const eligibleMembers = reviewCandidates(card,writers,roster).eligible
+        .filter(member => member.role === 'member' && !working.has(member.id) && member.id !== card.assignee)
+      if (eligibleMembers.length) reviewQueue.push({id,eligibleMembers})
+    }
+    // Spread distinct waiting review cards 1-to-1 across available members before assigning overflow peers.
+    for (const {id,eligibleMembers} of reviewQueue) {
+      const pick = eligibleMembers.find(member => !reviewWork.has(member.id))
+      if (pick) reviewWork.set(pick.id,id)
+    }
+    for (const {id,eligibleMembers} of reviewQueue) {
+      for (const member of eligibleMembers) {
+        if (!reviewWork.has(member.id)) reviewWork.set(member.id,id)
       }
     }
-    const working = new Set(db.prepare("SELECT DISTINCT assignee FROM cards WHERE workspace=? AND status='working'").all(workspace).map(c=>c.assignee))
     const workers = db.prepare(`SELECT m.id,m.role,d.member AS draining FROM members m LEFT JOIN drains d ON d.member=m.id
       WHERE m.workspace=? AND m.role IN ('coordinator','member') ORDER BY m.id`).all(workspace)
     for (const {id,role,draining} of workers) {
@@ -3586,28 +3631,47 @@ export function createApi({ dbPath, origin, basePath, trustProxy = false, client
     const {criticalReviews,criticalBlocked,reviewWork,blockedWork,byId} = runtime
     counts.criticalReviews += criticalReviews.length
     counts.criticalBlocked += criticalBlocked.length
-    function alert(member, id, action) {
+    function alert(member, id, body) {
       const {status,revision} = byId.get(id)
-      const body = `${action} Card ${id} revision ${revision}.`
       if (!idleAlert(workspace,member,body,now)) return
       recordWatchEvent(workspace,member,id,revision,status,now)
       log.run(now,workspace,member,status === 'review' ? 'review' : 'blocked',id,body)
       counts.escalated++
     }
-    for (const [member,id] of reviewWork) alert(member,id,'Review now. Record checks and a verdict.')
+    for (const [member,id] of reviewWork) {
+      const {revision} = byId.get(id)
+      alert(member,id,`Review now: card ${id} revision ${revision}. Run node elf.mjs card ${id} then node elf.mjs review ${id}.`)
+    }
     for (const {id:member} of runtime.fsm.workers) {
       if (member === coordinator) continue
-      for (const id of blockedWork.get(member) ?? []) alert(member,id,'Critical: Blocked. Resolve or escalate now.')
+      for (const id of blockedWork.get(member) ?? []) {
+        const {revision} = byId.get(id)
+        alert(member,id,`Critical: Blocked. Resolve or escalate now. Card ${id} revision ${revision}.`)
+      }
     }
     if (!coordinator) return
-    for (const id of criticalBlocked) alert(coordinator,id,'Critical: Blocked. Unblock, split or request cancellation now.')
+    function alertGroup(ids, kind, prefix) {
+      if (!ids.length) return
+      const limit = 8
+      const shown = ids.slice(0,limit).map(id=>`Card ${id} revision ${byId.get(id).revision}`).join(', ')
+      const extra = ids.length > limit ? ` (+${ids.length - limit} more)` : ''
+      const body = `${prefix} ${shown}${extra}.`
+      if (!idleAlert(workspace,coordinator,body,now)) return
+      for (const id of ids) recordWatchEvent(workspace,coordinator,id,byId.get(id).revision,kind,now)
+      log.run(now,workspace,coordinator,kind,ids[0],body)
+      counts.escalated++
+    }
+    alertGroup(criticalBlocked,'blocked','Critical: Blocked. Unblock, split or request cancellation now.')
+    const verifyIds = [], returnIds = [], arrangeIds = []
     for (const {id,state} of runtime.fsm.reviews) {
       const card = byId.get(id)
-      if (state !== 'critical_review' && !card.reviewRequired) continue
-      const action = card.review?.state === 'approved' ? 'Approved. Verify delivery and close now.'
-        : card.review?.state === 'changes_requested' ? 'Return for corrections now.' : 'Arrange independent review now.'
-      alert(coordinator,id,action)
+      if (card.review?.state === 'approved') verifyIds.push(id)
+      else if (card.review?.state === 'changes_requested') returnIds.push(id)
+      else if (state === 'critical_review' || card.reviewRequired) arrangeIds.push(id)
     }
+    alertGroup(verifyIds,'review','Approved. Verify delivery and close now.')
+    alertGroup(returnIds,'review','Return for corrections now.')
+    alertGroup(arrangeIds,'review','Arrange independent review now.')
   }
   function assignRecommended(workspace, now, runtime, checked = false) {
     if (!readAutoAssignState.get(workspace)?.enabled ||

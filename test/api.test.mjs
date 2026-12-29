@@ -6705,6 +6705,83 @@ test('review and blocker transitions wake eligible agents, preserve holds and re
   assert.deepEqual((await state(lead)).criticalBlocked,[])
 })
 
+test('immediate review routing spreads cards across members, gates ready-to-working, and consolidates coordinator digests', async t => {
+  t.mock.timers.enable({apis:['Date','setInterval'],now:Date.now()})
+  const {send,workspace,enroll,dbPath} = await setup(t)
+  const cookie = await workspace()
+  const lead = await enroll(cookie,'Lead','coordinator')
+  const author = await enroll(cookie,'Author')
+  const revA = await enroll(cookie,'ReviewerA')
+  const revB = await enroll(cookie,'ReviewerB')
+  const state = async who => (await send('GET','/state',who)).data
+  const owner = {cookie,headers:{'x-cohort-id':(await state(lead)).workspaceId}}
+  const add = async (body,who=lead) => (await send('POST','/cards',{...who,body})).data
+  const patch = (who,card,body) => send('PATCH','/cards/'+card.id,{...who,body:{revision:card.revision,...body}})
+  // Two fresh non-reviewRequired cards authored by Author enter review immediately.
+  const first = await add({title:'First change',status:'review',assignee:author.id,commit:'1111111'})
+  const second = await add({title:'Second change',status:'review',assignee:author.id,evidence:'Tests passed'})
+  const readyA = await add({title:'Next for A',status:'ready',assignee:revA.id})
+  const readyOwn = await add({title:'Next for Author',status:'ready',assignee:author.id})
+  const cloudCard = await add({title:'Cloud fresh',status:'review',assignee:author.id,commit:'2222222'})
+  const db = new DatabaseSync(dbPath)
+  t.after(()=>db.close())
+  // Mark cloudCard as owned by a cloud member so <1h cloud cards do not block local members.
+  const cloudPeer = await enroll(cookie,'CloudSlot')
+  db.prepare("UPDATE members SET role='cloud' WHERE id=?").run(cloudPeer.id)
+  db.prepare('UPDATE cards SET assignee=? WHERE id=?').run(cloudPeer.id,cloudCard.id)
+  // Immediate routing (0ms elapsed, reviewRequired=false) spreads first and second 1-to-1 across revA and revB.
+  const guardA = (await state(revA)).memberGuard
+  const guardB = (await state(revB)).memberGuard
+  assert.equal(guardA.issues[0].action,'workCard')
+  assert.equal(guardB.issues[0].action,'workCard')
+  assert.deepEqual(new Set([guardA.issues[0].cardId,guardB.issues[0].cardId]),new Set([first.id,second.id]))
+  // Hard review-first gate refuses revA starting readyA while unreviewed cards wait, but allows Author on own ready card.
+  const blockedStart = await patch(revA,readyA,{status:'working'})
+  assert.equal(blockedStart.status,409)
+  assert.match(blockedStart.data.error,new RegExp(`Review waiting card ${first.id}.*node elf\\.mjs review ${first.id}`))
+  const authorStart = await patch(author,readyOwn,{status:'working'})
+  assert.equal(authorStart.status,200)
+  // Draining member is never blocked from finishing drain cards, and coordinator is never blocked.
+  const coordReady = await add({title:'Lead task',status:'ready',assignee:lead.id})
+  assert.equal((await patch(lead,coordReady,{status:'working'})).status,200)
+  // Tick monitor: workers receive actionable CLI review commands.
+  t.mock.timers.tick(60_000)
+  const wakeA = (await send('GET','/messages',revA)).data.messages
+  assert.ok(wakeA.some(m=>m.body.includes(`Review now: card ${guardA.issues[0].cardId}`) && m.body.includes('node elf.mjs review')))
+  // Once revA reviews both waiting cards, revA is allowed to start readyA (fresh cloudCard does not block).
+  assert.equal((await send('POST','/cards/'+first.id+'/reviews',{...revA,body:{revision:first.revision,verdict:'approved',checks:'OK'}})).status,201)
+  assert.equal((await send('POST','/cards/'+second.id+'/reviews',{...revB,body:{revision:second.revision,verdict:'changes_requested',checks:'Fix edge case'}})).status,201)
+  assert.equal((await patch(revA,readyA,{status:'working'})).status,200)
+  // Coordinator receives immediate Verify delivery + Return for corrections digests and ONE capped digest for 10 overdue reviews.
+  const overdue = []
+  for (let i = 0; i < 10; i++) {
+    const c = await add({title:`Overdue ${i}`,status:'review',assignee:author.id,commit:`aaa000${i}`})
+    db.prepare("UPDATE card_changes SET at=? WHERE card=? AND status='review'").run(Date.now()-3_700_000,c.id)
+    overdue.push(c)
+  }
+  await send('GET','/messages',lead)
+  t.mock.timers.tick(60_000)
+  const leadMsgs = (await send('GET','/messages',lead)).data.messages.filter(m=>m.from==='system')
+  assert.equal(leadMsgs.filter(m=>m.body.includes('Verify delivery')).length,1)
+  assert.ok(leadMsgs.some(m=>m.body.includes('Verify delivery') && m.body.includes(first.id)))
+  assert.equal(leadMsgs.filter(m=>m.body.includes('Return for corrections')).length,1)
+  assert.ok(leadMsgs.some(m=>m.body.includes('Return for corrections') && m.body.includes(second.id)))
+  const arrangeMsgs = leadMsgs.filter(m=>m.body.includes('Arrange independent review'))
+  assert.equal(arrangeMsgs.length,1)
+  assert.match(arrangeMsgs[0].body,/\(\+2 more\)/)
+  // Held cards never trigger the ready->working gate.
+  const held = await add({title:'Held',status:'review',assignee:author.id,commit:'3333333'})
+  db.prepare('INSERT INTO card_holds(card,at) VALUES(?,?)').run(held.id,Date.now())
+  const revC = await enroll(cookie,'ReviewerC')
+  const readyC = await add({title:'Next for C',status:'ready',assignee:revC.id})
+  for (const c of overdue) {
+    assert.equal((await send('POST','/cards/'+c.id+'/reviews',{...revC,body:{revision:c.revision,verdict:'approved',checks:'OK'}})).status,201)
+  }
+  assert.equal((await patch(revC,readyC,{status:'working'})).status,200)
+  // Ensure owner state remains valid.
+  assert.equal((await state(owner)).criticalBlocked.length,0)
+})
+
 test('coordinator notes on assigned work preserve independent review of the submitted result', async t => {
   const {send,workspace,enroll} = await setup(t)
   const cookie = await workspace()

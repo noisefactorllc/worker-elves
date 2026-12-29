@@ -2412,6 +2412,9 @@ test('critical guard requires review, closure, blocker and idle actions without 
     }
     const review = {action:'workCard',cardId:'one'}
     const criticalReviews = ['one']
+    assert.deepEqual(await check('member',{issues:[review],criticalReviews:[]}), {
+        clear:false,issues:[{...review,remedy:'review'}],
+    })
     assert.deepEqual(await check('member',{issues:[review],criticalReviews}), {
         clear:false,issues:[{...review,remedy:'review'}],
     })
