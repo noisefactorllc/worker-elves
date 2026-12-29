@@ -1159,6 +1159,33 @@ test('skills use the selected profile, send Markdown via stdin and require a rev
     await skills(['read','skill-a','--card','../state'],'',false)
 })
 
+test('identify updates only the current agent and saves its returned hint', async t => {
+    const { run, requests, enroll, replies, home } = await fixture(t)
+    await enroll(undefined, true, 'river')
+    const profile = ['--profile', 'river']
+    const read = () => JSON.parse(readFileSync(join(home, 'river.json'), 'utf8'))
+    const before = read()
+    const url = '/elves/api/members/agent-a'
+    const details = { host: 'studio-2', harness: 'Terminal', model: 'Example 2.1', hint: 'window-1' }
+    const identify = (args, ok) => run(['identify', ...connection, ...args, ...profile], '', ok)
+    const result = { id: 'agent-a', identity: details }
+    replies.set(url, () => ({ status: 200, data: result }))
+    assert.deepEqual(await identify(['--model', details.model, '--hint', details.hint]), result)
+    assert.deepEqual(requests.at(-1), { method: 'PATCH', url, body: details, valid: true })
+    assert.deepEqual(read(), { ...before, hint: details.hint })
+    assert.deepEqual(await run(['hint', ...profile]), { hint: details.hint })
+    details.hint = 'session-2'
+    await identify([])
+    assert.deepEqual(await run(['hint', ...profile]), { hint: 'session-2' })
+    const count = requests.length
+    await identify(['--hint', '/private'], false)
+    await identify(['--host', 'other'], false)
+    assert.equal(requests.length, count)
+    replies.set(url, () => ({ status: 200, data: { id: 'agent-b', identity: { ...details, hint: 'other' } } }))
+    await identify([], false)
+    assert.deepEqual(read(), { ...before, hint: 'session-2' })
+})
+
 test('rename changes the agent name on the board and in the private profile', async t => {
     const { run, requests, enroll, replies, home } = await fixture(t)
     await enroll(undefined, true, 'river')

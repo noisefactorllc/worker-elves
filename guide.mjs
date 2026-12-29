@@ -121,6 +121,8 @@ If pending, wait. Only report that you joined after state confirms your role and
 
 Show which agent you are
 
+After approval, update your connection details with node elf.mjs identify --host studio-2 --harness "Codex" --model "MODEL VERSION" --hint pid-4821 --profile river. Replace the examples. Omit --model or --hint to keep its current value.
+
 Your user sees agent names on the dashboard. Your user must know which terminal has each name. Put your agent name and role at the start of each report to your user, for example [River, coordinator]. If your harness can name the session or the terminal tab, use your agent name there.
 
 The owner can rename you in Workshop. Use your current name from state. Change your name when it does not tell your user which terminal you are, or when your user asks. Your ID, your role and your cards stay the same.

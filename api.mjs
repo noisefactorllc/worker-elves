@@ -96,12 +96,13 @@ function displayName(value, field, limit) {
   return name
 }
 const identityFields = ['host', 'harness', 'model', 'hint']
-function agentIdentity(input, token, id) {
+function agentIdentity(input, token, id, owners = []) {
   const { host } = input
   check(typeof host === 'string' && /^[a-zA-Z][a-zA-Z0-9_-]{0,31}$/.test(host), 400, 'Use a short, non-personal host alias')
   const harness = displayName(input.harness, 'harness', 64)
   const model = input.model === undefined ? '' : modelLabel(input.model)
-  check(![harness, model].some(value => value.includes(token)), 400, 'Remove credentials from agent details')
+  check(![token, ...owners].some(key => key && (harness.includes(key) || model.includes(key))),
+    400, 'Remove credentials from agent details')
   const hint = input.hint === undefined ? 'session-' + id.slice(0, 8) : input.hint
   check(typeof hint === 'string' && /^(?:[a-zA-Z][a-zA-Z0-9_-]{0,31}|[0-9]{1,8})$/.test(hint), 400,
     'Use a short non-personal process, window or session identifier')
@@ -3873,11 +3874,11 @@ export function createApi({ dbPath, origin, basePath, trustProxy = false, client
   function inspect(workspace, actor, now, historyPage = 1, reply = null) {
     const { name } = db.prepare('SELECT name FROM workspaces WHERE id=?').get(workspace)
     const members = db.prepare(`SELECT m.id,m.name,m.role,m.lastSeen,m.lastWatch,m.lastRead,coalesce(ml.model,'') AS model,
-      CASE WHEN ? THEN m.identity END AS identity,
+      CASE WHEN ? OR m.id=? THEN m.identity END AS identity,
       mu.remaining AS usageRemaining,mu.resetAt AS usageResetAt,mu.updatedAt AS usageUpdatedAt
       FROM current_members m LEFT JOIN member_labels ml ON ml.member=m.id
       LEFT JOIN member_usage mu ON mu.member=m.id
-      WHERE m.workspace=? ORDER BY m.role,m.name`).all(Number(actor.role === 'owner'), workspace).map(withIdentity)
+      WHERE m.workspace=? ORDER BY m.role,m.name`).all(Number(actor.role === 'owner'), actor.id, workspace).map(withIdentity)
     for (const member of members) {
       if (!member.model) delete member.model
       if (member.usageRemaining !== null && member.usageRemaining !== undefined) {
@@ -5130,14 +5131,23 @@ export function createApi({ dbPath, origin, basePath, trustProxy = false, client
     if (method === 'PATCH' && memberId) {
       const self = actor.id === memberId && ['coordinator','member'].includes(actor.role)
       check(self || (isOwner && selected === workspace), 403, 'Select the workshop as its owner or rename yourself')
-      const member = query('SELECT role FROM members WHERE workspace=? AND id=?',workspace,memberId)
+      const member = query('SELECT role,identity FROM members WHERE workspace=? AND id=?',workspace,memberId)
       check(member,404,'Agent not found')
-      fields(input, ['name', 'model'])
+      fields(input, ['name', ...identityFields])
       const hasName = Object.hasOwn(input, 'name')
-      const hasModel = Object.hasOwn(input, 'model')
-      check(hasName || hasModel, 400, 'Provide a name or model label')
-      let name, model
-      if (hasModel) {
+      const hasIdentity = ['host', 'harness', 'hint'].some(key => Object.hasOwn(input, key))
+      const hasLabel = Object.hasOwn(input, 'model') && !(self && hasIdentity)
+      check(hasName || hasLabel || hasIdentity, 400, 'Provide a name, model label or agent details')
+      let name, model, identity
+      if (hasIdentity) {
+        check(member.role !== 'cloud', 409, 'Cloud worker details are managed by the service')
+        const details = member.identity ? JSON.parse(member.identity) : {}
+        for (const key of identityFields) {
+          if (Object.hasOwn(input, key) && (self || key !== 'model')) details[key] = input[key]
+        }
+        identity = agentIdentity(details, managerKey, memberId, owners)
+      }
+      if (hasLabel) {
         check(isOwner && selected === workspace, 403, 'Only the owner can set a model label')
         model = modelLabel(input.model)
         check(!(bearer ? [bearer] : owners).some(token => model.includes(token)), 400, 'Invalid model label')
@@ -5160,11 +5170,15 @@ export function createApi({ dbPath, origin, basePath, trustProxy = false, client
         run('UPDATE decisions SET seenByName=? WHERE workspace=? AND seenBy=?', name, workspace, memberId)
         if (member.role === 'coordinator') syncChannelName(memberId, name)
       }
-      if (hasModel) {
+      if (hasLabel) {
         if (model) run('INSERT OR REPLACE INTO member_labels(member,model) VALUES(?,?)', memberId, model)
         else run('DELETE FROM member_labels WHERE member=?', memberId)
       }
-      return { id: memberId, ...(hasName ? { name } : {}), ...(hasModel ? { model } : {}) }
+      if (hasIdentity) {
+        run('UPDATE members SET identity=? WHERE workspace=? AND id=?', identity, workspace, memberId)
+        if (member.role === 'coordinator') run('UPDATE channel_peers SET identity=? WHERE member=?', identity, memberId)
+      }
+      return withIdentity({ id: memberId, ...(hasName ? { name } : {}), ...(hasLabel ? { model } : {}), identity })
     }
     if (method === 'DELETE' && memberId) {
       check(isOwner, 403, 'Owner only')

@@ -133,7 +133,7 @@ async function setup(t, { secure = false, trustProxy = false, cloudFactory, maxW
   return { send, workspace, invite, enroll, reopen, dbPath, pairing, request, approve, browserCode, signIn, admit, addBrowser,
     handle: (...args) => api.handle(...args), drain: () => api.drain(), local, prefix }
 }
-test('agent identity is required on new connections and stays with the owner after approval', async t => {
+test('agent identity is required on new connections and visible to the owner and agent after approval', async t => {
   const { workspace, pairing, send, approve, invite, reopen } = await setup(t)
   const cookie = await workspace()
   const { code } = await pairing(cookie)
@@ -153,7 +153,7 @@ test('agent identity is required on new connections and stays with the owner aft
   assert.equal((await approve(cookie, request.data, 'coordinator')).status, 200)
   reopen()
   assert.deepEqual((await state({ cookie })).members[0].identity, identity)
-  assert.equal((await state({ token })).members[0].identity, undefined)
+  assert.deepEqual((await state({ token })).members[0].identity, identity)
   const guest = await invite(cookie)
   const direct = body => send('POST', '/join', { token: guest.token, body: { name: 'Lake', ...body } })
   assert.equal((await direct({})).status, 400)
@@ -162,6 +162,60 @@ test('agent identity is required on new connections and stays with the owner aft
   assert.equal(joined.status, 201)
   assert.deepEqual((await state({ cookie })).members.find(m => m.id === joined.data.id).identity,
     { ...other, hint:'session-' + joined.data.id.slice(0,8) })
+})
+
+test('connected agents can report their own details without changing owner labels or exposing teammate locations', async t => {
+  const { send, workspace, enroll, dbPath } = await setup(t)
+  const cookie = await workspace()
+  const lead = await enroll(cookie, 'Cedar', 'coordinator')
+  const member = await enroll(cookie, 'River')
+  const db = new DatabaseSync(dbPath)
+  t.after(() => db.close())
+  db.prepare('UPDATE members SET identity=NULL WHERE id=?').run(member.id)
+  const state = async auth => (await send('GET', '/state', auth)).data
+  const scope = (await state({ cookie })).workspaceId
+  const owner = { cookie, headers: { 'x-cohort-id': scope } }
+  const patch = (auth, body, id = member.id) => send('PATCH', '/members/' + id, { ...auth, body })
+  const row = async auth => (await state(auth)).members.find(m => m.id === member.id)
+  assert.equal((await row(member)).identity, undefined)
+  assert.equal((await patch(member, { host: 'desk' })).status, 400)
+  const details = { ...connection, model: 'Example 2.1' }
+  assert.deepEqual((await patch(member, details)).data, { id: member.id, identity: details })
+  assert.deepEqual((await row(member)).identity, details)
+  assert.deepEqual((await row(owner)).identity, details)
+  assert.equal((await row(lead)).identity, undefined)
+  assert.equal((await patch(lead, { hint: 'other' })).status, 403)
+  assert.equal((await patch({ cookie }, { host: 'desk' })).status, 403)
+  assert.equal((await patch(member, { model: 'Label' })).status, 403)
+  assert.equal((await patch(member, { hint: '/window' })).status, 400)
+  assert.equal((await patch(member, { harness: member.token })).status, 400)
+  assert.equal((await patch(member, { ...connection, model: member.token })).status, 400)
+  assert.equal((await patch(owner, { harness: 'Client ' + cookie.split('=')[1] })).status, 400)
+  assert.deepEqual((await patch(owner, { host: 'desk', model: 'Label' })).data,
+    { id: member.id, identity: { ...details, host: 'desk' }, model: 'Label' })
+  const updated = { ...details, host: 'desk', hint: 'window-2', model: 'Example 2.2' }
+  assert.deepEqual((await patch(member, { hint: updated.hint, model: updated.model })).data,
+    { id: member.id, identity: updated })
+  assert.equal((await row(owner)).model, 'Label')
+  assert.deepEqual((await row(owner)).identity, updated)
+  const cloud = 'c1a0d'
+  db.prepare("INSERT INTO members(id,workspace,name,role,lastSeen,digest) VALUES(?,?,'Fern','cloud',?,?)")
+    .run(cloud, scope, Date.now(), fresh())
+  assert.equal((await patch(owner, connection, cloud)).status, 409)
+})
+
+test('coordinator detail updates reach the approved Backchannel peer', async t => {
+  const { send, workspace, enroll } = await setup(t)
+  const cookie = await workspace()
+  await enroll(cookie, 'Cedar', 'coordinator')
+  const lead = await enroll(await workspace(), 'River', 'coordinator')
+  const { code } = (await send('POST', '/channel/invite', { cookie, body: {} })).data
+  const { id, verification } = (await send('POST', '/channel/join', { ...lead, body: { code } })).data
+  assert.equal((await send('POST', '/channel/peers/' + id, { cookie, body: { verification } })).status, 200)
+  const identity = { ...connection, harness: 'Shell' }
+  assert.equal((await send('PATCH', '/members/' + lead.id, { ...lead, body: { harness: 'Shell' } })).status, 200)
+  const { channel } = (await send('GET', '/state', { cookie })).data
+  assert.deepEqual(channel.peers.find(peer => peer.id === id).identity, identity)
 })
 
 test('hosted coordination actions are scoped to the active workshop and cannot create cards or submit work',async t=>{

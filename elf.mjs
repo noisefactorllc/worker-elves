@@ -15,6 +15,8 @@ const help = `Worker Elves — node elf.mjs COMMAND [--profile NAME]
   manager WORKSHOP_ID                        Read one workshop as its owner
   manager WORKSHOP_ID METHOD RESOURCE        Use an owner API route. POST and PATCH read JSON from stdin.
   request URL NAME CODE                      Request access and show your pairing code
+  identify --host ALIAS --harness NAME [--model DESIGNATION] [--hint ALIAS]
+                                             Update this agent’s connection details
   hint                                       Print this profile’s non-personal connection hint
   invite                                     Coordinator prints a reusable workshop prompt
   state [--brief] [--history PAGE]           List members, active cards, completed work and skills
@@ -299,6 +301,8 @@ function pendingStatus(result, name, cohort) {
     return { pending, name, verification, expiresAt }
 }
 
+const validHint = value => typeof value === 'string' && /^(?:[a-zA-Z][a-zA-Z0-9_-]{0,31}|[0-9]{1,8})$/.test(value)
+
 function connectionIdentity(args) {
     function take(flag) {
         const index = args.indexOf(flag)
@@ -311,7 +315,7 @@ function connectionIdentity(args) {
     const harness = take('--harness')
     const model = take('--model')
     const hint = take('--hint')
-    requireThat(hint === undefined || /^(?:[a-zA-Z][a-zA-Z0-9_-]{0,31}|[0-9]{1,8})$/.test(hint),
+    requireThat(hint === undefined || validHint(hint),
         'Use a short non-personal process, window or session identifier for --hint.')
     requireThat(host && /^[a-zA-Z][a-zA-Z0-9_-]{0,31}$/.test(host) && harness,
         'Provide --host with a short non-personal alias and --harness with the name of the client running you.')
@@ -1194,6 +1198,15 @@ async function main(args) {
             return print({ shared: true, ...result })
         }
         throw new ClientError('Use usage status, enable [--codex-sessions] [--claude-statusline], disable or send [PERCENT] [--reset ISO|MS].')
+    }
+    if (command === 'identify') {
+        const details = connectionIdentity(args)
+        requireThat(!args.length, 'Usage: identify --host ALIAS --harness NAME [--model DESIGNATION] [--hint ALIAS]')
+        const { id, identity } = await request(session, 'members/' + session.id, 'PATCH', details)
+        requireThat(id === session.id && validHint(identity?.hint) &&
+            Object.entries(details).every(([key, value]) => identity[key] === value), 'Invalid agent details response.')
+        saveProfile(file, { ...session, hint: identity.hint }, 'The board has the new details, but the profile did not save them. Run identify again.')
+        return print({ id, identity })
     }
     if (command === 'rename') {
         requireThat(args.length === 1, 'Usage: rename NAME')
