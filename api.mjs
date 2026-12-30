@@ -4561,6 +4561,11 @@ export function createApi({ dbPath, origin, basePath, trustProxy = false, client
     // A pending target that is no longer eligible must not age into a later assignment.
     db.prepare('DELETE FROM fsm_recovery_pending WHERE workspace=? AND attemptedAt<?').run(workspace, now)
   }
+  // Resume from the last committed pass. An overdue monitor runs once, without replaying missed checks.
+  function idleMonitorDeadline(last, interval, now) {
+    if (last == null || last > now) return now + interval
+    return Math.max(now, last + interval)
+  }
   function monitorIdle() {
     if (closingApi) return
     const now = Date.now()
@@ -4697,7 +4702,7 @@ export function createApi({ dbPath, origin, basePath, trustProxy = false, client
     return result
   }
   const cloud = cloudFactory?.({
-    pendingWork, alertPendingWork,
+    pendingWork, alertPendingWork, idleMonitorDeadline,
     workshopSkills, handoff, coordinatorAction, openWork:(workspace,id)=>openPullCards(db,workspace,id,64),
     db, root: origin + basePath, maintain, changeCard: cloudChangeCard, setRotation, notify, postServiceMessage,
     workspaceLimits: { active: maxWorkspaces, pending: maxPending },
@@ -7007,9 +7012,24 @@ export function createApi({ dbPath, origin, basePath, trustProxy = false, client
     res.end(JSON.stringify(result))
   }
 
-  const idleTimer = setInterval(monitorIdle, idleMonitorInterval)
-  idleTimer.unref?.()
+  const lastCheck = db.prepare('SELECT checkedAt FROM idle_monitor_ticks ORDER BY rowid DESC LIMIT 1').get()
+  const start = Date.now()
+  const delay = idleMonitorDeadline(lastCheck?.checkedAt, idleMonitorInterval, start) - start
+  let firstIdleTimer, idleTimer
+  function repeatIdle() {
+    idleTimer = setInterval(monitorIdle, idleMonitorInterval)
+    idleTimer.unref?.()
+  }
+  if (delay === idleMonitorInterval) repeatIdle()
+  else {
+    firstIdleTimer = setTimeout(() => {
+      repeatIdle()
+      monitorIdle()
+    }, delay)
+    firstIdleTimer.unref?.()
+  }
   function drain() {
+    clearTimeout(firstIdleTimer)
     clearInterval(idleTimer)
     closingApi = true
     try { cloud?.drain?.() } catch {}
