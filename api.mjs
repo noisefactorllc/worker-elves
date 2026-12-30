@@ -2431,9 +2431,9 @@ function changeCard(db, workspace, actor, method, id, input, url, now = Date.now
     if (actor.role === 'member' || actor.role === 'cloud') {
       db.prepare('DELETE FROM idle_card_blocks WHERE card=?').run(card.id)
     }
-    if (actor.role === 'member' && card.assignee === actor.id) {
-      db.prepare('DELETE FROM idle_card_blocks WHERE member=?').run(actor.id)
-    }
+  }
+  if (card.status === 'working' && actor.role === 'member' && card.assignee === actor.id) {
+    db.prepare('DELETE FROM idle_card_blocks WHERE member=?').run(actor.id)
   }
   if (memberTaken) {
     db.prepare('INSERT OR REPLACE INTO member_self_pull(member,at) VALUES(?,?)').run(actor.id, now)
@@ -4066,12 +4066,9 @@ export function createApi({ dbPath, origin, basePath, trustProxy = false, client
       const blockedCardId = !draining ? ([...(blockedWork.get(id) ?? [])][0] ?? null) : null
       const reviewCardId = (!draining && !workingCardId && role === 'member') ? (reworkWork.get(id) ?? reviewWork.get(id) ?? null) : null
       let nextCardId = null
-      if (hasAnyReady && !draining && !workingCardId && !blockedCardId && !reviewCardId && role === 'member') {
-        nextCardId = ownReadyByMember.get(id) ?? (
-          blockedPullMembers.has(id)
-            ? (openPullCards(db, workspace, coordinatorId, 1, now, id)[0]?.id ?? null)
-            : sharedOpenCardId
-        )
+      if (hasAnyReady && !draining && !workingCardId && !blockedCardId && !reviewCardId &&
+          role === 'member' && !blockedPullMembers.has(id)) {
+        nextCardId = ownReadyByMember.get(id) ?? sharedOpenCardId
       }
       const resolved = resolveWorkerState({
         role,
@@ -4295,10 +4292,11 @@ export function createApi({ dbPath, origin, basePath, trustProxy = false, client
     const cutoff = now - 15 * minute
     const member = db.prepare(`SELECT m.id, m.name, m.role,
         EXISTS (SELECT 1 FROM drains d WHERE d.member=m.id) AS drained,
+        EXISTS (SELECT 1 FROM idle_card_blocks b WHERE b.member=m.id) AS recovered,
         (${lastContact}<? OR ${zombieWatch('m', '?', '?')}) AS stale
       FROM current_members m WHERE m.workspace=? AND m.id=?`)
       .get(cutoff, ...zombieArgs(now, cutoff), workspace, memberId)
-    if (!member || member.role !== 'member' || member.drained) return null
+    if (!member || member.role !== 'member' || member.drained || member.recovered) return null
     if (!forceOnline && member.stale) return null
     const existingWorking = db.prepare("SELECT id FROM cards WHERE workspace=? AND assignee=? AND status='working' LIMIT 1").get(workspace, memberId)
     if (existingWorking) return null

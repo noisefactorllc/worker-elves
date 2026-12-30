@@ -10770,6 +10770,49 @@ test('coordinator cannot reassign recovered Ready card to same idle holder, guar
   assert.equal((await patch(lead, peerBusy2, { status: 'done' })).status, 200)
 })
 
+test('idle recovery blocks fresh automatic claims until a direct pull restores work', async t => {
+  t.mock.timers.enable({ apis: ['Date', 'setInterval'], now: Date.now() })
+  const { send, workspace, enroll, dbPath, reopen } = await setup(t)
+  const cookie = await workspace()
+  const lead = await enroll(cookie, 'Lead', 'coordinator')
+  const worker = await enroll(cookie, 'Worker')
+  const state = async () => (await send('GET', '/state', lead)).data
+  const add = async body => (await send('POST', '/cards', { ...lead, body })).data
+  const patch = (card, status) => send('PATCH', '/cards/' + card.id, { ...worker, body: { revision: card.revision, status } })
+  const tick = async () => {
+    await send('GET', '/messages', lead)
+    await send('GET', '/messages', worker)
+    t.mock.timers.tick(60_000)
+  }
+  const original = await add({ title: 'Unstarted', assignee: worker.id })
+  for (let i = 0; i < 16; i++) await tick()
+  assert.equal((await state()).cards.find(c => c.id === original.id).assignee, '')
+  reopen()
+  const db = new DatabaseSync(dbPath)
+  t.after(() => db.close())
+  const blocked = () => db.prepare('SELECT 1 FROM idle_card_blocks WHERE member=?').get(worker.id)
+  assert.ok(blocked())
+  const queued = []
+  for (const body of [{ title: 'Open' }, { title: 'From coordinator', assignee: lead.id }, { title: 'Assigned', assignee: worker.id }]) {
+    queued.push(await add(body))
+    await tick()
+    const snapshot = await state()
+    for (const card of queued) {
+      const current = snapshot.cards.find(c => c.id === card.id)
+      assert.equal(current.status, 'ready')
+      assert.equal(current.assignee, card.assignee)
+    }
+    assert.equal(snapshot.fsm.workers.find(w => w.id === worker.id).state, 'idle')
+    assert.ok(snapshot.criticalIdle.includes(worker.id))
+    assert.ok(db.prepare("SELECT 1 FROM idle_monitor_events WHERE kind='escalated' AND member=? AND createdAt=? AND detail LIKE 'Critical: Idle.%'").get(worker.id, Date.now()))
+  }
+  const started = await patch(queued[0], 'working')
+  assert.equal(started.status, 200)
+  assert.equal(blocked(), undefined)
+  assert.equal((await patch(started.data, 'done')).status, 200)
+  assert.deepEqual((await state()).fsm.workers.find(w => w.id === worker.id), { id: worker.id, state: 'working', cardId: queued[2].id })
+})
+
 test('untouched owner-pinned automatic work returns to assigned Ready, alerts, and needs a direct start', async t => {
   t.mock.timers.enable({ apis: ['Date', 'setInterval'], now: Date.now() })
   const { send, workspace, enroll, dbPath, reopen } = await setup(t)
