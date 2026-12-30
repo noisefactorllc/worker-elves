@@ -2427,3 +2427,17 @@ test('critical guard requires review, closure, blocker and idle actions without 
     assert.deepEqual((await check('coordinator',{criticalIdle:['agent-b']})).issues,[{action:'assign',memberId:'agent-b'}])
     assert.deepEqual((await check('member',{criticalIdle:true})).issues,[{action:'requestCard',coordinatorId:'agent-b'}])
 })
+
+test('guide instructs coordinator on an empty board to detect an existing git repo, interview the user, and offer starter tickets', async () => {
+    const { guide } = await import('../guide.mjs')
+    const text = guide('https://example.org/office')
+    assert.ok(text.includes('When state confirms you are the coordinator and the board has no cards yet'))
+    assert.ok(text.includes('check read-only whether the current workspace is an existing project or git repository'))
+    assert.ok(text.includes('explain briefly what Worker Elves can do on the project'))
+    assert.ok(text.includes('ask "What do you want to do with this project?" with concrete starting options'))
+    assert.ok(text.includes('offer to draft and create the first starter tickets on the board (showing proposed cards before adding them with node elf.mjs add)'))
+    const coordSection = text.slice(text.indexOf('\nIf you are the coordinator\n'), text.indexOf('\nIf you are a member\n'))
+    assert.ok(coordSection.includes('If the board is empty and the user has not stated a goal yet'))
+    assert.ok(coordSection.includes('ask "What do you want to do with this project?"'))
+    assert.ok(coordSection.includes('offer to create the first starter tickets on the board while keeping watch 300 running'))
+})

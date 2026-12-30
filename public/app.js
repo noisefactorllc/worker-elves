@@ -1327,10 +1327,181 @@ async function openSearchCard(id, button) {
   if (card.status === 'done') return finishedCard(id, button, card)
   editor(id, card)
 }
+const kickoffPrompt = 'Inspect this local git repository read-only, explain briefly what Worker Elves can help with here, ask me "What do you want to do with this project?" with concrete options, and offer to create starter tickets on the board.'
+const starterTracks = [
+  {
+    id: 'audit',
+    label: 'Explore an existing git repo and propose a plan',
+    summary: 'Inspect the repository, run existing checks, and propose prioritized follow-up tickets.',
+    tickets: [
+      {
+        title: 'Inspect repository structure, toolchain, and test suite',
+        description: 'Inspect the repository layout, README, build scripts, and test commands read-only. Run the existing test suite, record passing and failing checks, and summarize how changes are built and verified.',
+      },
+      {
+        title: 'Identify top bugs, missing tests, and technical risks',
+        description: 'Audit the codebase for concrete defects, edge cases, and untested paths. Record verified findings with file paths and reproduction steps.',
+      },
+      {
+        title: 'Propose a prioritized roadmap of follow-up cards',
+        description: 'Turn the repository findings and project goal into small, verifiable cards with clear acceptance criteria and dependencies for owner approval.',
+      },
+    ],
+  },
+  {
+    id: 'feature',
+    label: 'Build a new feature or milestone',
+    summary: 'Define the first shippable slice, implement it with tests, and run independent review.',
+    tickets: [
+      {
+        title: 'Define scope and acceptance criteria for the first slice',
+        description: 'Confirm user-visible behavior, edge cases, interfaces, and verification commands for the first shippable milestone before editing code.',
+      },
+      {
+        title: 'Implement the first working slice with automated tests',
+        description: 'Build the smallest end-to-end version following existing codebase conventions and add tests covering normal and edge-case behavior.',
+      },
+      {
+        title: 'Run independent review and end-to-end verification',
+        description: 'Verify the diff against acceptance criteria, re-run affected tests and checks, and record concrete verification evidence before marking Done.',
+      },
+    ],
+  },
+  {
+    id: 'bugs',
+    label: 'Fix bugs, harden edge cases, and add tests',
+    summary: 'Pin down failures with tests, patch root causes, and verify clean regressions.',
+    tickets: [
+      {
+        title: 'Reproduce active bugs and add failing test cases',
+        description: 'Capture concrete reproduction steps and add automated tests that fail before the fix so each bug is pinned down deterministically.',
+      },
+      {
+        title: 'Fix root causes and verify edge-case handling',
+        description: 'Patch the underlying causes without unrelated refactors, confirm every failing test passes, and check adjacent failure paths.',
+      },
+      {
+        title: 'Review regression coverage and verify clean checks',
+        description: 'Run the affected test suite, verify no regressions were introduced, and record commit and check evidence for independent review.',
+      },
+    ],
+  },
+  {
+    id: 'docs',
+    label: 'Clean up docs, setup, and developer workflow',
+    summary: 'Verify fresh-clone setup, align docs with code, and tighten build or test scripts.',
+    tickets: [
+      {
+        title: 'Verify fresh-clone setup and document prerequisites',
+        description: 'Check install, configuration, build, and test steps from a clean checkout and record any missing prerequisites or broken commands.',
+      },
+      {
+        title: 'Update README and contributor guidance to match current code',
+        description: 'Align documentation, examples, and setup notes with current behavior and remove stale instructions.',
+      },
+      {
+        title: 'Audit lint, CI, and test scripts for fast feedback',
+        description: 'Review local and CI check scripts for broken targets or slow steps, propose targeted fixes, and verify clean runs.',
+      },
+    ],
+  },
+]
+function starterTicketMarkup(trackId) {
+  const track = starterTracks.find(t => t.id === trackId) || starterTracks[0]
+  return `<legend>Starter tickets to create</legend>${track.tickets.map((ticket, index) => `
+    <label for="starter-ticket-${index}">
+      <input id="starter-ticket-${index}" type="checkbox" name="ticket" value="${index}" checked>
+      <span class="choice-copy"><strong>${escape(ticket.title)}</strong><small>${escape(ticket.description)}</small></span>
+    </label>`).join('')}`
+}
+function starterInterview() {
+  const cohort = workspace?.workspaceId
+  const created = new Set()
+  let activeTrack = starterTracks[0].id
+  form('Plan your first tickets', `<div class="starter-form">
+    <p>Not sure where to start? Pick a direction below to create ready-to-run starter tickets that your coordinator and coding agents can pick up right away.</p>
+    <fieldset class="decision-choices starter-choices">
+      <legend>What do you want to do with this project?</legend>
+      ${starterTracks.map((track, idx) => `
+        <label for="starter-goal-${escape(track.id)}">
+          <input id="starter-goal-${escape(track.id)}" type="radio" name="goal" value="${escape(track.id)}"${idx === 0 ? ' checked' : ''}>
+          <span class="choice-copy"><strong>${escape(track.label)}</strong><small>${escape(track.summary)}</small></span>
+        </label>`).join('')}
+    </fieldset>
+    <label for="starter-project">Project or focus (optional)</label>
+    <p id="starter-project-help" class="meta">Add a repository name, feature area, or goal to include on each starter ticket.</p>
+    <input id="starter-project" name="project" maxlength="240" autocomplete="off" enterkeyhint="done" aria-describedby="starter-project-help" placeholder="e.g. billing API, mobile checkout, CLI tool">
+    <fieldset class="decision-choices starter-choices" id="starter-tickets">${starterTicketMarkup(activeTrack)}</fieldset>
+    <label class="choice" for="starter-review"><input id="starter-review" type="checkbox" name="reviewRequired" checked>Require independent review before Done</label>
+  </div>`, 'Create starter tickets', async data => {
+    const goalId = String(data.get('goal') || starterTracks[0].id)
+    const track = starterTracks.find(t => t.id === goalId) || starterTracks[0]
+    const indices = data.getAll('ticket').map(Number).filter(i => Number.isInteger(i) && i >= 0 && i < track.tickets.length)
+    if (!indices.length) throw Error('Choose at least one starter ticket.')
+    const project = String(data.get('project') || '').trim()
+    const reviewRequired = data.has('reviewRequired')
+    const added = []
+    try {
+      for (const index of indices) {
+        const key = goalId + ':' + index
+        if (created.has(key)) continue
+        const ticket = track.tickets[index]
+        const description = project ? `Project focus: ${project}\n\n${ticket.description}` : ticket.description
+        if (demo) {
+          sampleEdit(null, { title: ticket.title, description, status: 'ready', assignee: '', dependsOn: [], reviewRequired })
+        } else {
+          await api('cards', 'POST', {
+            title: ticket.title,
+            description,
+            status: 'ready',
+            ...(reviewRequired ? { reviewRequired: true } : {}),
+          }, cohort)
+        }
+        created.add(key)
+        added.push(ticket.title)
+      }
+    } catch (error) {
+      if (!demo && added.length && selected === cohort) await refresh().catch(() => {})
+      throw error
+    }
+    if (!demo && selected === cohort) await refresh()
+    const total = created.size || added.length
+    notice(total === 1 ? 'Created 1 starter ticket.' : `Created ${total} starter tickets.`)
+  }, '<button type="button" class="link" data-action="cancel">Cancel</button>')
+  const formEl = contents.querySelector('form')
+  formEl?.addEventListener('change', event => {
+    $('#error').hidden = true
+    if (event.target?.name !== 'goal') return
+    activeTrack = event.target.value
+    created.clear()
+    const box = $('#starter-tickets')
+    if (box) box.innerHTML = starterTicketMarkup(activeTrack)
+  })
+}
 function board() {
-  if (!workspace.cards.length) return `<section class="sheet empty"><canvas width="80" height="80" data-elf="128" aria-hidden="true"></canvas><h2>What’s the first task?</h2>
-    <p>Add a card or plan the work with your coordinator.</p>
-    <button class="pill" data-action="new">Create your first card</button></section>`
+  if (!workspace.cards.length) {
+    const hasLocalAgent = workspace.members.some(isMember)
+    return `<section class="sheet empty"><canvas width="80" height="80" data-elf="128" aria-hidden="true"></canvas><h2>What’s the first task?</h2>
+      <p>Worker Elves turns a project goal into board cards, coordinates coding agents in parallel, runs tests, and requires independent review before work finishes.</p>
+      <div class="empty-actions">
+        <button type="button" class="primary" data-action="starter-interview">Help me make starter tickets</button>
+        <button type="button" class="pill" data-action="new">Create your first card</button>
+      </div>
+      <div class="empty-guide">
+        <h3>Started in an existing git repo?</h3>
+        <p>${hasLocalAgent
+          ? 'Your coding harness can inspect your local repository read-only (this browser never reads local files), explain what Worker Elves can help with, interview you on your goals, and propose starter tickets. If your agent has not started that kickoff yet, paste this prompt:'
+          : 'This browser never reads local files, so your coding harness detects your git repository after it joins. Connect your first agent inside your repository folder, or paste this kickoff prompt once approved:'}</p>
+        <p id="kickoff-prompt" class="empty-prompt">${escape(kickoffPrompt)}</p>
+        <div class="empty-guide-actions">
+          <span class="copy-wrap">
+            <button type="button" class="pill copy-code" command="--copy" commandfor="kickoff-prompt"><svg class="icon-copy" width="16" height="16" viewBox="0 0 24 24" aria-hidden="true"><rect x="8" y="7" width="13" height="15" rx="3"/><path d="M15 7V5a3 3 0 0 0-3-3H6a3 3 0 0 0-3 3v9a3 3 0 0 0 3 3h2"/></svg><svg class="icon-done" width="16" height="16" viewBox="0 0 24 24" aria-hidden="true"><path d="m5 13 4 4L19 7"/></svg>Copy kickoff prompt</button>
+            <span class="copy-tip" role="status"></span>
+          </span>
+          ${!demo && !hasLocalAgent ? '<button type="button" class="link" data-action="invite">Copy join prompt</button>' : ''}
+        </div>
+      </div></section>`
+  }
   if (tab==='board') return `<section class="board lanes${workspace.stages?.length?' staged':''}" aria-label="Tasks by status">${
     Object.keys(states).flatMap(status=>[lane(status),...stagesOf(status).map(stage=>lane(status,stage))]).join('')}</section>`
   const finished = workspace.cards.filter(c=>c.status==='done')
@@ -2514,6 +2685,7 @@ async function action(button) {
       break
     }
     case 'finished': await finishedCard(id,button);break
+    case 'starter-interview': starterInterview();break
     case 'edit': case 'new': case 'show-card': editor(id);break
     case 'stages': stages();break
     case 'feeds': feeds();break

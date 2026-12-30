@@ -5247,4 +5247,152 @@ test('workshop UI shows subtle workshop ID in Workshop tab and Settings dialog w
     assert.match(localRevTeam, /Reviewing.*Verify local reviewer title/s)
     assert.doesNotMatch(localRevTeam, /My own submission/)
   })
+
+  await t.test('empty board guides existing git repo setup, copies kickoff prompt, and runs starter ticket interview', async st => {
+    const { root } = await startApp(st)
+    const page = await browser.newPage(st)
+    const code = await createLiveWorkspace(page, root)
+
+    // Verify empty board layout, guidance, tap targets, and zero horizontal overflow at 1280px and 320px.
+    for (const [width, height, mobile] of [[1280, 800, false], [320, 568, true]]) {
+      await page.cdp('Emulation.setDeviceMetricsOverride', { width, height, deviceScaleFactor: 1, mobile })
+      const metrics = await page.eval(`(() => {
+        const empty = document.querySelector('.sheet.empty')
+        const h2 = empty?.querySelector('h2')?.textContent
+        const h3 = empty?.querySelector('.empty-guide h3')?.textContent
+        const prompt = empty?.querySelector('#kickoff-prompt')?.textContent?.trim()
+        const copyBtn = empty?.querySelector('button[command="--copy"][commandfor="kickoff-prompt"]')
+        const buttons = [...empty.querySelectorAll('button')].map(b => ({
+          text: b.textContent.trim(),
+          h: Math.round(b.getBoundingClientRect().height),
+          w: Math.round(b.getBoundingClientRect().width),
+        }))
+        return {
+          h2,
+          h3,
+          prompt,
+          hasInterview: Boolean(empty?.querySelector('[data-action="starter-interview"]')),
+          hasNew: Boolean(empty?.querySelector('[data-action="new"]')),
+          hasInvite: Boolean(empty?.querySelector('.empty-guide-actions [data-action="invite"]')),
+          hasCopy: Boolean(copyBtn),
+          buttons,
+          overflow: document.documentElement.scrollWidth > window.innerWidth,
+        }
+      })()`)
+      assert.equal(metrics.h2, 'What’s the first task?')
+      assert.equal(metrics.h3, 'Started in an existing git repo?')
+      assert.match(metrics.prompt, /What do you want to do with this project\?/)
+      assert.equal(metrics.hasInterview, true)
+      assert.equal(metrics.hasNew, true)
+      assert.equal(metrics.hasInvite, true)
+      assert.equal(metrics.hasCopy, true)
+      assert.equal(metrics.overflow, false, `empty board overflow at ${width}px`)
+      const minTarget = mobile ? 44 : 24
+      for (const b of metrics.buttons) {
+        assert.ok(b.h >= minTarget && b.w >= minTarget, `tap target too small at ${width}px: ${JSON.stringify(b)}`)
+      }
+    }
+
+    // Copy kickoff prompt uses the shared Invoker Command handler and announces status.
+    await page.cdp('Emulation.setDeviceMetricsOverride', { width: 1280, height: 800, deviceScaleFactor: 1, mobile: false })
+    await page.eval(`(() => {
+      window.__copied = null
+      Object.defineProperty(navigator, 'clipboard', {
+        configurable: true,
+        value: { writeText: async text => { window.__copied = text } },
+      })
+      document.querySelector('button[command="--copy"][commandfor="kickoff-prompt"]').click()
+    })()`)
+    await page.waitFor('document.querySelector("button[command=\\"--copy\\"][commandfor=\\"kickoff-prompt\\"]")?.hasAttribute("data-copied") && document.querySelector(".empty-guide .copy-tip")?.textContent.includes("Copied")')
+    const copiedText = await page.eval('window.__copied')
+    assert.match(copiedText, /Inspect this local git repository read-only.*What do you want to do with this project\?.*starter tickets/)
+
+    // Approving a local agent updates the empty-board git repo guidance copy cleanly.
+    const leadTok = randomBytes(32).toString('base64url')
+    const lead = await submitJoinRequest(root, code, 'Lead', leadTok)
+    await page.eval('window.dispatchEvent(new Event("visibilitychange"))')
+    await page.waitFor(`document.querySelector('[data-action="approve"][data-id="${lead.id}"]')`)
+    await page.eval(`document.querySelector('[data-action="approve"][data-id="${lead.id}"]').click()`)
+    await page.waitFor('!document.querySelector(".requests")')
+    assert.equal(await page.eval('document.querySelector(".empty-guide-actions [data-action=invite]")'), null)
+    assert.match(await page.eval('document.querySelector(".empty-guide p").textContent'), /If your agent has not started that kickoff yet/)
+
+    // Open starter interview dialog, inspect responsiveness and <=6 text sizes, switch goal without auto-submitting, validate empty selection, then create cards.
+    await page.focus('.empty [data-action="starter-interview"]')
+    await page.press('Enter')
+    await page.waitFor('!document.querySelector("#shade").hidden && document.querySelector("#starter-tickets input[name=ticket]")')
+    for (const [width, height, mobile] of [[1280, 800, false], [320, 568, true]]) {
+      await page.cdp('Emulation.setDeviceMetricsOverride', { width, height, deviceScaleFactor: 1, mobile })
+      const dialogMetrics = await page.eval(`(() => {
+        const dialog = document.querySelector('#dialog')
+        const sizes = new Set()
+        for (const root of [document.querySelector('#desk'), dialog]) {
+          const walk = document.createTreeWalker(root, NodeFilter.SHOW_TEXT)
+          let node
+          while ((node = walk.nextNode())) {
+            if (!node.nodeValue.trim()) continue
+            const el = node.parentElement
+            if (!el || !el.getClientRects().length || el.closest('[hidden]') || getComputedStyle(el).clipPath === 'inset(50%)') continue
+            sizes.add(Math.round(parseFloat(getComputedStyle(el).fontSize)))
+          }
+        }
+        return {
+          title: document.querySelector('#dialog-title').textContent,
+          legend: dialog.querySelector('legend').textContent,
+          goals: dialog.querySelectorAll('input[name="goal"]').length,
+          tickets: dialog.querySelectorAll('#starter-tickets input[name="ticket"]:checked').length,
+          overflow: dialog.scrollWidth > dialog.clientWidth || document.documentElement.scrollWidth > window.innerWidth,
+          sizes: [...sizes].sort((a, b) => b - a),
+        }
+      })()`)
+      assert.equal(dialogMetrics.title, 'Plan your first tickets')
+      assert.equal(dialogMetrics.legend, 'What do you want to do with this project?')
+      assert.equal(dialogMetrics.goals, 4)
+      assert.equal(dialogMetrics.tickets, 3)
+      assert.equal(dialogMetrics.overflow, false, `starter dialog overflow at ${width}px`)
+      if (width === 1280) {
+        assert.ok(dialogMetrics.sizes.length <= 6, `expected <=6 text sizes across empty Board+starter dialog, got ${JSON.stringify(dialogMetrics.sizes)}`)
+        for (const bad of [30, 26, 17, 15, 13]) {
+          assert.equal(dialogMetrics.sizes.includes(bad), false, `stray text size ${bad}px in ${JSON.stringify(dialogMetrics.sizes)}`)
+        }
+      }
+    }
+
+    await page.cdp('Emulation.setDeviceMetricsOverride', { width: 1280, height: 800, deviceScaleFactor: 1, mobile: false })
+    await page.eval(`(() => {
+      const radio = document.querySelector('#starter-goal-feature')
+      radio.checked = true
+      radio.dispatchEvent(new Event('change', { bubbles: true }))
+    })()`)
+    assert.equal(await page.eval('document.querySelector("#shade").hidden'), false)
+    assert.match(await page.eval('document.querySelector("#starter-tickets").textContent'), /Define scope and acceptance criteria/)
+
+    // Unchecking all starter tickets shows validation error without closing dialog.
+    await page.eval(`(() => {
+      for (const box of document.querySelectorAll('#starter-tickets input[name="ticket"]')) box.checked = false
+      document.querySelector('#contents form').requestSubmit()
+    })()`)
+    await page.waitFor('!document.querySelector("#error").hidden && document.querySelector("#error").textContent.includes("Choose at least one starter ticket")')
+    assert.equal(await page.eval('document.querySelector("#shade").hidden'), false)
+
+    // Re-checking two tickets with a project focus creates real ready cards on the live board.
+    await page.eval(`(() => {
+      const boxes = [...document.querySelectorAll('#starter-tickets input[name="ticket"]')]
+      boxes[0].checked = true
+      boxes[1].checked = true
+      boxes[0].dispatchEvent(new Event('change', { bubbles: true }))
+      document.querySelector('#starter-project').value = 'sample CLI'
+      document.querySelector('#contents form').requestSubmit()
+    })()`)
+    await page.waitFor('document.querySelector("#shade").hidden && document.querySelectorAll(".lanes .card").length === 2')
+    assert.equal(await page.eval('document.querySelector(".sheet.empty")'), null)
+    assert.match(await page.eval('document.querySelector("#notice").textContent'), /Created 2 starter tickets/)
+    const liveCards = await page.eval(`fetch('${root}/api/state').then(r => r.json()).then(s => s.cards)`)
+    assert.equal(liveCards.length, 2)
+    for (const card of liveCards) {
+      assert.equal(card.status, 'ready')
+      assert.equal(card.reviewRequired, true)
+      assert.match(card.description, /^Project focus: sample CLI\n\n/)
+    }
+  })
 })

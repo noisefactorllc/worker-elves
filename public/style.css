@@ -254,8 +254,18 @@ h3{font-size:var(--hf-size-lg);letter-spacing:-.015em;overflow-wrap:anywhere}
 .sheet{background:var(--hf-bg-surface);border:var(--hf-border-width) solid var(--hf-border-subtle);border-radius:var(--hf-radius-panel);box-shadow:var(--hf-shadow-sm);overflow:hidden;padding:clamp(var(--hf-space-4-half),3.5vw,calc(var(--hf-space-1) * 9))}
 .sheet h2+*,.sheet p+*,.sheet ul+h3{margin-top:var(--hf-space-3)}
 .empty{text-align:center;padding:calc(var(--hf-space-1) * 10.5) var(--hf-space-5)}
-.empty p{max-width:420px;margin-inline:auto;color:var(--hf-text-dim)}
-.empty button{display:flex;margin:var(--hf-space-5-half) auto}
+.empty>p{max-width:46ch;margin-inline:auto;color:var(--hf-text-dim)}
+.empty>button{display:flex;margin:var(--hf-space-5-half) auto}
+.empty-actions{display:flex;flex-wrap:wrap;justify-content:center;align-items:center;gap:var(--hf-space-3);margin:var(--hf-space-5-half) auto 0}
+.empty-actions :is(.primary,.pill){max-width:100%;white-space:normal;text-align:center}
+.empty-guide{max-inline-size:38rem;margin:var(--hf-space-6) auto 0;padding-top:var(--hf-space-5);border-top:var(--hf-border-width) solid var(--hf-border-subtle);text-align:left}
+.empty-guide p{margin-top:var(--hf-space-2);color:var(--hf-text-dim);overflow-wrap:anywhere}
+.empty-prompt{margin-top:var(--hf-space-3);padding:var(--hf-space-3);border:var(--hf-border-width) solid var(--hf-border-subtle);border-radius:var(--hf-radius-lg);background:var(--hf-bg-muted);color:var(--hf-text-normal);font-family:var(--hf-font-family-mono);font-size:var(--hf-size-base);font-weight:var(--hf-weight-semibold);line-height:var(--hf-leading-normal);overflow-wrap:anywhere}
+.empty-guide-actions{margin-top:var(--hf-space-3);display:flex;flex-wrap:wrap;align-items:center;gap:var(--hf-space-3) var(--hf-space-4)}
+.empty-guide-actions .copy-code{max-width:100%;white-space:normal}
+.choice-copy{display:flex;flex-direction:column;gap:var(--hf-space-half);min-width:0}
+.choice-copy strong{font-weight:var(--hf-weight-action);line-height:var(--hf-leading-compact)}
+.choice-copy small{display:block;font-weight:var(--hf-weight-semibold);line-height:var(--hf-leading-compact)}
 .sheet .primary,.sheet .pill{width:max-content}
 .link,.under{display:inline-flex;align-items:center;min-block-size:var(--hf-target-min);padding-block:var(--hf-space-half);color:var(--hf-link-color);font-weight:var(--hf-weight-link);font-size:var(--hf-size-md)}
 .link:hover{text-decoration:underline}
@@ -389,6 +399,9 @@ ul{padding:0;margin:0;list-style:none}
 #dialog .decision-choices label{margin:0;display:flex;align-items:center;gap:var(--hf-space-3);min-block-size:var(--hf-touch-min);border:var(--hf-border-width) solid var(--hf-border);border-radius:var(--hf-radius-xl);padding:var(--hf-space-2-half) var(--hf-space-3);overflow-wrap:anywhere;cursor:pointer}
 #dialog .decision-choices label:has(:checked){background:var(--hf-selected);border-color:var(--hf-accent)}
 #dialog .decision-choices input{appearance:auto;width:18px;height:18px;padding:0;margin:0;flex:none;accent-color:var(--hf-accent)}
+#dialog .starter-choices label{align-items:flex-start}
+#dialog .starter-choices input{margin-top:var(--hf-space-half)}
+#dialog .starter-form .meta{margin-top:var(--hf-space-1)}
 .decision-options{display:flex;flex-wrap:wrap;align-items:center;gap:var(--hf-space-2-half);margin-top:var(--hf-space-1)}
 .decisions .decision-options button{min-block-size:var(--hf-touch-min);white-space:normal;width:auto;max-width:100%;text-align:left;overflow-wrap:anywhere}
 .decisions .decision-options :is(.primary,.pill){min-block-size:var(--hf-space-12);font-size:var(--hf-size-md);padding:var(--hf-space-2-half) var(--hf-space-5)}
@@ -433,7 +446,7 @@ ul{padding:0;margin:0;list-style:none}
 .lane>.link{margin:var(--hf-space-2) var(--hf-space-3-half)}
 .board>.link{margin:var(--hf-space-3) 0 0}
 .skill-body{white-space:pre-wrap;overflow-wrap:anywhere;background:var(--hf-bg-muted);padding:var(--hf-space-3-half);border-radius:var(--hf-radius-lg);font-size:var(--hf-size-md);line-height:var(--hf-leading-normal)}
-#dialog:has(.skill-body,.results-preview,#contents textarea[name=body],#contents textarea[name=description]){width:min(100%,680px)}
+#dialog:has(.skill-body,.results-preview,.starter-form,#contents textarea[name=body],#contents textarea[name=description]){width:min(100%,680px)}
 #dialog:has(.skill-body,.results-preview) h2{overflow-wrap:anywhere}
 .task,.owner{overflow-wrap:anywhere;min-width:0;font-weight:var(--hf-weight-link);font-size:var(--hf-size-md);line-height:var(--hf-leading-compact)}
 .task small{display:block;margin-top:var(--hf-space-1)}
