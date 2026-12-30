@@ -5407,19 +5407,26 @@ test('workshop UI shows subtle workshop ID in Workshop tab and Settings dialog w
     await page.waitFor('!document.querySelector("#error").hidden && document.querySelector("#error").textContent.includes("Choose at least one starter ticket")')
     assert.equal(await page.eval('document.querySelector("#shade").hidden'), false)
 
-    // Partial failure on 2nd POST -> switch to Bugs and back to Feature -> retry creates ZERO duplicates and reports exact count.
+    // Delayed rejection after in-flight goal switch (Feature -> Bugs) and cancel/reopen:
+    // 1) goal fieldset is disabled during submission and re-enabled in finally;
+    // 2) delayed rejection never overwrites Bugs checkboxes with Feature markup;
+    // 3) cancel/reopen before a delayed rejection leaves the newly opened dialog untouched;
+    // 4) switching back to Feature and retrying creates ZERO duplicates and reports exact count.
     await page.eval(`(() => {
       const origFetch = window.fetch.bind(window)
       let cardPosts = 0
       window.__restoreFetch = () => { window.fetch = origFetch }
+      window.__failSecond = null
       window.fetch = (input, init) => {
         const url = typeof input === 'string' ? input : input?.url || ''
         if (url.endsWith('/api/cards') && init?.method === 'POST') {
           cardPosts++
           if (cardPosts === 2) {
-            return Promise.resolve(new Response(JSON.stringify({ error: 'Temporary write failure.' }), {
-              status: 500, headers: { 'Content-Type': 'application/json' },
-            }))
+            return new Promise(resolve => {
+              window.__failSecond = () => resolve(new Response(JSON.stringify({ error: 'Delayed write failure.' }), {
+                status: 500, headers: { 'Content-Type': 'application/json' },
+              }))
+            })
           }
         }
         return origFetch(input, init)
@@ -5428,15 +5435,24 @@ test('workshop UI shows subtle workshop ID in Workshop tab and Settings dialog w
       document.querySelector('#starter-project').value = 'sample CLI'
       document.querySelector('#contents form').requestSubmit()
     })()`)
-    await page.waitFor('!document.querySelector("#error").hidden && document.querySelector("#error").textContent.includes("Created 1 ticket so far")')
-    assert.equal(await page.eval('document.querySelector("#starter-ticket-0").disabled'), true)
-    assert.match(await page.eval('document.querySelector("label[for=starter-ticket-0]").textContent'), /\(Created\)/)
+    await page.waitFor('typeof window.__failSecond === "function"')
+    assert.equal(await page.eval('document.querySelector(".starter-goals").disabled'), true)
 
-    // Switch goal to Bugs and back to Feature: already-created ticket stays tracked & disabled.
+    // Programmatically switch goal to Bugs while Feature's 2nd POST is still pending, then reject it.
     await page.eval(`(() => {
       const bugs = document.querySelector('#starter-goal-bugs')
       bugs.checked = true
       bugs.dispatchEvent(new Event('change', { bubbles: true }))
+      window.__failSecond()
+    })()`)
+    await page.waitFor('!document.querySelector("#error").hidden && document.querySelector("#error").textContent.includes("Created 1 ticket so far")')
+    assert.equal(await page.eval('document.querySelector(".starter-goals").disabled'), false)
+    assert.equal(await page.eval('document.querySelector("input[name=goal]:checked").value'), 'bugs')
+    assert.match(await page.eval('document.querySelector("#starter-tickets").textContent'), /Reproduce active bugs/)
+    assert.doesNotMatch(await page.eval('document.querySelector("#starter-tickets").textContent'), /Define scope and acceptance criteria/)
+
+    // Switch back to Feature: already-created ticket stays tracked & disabled.
+    await page.eval(`(() => {
       const feat = document.querySelector('#starter-goal-feature')
       feat.checked = true
       feat.dispatchEvent(new Event('change', { bubbles: true }))
@@ -5460,5 +5476,54 @@ test('workshop UI shows subtle workshop ID in Workshop tab and Settings dialog w
       assert.equal(card.reviewRequired, true)
       assert.match(card.description, /^Project focus: sample CLI\n\n/)
     }
+
+    // Cancel and reopen on a fresh empty workshop while a POST is pending: stale rejection never touches the new dialog.
+    for (const card of liveCards) {
+      const delStatus = await page.eval(`fetch('${root}/api/cards/${card.id}?revision=${card.revision}', {
+        method: 'DELETE',
+        headers: { 'X-Cohort-Id': ${JSON.stringify(cohortId)} },
+      }).then(r => r.status)`)
+      assert.equal(delStatus, 200)
+    }
+    await page.eval('window.dispatchEvent(new Event("visibilitychange"))')
+    await page.waitFor('document.querySelector(".empty [data-action=starter-interview]")')
+    await page.eval('document.querySelector(".empty [data-action=starter-interview]").click()')
+    await page.waitFor('!document.querySelector("#shade").hidden && document.querySelector("#starter-goal-docs")')
+    await page.eval(`(() => {
+      const origFetch = window.fetch.bind(window)
+      window.__restoreCancelFetch = () => { window.fetch = origFetch }
+      window.__rejectStale = null
+      window.fetch = (input, init) => {
+        const url = typeof input === 'string' ? input : input?.url || ''
+        if (url.endsWith('/api/cards') && init?.method === 'POST') {
+          return new Promise(resolve => {
+            window.__rejectStale = () => resolve(new Response(JSON.stringify({ error: 'Stale dialog failure.' }), {
+              status: 500, headers: { 'Content-Type': 'application/json' },
+            }))
+          })
+        }
+        return origFetch(input, init)
+      }
+      const docs = document.querySelector('#starter-goal-docs')
+      docs.checked = true
+      docs.dispatchEvent(new Event('change', { bubbles: true }))
+      document.querySelector('#contents form').requestSubmit()
+    })()`)
+    await page.waitFor('typeof window.__rejectStale === "function"')
+    await page.eval(`(() => {
+      document.querySelector('#contents [data-action="cancel"]').click()
+      document.querySelector('.empty [data-action="starter-interview"]').click()
+    })()`)
+    await page.waitFor('!document.querySelector("#shade").hidden && document.querySelector("#starter-goal-audit:checked")')
+    await page.eval(`(() => {
+      window.__restoreCancelFetch()
+      window.__rejectStale()
+    })()`)
+    await new Promise(r => setTimeout(r, 80))
+    assert.equal(await page.eval('document.querySelector("#error").hidden'), true)
+    assert.match(await page.eval('document.querySelector("#starter-tickets").textContent'), /Inspect repository structure/)
+    assert.doesNotMatch(await page.eval('document.querySelector("#starter-tickets").textContent'), /Verify fresh-clone setup/)
+    await page.press('Escape')
+    await page.waitFor('document.querySelector("#shade").hidden')
   })
 })

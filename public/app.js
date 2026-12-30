@@ -1421,9 +1421,10 @@ function starterInterview() {
   const cohort = workspace?.workspaceId
   const created = new Set()
   let activeTrack = starterTracks[0].id
+  let formEl = null, goalsEl = null, ticketsEl = null
   form('Plan your first tickets', `<div class="starter-form">
     <p>Not sure where to start? Pick a direction below to create ready-to-run starter tickets that your coordinator and coding agents can pick up right away.</p>
-    <fieldset class="decision-choices starter-choices">
+    <fieldset class="decision-choices starter-choices starter-goals">
       <legend>What do you want to do with this project?</legend>
       ${starterTracks.map((track, idx) => `
         <label for="starter-goal-${escape(track.id)}">
@@ -1434,7 +1435,7 @@ function starterInterview() {
     <label for="starter-project">Project or focus (optional)</label>
     <p id="starter-project-help" class="meta">Add a repository name, feature area, or goal to include on each starter ticket.</p>
     <input id="starter-project" name="project" maxlength="240" autocomplete="off" enterkeyhint="done" aria-describedby="starter-project-help" placeholder="e.g. billing API, mobile checkout, CLI tool">
-    <fieldset class="decision-choices starter-choices" id="starter-tickets">${starterTicketMarkup(activeTrack, created)}</fieldset>
+    <fieldset class="decision-choices starter-choices starter-tickets" id="starter-tickets">${starterTicketMarkup(activeTrack, created)}</fieldset>
     <label class="choice" for="starter-review"><input id="starter-review" type="checkbox" name="reviewRequired" checked>Require independent review before Done</label>
   </div>`, 'Create starter tickets', async data => {
     const goalId = String(data.get('goal') || starterTracks[0].id)
@@ -1444,7 +1445,7 @@ function starterInterview() {
     if (!pending.length) {
       if (created.size) {
         if (!demo && selected === cohort) await refresh()
-        notice(created.size === 1 ? 'Created 1 starter ticket.' : `Created ${created.size} starter tickets.`)
+        if (contents.contains(formEl)) notice(created.size === 1 ? 'Created 1 starter ticket.' : `Created ${created.size} starter tickets.`)
         return
       }
       throw Error('Choose at least one starter ticket.')
@@ -1452,8 +1453,10 @@ function starterInterview() {
     const project = String(data.get('project') || '').trim()
     const reviewRequired = data.has('reviewRequired')
     const added = []
+    if (goalsEl) goalsEl.disabled = true
     try {
       for (const index of pending) {
+        if (formEl && !contents.contains(formEl)) break
         const key = goalId + ':' + index
         const ticket = track.tickets[index]
         const description = project ? `Project focus: ${project}\n\n${ticket.description}` : ticket.description
@@ -1471,30 +1474,39 @@ function starterInterview() {
         added.push(ticket.title)
       }
     } catch (error) {
-      const box = $('#starter-tickets')
-      if (box) {
-        const checked = new Set(selectedIndices)
-        box.innerHTML = starterTicketMarkup(goalId, created)
-        for (const input of box.querySelectorAll('input[name="ticket"]:not(:disabled)')) {
-          input.checked = checked.has(Number(input.value))
+      const sameForm = Boolean(formEl && contents.contains(formEl))
+      if (sameForm && ticketsEl) {
+        if (activeTrack === goalId) {
+          const checked = new Set(selectedIndices)
+          ticketsEl.innerHTML = starterTicketMarkup(goalId, created)
+          for (const input of ticketsEl.querySelectorAll('input[name="ticket"]:not(:disabled)')) {
+            input.checked = checked.has(Number(input.value))
+          }
+        } else {
+          ticketsEl.innerHTML = starterTicketMarkup(activeTrack, created)
         }
       }
       if (!demo && added.length && selected === cohort) await refresh().catch(() => {})
+      if (!sameForm) return
       if (added.length) {
         throw Error(`${error.message} Created ${created.size} ${created.size === 1 ? 'ticket' : 'tickets'} so far; retry to add the rest.`)
       }
       throw error
+    } finally {
+      if (goalsEl && formEl && contents.contains(formEl)) goalsEl.disabled = false
     }
     if (!demo && selected === cohort) await refresh()
-    notice(created.size === 1 ? 'Created 1 starter ticket.' : `Created ${created.size} starter tickets.`)
+    if (formEl && contents.contains(formEl)) notice(created.size === 1 ? 'Created 1 starter ticket.' : `Created ${created.size} starter tickets.`)
   }, '<button type="button" class="link" data-action="cancel">Cancel</button>')
-  const formEl = contents.querySelector('form')
+  formEl = contents.querySelector('form')
+  goalsEl = formEl?.querySelector('.starter-goals')
+  ticketsEl = formEl?.querySelector('.starter-tickets')
   formEl?.addEventListener('change', event => {
+    if (!contents.contains(formEl)) return
     $('#error').hidden = true
     if (event.target?.name !== 'goal') return
     activeTrack = event.target.value
-    const box = $('#starter-tickets')
-    if (box) box.innerHTML = starterTicketMarkup(activeTrack, created)
+    if (ticketsEl) ticketsEl.innerHTML = starterTicketMarkup(activeTrack, created)
   })
 }
 function board() {
