@@ -687,18 +687,35 @@ function workStatus(m) {
     ? workspace.cards.filter(c=>c.assignee===m.id && c.status==='working')
     : state.cards.filter(c=>c.status==='working')
   if (!cards.length && m.rotation) return ''
-  if (!cards.length) return `<div class="activity">${statusBadge(state)}</div>`
-  return cards.map(c=>{
-    const stage = stageOf(c)
-    const note = c.activity ? `<span class="work-note"> · ${escape(c.activity)}${c.activityAt?' · '+timeTag(c.activityAt):''}</span>` : ''
-    return `<div class="activity"><span class="status working">Working</span>
-      <span><bdi>${escape(c.title)}</bdi>${stage?' <small>· <bdi>'+escape(stage.name)+'</bdi></small>':''}${note}</span></div>`
-  }).join('')
+  if (cards.length) {
+    return cards.map(c=>{
+      const stage = stageOf(c)
+      const note = c.activity ? `<span class="work-note"> · ${escape(c.activity)}${c.activityAt?' · '+timeTag(c.activityAt):''}</span>` : ''
+      return `<div class="activity"><span class="status working">Working</span>
+        <span><bdi>${escape(c.title)}</bdi>${stage?' <small>· <bdi>'+escape(stage.name)+'</bdi></small>':''}${note}</span></div>`
+    }).join('')
+  }
+  if (state.tone === 'review' && (state.cards.length || state.task?.title)) {
+    if (state.cards.length) {
+      return state.cards.map(c=>`<div class="activity">${statusBadge(state)}
+        <span><bdi>${escape(c.title)}</bdi></span></div>`).join('')
+    }
+    return `<div class="activity">${statusBadge(state)}
+      <span><bdi>${escape(state.task.title)}</bdi></span></div>`
+  }
+  return `<div class="activity">${statusBadge(state)}</div>`
+}
+function enforceTaskInvariant(state) {
+  const hasTask = Boolean(state?.cards?.length || state?.task?.title)
+  if ((state?.tone === 'working' || state?.label === 'Working') && !hasTask) {
+    return { label:'Recovering', tone:'blocked', cards:[] }
+  }
+  return state
 }
 function agentState(m) {
   if (m.rotation) return { label:rotationLabel(m), tone:'', cards:[] }
   const custom = extension?.agentState?.(m)
-  if (custom) return custom
+  if (custom) return enforceTaskInvariant(custom)
   const cards = workspace.cards.filter(c=>c.assignee===m.id)
   const working = cards.filter(c=>c.status==='working')
   if (working.length) return { label:'Working', tone:'working', cards:working }
@@ -720,13 +737,16 @@ function agentOverview() {
   const entries = members.map(m => ({ m, state: agentState(m) }))
   if (!members.length) return ''
   const needsAttention = entries.some(e => e.state.cards.some(c=>c.status==='blocked'))
-  const active = entries.filter(e => e.state.cards.length)
-  const idle = entries.filter(e => !e.state.cards.length)
+  const hasTask = e => Boolean(e.state.cards.length || e.state.task?.title)
+  const active = entries.filter(hasTask)
+  const idle = entries.filter(e => !hasTask(e))
   const renderActive = ({ m, state }) => {
-    const detail = state.cards.map(c => `<span class="overview-task">
-      <button type="button" class="task-link" data-action="show-card" data-id="${escape(c.id)}" aria-label="Open card ${escape(c.title)}"><bdi>${escape(c.title)}</bdi></button>
-      ${c.activity ? `<span class="overview-note">${escape(c.activity)}${c.activityAt ? ' · ' + timeTag(c.activityAt) : ''}</span>` : ''}
-    </span>`).join('')
+    const detail = state.cards.length
+      ? state.cards.map(c => `<span class="overview-task">
+          <button type="button" class="task-link" data-action="show-card" data-id="${escape(c.id)}" aria-label="Open card ${escape(c.title)}"><bdi>${escape(c.title)}</bdi></button>
+          ${c.activity ? `<span class="overview-note">${escape(c.activity)}${c.activityAt ? ' · ' + timeTag(c.activityAt) : ''}</span>` : ''}
+        </span>`).join('')
+      : `<span class="overview-task"><bdi>${escape(state.task.title)}</bdi></span>`
     return `<li class="overview-agent" data-member="${escape(m.id)}">
       ${avatarSlot(m.id)}
       <div class="overview-body">

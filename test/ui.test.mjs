@@ -5127,4 +5127,66 @@ test('workshop UI shows subtle workshop ID in Workshop tab and Settings dialog w
     await page.waitFor('document.querySelector(".tabs [data-action=team][aria-pressed=true]")')
     assert.equal(await page.eval('document.querySelector("#desk .workspace-id")'), null)
   })
+
+  await t.test('Working status without an associated task is rejected into Recovering and active review tasks show their title', async st => {
+    const extScript = `export default function ext(ctx) {
+      return {
+        panel() { return '' },
+        agentState(m) {
+          const override = ctx.workspace.cloud?.testStates?.[m.id]
+          if (override) return override
+        }
+      }
+    }`
+    let testStates = {}
+    const cloudFactory = () => ({ state() { return { testStates } } })
+    cloudFactory.presentation = ({ add }) => {
+      add('/extension.js', 'text/javascript; charset=utf-8', extScript)
+      return { link: '<button type="button" class="plain" data-extension hidden></button>' }
+    }
+    const { root } = await startApp(st, '/elves', cloudFactory)
+    const page = await browser.newPage(st)
+    const code = await createLiveWorkspace(page, root)
+    const leadTok = randomBytes(32).toString('base64url')
+    const memTok = randomBytes(32).toString('base64url')
+    const lead = await submitJoinRequest(root, code, 'Lead', leadTok)
+    const mem = await submitJoinRequest(root, code, 'Scout', memTok)
+    const approve = async (req, role) => {
+      const init = JSON.stringify({ method: 'POST', headers: { 'Content-Type': 'application/json' }, body: JSON.stringify({ role, verification: req.verification }) })
+      assert.equal(await page.eval(`fetch('${root}/api/requests/${req.id}',${init}).then(r=>r.status)`), 200)
+    }
+    await approve(lead, 'coordinator')
+    await approve(mem, 'member')
+    const cardRes = await fetch(root + '/api/cards', {
+      method: 'POST',
+      headers: { Authorization: 'Bearer ' + leadTok, 'Content-Type': 'application/json' },
+      body: JSON.stringify({ title: 'Audit parser bounds', status: 'review', assignee: lead.id }),
+    })
+    assert.equal(cardRes.status, 201)
+    const card = await cardRes.json()
+
+    // An extension attempting to render "Working" with no associated task is forced into "Recovering".
+    testStates = { [mem.id]: { label: 'Working', tone: 'working', cards: [] } }
+    await page.goto(root + '#home')
+    await page.goto(root + '#dashboard')
+    await page.waitFor(`document.querySelector('.overview-agent[data-member="${mem.id}"] .status')?.textContent === 'Recovering'`)
+    assert.equal(await page.eval(`document.querySelector('.overview-agent[data-member="${mem.id}"] .status').className`), 'status blocked')
+    assert.doesNotMatch(await page.eval(`document.querySelector('.overview-agent[data-member="${mem.id}"]').textContent`), /Working/)
+    await page.eval('document.querySelector(".tabs [data-action=team]").click()')
+    await page.waitFor('document.querySelector(".agent .status.blocked")')
+    const teamText = await page.eval(`[...document.querySelectorAll(".agent")].find(el => el.querySelector("h3").textContent === "Scout").textContent`)
+    assert.match(teamText, /Recovering/)
+    assert.doesNotMatch(teamText, /Working/)
+
+    // A review task with an associated card displays both "Reviewing" and the card title in both views.
+    testStates = { [mem.id]: { label: 'Reviewing', tone: 'review', cards: [card], task: { id: card.id, title: card.title } } }
+    await page.eval('window.dispatchEvent(new Event("visibilitychange"))')
+    await page.waitFor('document.querySelector(".agent .status.review")')
+    const reviewTeam = await page.eval(`[...document.querySelectorAll(".agent")].find(el => el.querySelector("h3").textContent === "Scout").textContent`)
+    assert.match(reviewTeam, /Reviewing.*Audit parser bounds/s)
+    await page.eval('document.querySelector(".tabs [data-action=board]").click()')
+    await page.waitFor(`document.querySelector('.overview-agent[data-member="${mem.id}"] .status.review')`)
+    const reviewOverview = await page.eval(`document.querySelector('.overview-agent[data-member="${mem.id}"]').textContent`)
+    assert.match(reviewOverview, /Reviewing.*Audit parser bounds/s)
+  })
 })
