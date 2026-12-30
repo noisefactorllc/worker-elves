@@ -451,11 +451,12 @@ test('dashboard views, focus restoration and small-screen dialog error visibilit
       lane.querySelector('h2').textContent, ...[...lane.querySelectorAll('.card')].map(c => c.dataset.id)
     ])`
     assert.deepEqual(await page.eval(groups), [
-      ['Ready 1', '6'], ['In progress 1', '4'], ['Needs attention 1', '5'], ['In review 1', '3'], ['Done 2', '1', '2'],
+      ['Ready 4','6','10','11','12'], ['In progress 3','4','7','9'], ['Needs attention 1','5'],
+      ['In review 1','3'], ['Done 3','1','2','8'],
     ])
     assert.equal(await page.eval('new Set([...document.querySelectorAll(".lane")].map(l=>l.offsetLeft)).size'), 5)
     assert.equal(await page.eval('document.querySelector(".lanes").scrollWidth <= document.querySelector(".lanes").clientWidth'), true)
-    assert.match(await page.eval('document.querySelector(".card .waiting").textContent'), /Update web reports/)
+    assert.match(await page.eval('document.querySelector(".card .waiting").textContent'), /Respect the crop in Rust.*and 1 more/)
     assert.match(await page.eval('document.querySelector(".card .owner").textContent'), /Unassigned/)
 
     await page.focus('.card[data-id="5"]')
@@ -463,23 +464,59 @@ test('dashboard views, focus restoration and small-screen dialog error visibilit
     await page.eval(`(() => {
       const form = document.querySelector('#contents form')
       form.elements.status.value = 'working'
-      form.elements.description.value = 'Check <b>receipts</b>'
+      form.elements.description.value = 'Use a <b>shared camera</b>'
       form.requestSubmit()
     })()`)
     await page.waitFor('document.querySelector("#shade").hidden')
     assert.equal((await page.active()).dataId, '5')
-    assert.deepEqual((await page.eval(groups)).slice(1,3), [['In progress 2', '4', '5'], ['Needs attention 0']])
-    assert.equal(await page.eval(`document.querySelector('.card[data-id="5"] small').textContent`), 'Check <b>receipts</b>')
+    assert.deepEqual((await page.eval(groups)).slice(1,3), [['In progress 4','4','5','7','9'], ['Needs attention 0']])
+    assert.equal(await page.eval(`document.querySelector('.card[data-id="5"] small').textContent`), 'Use a <b>shared camera</b>')
     await page.focus('.tabs [data-action=list]')
     await page.press('Space')
     assert.equal((await page.active()).action, 'list')
-    assert.equal(await page.eval('document.querySelectorAll(".row .working").length'), 2)
+    assert.equal(await page.eval('document.querySelectorAll(".row .working").length'), 4)
     await page.eval(`document.querySelector('#sort').value = 'created'
       document.querySelector('#sort').dispatchEvent(new Event('change', { bubbles:true }))`)
-    assert.deepEqual(await page.eval('[...document.querySelectorAll(".row")].map(c => c.dataset.id)'), ['1','2','3','4','5','6'])
+    assert.deepEqual(await page.eval('[...document.querySelectorAll(".row")].map(c => c.dataset.id)'), ['1','2','3','4','5','6','7','8','9','10','11','12'])
     await page.focus('.tabs [data-action=board]')
     await page.press('Enter')
-    assert.deepEqual((await page.eval(groups))[1], ['In progress 2', '4', '5'])
+    assert.deepEqual((await page.eval(groups))[1], ['In progress 4','4','5','7','9'])
+  })
+
+  await t.test('demo keeps the reviewer distinct, clears old activity and unlocks only direct dependencies', async st => {
+    const {root} = await startApp(st)
+    const page = await browser.newPage(st)
+    await page.cdp('Emulation.setDeviceMetricsOverride', {width:390,height:844,deviceScaleFactor:1,mobile:true})
+    await page.goto(root+'#demo')
+    await page.waitFor('document.querySelector(".overview-agent .review")')
+    const open = async selector => {
+      await page.eval(`document.querySelector('${selector}').click()`)
+      await page.waitFor('document.querySelector("#contents form")')
+    }
+    const move = async status => {
+      await page.eval(`document.querySelector("#contents select[name=status]").value='${status}'
+        document.querySelector("#contents form").requestSubmit()`)
+      await page.waitFor('document.querySelector("#shade").hidden')
+    }
+    const waiting = id => page.eval(`!!document.querySelector('.card[data-id="${id}"] .waiting')`)
+    const reviewer = await page.eval('document.querySelector(".overview-agent .review").closest("li").dataset.member')
+    await open('.overview-agent[data-member="'+reviewer+'"] .task-link')
+    assert.equal(await page.eval('document.querySelector("#contents select[name=status]").value'),'review')
+    assert.notEqual(await page.eval('document.querySelector("#contents select[name=assignee]").value'),reviewer)
+    assert.equal(await page.eval('document.querySelector("#contents [name=reviewRequired]").checked'),true)
+    assert.equal(await page.eval('document.querySelector(".results-preview a").href.endsWith("/commit/"+document.querySelector("#contents [name=commit]").value)'),true)
+    await move('ready')
+    assert.equal(await page.eval('document.querySelector(".overview-agent .review")'),null)
+    await open('.card[data-id="4"]')
+    await move('review')
+    assert.equal(await page.eval(`document.querySelector('.recent-item[data-id="4"]')`),null)
+    assert.equal(await waiting('10'),true)
+    await open('.card[data-id="5"]')
+    await move('done')
+    assert.equal(await waiting('10'),false)
+    assert.equal(await waiting('11'),true)
+    assert.equal(await page.eval('document.documentElement.scrollWidth<=innerWidth'),true)
+    assert.equal(await page.eval('performance.getEntriesByType("resource").some(r=>r.name.includes("/api/"))'),false)
   })
 
   await t.test('the owner creates a card key that is shown once, replaces it and removes it', async st => {
@@ -773,7 +810,7 @@ test('dashboard views, focus restoration and small-screen dialog error visibilit
     const page = await browser.newPage(st)
 
     await page.goto(root + '#demo')
-    await page.waitFor('document.querySelectorAll("#desk .board [data-action=edit]").length === 6')
+    await page.waitFor('document.querySelector("#desk .board [data-action=edit]")')
     assert.equal(await page.eval('document.querySelector(".tabs [data-action=team]").textContent'),'Workshop')
     assert.equal(await page.eval('document.styleSheets[0].cssRules[0].style.getPropertyValue("font-weight")'),'200 1000')
 
@@ -972,7 +1009,7 @@ test('dashboard views, focus restoration and small-screen dialog error visibilit
     await page.waitFor('!document.querySelector("#shade").hidden && document.querySelector("#contents input[name=title]")')
     await page.eval(`(() => {
       const form = document.querySelector('#contents form')
-      form.querySelector('input[name=title]').value = 'Check the weekly summary updated'
+      form.querySelector('input[name=title]').value = 'Compare the edges of cropped frames'
       form.requestSubmit()
     })()`)
     await page.waitFor('document.querySelector("#shade").hidden')

@@ -482,24 +482,85 @@ async function invite(button) {
 }
 
 function sample() {
-  const members = ['Fern','Pip','Hazel','Bramble'].map((name,i)=>({
-    id:String(i+1),name,role:i?'member':'coordinator',lastSeen:Date.now()-i*24000
+  const now = Date.now()
+  const members = [
+    ['Fern','Laptop','Claude Code'],
+    ['Pip','Windows desktop','Codex'],
+    ['Hazel','Mac','Codex'],
+    ['Bramble','Studio PC','Gemini CLI'],
+    ['Rowan','Mac','Claude Code']
+  ].map(([name,host,harness],i)=>({
+    id:String(i+1),name,role:i?'member':'coordinator',identity:{host,harness},lastSeen:now-i*24000
   }))
-  const examples = [
-    ['Choose the reporting time zone','done','1','Use account time for every reporting date.'],
-    ['Fix the shared date formatter','done','2','Use the account time zone at midnight and on daylight saving changes.'],
-    ['Update web reports','review','3','Verify that Friday’s late sales stay on Friday in the daily breakdown.'],
-    ['Align the CSV export','working','4','Apply the new formatter to exported rows and compare against the web report.'],
-    ['Confirm the refund policy','blocked','1','Should a refund count toward the original sale date or the day it was issued?'],
-    ['Check the weekly summary','ready','','Compare the weekly summary against the exported totals.']
-  ]
-  const cards = examples.map(([title,status,assignee,description],i)=>({
-    id:String(i+1),title,description,status,assignee,dependsOn:[[],['1'],['2'],['2'],[],['3','4']][i],
-    revision:1,evidence:i===1?'Sample review passed. Midnight and daylight saving cases passed.':'',commit:i===1?'a13f920':'',
-    activity:i===3?'Comparing CSV totals with the web report':'',
-    activityAt:i===3?Date.now()-180000:null
-  }))
-  return {name:'Reporting tools',members,cards,invites:[]}
+  // Assignments and timing are illustrative. Finished work links to the public changes.
+  const result = (repo,commit,note) => ({
+    commit, evidence:note+'\nhttps://github.com/noisefactorllc/'+repo+'/commit/'+commit
+  })
+  const cards = [
+    {
+      id:'1',title:'Save a variation by seed',status:'done',assignee:'2',
+      description:'Let artists save a variation in the shader language. Effects inherit the program seed unless the artist sets a local seed.',
+      ...result('noisemaker','d62c92f6efb0d75aab630184defa2c36f1746800',
+        'The compiler now passes the program seed to individual effects. A local seed changes only its own part of the composition.')
+    },
+    {
+      id:'2',title:'Crop layers in the browser',status:'done',assignee:'3',
+      description:'Respect the artist’s drawing rectangle on screen and in intermediate textures. Keep the origin at the bottom left.',
+      ...result('noisemaker','a3d53a4d69c97e5b96d64cff066e1753e0dbdbdd',
+        'WebGL and WebGPU now apply the same rectangle. A layer starting at zero no longer shifts by a pixel.')
+    },
+    {
+      id:'3',title:'Respect the crop in Rust',status:'review',assignee:'3',dependsOn:['2'],
+      description:'A median filter erased the border around the artwork. Check that the border survives and the filtered area blends with the original.',
+      ...result('noisemaker-for-rust','6d6c1fc5d0df8b4dc8d5433b249ea7e2b9d143bd',
+        'Particle draws respected the crop. A filter returned before blending and replaced the entire image.\nThe fix blends only inside the rectangle. The rest of the image stays intact unless the program explicitly clears it.')
+    },
+    {
+      id:'4',title:'Repeat a pattern in Unity',status:'working',assignee:'2',dependsOn:['1'],
+      description:'Read the seed from a Noisemaker program in Unity. A saved particle effect should start with the same pattern as the browser version.',
+      activity:'Tracing the particle seed',activityAt:now-120000
+    },
+    {
+      id:'5',title:'Who controls the camera?',status:'blocked',assignee:'1',reviewRequired:false,
+      description:'Should each effect have its own camera, or should the whole program share one?\n\nA shared camera keeps particles and geometry aligned as the artist moves the view. Separate cameras let the layers move independently.\n\nThe coordinator recommends a shared camera. This architecture decision affects every renderer and needs human approval.'
+    },
+    {
+      id:'6',title:'Compare rendered frames',status:'ready',dependsOn:['3','7'],
+      description:'Render the same cropped layer in the browser, Rust and Swift. Compare the border pixels and the blend inside the crop. Send any difference back to the port that produced it.'
+    },
+    {
+      id:'7',title:'Apply the crop in Swift',status:'working',assignee:'3',dependsOn:['2'],
+      description:'Apply the drawing rectangle on Apple GPUs. Resize the image and confirm that a percentage crop scales with it without erasing the surrounding pixels.',
+      activity:'Resizing the Metal viewport',activityAt:now-45000
+    },
+    {
+      id:'8',title:'Tile patterns in TouchDesigner',status:'done',assignee:'4',
+      description:'Register the tiles collection in the compiler and generate the TouchDesigner shaders from the same source as the browser effects.',
+      ...result('noisemaker-for-touchdesigner','2d768c79137116d56407b9159ef98d244e0deaec',
+        'The converter now generates the tile definitions and shader programs together, including Abalone Steps.')
+    },
+    {
+      id:'9',title:'Bring VJ effects to TouchDesigner',status:'working',assignee:'4',dependsOn:['8'],
+      description:'Extend the converter to live visuals. In Afterimage Court, bass should lift the openings and midrange frequencies should turn the frames.',
+      activity:'Converting Afterimage Court',activityAt:now-180000
+    },
+    {
+      id:'10',title:'Add camera syntax',status:'ready',dependsOn:['5'],
+      description:'Implement the chosen camera model in Noisemaker. Keep the default view for programs that omit the camera.'
+    },
+    {
+      id:'11',title:'Export the camera to Unity',status:'ready',dependsOn:['10'],
+      description:'Carry the camera through export and import. Opening the composition in Unity should preserve the artist’s framing without manual adjustments.'
+    },
+    {
+      id:'12',title:'Replay particles in Unity',status:'ready',dependsOn:['4','11'],
+      description:'Use the same seed and camera in the browser and Unity. Compare the opening frame before the simulation advances.'
+    }
+  ].map(card=>({assignee:'',dependsOn:[],revision:1,evidence:'',commit:'',reviewRequired:true,...card}))
+  return {
+    name:'Noisemaker 2',members,cards,invites:[],
+    fsm:{workers:[{id:'5',state:'reviewing',cardId:'3'}]}
+  }
 }
 
 let membersById, cardsById, activeExtensionTab = null
@@ -1792,9 +1853,9 @@ function render() {
   const moreViewsMarkup = demo ? '' : `<button type="button" id="more-views-trigger" class="tabs-menu-trigger" aria-haspopup="menu" aria-expanded="false" aria-label="More views"${inMoreViews?' data-active="true"':''} commandfor="more-views-menu" command="toggle-popover"><svg width="18" height="18" viewBox="0 0 24 24" aria-hidden="true"><path d="M4 7h16M4 12h16M4 17h16"/></svg></button><div id="more-views-menu" class="tabs-menu" popover="auto"><div focusgroup="menu nomemory" aria-labelledby="more-views-trigger"><div role="group" aria-label="More views"><button type="button" role="menuitemradio" data-action="record" aria-checked="${tab==='record'}"><span>Record</span></button><button type="button" role="menuitemradio" data-action="skills" aria-checked="${tab==='skills'}"><span>Skills</span></button></div></div></div>`
   const otherWorkshopNeedsDecision = !demo && (workspace.cohorts || []).some(c => c.id !== workspace.workspaceId && c.needsDecision)
   const beforeMarkup = `
-    ${demo?`<div class="ribbon">Interactive demo · Changes stay in this tab. <a class="under" href="#home">Start your own workshop →</a></div>`:''}
+    ${demo?`<div class="ribbon"><span>Interactive demo · Sample workshop based on Noise Factor’s work. Changes stay in this tab.</span><a class="under" href="#home">Start your own workshop →</a></div>`:''}
     <div class="heading flex"><h1>${demo?escape(workspace.name):`<button class="switch" data-action="cohorts" aria-label="Switch workshop, current workshop ${escape(workspace.name)}${otherWorkshopNeedsDecision?', decision needed':''}" aria-haspopup="dialog"><bdi>${escape(workspace.name)}</bdi><span class="switch-icon"><svg width="22" height="22" viewBox="0 0 24 24" aria-hidden="true"><path d="m5 9 7 7 7-7"/></svg>${otherWorkshopNeedsDecision?notifyDot('Decision needed'):''}</span></button>`}</h1>
-    ${demo ? '' : `<div class="cohort-tools flex"><button class="link" data-action="create">+ New workshop</button><button class="link" data-action="settings">Settings</button>${decisionTray(trayOpen)}</div>`}</div>
+    ${demo ? '<p class="meta">Let artists move a shader composition from the browser to Unity, TouchDesigner and native apps.</p>' : `<div class="cohort-tools flex"><button class="link" data-action="create">+ New workshop</button><button class="link" data-action="settings">Settings</button>${decisionTray(trayOpen)}</div>`}</div>
     ${(workspace.notices || []).map(body => `<p class="ribbon" role="status"><span><strong>System notice</strong> · <bdi>${escape(body)}</bdi></span></p>`).join('')}
     ${capacityWarning(workspace.capacity)}
     <div class="tools flex"><div class="tabs-nav"><div class="tabs" role="group" aria-label="Workshop view">
@@ -2129,8 +2190,14 @@ function sampleEdit(card, fields) {
   if (card?.status==='done' && fields.status!=='done' && all.some(c=>needs(c.status) && c.dependsOn.includes(card.id))) {
     throw Error('Reopen dependent cards first.')
   }
-  if (card) Object.assign(card,fields)
-  else all.push({...fields,id:crypto.randomUUID(),revision:1})
+  if (card) {
+    if (fields.status!==card.status || fields.assignee!==card.assignee) {
+      card.activity=''
+      card.activityAt=null
+      workspace.fsm.workers=workspace.fsm.workers.filter(w=>w.cardId!==card.id)
+    }
+    Object.assign(card,fields)
+  } else all.push({...fields,id:crypto.randomUUID(),revision:1})
   render()
 }
 function feeds() {
