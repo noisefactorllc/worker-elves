@@ -6879,6 +6879,7 @@ test('non-explicit peer review routing and HTTP 409 gate enforce member host loc
   const hostB1 = await enroll(cookie,'HostB1')
   const hostB2 = await enroll(cookie,'HostB2')
   const legacyNull = await enroll(cookie,'LegacyNull')
+  const legacyNull2 = await enroll(cookie,'LegacyNull2')
   const setHost = (m, host) => db.prepare('UPDATE members SET identity=? WHERE id=?')
     .run(host ? JSON.stringify({host,harness:'CLI',hint:'h-'+m.id.slice(0,6)}) : null, m.id)
   setHost(hostA1,'workstation-a')
@@ -6886,6 +6887,7 @@ test('non-explicit peer review routing and HTTP 409 gate enforce member host loc
   setHost(hostB1,'workstation-b')
   setHost(hostB2,'workstation-b')
   setHost(legacyNull,null)
+  setHost(legacyNull2,null)
   const add = async body => (await send('POST','/cards',{...lead,body})).data
   const patch = (who,card,body) => send('PATCH','/cards/'+card.id,{...who,body:{revision:card.revision,...body}})
   const state = async who => (await send('GET','/state',who)).data
@@ -6911,13 +6913,19 @@ test('non-explicit peer review routing and HTTP 409 gate enforce member host loc
   assert.equal(startedLegacy.status,200)
   assert.equal((await patch(lead,startedLegacy.data,{status:'done'})).status,200)
 
-  // Reverse direction: a legacy identity=null peer review does NOT route or block an identified workstation-b peer.
+  // Reverse direction: a legacy identity=null peer review does NOT route or block an identified workstation-b peer
+  // OR another legacy identity=null peer (unknown hosts never auto-cross-gate each other).
   const legacyReview = await add({title:'Legacy commit',status:'review',assignee:legacyNull.id,commit:'bbb2222'})
   const readyB1Next = await add({title:'Host B1 next',status:'ready',assignee:hostB1.id})
   assert.equal((await state(hostB1)).memberGuard.issues.find(i=>i.action==='workCard')?.cardId,readyB1Next.id)
   const startedB1Next = await patch(hostB1,readyB1Next,{status:'working'})
   assert.equal(startedB1Next.status,200)
   assert.equal((await patch(lead,startedB1Next.data,{status:'done'})).status,200)
+  const readyLegacy2 = await add({title:'Legacy2 work',status:'ready',assignee:legacyNull2.id})
+  assert.equal((await state(legacyNull2)).memberGuard.issues.find(i=>i.action==='workCard')?.cardId,readyLegacy2.id)
+  const startedLegacy2 = await patch(lead,readyLegacy2,{status:'working'})
+  assert.equal(startedLegacy2.status,200)
+  assert.equal((await patch(lead,startedLegacy2.data,{status:'done'})).status,200)
 
   // Explicit cross-host assignment to hostB1 routes and 409-gates ONLY hostB1 (NOT hostB2, NOT hostA2).
   const explicitB1 = (await patch(lead,reviewA,{assignee:hostB1.id})).data
@@ -6933,8 +6941,13 @@ test('non-explicit peer review routing and HTTP 409 gate enforce member host loc
   // Once hostB1 reviews explicitB1, hostB1 is unblocked (legacyReview still does not block workstation-b).
   assert.equal((await send('POST','/cards/'+explicitB1.id+'/reviews',{...hostB1,body:{revision:explicitB1.revision,verdict:'approved',checks:'Reviewed transferred patch'}})).status,201)
   assert.equal((await patch(lead,readyB1Blocked,{status:'working'})).status,200)
-  // Cleanup check: legacyReview stays valid in review until reviewed.
-  assert.equal(legacyReview.status,'review')
+  // Explicit assignment to a legacy identity=null reviewer DOES route and 409-gate that reviewer until reviewed.
+  const explicitLegacy2 = (await patch(lead,legacyReview,{assignee:legacyNull2.id})).data
+  assert.equal((await state(legacyNull2)).memberGuard.issues.find(i=>i.action==='workCard')?.cardId,explicitLegacy2.id)
+  const readyLegacy2Blocked = await add({title:'Blocked Legacy2',status:'ready',assignee:legacyNull2.id})
+  assert.equal((await patch(lead,readyLegacy2Blocked,{status:'working'})).status,409)
+  assert.equal((await send('POST','/cards/'+explicitLegacy2.id+'/reviews',{...legacyNull2,body:{revision:explicitLegacy2.revision,verdict:'approved',checks:'Reviewed'}})).status,201)
+  assert.equal((await patch(lead,readyLegacy2Blocked,{status:'working'})).status,200)
 })
 
 test('coordinator notes on assigned work preserve independent review of the submitted result', async t => {

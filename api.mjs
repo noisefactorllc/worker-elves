@@ -1802,8 +1802,7 @@ function memberHost(identity) {
 }
 
 function sameHostScope(authorHost, reviewerHost) {
-  if ((authorHost || reviewerHost) && authorHost !== reviewerHost) return false
-  return true
+  return Boolean(authorHost && reviewerHost && authorHost === reviewerHost)
 }
 
 function activeLocalMembers(db, workspace, now) {
