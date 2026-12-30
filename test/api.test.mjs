@@ -10723,3 +10723,103 @@ test('idle monitor recovers Ready cards from drained, stale, and persistent idle
   const winner = handedOff.assignee === peer.id ? peer : secondPeer
   assert.ok((await send('GET', '/messages', winner)).data.messages.some(m => m.body.includes(freshCard.id) && /write, review, commit, and push/.test(m.body)))
 })
+
+test('coordinator cannot reassign recovered Ready card to same idle holder, guard advice excludes before ranking, active work/owner clear cleanly, and upgrade backfill is one-time', async t => {
+  t.mock.timers.enable({ apis: ['Date', 'setInterval'], now: Date.now() })
+  const { send, workspace, enroll, reopen, dbPath } = await setup(t)
+  const cookie = await workspace()
+  const lead = await enroll(cookie, 'Lead', 'coordinator')
+  const holder = await enroll(cookie, 'Holder')
+  const peer = await enroll(cookie, 'Peer')
+  const state = async who => (await send('GET', '/state', who)).data
+  const wsId = (await state(lead)).workspaceId
+  const owner = { cookie, headers: { 'x-cohort-id': wsId } }
+  const add = async (body, actor = lead) => (await send('POST', '/cards', { ...actor, body })).data
+  const patch = async (actor, card, body) => send('PATCH', '/cards/' + card.id, { ...actor, body: { revision: card.revision, ...body } })
+  const adviceFor = (st, cardId) => st.guard.advice?.find(a => a.cardId === cardId && a.phase === 'assign')?.agents?.map(a => a.memberId) ?? []
+
+  // Keep peer busy while holder sits idle on c1 for 16m so c1 recovers to unassigned Ready.
+  const peerBusy = (await patch(peer, await add({ title: 'Peer active', assignee: peer.id }), { status: 'working' })).data
+  const c1 = await add({ title: 'Recovered target', assignee: holder.id })
+  await send('GET', '/messages', lead)
+  await send('GET', '/messages', holder)
+  for (let m = 1; m <= 15; m++) {
+    t.mock.timers.tick(60_000)
+    await send('GET', '/messages', lead)
+    await send('GET', '/messages', holder)
+  }
+  // Prime adviceCache right before minute-16 recovery to prove blockSig invalidates stale advice immediately (<30s).
+  await state(lead)
+  t.mock.timers.tick(60_000)
+  const afterRec = await state(lead)
+  let recCard = afterRec.cards.find(c => c.id === c1.id)
+  assert.equal(recCard.assignee, '')
+  assert.equal(recCard.status, 'ready')
+
+  // 1. guard.advice excludes reclaimed holder BEFORE ranking (omits card when only holder is free, ranks peer once peer finishes).
+  assert.ok(!adviceFor(afterRec, c1.id).includes(holder.id), 'guard.advice must exclude reclaimed idle holder immediately')
+  assert.equal((await patch(lead, peerBusy, { status: 'done' })).status, 200)
+  t.mock.timers.tick(31_000)
+  const adviceWithPeer = await state(lead)
+  assert.ok(adviceFor(adviceWithPeer, c1.id).includes(peer.id), 'guard.advice must include non-blocked peer')
+  assert.ok(!adviceFor(adviceWithPeer, c1.id).includes(holder.id), 'guard.advice must exclude reclaimed idle holder before ranking')
+
+  // 2. Coordinator PATCH back to reclaimed holder (both ready and working) returns HTTP 409.
+  assert.equal((await patch(lead, recCard, { assignee: holder.id })).status, 409)
+  assert.equal((await patch(lead, recCard, { assignee: holder.id, status: 'working' })).status, 409)
+
+  // 3. Unrelated coordinator text edits and Ready-only laundering via peer do NOT clear the block.
+  const edited = await patch(lead, recCard, { title: 'Recovered target edited', description: 'Updated notes' })
+  assert.equal(edited.status, 200)
+  recCard = edited.data
+  assert.equal((await patch(lead, recCard, { assignee: holder.id })).status, 409)
+  const viaPeer = await patch(lead, recCard, { assignee: peer.id })
+  assert.equal(viaPeer.status, 200)
+  const backOpen = await patch(lead, viaPeer.data, { assignee: '' })
+  assert.equal(backOpen.status, 200)
+  recCard = backOpen.data
+  assert.equal((await patch(lead, recCard, { assignee: holder.id })).status, 409)
+  assert.ok(!adviceFor(await state(lead), c1.id).includes(holder.id))
+
+  // 4. Genuine member work on another card (even after finishing it and deleting card_progress) permanently clears the restriction!
+  const other = await add({ title: 'Proof of life card', assignee: holder.id })
+  const startedOther = await patch(holder, other, { status: 'working' })
+  assert.equal(startedOther.status, 200)
+  const finishedOther = await patch(lead, startedOther.data, { status: 'done' })
+  assert.equal(finishedOther.status, 200)
+  const db = new DatabaseSync(dbPath)
+  t.after(() => db.close())
+  assert.equal(db.prepare('SELECT count(*) AS n FROM card_progress WHERE member=?').get(holder.id).n, 0)
+  const adviceCleared = await state(lead)
+  assert.ok(adviceFor(adviceCleared, c1.id).includes(holder.id), 'guard.advice must include holder again after real completed work')
+  const reassignedOk = await patch(lead, recCard, { assignee: holder.id })
+  assert.equal(reassignedOk.status, 200)
+
+  // 5. Reclaim again, verify owner override clears cleanly and restart does NOT reintroduce cleared blocks.
+  const peerBusy2 = (await patch(peer, await add({ title: 'Peer active 2', assignee: peer.id }), { status: 'working' })).data
+  for (let m = 1; m <= 16; m++) {
+    t.mock.timers.tick(60_000)
+    await send('GET', '/messages', lead)
+    await send('GET', '/messages', holder)
+  }
+  recCard = (await state(lead)).cards.find(c => c.id === c1.id)
+  assert.equal(recCard.assignee, '')
+  assert.equal((await patch(lead, recCard, { assignee: holder.id })).status, 409)
+
+  // Simulate upgrade from pre-idle_card_blocks DB with live idle_card_recovered event -> one-time backfill preserves exclusion.
+  reopen(() => {
+    const d = new DatabaseSync(dbPath)
+    try { d.exec('DROP TABLE idle_card_blocks') } finally { d.close() }
+  })
+  assert.equal((await patch(lead, recCard, { assignee: holder.id })).status, 409, 'Upgrade backfill must preserve active exclusion for unassigned recovered Ready card')
+  assert.ok(!adviceFor(await state(lead), c1.id).includes(holder.id))
+
+  // Owner override succeeds (200) and clears block; subsequent restart MUST NOT reintroduce the cleared exclusion.
+  const ownerOverride = await patch(owner, recCard, { assignee: holder.id })
+  assert.equal(ownerOverride.status, 200)
+  const clearedOpen = await patch(owner, ownerOverride.data, { assignee: '' })
+  assert.equal(clearedOpen.status, 200)
+  reopen()
+  assert.equal((await patch(lead, clearedOpen.data, { assignee: holder.id })).status, 200, 'Restart must never reintroduce a cleared exclusion')
+  assert.equal((await patch(lead, peerBusy2, { status: 'done' })).status, 200)
+})

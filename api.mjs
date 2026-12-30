@@ -279,6 +279,14 @@ const schema = `
     member TEXT PRIMARY KEY REFERENCES members(id) ON DELETE CASCADE,
     since INTEGER NOT NULL
   );
+  -- Cards recovered from idle holders that must not be re-assigned back to the same idle member until active work or owner override.
+  CREATE TABLE IF NOT EXISTS idle_card_blocks (
+    card TEXT NOT NULL REFERENCES cards(id) ON DELETE CASCADE ON UPDATE CASCADE,
+    member TEXT NOT NULL REFERENCES members(id) ON DELETE CASCADE,
+    at INTEGER NOT NULL,
+    PRIMARY KEY (card, member)
+  );
+  CREATE INDEX IF NOT EXISTS idle_card_blocks_member ON idle_card_blocks(member);
   -- Track self-pull watch wakes sent per (member, card) so a held watch wakes once per card without looping.
   CREATE TABLE IF NOT EXISTS member_pull_wakes (
     member TEXT NOT NULL REFERENCES members(id) ON DELETE CASCADE,
@@ -1610,18 +1618,6 @@ function hasZombieWatch(db, workspace, memberId, now) {
     .get(workspace, memberId, ...zombieArgs(now)))
 }
 
-const reclaimedFromMember = (memberExpr, cardExpr = 'c.id', wsExpr = 'c.workspace') =>
-  `EXISTS (SELECT 1 FROM idle_monitor_events e
-    WHERE e.workspace=${wsExpr} AND e.member=${memberExpr} AND e.card=${cardExpr}
-      AND e.kind='idle_card_recovered'
-      AND e.createdAt>=coalesce((SELECT max(ch.at) FROM card_changes ch
-        WHERE ch.card=${cardExpr}
-          AND ch.actor NOT IN ('1-minute idle monitor','Automatic assignment')),0))`
-
-function hasReclaimedCards(db, workspace) {
-  return Boolean(db.prepare("SELECT 1 FROM idle_monitor_events WHERE workspace=? AND kind='idle_card_recovered' LIMIT 1").get(workspace))
-}
-
 function openPullCards(db, workspace, coordinator, limit = 1, now = Date.now(), excludeMember = null, onlyIds = null) {
   const cutoff = now - 15 * minute
   const filters = []
@@ -1630,8 +1626,8 @@ function openPullCards(db, workspace, coordinator, limit = 1, now = Date.now(), 
     filters.push('AND c.id IN (SELECT value FROM json_each(?))')
     extraArgs.push(JSON.stringify([...onlyIds]))
   }
-  if (excludeMember && hasReclaimedCards(db, workspace)) {
-    filters.push(`AND NOT ${reclaimedFromMember('?')}`)
+  if (excludeMember) {
+    filters.push('AND NOT EXISTS (SELECT 1 FROM idle_card_blocks b WHERE b.card=c.id AND b.member=?)')
     extraArgs.push(excludeMember)
   }
   return db.prepare(`SELECT c.id,c.revision FROM cards c WHERE c.workspace=? AND ${openPull} ${filters.join(' ')}
@@ -2132,6 +2128,9 @@ function changeCard(db, workspace, actor, method, id, input, url, now = Date.now
           db.prepare(`INSERT INTO card_progress(card,member,at,nudgedAt,lastActivity) VALUES(?,?,?,NULL,?)
             ON CONFLICT(card) DO UPDATE SET member=excluded.member,at=excluded.at,nudgedAt=NULL,lastActivity=excluded.lastActivity`)
             .run(existing.id, existing.assignee, now, nextActivity)
+          if (actor.role === 'member' && actor.id === existing.assignee) {
+            db.prepare('DELETE FROM idle_card_blocks WHERE member=?').run(actor.id)
+          }
         }
       }
     } else db.prepare('DELETE FROM card_activity WHERE card=?').run(existing.id)
@@ -2211,6 +2210,12 @@ function changeCard(db, workspace, actor, method, id, input, url, now = Date.now
     const retained = existing?.assignee === card.assignee && card.status === existing.status &&
       actor.role !== 'member' && actor.role !== 'cloud'
     check(continuing || retained, 409, 'This agent is out of rotation. Choose another agent or allow work first.')
+  }
+  if (actor.role === 'coordinator' && assignee?.role === 'member' &&
+      ['ready', 'working'].includes(card.status) &&
+      (!existing || existing.assignee !== card.assignee || !['ready', 'working'].includes(existing.status)) &&
+      db.prepare('SELECT 1 FROM idle_card_blocks WHERE card=? AND member=?').get(card.id, card.assignee)) {
+    throw new Problem(409, 'This card was recovered from this idle member. Assign it to another available member, ask the owner to override or drain, or let the member start it directly.')
   }
   check(Array.isArray(card.dependsOn) && card.dependsOn.length <= 32 &&
     new Set(card.dependsOn).size === card.dependsOn.length && card.dependsOn.every(key => typeof key === 'string'),
@@ -2351,6 +2356,17 @@ function changeCard(db, workspace, actor, method, id, input, url, now = Date.now
       db.prepare('INSERT OR REPLACE INTO card_owner_assigned(card) VALUES(?)').run(card.id)
     } else if (!card.assignee) {
       db.prepare('DELETE FROM card_owner_assigned WHERE card=?').run(card.id)
+    }
+    if (Object.hasOwn(input, 'assignee') || card.status !== existing?.status) {
+      db.prepare('DELETE FROM idle_card_blocks WHERE card=?').run(card.id)
+    }
+  }
+  if (card.status === 'done') {
+    db.prepare('DELETE FROM idle_card_blocks WHERE card=?').run(card.id)
+  } else if (card.status === 'working' && (actor.role === 'member' || actor.role === 'cloud')) {
+    db.prepare('DELETE FROM idle_card_blocks WHERE card=?').run(card.id)
+    if (actor.role === 'member' && card.assignee === actor.id) {
+      db.prepare('DELETE FROM idle_card_blocks WHERE member=?').run(actor.id)
     }
   }
   if (memberTaken) {
@@ -2947,17 +2963,25 @@ function buildGuardAdvice(db, workspace, members, now, available = null) {
   const { agents } = agentResults(db, workspace, { role: 'coordinator' })
   const recordsMap = new Map(agents.map(a => [a.id, a]))
   const authorsByCard = new Map()
+  const blockedByCard = new Map()
   const idsJson = JSON.stringify(candidates.map(c => c.id))
   for (const row of db.prepare('SELECT card, actor FROM card_authors WHERE card IN (SELECT value FROM json_each(?))').all(idsJson)) {
     let set = authorsByCard.get(row.card)
     if (!set) authorsByCard.set(row.card, set = new Set())
     set.add(row.actor)
   }
+  for (const row of db.prepare('SELECT card, member FROM idle_card_blocks WHERE card IN (SELECT value FROM json_each(?))').all(idsJson)) {
+    let set = blockedByCard.get(row.card)
+    if (!set) blockedByCard.set(row.card, set = new Set())
+    set.add(row.member)
+  }
   const advice = []
   for (const c of candidates) {
+    const blocked = c.phase === 'assign' ? blockedByCard.get(c.id) : null
+    const candidateMembers = blocked ? members.filter(m => !blocked.has(m.id)) : members
     const recommended = adviseAgentsForCard({
       card: c,
-      members,
+      members: candidateMembers,
       activeCards,
       authors: authorsByCard.get(c.id) || [],
       agentRecords: recordsMap,
@@ -3146,6 +3170,7 @@ const recordSchema = `
     DELETE FROM member_ready_idle_since WHERE member=NEW.id AND NEW.role<>'member';
     DELETE FROM member_free_since WHERE member=NEW.id AND NEW.role<>'member';
     DELETE FROM member_self_pull WHERE member=NEW.id AND NEW.role<>'member';
+    DELETE FROM idle_card_blocks WHERE member=NEW.id AND NEW.role<>'member';
     DELETE FROM member_free_since
       WHERE member IN (SELECT id FROM members WHERE workspace=NEW.workspace AND role='member')
         AND NOT ${hasOpenPullSql('NEW.workspace')};
@@ -3302,6 +3327,7 @@ export function createApi({ dbPath, origin, basePath, trustProxy = false, client
   const workspaceWrites = limiter(240, minute, workspaceKeys)
   if (dbPath !== ':memory:') closeSync(openSync(dbPath, 'a', 0o600))
   const db = new DatabaseSync(dbPath)
+  const createdIdleBlocks = !db.prepare("SELECT 1 FROM sqlite_master WHERE type='table' AND name='idle_card_blocks'").get()
   db.exec(schema)
   openSkillHistory(db)
   // A cohort from before browser sign-in has one browser, which holds the owner credential.
@@ -3350,6 +3376,20 @@ export function createApi({ dbPath, origin, basePath, trustProxy = false, client
       AND (SELECT cc.actor FROM card_changes cc WHERE cc.card=c.id AND cc.assignee IS NOT NULL ORDER BY cc.id DESC LIMIT 1)='Owner';`)
   if (lacks('card_progress', 'lastActivity')) {
     db.exec("ALTER TABLE card_progress ADD COLUMN lastActivity TEXT NOT NULL DEFAULT ''")
+  }
+  if (createdIdleBlocks) {
+    db.exec(`INSERT OR IGNORE INTO idle_card_blocks(card, member, at)
+      SELECT e.card, e.member, max(e.createdAt)
+      FROM idle_monitor_events e
+      JOIN cards c ON c.id=e.card AND c.workspace=e.workspace
+      JOIN members m ON m.id=e.member AND m.workspace=e.workspace AND m.role='member'
+      WHERE e.kind='idle_card_recovered' AND c.status='ready' AND c.assignee=''
+        AND NOT EXISTS (SELECT 1 FROM cards cw WHERE cw.workspace=e.workspace AND cw.assignee=e.member AND cw.status='working')
+        AND NOT EXISTS (SELECT 1 FROM card_changes ch WHERE ch.card=e.card AND ch.at>e.createdAt
+          AND (ch.status='working' OR ch.actor='Owner'))
+        AND NOT EXISTS (SELECT 1 FROM card_changes ch WHERE ch.workspace=e.workspace AND ch.at>e.createdAt
+          AND ch.status='working' AND ch.actor=m.name)
+      GROUP BY e.card, e.member`)
   }
   db.prepare(`INSERT OR IGNORE INTO card_progress(card, member, at, lastActivity)
     SELECT c.id, c.assignee,
@@ -3996,16 +4036,9 @@ export function createApi({ dbPath, origin, basePath, trustProxy = false, client
     }
     const actor = {role:'monitor',name:'Automatic assignment'}
     const advice = buildGuardAdvice(db, workspace, workshopMembers(workspace,actor,now), now, available)
-    const isReclaimed = hasReclaimedCards(db, workspace)
-      ? db.prepare(`SELECT 1 FROM (SELECT ? AS ws, ? AS member, ? AS card) q WHERE ${reclaimedFromMember('q.member', 'q.card', 'q.ws')}`)
-      : null
     const assigned = []
-    const taken = new Set()
     for (const {cardId,cardRevision,agents} of advice) {
-      const pick = agents.find(a => !taken.has(a.memberId) && (!isReclaimed || !isReclaimed.get(workspace, a.memberId, cardId)))
-      if (!pick) continue
-      const {memberId:assignee,reason} = pick
-      taken.add(assignee)
+      const {memberId:assignee,reason} = agents[0]
       const card = cloudChangeCard(db,workspace,actor,'PATCH',cardId,{revision:cardRevision,assignee},null)
       assigned.push({cardId,assignee,reason,revision:card.revision})
     }
@@ -4162,6 +4195,7 @@ export function createApi({ dbPath, origin, basePath, trustProxy = false, client
       try {
         const updated = changeCard(db, workspace, actor, 'PATCH', row.id,
           { revision: row.revision, assignee: '', evidence }, null, now)
+        db.prepare('INSERT OR REPLACE INTO idle_card_blocks(card,member,at) VALUES(?,?,?)').run(updated.id, row.assignee, now)
         syncCardWatchEvents(workspace, actor, 'PATCH', prior, updated, now)
         log.run(now, workspace, row.assignee, 'idle_card_recovered', updated.id, `revision ${updated.revision}: ${reason}`)
         if (alertLead) {
@@ -4554,12 +4588,15 @@ export function createApi({ dbPath, origin, basePath, trustProxy = false, client
     if (dispatch || members.length) result.dispatch = { revision:hash(JSON.stringify(members)), ...dispatch,
       memberIds:[...(dispatch?.memberIds ?? []), ...members], ...(members.length ? { members } : {}) }
     const epoch = readAdviceEpoch.get(workspace)?.epoch ?? 0
+    const blockSig = db.prepare(`SELECT coalesce(group_concat(b.card || ':' || b.member, ','), '') AS sig
+      FROM (SELECT b.card, b.member FROM idle_card_blocks b JOIN cards c ON c.id=b.card WHERE c.workspace=? ORDER BY b.card, b.member) b`).get(workspace).sig
     let entry = adviceCache.get(workspace)
     let computedFresh = false
-    if (!entry || (entry.epoch !== epoch && now - entry.computedAt >= adviceCooldownMs)) {
+    if (!entry || entry.blockSig !== blockSig || (entry.epoch !== epoch && now - entry.computedAt >= adviceCooldownMs)) {
       const adviceRows = buildGuardAdvice(db, workspace, roster, now)
       entry = {
         epoch,
+        blockSig,
         computedAt: now,
         rows: adviceRows,
         publicAdvice: adviceRows.map(({ cardId, phase, agents }) => ({ cardId, phase, agents })),
