@@ -10416,19 +10416,26 @@ test('automatic assignment caches readiness on owner polls and refreshes on swit
   assert.equal((await send('GET', '/state', owner)).data.autoAssign.enabled, false)
 })
 
-test('state repairs orphan work immediately and leaves normal assignments alone', async t => {
+test('agent state repairs orphan work immediately while owner reads preserve edits', async t => {
   const { send, workspace, enroll, dbPath } = await setup(t)
   const cookie = await workspace()
   const lead = await enroll(cookie, 'Lead', 'coordinator')
   const worker = await enroll(cookie, 'Worker')
   const add = async body => (await send('POST', '/cards', { ...lead, body })).data
   const work = await add({ title: 'Active', status: 'working', assignee: worker.id })
+  const unassigned = await add({ title: 'In progress', status: 'working' })
   const orphan = await add({ title: 'Abandoned' })
   const db = new DatabaseSync(dbPath)
   t.after(() => db.close())
   db.prepare("UPDATE cards SET status='working',assignee='missing' WHERE id=?").run(orphan.id)
+  const dashboard = await send('GET', '/state', { cookie })
+  const edited = dashboard.data.cards.find(c => c.id === unassigned.id)
+  assert.equal(edited.status, 'working')
+  assert.equal(edited.revision, unassigned.revision)
+  assert.equal(dashboard.data.cards.find(c => c.id === orphan.id).status, 'working')
   const snapshot = await send('GET', '/state', worker)
   assert.equal(snapshot.status, 200)
+  assert.equal(snapshot.data.cards.find(c => c.id === unassigned.id).status, 'ready')
   const repaired = snapshot.data.cards.find(c => c.id === orphan.id)
   assert.equal(repaired.status, 'ready')
   assert.equal(repaired.assignee, '')

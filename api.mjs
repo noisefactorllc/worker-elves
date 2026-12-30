@@ -5604,7 +5604,7 @@ export function createApi({ dbPath, origin, basePath, trustProxy = false, client
     if (method === 'GET' && path === '/state') {
       const page = url.searchParams.get('history') ?? '1'
       check(/^[1-9]\d{0,5}$/.test(page), 400, 'Invalid history page')
-      recoverOrphanWorkingCards(workspace, now, idleLog)
+      if (!isOwner) recoverOrphanWorkingCards(workspace, now, idleLog)
       const state = isOwner ? dashboard(workspace, Number(page)) : inspect(workspace, actor, now, Number(page), reply)
       if (url.searchParams.get('brief') === '1') {
         state.cards = state.cards.map(brief)
