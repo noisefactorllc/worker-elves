@@ -5610,7 +5610,7 @@ test('workshop UI shows subtle workshop ID in Workshop tab and Settings dialog w
     const extCard = await extCardRes.json()
     testStates = { [mem.id]: { label: 'Idle', tone: '', cards: [extCard] } }
     await page.eval('window.dispatchEvent(new Event("visibilitychange"))')
-    await page.waitFor(`document.querySelector('.overview-agent[data-member="${mem.id}"] .status')?.textContent === 'Recovering'`)
+    await page.waitFor(`document.querySelector('.overview-agent[data-member="${mem.id}"] .status')?.textContent === 'Recovering' && document.querySelector('.overview-agent[data-member="${mem.id}"]')?.textContent.includes('Extension idle leak')`)
     assert.match(await page.eval(`document.querySelector('.overview-agent[data-member="${mem.id}"]').textContent`), /Extension idle leak/)
 
     // Unassign extCard and test extension Idle with task.title only.
@@ -5622,7 +5622,7 @@ test('workshop UI shows subtle workshop ID in Workshop tab and Settings dialog w
     assert.equal(unassignRes.status, 200)
     testStates = { [mem.id]: { label: 'Idle', tone: '', cards: [], task: { title: 'Orphan idle task' } } }
     await page.eval('window.dispatchEvent(new Event("visibilitychange"))')
-    await page.waitFor(`document.querySelector('.overview-agent[data-member="${mem.id}"] .status')?.textContent === 'Recovering'`)
+    await page.waitFor(`document.querySelector('.overview-agent[data-member="${mem.id}"] .status')?.textContent === 'Recovering' && !document.querySelector('.overview-agent[data-member="${mem.id}"]')?.textContent.includes('Extension idle leak')`)
 
     // 4. Contradictory Idle extension while holding a live Working card renders Recovering consistently in both overview and Workshop, while normal Working stays intact.
     const liveWorkRes = await fetch(root + '/api/cards', {
