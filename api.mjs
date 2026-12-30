@@ -3721,7 +3721,8 @@ export function createApi({ dbPath, origin, basePath, trustProxy = false, client
       }
     }
     const authors = db.prepare('SELECT actor FROM card_authors WHERE card=?')
-    const reviewQueue = []
+    const pendingReviews = []
+    const reworkCandidates = []
     for (const {id,since} of transitions) {
       const card = byId.get(id)
       if (card.status === 'blocked') {
@@ -3738,12 +3739,20 @@ export function createApi({ dbPath, origin, basePath, trustProxy = false, client
       if (critical) criticalReviews.push(id)
       fsm.reviews.push({id,reviewSince:since,state:critical ? 'critical_review' : 'review_pending'})
       if (card.review?.state === 'changes_requested') {
-        if (activeMembers.has(card.assignee) && !working.has(card.assignee) && !reworkWork.has(card.assignee)) {
-          reworkWork.set(card.assignee, id)
-        }
+        reworkCandidates.push({id,card})
         continue
       }
       if (approved || !(card.commit || card.evidence) || (card.review?.count ?? 0) >= maxReviewsPerCard) continue
+      pendingReviews.push({id,since,card})
+    }
+    for (const {id,card} of reworkCandidates) {
+      if (activeMembers.has(card.assignee) && !working.has(card.assignee) &&
+          !blockedWork.has(card.assignee) && !reworkWork.has(card.assignee)) {
+        reworkWork.set(card.assignee, id)
+      }
+    }
+    const reviewQueue = []
+    for (const {id,since,card} of pendingReviews) {
       const owner = activeOwners.get(card.assignee)
       if (!owner) continue
       const writers = new Set(authors.all(id).map(a=>a.actor))
@@ -3754,19 +3763,13 @@ export function createApi({ dbPath, origin, basePath, trustProxy = false, client
       const coordOverdue = owner.role === 'coordinator' && since !== null && now - since >= 30 * minute
       const eligibleMembers = reviewCandidates(card,writers,roster).eligible.filter(member => {
         if (member.role !== 'member' || working.has(member.id) || writers.has(member.id)) return false
+        if (blockedWork.has(member.id) || reworkWork.has(member.id)) return false
         if (explicitReviewer) return member.id === card.assignee
         if (member.id === card.assignee) return false
-        const target = readyScopeByMember.get(member.id)
-        if (!target) {
-          if (owner.role === 'coordinator' && !coordOverdue && !sameHostScope(owner.host, activeMembers.get(member.id) || '')) {
-            // Completely idle members with no ready work still pick up waiting coordinator reviews (e.g. legacy unknown host).
-            return !(owner.host && activeMembers.get(member.id))
-          }
-          if (owner.host && activeMembers.get(member.id) && owner.host !== activeMembers.get(member.id)) return false
-          return true
-        }
-        if (owner.role === 'coordinator' && !coordOverdue) return false
         if (!sameHostScope(owner.host, activeMembers.get(member.id) || '')) return false
+        const target = readyScopeByMember.get(member.id)
+        if (!target) return true
+        if (owner.role === 'coordinator' && !coordOverdue) return false
         if (!sameReviewScope(cardProg, cardRepo, target.prog, target.repo)) return false
         return true
       })
@@ -3891,40 +3894,74 @@ export function createApi({ dbPath, origin, basePath, trustProxy = false, client
   function reassignStalledReviews(workspace, now, log) {
     const activeMembers = activeLocalMembers(db, workspace, now)
     if (!activeMembers.size) return false
+    const activeOwners = activeLocalOwners(db, workspace, now)
     const working = new Set(db.prepare("SELECT DISTINCT assignee FROM cards WHERE workspace=? AND status='working'").all(workspace).map(c => c.assignee))
+    const blockedMembers = new Set(db.prepare(`SELECT DISTINCT assignee FROM cards c
+      WHERE c.workspace=? AND c.status='blocked' AND c.assignee<>''
+        AND NOT EXISTS (SELECT 1 FROM card_holds h WHERE h.card=c.id)`).all(workspace).map(c => c.assignee))
+    const reworkMembers = new Set()
+    const busyReviewers = new Set()
+    const sourceOf = cardSourceLookup(db)
+    const readyScopeByMember = new Map()
+    for (const r of db.prepare(`SELECT c.id, c.assignee, cp.name AS program
+      FROM cards c LEFT JOIN card_programs cp ON cp.card=c.id
+      WHERE c.workspace=? AND c.status='ready' AND c.assignee<>'' AND ${readyEligible}
+      ORDER BY c.rowid`).all(workspace)) {
+      if (!readyScopeByMember.has(r.assignee)) {
+        readyScopeByMember.set(r.assignee, { prog: r.program || '', repo: sourceOf ? sourceOf(r.id) : '' })
+      }
+    }
     const authorHosts = new Map(db.prepare("SELECT id, identity FROM members WHERE workspace=?").all(workspace).map(m => [m.id, memberHost(m.identity)]))
     const rows = db.prepare(`SELECT c.id, c.revision, c.assignee, c."commit", c.evidence, c.description,
-      (p.card IS NOT NULL) AS reviewRequired,
+      (p.card IS NOT NULL) AS reviewRequired, cp.name AS program,
       (SELECT max(at) FROM card_changes ch WHERE ch.card=c.id) AS lastAt
-      FROM cards c JOIN members m ON m.id=c.assignee AND m.role='member'
+      FROM cards c JOIN members m ON m.id=c.assignee AND m.role IN ('member','coordinator')
       LEFT JOIN card_review_policy p ON p.card=c.id
+      LEFT JOIN card_programs cp ON cp.card=c.id
       WHERE c.workspace=? AND c.status='review'
         AND (c."commit"<>'' OR c.evidence<>'')
         AND NOT EXISTS (SELECT 1 FROM card_holds h WHERE h.card=c.id)
       ORDER BY lastAt, c.rowid`).all(workspace)
+    const reviewMeta = rows.map(row => ({
+      row,
+      ...loadCardReviews(db, workspace, { ...row, reviewRequired: Boolean(row.reviewRequired) }),
+    }))
+    for (const { row, authors, state, items } of reviewMeta) {
+      if (state === 'changes_requested') {
+        reworkMembers.add(row.assignee)
+      } else if (state !== 'approved' && authors.size && !authors.has(row.assignee) && items.length < maxReviewsPerCard) {
+        const offline = !activeOwners.has(row.assignee)
+        const stalled = row.lastAt !== null && now - row.lastAt >= 20 * minute
+        if (!offline && !stalled) busyReviewers.add(row.assignee)
+      }
+    }
     let changed = false
     const claimed = new Set()
-    for (const row of rows) {
-      const { authors, state, items } = loadCardReviews(db, workspace, { ...row, reviewRequired: Boolean(row.reviewRequired) })
+    for (const { row, authors, state, items } of reviewMeta) {
       if (!authors.size || authors.has(row.assignee) || items.length >= maxReviewsPerCard) continue
       if (state === 'approved' || state === 'changes_requested') continue
-      const offline = !activeMembers.has(row.assignee)
+      const offline = !activeOwners.has(row.assignee)
       const stalled = row.lastAt !== null && now - row.lastAt >= 20 * minute
       if (!offline && !stalled) continue
       const hosts = new Set([...authors].map(id => authorHosts.get(id)).filter(Boolean))
-      const candidate = [...activeMembers.entries()].find(([id, host]) =>
-        id !== row.assignee && !authors.has(id) && !working.has(id) && !claimed.has(id) &&
-        (!hosts.size || !host || hosts.has(host))
-      )
+      if (!hosts.size) continue
+      const rowProg = row.program || ''
+      const rowRepo = sourceOf ? sourceOf(row.id) : ''
+      const candidate = [...activeMembers.entries()].find(([id, host]) => {
+        if (id === row.assignee || authors.has(id) || working.has(id) || claimed.has(id)) return false
+        if (blockedMembers.has(id) || reworkMembers.has(id) || busyReviewers.has(id)) return false
+        if (!host || !hosts.has(host)) return false
+        const target = readyScopeByMember.get(id)
+        if (target && !sameReviewScope(rowProg, rowRepo, target.prog, target.repo)) return false
+        return true
+      })
       if (!candidate) continue
       const [nextId] = candidate
-      const nextName = db.prepare('SELECT name FROM members WHERE id=?').get(nextId)?.name ?? nextId
       const actor = { role:'monitor', name:'1-minute review monitor' }
       const prior = db.prepare('SELECT status,assignee,evidence FROM cards WHERE workspace=? AND id=?').get(workspace, row.id)
-      const evidence = appendEvidenceLine(prior.evidence, `reassigned review to ${nextName} by ${actor.name}`)
       try {
         const updated = changeCard(db, workspace, actor, 'PATCH', row.id,
-          { revision: row.revision, assignee: nextId, evidence }, null, now)
+          { revision: row.revision, assignee: nextId }, null, now)
         syncCardWatchEvents(workspace, actor, 'PATCH', prior, updated, now)
         claimed.add(nextId)
         changed = true

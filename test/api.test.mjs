@@ -7008,14 +7008,77 @@ test('hard blocker, rework, coordinator overdue-review gates, idle coordinator-r
   assert.equal((await patch(lead,coordReview,{status:'done'})).status,200)
   assert.equal((await patch(lead,readyB,{status:'done'})).status,200)
 
-  // 5. Stalled explicit review assignment (>=20m without verdict) is auto-reassigned by monitorWorkspace to an available eligible reviewer.
-  const stalledRev = await add({title:'Stalled explicit',status:'review',assignee:workerA.id,commit:'444ddd4'})
+  // 5. Stalled explicit review assignment (>=20m without verdict) on an evidence-only (commitless) card
+  //    is auto-reassigned without mutating evidence or card_authors so the new reviewer can approve independently.
+  const stalledRev = await add({title:'Stalled commitless explicit',status:'review',assignee:workerA.id,evidence:'Verified output evidence'})
   const assignedB = (await patch(lead,stalledRev,{assignee:workerB.id})).data
   db.prepare('UPDATE card_changes SET at=? WHERE card=?').run(Date.now()-21*60_000,stalledRev.id)
   t.mock.timers.tick(60_000)
   const afterReassign = (await state(lead)).cards.find(c=>c.id===stalledRev.id)
   assert.equal(afterReassign.assignee,workerC.id)
   assert.equal(afterReassign.revision,assignedB.revision+1)
+  assert.equal((await send('GET','/cards/'+stalledRev.id,lead)).data.evidence,'Verified output evidence')
+  const authorsAfterReassign = db.prepare('SELECT actor FROM card_authors WHERE card=?').all(stalledRev.id).map(r=>r.actor)
+  assert.equal(authorsAfterReassign.includes(workerC.id),false)
+  const approvedByC = await send('POST','/cards/'+stalledRev.id+'/reviews',{...workerC,body:{revision:afterReassign.revision,verdict:'approved',checks:'Checked commitless evidence'}})
+  assert.equal(approvedByC.status,201)
+  assert.equal(approvedByC.data.independent,true)
+  assert.equal((await patch(lead,afterReassign,{status:'done'})).status,200)
+
+  // 6. Unknown-host (identity=null) and different-host peers are NEVER auto-routed (even with no ready work)
+  //    and NEVER auto-reassigned by reassignStalledReviews; blocked/rework/scope-mismatched members are excluded too.
+  const legacyNull = await enroll(cookie,'LegacyNull')
+  const otherHost = await enroll(cookie,'OtherHost')
+  db.prepare('UPDATE members SET identity=NULL WHERE id=?').run(legacyNull.id)
+  db.prepare('UPDATE members SET identity=? WHERE id=?').run(JSON.stringify({host:'other-box',harness:'CLI',hint:'other'}),otherHost.id)
+  const leadRev2 = await add({title:'Lead change host-scoped',status:'review',assignee:lead.id,commit:'555eee5'})
+  assert.equal((await state(legacyNull)).memberGuard.issues.some(i=>i.cardId===leadRev2.id),false)
+  assert.equal((await state(otherHost)).memberGuard.issues.some(i=>i.cardId===leadRev2.id),false)
+  assert.equal((await state(workerC)).memberGuard.issues.find(i=>i.action==='workCard')?.cardId,leadRev2.id)
+  // Give workerC an active changes_requested rework card: workerC must route ONLY to rework, never simultaneously to leadRev2.
+  const reworkC = await add({title:'WorkerC rework',status:'review',assignee:workerC.id,commit:'666fff6'})
+  assert.equal((await send('POST','/cards/'+reworkC.id+'/reviews',{...workerB,body:{revision:reworkC.revision,verdict:'changes_requested',checks:'Fix edge case'}})).status,201)
+  const guardC = (await state(workerC)).memberGuard.issues.filter(i=>i.action==='workCard').map(i=>i.cardId)
+  assert.deepEqual(guardC,[reworkC.id])
+  // Stalled explicit review must NOT reassign to blocked/rework workerC, null-host legacyNull, or different-host otherHost.
+  const stalledBlocked = await add({title:'Stalled blocked-check',status:'review',assignee:workerA.id,commit:'7770007'})
+  const assignedB2 = (await patch(lead,stalledBlocked,{assignee:workerB.id})).data
+  db.prepare('UPDATE card_changes SET at=? WHERE card=?').run(Date.now()-21*60_000,stalledBlocked.id)
+  t.mock.timers.tick(60_000)
+  assert.equal((await state(lead)).cards.find(c=>c.id===stalledBlocked.id).assignee,workerB.id)
+  // Clear workerC rework, then give workerC an unheld blocked card: blocked workerC is also excluded from both routing and reassignment.
+  assert.equal((await patch(lead,reworkC,{status:'done'})).status,200)
+  const blockedC = await add({title:'WorkerC blocked',status:'blocked',assignee:workerC.id})
+  assert.deepEqual((await state(workerC)).memberGuard.issues.filter(i=>i.action==='workCard').map(i=>i.cardId),[blockedC.id])
+  t.mock.timers.tick(60_000)
+  assert.equal((await state(lead)).cards.find(c=>c.id===stalledBlocked.id).assignee,workerB.id)
+  // Clear workerC blocked card, then give workerC ready work in repo-b while stalledBlocked is in repo-a: scope mismatch prevents reassignment.
+  assert.equal((await patch(lead,blockedC,{status:'done'})).status,200)
+  db.prepare('CREATE TABLE IF NOT EXISTS card_sources(card TEXT PRIMARY KEY, repository TEXT NOT NULL)').run()
+  const readyCRepoB = await add({title:'WorkerC repo-b',status:'ready',assignee:workerC.id})
+  db.prepare('INSERT OR REPLACE INTO card_sources(card,repository) VALUES(?,?)').run(stalledBlocked.id,'repo-a')
+  db.prepare('INSERT OR REPLACE INTO card_sources(card,repository) VALUES(?,?)').run(readyCRepoB.id,'repo-b')
+  t.mock.timers.tick(60_000)
+  assert.equal((await state(lead)).cards.find(c=>c.id===stalledBlocked.id).assignee,workerB.id)
+  // Once readyCRepoB is cleared, workerC is free on the same host and takes stalledBlocked, AND stalled coordinator-assigned reviews rescue too.
+  assert.equal((await patch(lead,readyCRepoB,{status:'done'})).status,200)
+  t.mock.timers.tick(60_000)
+  const afterScopeFree = (await state(lead)).cards.find(c=>c.id===stalledBlocked.id)
+  assert.equal(afterScopeFree.assignee,workerC.id)
+  assert.equal(afterScopeFree.revision,assignedB2.revision+1)
+  assert.equal((await patch(lead,afterScopeFree,{status:'done'})).status,200)
+  assert.equal((await patch(lead,leadRev2,{status:'done'})).status,200)
+  // Coordinator-assigned non-author review stalled >=20m rescues to an idle same-host peer (never null-host or other-host).
+  const stalledCoordReady = await add({title:'Stalled on lead',status:'ready',assignee:workerA.id})
+  const stalledCoord = (await patch(workerA,stalledCoordReady,{status:'review',commit:'8881118'})).data
+  const assignedLead = (await patch(lead,stalledCoord,{assignee:lead.id})).data
+  db.prepare('UPDATE card_changes SET at=? WHERE card=?').run(Date.now()-21*60_000,stalledCoord.id)
+  t.mock.timers.tick(60_000)
+  const rescuedCoord = (await state(lead)).cards.find(c=>c.id===stalledCoord.id)
+  assert.ok([workerB.id,workerC.id].includes(rescuedCoord.assignee))
+  assert.equal(rescuedCoord.revision,assignedLead.revision+1)
+  const rescuer = rescuedCoord.assignee === workerB.id ? workerB : workerC
+  assert.equal((await send('POST','/cards/'+stalledCoord.id+'/reviews',{...rescuer,body:{revision:rescuedCoord.revision,verdict:'approved',checks:'Rescued review verified'}})).status,201)
 })
 
 test('coordinator notes on assigned work preserve independent review of the submitted result', async t => {
