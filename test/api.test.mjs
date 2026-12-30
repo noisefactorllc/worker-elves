@@ -6811,6 +6811,28 @@ test('immediate review routing spreads cards across members, gates ready-to-work
   const oGuardB = (await state(revB)).memberGuard
   assert.equal(oGuardA.issues.find(i=>i.action==='workCard')?.cardId,overlap2.id)
   assert.equal(oGuardB.issues.find(i=>i.action==='workCard')?.cardId,overlap1.id)
+  // Review both overlap cards so parked/cross-scope non-blocking tests start cleanly.
+  assert.equal((await send('POST','/cards/'+overlap1.id+'/reviews',{...revB,body:{revision:overlap1.revision,verdict:'approved',checks:'OK'}})).status,201)
+  assert.equal((await send('POST','/cards/'+overlap2.id+'/reviews',{...revA,body:{revision:overlap2.revision,verdict:'approved',checks:'OK'}})).status,201)
+  // Parked unassigned, coordinator-owned, drained-member, and cross-program review cards never deadlock active members.
+  const unassignedParked = await add({title:'Parked legacy',status:'review',assignee:author.id,commit:'8888881'})
+  await patch(lead,unassignedParked,{assignee:''})
+  await add({title:'Coordinator prep',status:'review',assignee:lead.id,commit:'8888882'})
+  await add({title:'Drained peer',status:'review',assignee:revC.id,commit:'8888883'})
+  const otherProg = await add({title:'Other program review',status:'review',assignee:author.id,commit:'8888884'})
+  db.prepare('INSERT OR REPLACE INTO card_programs(card,name) VALUES(?,?)').run(otherProg.id,'other-product')
+  const freshWork = await add({title:'In-scope work',status:'ready',assignee:revA.id})
+  const startedInScope = await patch(lead,freshWork,{status:'working'})
+  assert.equal(startedInScope.status,200)
+  assert.equal((await patch(lead,startedInScope.data,{status:'done'})).status,200)
+  // Explicitly assigning a parked card to an independent reviewer DOES route and gate that reviewer until reviewed.
+  const explicitCard = (await patch(lead,unassignedParked,{revision:unassignedParked.revision+1,assignee:revA.id})).data
+  assert.equal((await state(revA)).memberGuard.issues.find(i=>i.action==='workCard')?.cardId,explicitCard.id)
+  const blockedExplicit = await send('POST','/cards',{...lead,body:{title:'Blocked by explicit review',status:'working',assignee:revA.id}})
+  assert.equal(blockedExplicit.status,409)
+  assert.match(blockedExplicit.data.error,new RegExp(`Review waiting card ${explicitCard.id}`))
+  assert.equal((await send('POST','/cards/'+explicitCard.id+'/reviews',{...revA,body:{revision:explicitCard.revision,verdict:'approved',checks:'Reviewed'}})).status,201)
+  assert.equal((await send('POST','/cards',{...lead,body:{title:'Unblocked after explicit review',status:'working',assignee:revA.id}})).status,201)
   // Ensure owner state remains valid.
   assert.equal((await state(owner)).criticalBlocked.length,0)
 })

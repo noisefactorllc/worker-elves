@@ -1796,25 +1796,38 @@ function webLink(value) {
   if (!url.username && !url.password && url.href.length <= 2048) return url.href
 }
 
-function pendingReviewForMember(db, workspace, memberId, now) {
+function pendingReviewForMember(db, workspace, memberId, now, targetCard) {
   const rows = db.prepare(`SELECT c.id, c.revision, c.assignee, c."commit", c.evidence, c.description,
-    (p.card IS NOT NULL) AS reviewRequired,
+    (p.card IS NOT NULL) AS reviewRequired, cp.name AS program,
     (SELECT at FROM card_changes ch WHERE ch.card=c.id AND ch.status='review' ORDER BY id DESC LIMIT 1) AS since
     FROM cards c LEFT JOIN card_review_policy p ON p.card=c.id
+    LEFT JOIN card_programs cp ON cp.card=c.id
     WHERE c.workspace=? AND c.status='review'
       AND (c."commit"<>'' OR c.evidence<>'')
       AND NOT EXISTS (SELECT 1 FROM card_holds h WHERE h.card=c.id)
-    ORDER BY since, c.rowid`).all(workspace)
+    ORDER BY CASE WHEN c.assignee=? THEN 0 ELSE 1 END, since, c.rowid`).all(workspace, memberId)
   if (!rows.length) return null
-  const cloudMembers = new Set(db.prepare("SELECT id FROM members WHERE workspace=? AND role='cloud'")
-    .all(workspace).map(m => m.id))
+  const activeMembers = new Set(db.prepare(`SELECT m.id FROM members m
+    WHERE m.workspace=? AND m.role='member'
+      AND NOT EXISTS (SELECT 1 FROM drains d WHERE d.member=m.id)`).all(workspace).map(m => m.id))
+  const hasSources = Boolean(db.prepare("SELECT 1 FROM sqlite_master WHERE type='table' AND name='card_sources'").get())
+  const sourceOf = hasSources ? db.prepare('SELECT repository FROM card_sources WHERE card=?') : null
+  const targetRepo = sourceOf && targetCard?.id ? (sourceOf.get(targetCard.id)?.repository ?? '') : ''
+  const targetProg = targetCard?.program || ''
   for (const row of rows) {
-    const critical = row.since === null || now - row.since >= hour
-    if (!critical && (row.assignee === cloudGroup || cloudMembers.has(row.assignee))) continue
-    if (row.assignee === memberId) continue
+    const explicit = row.assignee === memberId
+    if (!explicit && !activeMembers.has(row.assignee)) continue
     const { authors, state, items } = loadCardReviews(db, workspace, { ...row, reviewRequired: Boolean(row.reviewRequired) })
     if (!authors.size || authors.has(memberId) || items.length >= maxReviewsPerCard) continue
     if (state === 'approved' || state === 'changes_requested') continue
+    if (!explicit) {
+      const rowProg = row.program || ''
+      if ((rowProg || targetProg) && rowProg !== targetProg) continue
+      if (sourceOf) {
+        const rowRepo = sourceOf.get(row.id)?.repository ?? ''
+        if ((rowRepo || targetRepo) && rowRepo !== targetRepo) continue
+      }
+    }
     return row
   }
   return null
@@ -2104,7 +2117,7 @@ function changeCard(db, workspace, actor, method, id, input, url, now = Date.now
     (actor.role === 'member' || actor.role === 'coordinator')
   if (startingMemberWork && !db.prepare('SELECT 1 FROM drains WHERE member=?').get(card.assignee) &&
       !(existing?.status === 'review' && loadCardReviews(db, workspace, existing).state === 'changes_requested')) {
-    const waiting = pendingReviewForMember(db, workspace, card.assignee, now)
+    const waiting = pendingReviewForMember(db, workspace, card.assignee, now, { id: existing?.id ?? '', program })
     if (waiting) {
       throw new Problem(409,
         `Review waiting card ${waiting.id} (revision ${waiting.revision}) first before starting new work. Run node elf.mjs card ${waiting.id} and node elf.mjs review ${waiting.id}.`)
@@ -3579,7 +3592,9 @@ export function createApi({ dbPath, origin, basePath, trustProxy = false, client
     const byId = new Map(cards.map(c=>[c.id,c]))
     const roster = activeReviewers(workspace, now)
     const working = new Set(db.prepare("SELECT DISTINCT assignee FROM cards WHERE workspace=? AND status='working'").all(workspace).map(c=>c.assignee))
-    const cloudMembers = new Set(db.prepare("SELECT id FROM members WHERE workspace=? AND role='cloud'").all(workspace).map(m=>m.id))
+    const activeMembers = new Set(db.prepare(`SELECT m.id FROM members m
+      WHERE m.workspace=? AND m.role='member'
+        AND NOT EXISTS (SELECT 1 FROM drains d WHERE d.member=m.id)`).all(workspace).map(m=>m.id))
     const authors = db.prepare('SELECT actor FROM card_authors WHERE card=?')
     const reviewQueue = []
     for (const {id,since} of transitions) {
@@ -3599,11 +3614,13 @@ export function createApi({ dbPath, origin, basePath, trustProxy = false, client
       fsm.reviews.push({id,reviewSince:since,state:critical ? 'critical_review' : 'review_pending'})
       if (approved || card.review?.state === 'changes_requested' || !(card.commit || card.evidence) ||
           (card.review?.count ?? 0) >= maxReviewsPerCard) continue
-      if (!critical && (card.assignee === cloudGroup || cloudMembers.has(card.assignee))) continue
+      if (!activeMembers.has(card.assignee)) continue
       const writers = new Set(authors.all(id).map(a=>a.actor))
       if (!writers.size) continue
+      const explicitReviewer = !writers.has(card.assignee)
       const eligibleMembers = reviewCandidates(card,writers,roster).eligible
-        .filter(member => member.role === 'member' && !working.has(member.id) && member.id !== card.assignee)
+        .filter(member => member.role === 'member' && !working.has(member.id) &&
+          (explicitReviewer ? member.id === card.assignee : member.id !== card.assignee))
       if (eligibleMembers.length) reviewQueue.push({id,eligibleMembers})
     }
     // Maximum bipartite matching (oldest review cards first) so flexible cards yield to constrained cards.
