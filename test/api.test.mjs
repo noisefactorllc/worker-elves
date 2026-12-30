@@ -6803,6 +6803,8 @@ test('immediate review routing spreads cards across members, gates ready-to-work
   readyC = (await patch(revC,readyC,{status:'working'})).data
   assert.equal(readyC.status,'working')
   // Overlapping eligibility: oldest eligible for [revA, revB], second eligible for [revA] only -> B takes oldest, A takes second.
+  const drainedPeerCard = await add({title:'Drained peer',status:'review',assignee:revC.id,commit:'8888883'})
+  assert.equal(drainedPeerCard.assignee,revC.id)
   const overlap1 = await add({title:'Overlap oldest',status:'review',assignee:author.id,commit:'4444444'})
   const overlap2 = await add({title:'Overlap constrained',status:'review',assignee:revB.id,commit:'5555555'})
   assert.equal((await patch(revA,readyA,{status:'ready'})).status,200)
@@ -6811,28 +6813,57 @@ test('immediate review routing spreads cards across members, gates ready-to-work
   const oGuardB = (await state(revB)).memberGuard
   assert.equal(oGuardA.issues.find(i=>i.action==='workCard')?.cardId,overlap2.id)
   assert.equal(oGuardB.issues.find(i=>i.action==='workCard')?.cardId,overlap1.id)
-  // Review both overlap cards so parked/cross-scope non-blocking tests start cleanly.
+  // Review both overlap cards and close revA's earlier unscoped readyA so parked/cross-scope non-blocking tests start cleanly.
   assert.equal((await send('POST','/cards/'+overlap1.id+'/reviews',{...revB,body:{revision:overlap1.revision,verdict:'approved',checks:'OK'}})).status,201)
   assert.equal((await send('POST','/cards/'+overlap2.id+'/reviews',{...revA,body:{revision:overlap2.revision,verdict:'approved',checks:'OK'}})).status,201)
-  // Parked unassigned, coordinator-owned, drained-member, and cross-program review cards never deadlock active members.
+  assert.equal((await patch(lead,readyA,{revision:readyA.revision+1,status:'done'})).status,200)
+  // Parked unassigned, coordinator-owned, drained-member, offline-member, cross-program, and cross-repo review cards never deadlock or misroute active members.
   const unassignedParked = await add({title:'Parked legacy',status:'review',assignee:author.id,commit:'8888881'})
-  await patch(lead,unassignedParked,{assignee:''})
-  await add({title:'Coordinator prep',status:'review',assignee:lead.id,commit:'8888882'})
-  await add({title:'Drained peer',status:'review',assignee:revC.id,commit:'8888883'})
+  assert.equal((await patch(lead,unassignedParked,{assignee:''})).status,200)
+  const coordPrep = await add({title:'Coordinator prep',status:'review',assignee:lead.id,commit:'8888882'})
+  assert.equal(coordPrep.assignee,lead.id)
+  const offlinePeer = await enroll(cookie,'OfflinePeer')
+  const offlineCard = await add({title:'Offline peer card',status:'review',assignee:offlinePeer.id,commit:'8888885'})
+  assert.equal(offlineCard.assignee,offlinePeer.id)
+  db.prepare('UPDATE members SET lastSeen=?,lastRead=?,lastWatch=? WHERE id=?').run(Date.now()-20*60_000,Date.now()-20*60_000,Date.now()-20*60_000,offlinePeer.id)
   const otherProg = await add({title:'Other program review',status:'review',assignee:author.id,commit:'8888884'})
   db.prepare('INSERT OR REPLACE INTO card_programs(card,name) VALUES(?,?)').run(otherProg.id,'other-product')
+  db.exec('CREATE TABLE IF NOT EXISTS card_sources(card TEXT PRIMARY KEY, repository TEXT)')
+  const repoBReview = await add({title:'Repo B review',status:'review',assignee:author.id,commit:'8888886'})
+  db.prepare('INSERT OR REPLACE INTO card_sources(card,repository) VALUES(?,?)').run(repoBReview.id,'repo-b')
   const freshWork = await add({title:'In-scope work',status:'ready',assignee:revA.id})
+  db.prepare('INSERT OR REPLACE INTO card_sources(card,repository) VALUES(?,?)').run(freshWork.id,'repo-a')
+  // memberGuard routes revA to own ready repo-a card (NOT cross-program otherProg or cross-repo repoBReview).
+  assert.equal((await state(revA)).memberGuard.issues.find(i=>i.action==='workCard')?.cardId,freshWork.id)
+  // Cross-repo repo-b review does NOT block starting repo-a freshWork, while same-repo repo-a review DOES block it.
   const startedInScope = await patch(lead,freshWork,{status:'working'})
   assert.equal(startedInScope.status,200)
   assert.equal((await patch(lead,startedInScope.data,{status:'done'})).status,200)
-  // Explicitly assigning a parked card to an independent reviewer DOES route and gate that reviewer until reviewed.
+  const repoAReview = await add({title:'Repo A review',status:'review',assignee:author.id,commit:'8888887'})
+  db.prepare('INSERT OR REPLACE INTO card_sources(card,repository) VALUES(?,?)').run(repoAReview.id,'repo-a')
+  const freshWorkA2 = await add({title:'Repo A work 2',status:'ready',assignee:revA.id})
+  db.prepare('INSERT OR REPLACE INTO card_sources(card,repository) VALUES(?,?)').run(freshWorkA2.id,'repo-a')
+  assert.equal((await state(revA)).memberGuard.issues.find(i=>i.action==='workCard')?.cardId,repoAReview.id)
+  assert.equal((await patch(lead,freshWorkA2,{status:'working'})).status,409)
+  assert.equal((await send('POST','/cards/'+repoAReview.id+'/reviews',{...revA,body:{revision:repoAReview.revision,verdict:'approved',checks:'OK'}})).status,201)
+  assert.equal((await patch(lead,freshWorkA2,{status:'done'})).status,200)
+  // Explicitly assigning a parked card to revA routes and gates ONLY revA (NOT revB!).
   const explicitCard = (await patch(lead,unassignedParked,{revision:unassignedParked.revision+1,assignee:revA.id})).data
   assert.equal((await state(revA)).memberGuard.issues.find(i=>i.action==='workCard')?.cardId,explicitCard.id)
   const blockedExplicit = await send('POST','/cards',{...lead,body:{title:'Blocked by explicit review',status:'working',assignee:revA.id}})
   assert.equal(blockedExplicit.status,409)
   assert.match(blockedExplicit.data.error,new RegExp(`Review waiting card ${explicitCard.id}`))
+  const revBReady = await add({title:'RevB unaffected by revA explicit',status:'ready',assignee:revB.id})
+  db.prepare('INSERT OR REPLACE INTO card_sources(card,repository) VALUES(?,?)').run(revBReady.id,'repo-a')
+  const revBStart = await patch(lead,revBReady,{status:'working'})
+  assert.equal(revBStart.status,200)
+  assert.equal((await patch(lead,revBStart.data,{status:'done'})).status,200)
   assert.equal((await send('POST','/cards/'+explicitCard.id+'/reviews',{...revA,body:{revision:explicitCard.revision,verdict:'approved',checks:'Reviewed'}})).status,201)
   assert.equal((await send('POST','/cards',{...lead,body:{title:'Unblocked after explicit review',status:'working',assignee:revA.id}})).status,201)
+  // All-author fallback in reviewCandidates never routes a card writer to review their own authored card.
+  const coauthored = await add({title:'Coauthored fallback',status:'review',assignee:author.id,commit:'8888888'})
+  for (const m of [revA,revB,lead]) db.prepare('INSERT OR IGNORE INTO card_authors(card,actor) VALUES(?,?)').run(coauthored.id,m.id)
+  assert.equal((await state(revB)).memberGuard.issues.some(i=>i.cardId===coauthored.id),false)
   // Ensure owner state remains valid.
   assert.equal((await state(owner)).criticalBlocked.length,0)
 })

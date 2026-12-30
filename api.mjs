@@ -1796,6 +1796,24 @@ function webLink(value) {
   if (!url.username && !url.password && url.href.length <= 2048) return url.href
 }
 
+function activeLocalMembers(db, workspace, now) {
+  return new Set(db.prepare(`SELECT m.id FROM current_members m
+    WHERE m.workspace=? AND m.role='member' AND ${lastContact}>=?
+      AND NOT EXISTS (SELECT 1 FROM drains d WHERE d.member=m.id)`).all(workspace, now - 15 * minute).map(m => m.id))
+}
+
+function cardSourceLookup(db) {
+  if (!db.prepare("SELECT 1 FROM sqlite_master WHERE type='table' AND name='card_sources'").get()) return null
+  const stmt = db.prepare('SELECT repository FROM card_sources WHERE card=?')
+  return cardId => (cardId ? (stmt.get(cardId)?.repository ?? '') : '')
+}
+
+function sameReviewScope(rowProg, rowRepo, targetProg, targetRepo) {
+  if ((rowProg || targetProg) && rowProg !== targetProg) return false
+  if ((rowRepo || targetRepo) && rowRepo !== targetRepo) return false
+  return true
+}
+
 function pendingReviewForMember(db, workspace, memberId, now, targetCard) {
   const rows = db.prepare(`SELECT c.id, c.revision, c.assignee, c."commit", c.evidence, c.description,
     (p.card IS NOT NULL) AS reviewRequired, cp.name AS program,
@@ -1807,12 +1825,9 @@ function pendingReviewForMember(db, workspace, memberId, now, targetCard) {
       AND NOT EXISTS (SELECT 1 FROM card_holds h WHERE h.card=c.id)
     ORDER BY CASE WHEN c.assignee=? THEN 0 ELSE 1 END, since, c.rowid`).all(workspace, memberId)
   if (!rows.length) return null
-  const activeMembers = new Set(db.prepare(`SELECT m.id FROM members m
-    WHERE m.workspace=? AND m.role='member'
-      AND NOT EXISTS (SELECT 1 FROM drains d WHERE d.member=m.id)`).all(workspace).map(m => m.id))
-  const hasSources = Boolean(db.prepare("SELECT 1 FROM sqlite_master WHERE type='table' AND name='card_sources'").get())
-  const sourceOf = hasSources ? db.prepare('SELECT repository FROM card_sources WHERE card=?') : null
-  const targetRepo = sourceOf && targetCard?.id ? (sourceOf.get(targetCard.id)?.repository ?? '') : ''
+  const activeMembers = activeLocalMembers(db, workspace, now)
+  const sourceOf = cardSourceLookup(db)
+  const targetRepo = sourceOf ? sourceOf(targetCard?.id) : ''
   const targetProg = targetCard?.program || ''
   for (const row of rows) {
     const explicit = row.assignee === memberId
@@ -1821,12 +1836,8 @@ function pendingReviewForMember(db, workspace, memberId, now, targetCard) {
     if (!authors.size || authors.has(memberId) || items.length >= maxReviewsPerCard) continue
     if (state === 'approved' || state === 'changes_requested') continue
     if (!explicit) {
-      const rowProg = row.program || ''
-      if ((rowProg || targetProg) && rowProg !== targetProg) continue
-      if (sourceOf) {
-        const rowRepo = sourceOf.get(row.id)?.repository ?? ''
-        if ((rowRepo || targetRepo) && rowRepo !== targetRepo) continue
-      }
+      if (!authors.has(row.assignee)) continue
+      if (!sameReviewScope(row.program || '', sourceOf ? sourceOf(row.id) : '', targetProg, targetRepo)) continue
     }
     return row
   }
@@ -3592,9 +3603,17 @@ export function createApi({ dbPath, origin, basePath, trustProxy = false, client
     const byId = new Map(cards.map(c=>[c.id,c]))
     const roster = activeReviewers(workspace, now)
     const working = new Set(db.prepare("SELECT DISTINCT assignee FROM cards WHERE workspace=? AND status='working'").all(workspace).map(c=>c.assignee))
-    const activeMembers = new Set(db.prepare(`SELECT m.id FROM members m
-      WHERE m.workspace=? AND m.role='member'
-        AND NOT EXISTS (SELECT 1 FROM drains d WHERE d.member=m.id)`).all(workspace).map(m=>m.id))
+    const activeMembers = activeLocalMembers(db, workspace, now)
+    const sourceOf = cardSourceLookup(db)
+    const readyScopeByMember = new Map()
+    for (const r of db.prepare(`SELECT c.id, c.assignee, cp.name AS program
+      FROM cards c LEFT JOIN card_programs cp ON cp.card=c.id
+      WHERE c.workspace=? AND c.status='ready' AND c.assignee<>'' AND ${readyEligible}
+      ORDER BY c.rowid`).all(workspace)) {
+      if (!readyScopeByMember.has(r.assignee)) {
+        readyScopeByMember.set(r.assignee, { prog: r.program || '', repo: sourceOf ? sourceOf(r.id) : '' })
+      }
+    }
     const authors = db.prepare('SELECT actor FROM card_authors WHERE card=?')
     const reviewQueue = []
     for (const {id,since} of transitions) {
@@ -3618,9 +3637,16 @@ export function createApi({ dbPath, origin, basePath, trustProxy = false, client
       const writers = new Set(authors.all(id).map(a=>a.actor))
       if (!writers.size) continue
       const explicitReviewer = !writers.has(card.assignee)
-      const eligibleMembers = reviewCandidates(card,writers,roster).eligible
-        .filter(member => member.role === 'member' && !working.has(member.id) &&
-          (explicitReviewer ? member.id === card.assignee : member.id !== card.assignee))
+      const cardProg = card.program || ''
+      const cardRepo = sourceOf ? sourceOf(id) : ''
+      const eligibleMembers = reviewCandidates(card,writers,roster).eligible.filter(member => {
+        if (member.role !== 'member' || working.has(member.id) || writers.has(member.id)) return false
+        if (explicitReviewer) return member.id === card.assignee
+        if (member.id === card.assignee) return false
+        const target = readyScopeByMember.get(member.id)
+        if (target && !sameReviewScope(cardProg, cardRepo, target.prog, target.repo)) return false
+        return true
+      })
       if (eligibleMembers.length) reviewQueue.push({id,eligibleMembers})
     }
     // Maximum bipartite matching (oldest review cards first) so flexible cards yield to constrained cards.
