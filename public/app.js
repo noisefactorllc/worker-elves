@@ -705,12 +705,21 @@ function workStatus(m) {
   }
   return `<div class="activity">${statusBadge(state)}</div>`
 }
-function enforceTaskInvariant(state) {
-  const cards = Array.isArray(state?.cards) ? state.cards.filter(c=>c && c.id && c.title) : []
+function enforceTaskInvariant(state, m) {
+  const liveCards = Array.isArray(workspace?.cards) ? workspace.cards : []
+  const byId = new Map(liveCards.filter(c=>c && c.id && c.title).map(c=>[c.id,c]))
+  const cards = Array.isArray(state?.cards)
+    ? state.cards.map(c => c?.id ? byId.get(c.id) : null).filter(Boolean)
+    : []
   const taskTitle = typeof state?.task?.title === 'string' ? state.task.title.trim() : ''
   const isWorking = state?.tone === 'working' || /^working$/i.test(String(state?.label || '').trim())
-  if (isWorking && !cards.some(c=>c.status==='working')) {
-    return { label:'Recovering', tone:'blocked', cards:[] }
+  if (isWorking) {
+    const validWorking = cards.filter(c => c.status === 'working' && (!m || c.assignee === m.id))
+    if (!validWorking.length) return { label:'Recovering', tone:'blocked', cards:[] }
+    const normalized = { ...state, cards: validWorking }
+    if (taskTitle) normalized.task = { ...state.task, title:taskTitle }
+    else delete normalized.task
+    return normalized
   }
   if (!state) return state
   const normalized = { ...state, cards }
@@ -721,7 +730,7 @@ function enforceTaskInvariant(state) {
 function agentState(m) {
   if (m.rotation) return { label:rotationLabel(m), tone:'', cards:[] }
   const custom = extension?.agentState?.(m)
-  if (custom) return enforceTaskInvariant(custom)
+  if (custom) return enforceTaskInvariant(custom, m)
   const cards = workspace.cards.filter(c=>c.assignee===m.id && c.id && c.title)
   const working = cards.filter(c=>c.status==='working')
   if (working.length) return { label:'Working', tone:'working', cards:working }
@@ -734,8 +743,7 @@ function agentState(m) {
   const reviewing = workspace.fsm?.workers?.find(w=>w.id===m.id && w.state==='reviewing')
   if (reviewing) {
     const target = reviewing.cardId ? workspace.cards.find(c=>c.id===reviewing.cardId && c.id && c.title) : null
-    const reviewCards = target && !pending.some(c=>c.id===target.id) ? [target, ...pending] : pending
-    return { label:'Reviewing', tone:'review', cards:reviewCards }
+    return { label:'Reviewing', tone:'review', cards: target ? [target] : [] }
   }
   return { label:'Idle', tone:'', cards:pending }
 }
@@ -747,7 +755,9 @@ function agentOverview() {
   const members = workspace.members.filter(m => !m.coordinationOnly && (isMember(m) || m.role === 'cloud'))
   const entries = members.map(m => ({ m, state: agentState(m) }))
   if (!members.length) return ''
-  const needsAttention = entries.some(e => e.state.cards.some(c=>c.status==='blocked'))
+  const memberIds = new Set(members.map(m => m.id))
+  const needsAttention = entries.some(e => e.state.cards.some(c=>c.status==='blocked')) ||
+    workspace.cards.some(c => c.status === 'blocked' && memberIds.has(c.assignee))
   const hasTask = e => Boolean(e.state.cards.length || e.state.task?.title)
   const active = entries.filter(hasTask)
   const idle = entries.filter(e => !hasTask(e))

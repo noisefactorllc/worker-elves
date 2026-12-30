@@ -5189,14 +5189,40 @@ test('workshop UI shows subtle workshop ID in Workshop tab and Settings dialog w
     const reviewOverview = await page.eval(`document.querySelector('.overview-agent[data-member="${mem.id}"]').textContent`)
     assert.match(reviewOverview, /Reviewing.*Audit parser bounds/s)
 
-    // Working with only a non-working card or task object is still rejected into Recovering; local fsm reviewing shows exact card title.
-    testStates = { [mem.id]: { label: 'working', tone: 'working', cards: [card], task: { id: card.id, title: card.title } } }
+    // Working with a stale/absent card or another member's working card is rejected into Recovering.
+    testStates = { [mem.id]: { label: 'Working', tone: 'working', cards: [{ id: 'gone', title: 'stale', status: 'working' }] } }
     await page.eval('window.dispatchEvent(new Event("visibilitychange"))')
     await page.waitFor(`document.querySelector('.overview-agent[data-member="${mem.id}"] .status')?.textContent === 'Recovering'`)
     assert.doesNotMatch(await page.eval(`document.querySelector('.overview-agent[data-member="${mem.id}"]').textContent`), /Working/i)
 
-    // Clear extension override and submit a real review card authored by Lead so local member Scout is matched via fsm.workers[].cardId.
+    const leadWorkRes = await fetch(root + '/api/cards', {
+      method: 'POST',
+      headers: { Authorization: 'Bearer ' + leadTok, 'Content-Type': 'application/json' },
+      body: JSON.stringify({ title: 'Lead active task', status: 'working', assignee: lead.id }),
+    })
+    assert.equal(leadWorkRes.status, 201)
+    const leadWork = await leadWorkRes.json()
+    testStates = { [mem.id]: { label: 'working', tone: 'working', cards: [leadWork], task: { id: leadWork.id, title: leadWork.title } } }
+    await page.eval('window.dispatchEvent(new Event("visibilitychange"))')
+    await page.waitFor(`document.querySelector('.overview-agent[data-member="${mem.id}"] .status')?.textContent === 'Recovering'`)
+    assert.doesNotMatch(await page.eval(`document.querySelector('.overview-agent[data-member="${mem.id}"]').textContent`), /Working/i)
+
+    // Local FSM reviewer who also has an own submitted review card shows ONLY the exact peer review card as Reviewing (never mislabeling own submission).
     testStates = {}
+    const ownWorkRes = await fetch(root + '/api/cards', {
+      method: 'POST',
+      headers: { Authorization: 'Bearer ' + leadTok, 'Content-Type': 'application/json' },
+      body: JSON.stringify({ title: 'My own submission', status: 'working', assignee: mem.id }),
+    })
+    assert.equal(ownWorkRes.status, 201)
+    const ownWork = await ownWorkRes.json()
+    const ownSubRes = await fetch(root + '/api/cards/' + ownWork.id, {
+      method: 'PATCH',
+      headers: { Authorization: 'Bearer ' + memTok, 'Content-Type': 'application/json' },
+      body: JSON.stringify({ revision: ownWork.revision, status: 'review', commit: '1112223', evidence: 'Own checks passed' }),
+    })
+    assert.equal(ownSubRes.status, 200)
+
     const peerCardRes = await fetch(root + '/api/cards', {
       method: 'POST',
       headers: { Authorization: 'Bearer ' + leadTok, 'Content-Type': 'application/json' },
@@ -5212,9 +5238,13 @@ test('workshop UI shows subtle workshop ID in Workshop tab and Settings dialog w
     assert.equal(subRes.status, 200)
     await page.eval('window.dispatchEvent(new Event("visibilitychange"))')
     await page.waitFor(`document.querySelector('.overview-agent[data-member="${mem.id}"] .status.review') && document.querySelector('.overview-agent[data-member="${mem.id}"]').textContent.includes('Verify local reviewer title')`)
+    const localRevOverview = await page.eval(`document.querySelector('.overview-agent[data-member="${mem.id}"]').textContent`)
+    assert.match(localRevOverview, /Reviewing.*Verify local reviewer title/s)
+    assert.doesNotMatch(localRevOverview, /My own submission/)
     await page.eval('document.querySelector(".tabs [data-action=team]").click()')
     await page.waitFor('document.querySelector(".agent .status.review")')
     const localRevTeam = await page.eval(`[...document.querySelectorAll(".agent")].find(el => el.querySelector("h3").textContent === "Scout").textContent`)
     assert.match(localRevTeam, /Reviewing.*Verify local reviewer title/s)
+    assert.doesNotMatch(localRevTeam, /My own submission/)
   })
 })

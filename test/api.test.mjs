@@ -10499,12 +10499,14 @@ test('idle monitor recovers orphan working cards to ready and fsm workers includ
   assert.equal(revWorker?.state, 'reviewing')
   assert.equal(revWorker?.cardId, reviewCard.id)
 
-  // 2. Seed two orphan working cards directly in SQLite (empty assignee and nonexistent member).
+  // 2. Seed three orphan working cards directly in SQLite (empty assignee, cloud group, and nonexistent member).
   const db = new DatabaseSync(dbPath)
   t.after(() => db.close())
   const orphanEmpty = (await send('POST', '/cards', { ...lead, body: { title: 'Orphan unassigned work' } })).data
+  const orphanCloud = (await send('POST', '/cards', { ...lead, body: { title: 'Orphan cloud-group work' } })).data
   const orphanGhost = (await send('POST', '/cards', { ...lead, body: { title: 'Orphan missing member work' } })).data
   db.prepare("UPDATE cards SET status='working', assignee='' WHERE id=?").run(orphanEmpty.id)
+  db.prepare("UPDATE cards SET status='working', assignee='cloud' WHERE id=?").run(orphanCloud.id)
   db.prepare("UPDATE cards SET status='working', assignee='missing-member-id' WHERE id=?").run(orphanGhost.id)
 
   // Let author sit free past self-pull delay so 1-minute monitor recovers orphans AND assigns one on the same tick.
@@ -10512,17 +10514,20 @@ test('idle monitor recovers orphan working cards to ready and fsm workers includ
   clockOffset += 70_000
   t.mock.timers.tick(60_000)
 
-  const after = db.prepare('SELECT id, status, assignee, evidence FROM cards WHERE id IN (?, ?)').all(orphanEmpty.id, orphanGhost.id)
+  const after = db.prepare('SELECT id, status, assignee, evidence FROM cards WHERE id IN (?, ?, ?)').all(orphanEmpty.id, orphanCloud.id, orphanGhost.id)
   const byId = new Map(after.map(r => [r.id, r]))
   assert.equal(byId.get(orphanEmpty.id).status, 'ready')
   assert.match(byId.get(orphanEmpty.id).evidence, /Recovered from Working \(no assigned worker\) to Ready/)
+  assert.equal(byId.get(orphanCloud.id).status, 'ready')
+  assert.match(byId.get(orphanCloud.id).evidence, /Recovered from Working \(assigned to cloud group instead of a worker\) to Ready/)
   assert.equal(byId.get(orphanGhost.id).status, 'ready')
   assert.match(byId.get(orphanGhost.id).evidence, /Recovered from Working \(assigned member missing-member-id is missing\) to Ready/)
-  assert.ok([byId.get(orphanEmpty.id).assignee, byId.get(orphanGhost.id).assignee].includes(author.id),
+  assert.ok([byId.get(orphanEmpty.id).assignee, byId.get(orphanCloud.id).assignee, byId.get(orphanGhost.id).assignee].includes(author.id),
     'Idle member should be assigned one of the recovered cards on the same 1-minute tick')
 
   const events = db.prepare("SELECT card, kind, detail FROM idle_monitor_events WHERE workspace=? AND kind='orphan_working_recovered'").all(wsId)
-  assert.equal(events.length, 2)
+  assert.equal(events.length, 3)
   assert.ok(events.some(e => e.card === orphanEmpty.id))
+  assert.ok(events.some(e => e.card === orphanCloud.id))
   assert.ok(events.some(e => e.card === orphanGhost.id))
 })
