@@ -2831,7 +2831,8 @@ test('live activity on the dashboard', async t => {
     assert.equal(await page.eval('document.querySelector(".elf-reaction").getAttribute("aria-hidden")'), 'true')
     assert.equal(await page.eval('getComputedStyle(document.querySelector(".elf-reaction")).animationName'), 'none')
     assert.equal(await page.eval('document.querySelector("#live-updates").textContent'), 'Build dashboard: In review.')
-    assert.equal(await page.eval('document.querySelector(".overview .status").textContent'), 'Idle')
+    assert.equal(await page.eval(`document.querySelector('.overview-agent[data-member="${member}"] .status').textContent`), 'Idle')
+    assert.equal(await page.eval(`document.querySelector('.overview-agent[data-member="${member}"] .task-link')`), null)
     assert.equal(await page.eval('document.querySelector(".overview .status.critical, .overview .status svg, .overview [role=alert]")'), null)
     assert.equal(await page.eval('document.querySelector("#live-updates").getAttribute("aria-live")'), 'polite')
     assert.equal(await page.eval('document.querySelector(".live-line")'), null)
@@ -5525,5 +5526,108 @@ test('workshop UI shows subtle workshop ID in Workshop tab and Settings dialog w
     assert.doesNotMatch(await page.eval('document.querySelector("#starter-tickets").textContent'), /Verify fresh-clone setup/)
     await page.press('Escape')
     await page.waitFor('document.querySelector("#shade").hidden')
+  })
+
+  await t.test('idle workers holding eligible Ready or unheld Blocked cards render Recovering instead of Idle', async st => {
+    const extScript = `export default function ext(ctx) {
+      return {
+        panel() { return '' },
+        agentState(m) {
+          const override = ctx.workspace.cloud?.testStates?.[m.id]
+          if (override) return override
+        }
+      }
+    }`
+    let testStates = {}
+    const cloudFactory = () => ({ state() { return { testStates } } })
+    cloudFactory.presentation = ({ add }) => {
+      add('/extension.js', 'text/javascript; charset=utf-8', extScript)
+      return { link: '<button type="button" class="plain" data-extension hidden></button>' }
+    }
+    const { root } = await startApp(st, '/elves', cloudFactory)
+    const page = await browser.newPage(st)
+    const code = await createLiveWorkspace(page, root)
+    const leadTok = randomBytes(32).toString('base64url')
+    const memTok = randomBytes(32).toString('base64url')
+    const lead = await submitJoinRequest(root, code, 'Lead', leadTok)
+    const mem = await submitJoinRequest(root, code, 'IdleHolder', memTok)
+    const approve = async (req, role) => {
+      const init = JSON.stringify({ method: 'POST', headers: { 'Content-Type': 'application/json' }, body: JSON.stringify({ role, verification: req.verification }) })
+      assert.equal(await page.eval(`fetch('${root}/api/requests/${req.id}',${init}).then(r=>r.status)`), 200)
+    }
+    await approve(lead, 'coordinator')
+    await approve(mem, 'member')
+
+    // 1. Holding an eligible Ready card with zero Working cards renders Recovering (never Idle) with the card title.
+    const readyRes = await fetch(root + '/api/cards', {
+      method: 'POST',
+      headers: { Authorization: 'Bearer ' + leadTok, 'Content-Type': 'application/json' },
+      body: JSON.stringify({ title: 'Unstarted Ready card', status: 'ready', assignee: mem.id }),
+    })
+    assert.equal(readyRes.status, 201)
+    const readyCard = await readyRes.json()
+
+    await page.goto(root + '#home')
+    await page.goto(root + '#dashboard')
+    await page.waitFor(`document.querySelector('.overview-agent[data-member="${mem.id}"] .status')?.textContent === 'Recovering'`)
+    assert.equal(await page.eval(`document.querySelector('.overview-agent[data-member="${mem.id}"] .status').className`), 'status blocked')
+    const readyOverview = await page.eval(`document.querySelector('.overview-agent[data-member="${mem.id}"]').textContent`)
+    assert.match(readyOverview, /Recovering.*Unstarted Ready card/s)
+    assert.doesNotMatch(readyOverview, /\bIdle\b/)
+
+    await page.eval('document.querySelector(".tabs [data-action=team]").click()')
+    await page.waitFor('document.querySelector(".agent .status.blocked")')
+    const readyTeam = await page.eval(`[...document.querySelectorAll(".agent")].find(el => el.querySelector("h3").textContent === "IdleHolder").textContent`)
+    assert.match(readyTeam, /Recovering.*Unstarted Ready card/s)
+    assert.doesNotMatch(readyTeam, /\bIdle\b/)
+
+    // 2. Holding an unheld Blocked card (with zero Working cards) also renders Recovering (never Idle).
+    const blkRes = await fetch(root + '/api/cards/' + readyCard.id, {
+      method: 'PATCH',
+      headers: { Authorization: 'Bearer ' + leadTok, 'Content-Type': 'application/json' },
+      body: JSON.stringify({ revision: readyCard.revision, status: 'blocked', title: 'Unheld Blocked card' }),
+    })
+    assert.equal(blkRes.status, 200)
+    const blkCard = await blkRes.json()
+    await page.eval('document.querySelector(".tabs [data-action=board]").click()')
+    await page.eval('window.dispatchEvent(new Event("visibilitychange"))')
+    await page.waitFor(`document.querySelector('.overview-agent[data-member="${mem.id}"]')?.textContent.includes('Unheld Blocked card')`)
+    assert.equal(await page.eval(`document.querySelector('.overview-agent[data-member="${mem.id}"] .status').textContent`), 'Recovering')
+    assert.equal(await page.eval(`document.querySelector('.overview-agent[data-member="${mem.id}"] .status').className`), 'status blocked')
+
+    // 3. Extension returning Idle with an attached card or task.title is rejected into Recovering.
+    const doneRes = await fetch(root + '/api/cards/' + blkCard.id, {
+      method: 'PATCH',
+      headers: { Authorization: 'Bearer ' + leadTok, 'Content-Type': 'application/json' },
+      body: JSON.stringify({ revision: blkCard.revision, status: 'done' }),
+    })
+    assert.equal(doneRes.status, 200)
+    const extCardRes = await fetch(root + '/api/cards', {
+      method: 'POST',
+      headers: { Authorization: 'Bearer ' + leadTok, 'Content-Type': 'application/json' },
+      body: JSON.stringify({ title: 'Extension idle leak', status: 'ready', assignee: mem.id }),
+    })
+    const extCard = await extCardRes.json()
+    testStates = { [mem.id]: { label: 'Idle', tone: '', cards: [extCard] } }
+    await page.eval('window.dispatchEvent(new Event("visibilitychange"))')
+    await page.waitFor(`document.querySelector('.overview-agent[data-member="${mem.id}"] .status')?.textContent === 'Recovering'`)
+    assert.match(await page.eval(`document.querySelector('.overview-agent[data-member="${mem.id}"]').textContent`), /Extension idle leak/)
+
+    // Unassign extCard and test extension Idle with task.title only.
+    const unassignRes = await fetch(root + '/api/cards/' + extCard.id, {
+      method: 'PATCH',
+      headers: { Authorization: 'Bearer ' + leadTok, 'Content-Type': 'application/json' },
+      body: JSON.stringify({ revision: extCard.revision, assignee: '' }),
+    })
+    assert.equal(unassignRes.status, 200)
+    testStates = { [mem.id]: { label: 'Idle', tone: '', cards: [], task: { title: 'Orphan idle task' } } }
+    await page.eval('window.dispatchEvent(new Event("visibilitychange"))')
+    await page.waitFor(`document.querySelector('.overview-agent[data-member="${mem.id}"] .status')?.textContent === 'Recovering'`)
+
+    // 4. Genuine Idle worker (no Ready/Working/Blocked cards) renders compact Idle with zero cards attached.
+    testStates = {}
+    await page.eval('window.dispatchEvent(new Event("visibilitychange"))')
+    await page.waitFor(`document.querySelector('.overview-agent[data-member="${mem.id}"] .status')?.textContent === 'Idle'`)
+    assert.equal(await page.eval(`document.querySelector('.overview-agent[data-member="${mem.id}"] .task-link')`), null)
   })
 })

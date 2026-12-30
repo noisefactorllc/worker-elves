@@ -1415,7 +1415,7 @@ test('the guide tells the coordinator to use stages for a step that no status na
 })
 
 test('the guide gives the workshop working procedure for decisions, review, reports, shared machines and delegation', async () => {
-    const { guide } = await import('../guide.mjs')
+    const { guide, memberRoutine } = await import('../guide.mjs')
     const text = guide('https://example.org/office')
     const hosted = guide('https://example.org/office', 'Hosted workshops')
     assert.doesNotMatch(hosted, /Concierge/)
@@ -1481,6 +1481,8 @@ test('the guide gives the workshop working procedure for decisions, review, repo
     // Product-level ban on idle workers while approved work remains, alongside ban on busywork.
     assert.ok(text.includes('All workers must work: idle workers are banned while approved work remains.'))
     assert.ok(text.includes('All workers must work: idle workers are banned while approved board or roadmap work remains.'))
+    assert.ok(text.includes('Idle workers are banned from holding cards without starting them, and coordinators are banned from leaving non-paused workers untasked: force every non-paused worker to write, review, commit, and push continuously.'))
+    assert.ok(memberRoutine.includes('Idle workers are banned from holding cards (start any assigned Ready card immediately by setting it to working or the 1-minute monitor triggers recovery and reclaims it). Force yourself to write, review, commit, and push continuously while non-paused.'))
     assert.ok(text.includes('Meaningful tasks only: assign work that directly advances the user’s approved goal, and never invent busywork, unrelated work, or unrelated files to keep members occupied. Escalate to the owner when no approved work can be split.'))
     assert.ok(text.includes('Never invent work, and never add busywork, unrelated work, or unrelated files, exceed usage limits, or dismiss a request to clear the guard.'))
     assert.doesNotMatch(text, /\bcloud\b|\bhosted\b/i)

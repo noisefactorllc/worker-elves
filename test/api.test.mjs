@@ -10601,3 +10601,114 @@ test('zombie watch pollers ignoring unread messages for 15 minutes are rejected 
   assert.equal((await send('GET', '/messages?watch=1', zombie)).status, 200)
   assert.equal((await memberOf({ cookie }, zombie.id)).watching, true)
 })
+
+test('idle monitor recovers Ready cards from drained, stale, and persistent idle holders, prevents re-assignment loops, and tasks free peers immediately', async t => {
+  t.mock.timers.enable({ apis: ['Date', 'setInterval'], now: Date.now() })
+  const { send, workspace, enroll, dbPath } = await setup(t)
+  const cookie = await workspace()
+  const lead = await enroll(cookie, 'Lead', 'coordinator')
+  const holder = await enroll(cookie, 'Holder')
+  const drained = await enroll(cookie, 'Drained')
+  const offline = await enroll(cookie, 'Offline')
+  const state = async who => (await send('GET', '/state', who)).data
+  const wsId = (await state(lead)).workspaceId
+  const owner = { cookie, headers: { 'x-cohort-id': wsId } }
+  const add = async (body, actor = lead) => (await send('POST', '/cards', { ...actor, body })).data
+  const patch = async (actor, card, body) => send('PATCH', '/cards/' + card.id, { ...actor, body: { revision: card.revision, ...body } })
+  const db = new DatabaseSync(dbPath)
+  t.after(() => db.close())
+
+  // 1. Drained holder with zero free peers: unpinned Ready card reclaimed immediately on tick 1; drain_cards, ownerAssigned, and held stay protected.
+  const drainWorking = await add({ title: 'Drain underway', assignee: drained.id })
+  const drainWorkStarted = (await patch(drained, drainWorking, { status: 'working' })).data
+  const drainUnpinned = await add({ title: 'Drain unpinned ready', assignee: drained.id })
+  const drainPinned = await add({ title: 'Drain owner pinned', assignee: drained.id }, owner)
+  const drainHeld = await add({ title: 'Drain owner held', status: 'blocked', assignee: drained.id }, owner)
+  assert.equal((await send('POST', '/rotation', { ...owner, body: { memberId: drained.id, draining: true } })).status, 200)
+  // Finish drainWorking -> drained has zero Working cards now, still holds unpinned Ready + pinned Ready + held Blocked.
+  assert.equal((await patch(lead, drainWorkStarted, { status: 'done' })).status, 200)
+  // Keep holder & offline busy so ZERO free peers exist during drained reclaim.
+  const hBusy = (await patch(holder, await add({ title: 'Holder busy', assignee: holder.id }), { status: 'working' })).data
+  const oBusy = (await patch(offline, await add({ title: 'Offline busy', assignee: offline.id }), { status: 'working' })).data
+  t.mock.timers.tick(60_000)
+  let cards = (await state(lead)).cards
+  assert.equal(cards.find(c => c.id === drainUnpinned.id).assignee, '')
+  assert.match(cards.find(c => c.id === drainUnpinned.id).evidence, /Recovered from idle holder Drained/)
+  assert.equal(cards.find(c => c.id === drainPinned.id).assignee, drained.id)
+  assert.equal(cards.find(c => c.id === drainHeld.id).assignee, drained.id)
+  assert.ok(db.prepare("SELECT 1 FROM idle_monitor_events WHERE workspace=? AND member=? AND card=? AND kind='idle_card_recovered'")
+    .get(wsId, drained.id, drainUnpinned.id))
+  // Close drainUnpinned so the board stays focused on the next cases.
+  assert.equal((await patch(lead, cards.find(c => c.id === drainUnpinned.id), { status: 'done' })).status, 200)
+
+  // 2. Unpinned Ready card takes priority over older owner-pinned Ready card in idle nudges.
+  assert.equal((await patch(lead, hBusy, { status: 'done' })).status, 200)
+  assert.equal((await patch(lead, oBusy, { status: 'done' })).status, 200)
+  const holderPinned = await add({ title: 'Older owner pinned', assignee: holder.id }, owner)
+  const holderUnpinned = await add({ title: 'Newer actionable ready', assignee: holder.id })
+  const offlineUnpinned = await add({ title: 'Offline held ready', assignee: offline.id })
+  await send('GET', '/messages', holder)
+  await send('GET', '/messages', lead)
+  t.mock.timers.tick(60_000)
+  const holderMsgs = (await send('GET', '/messages', holder)).data.messages
+  assert.ok(holderMsgs.some(m => m.body.includes(holderUnpinned.id)), 'Monitor must nudge actionable unpinned Ready card ahead of older owner-pinned card')
+  assert.ok(!holderMsgs.some(m => m.body.includes(holderPinned.id)))
+
+  // 3. Persistent online idle holder (reading messages without starting) and offline idle holder with ZERO free peers:
+  //    both unpinned Ready cards are reclaimed at 16m (coordinatorTimeout + selfPullDelay), while ownerPinned stays protected.
+  for (let m = 2; m <= 15; m++) {
+    t.mock.timers.tick(60_000)
+    await send('GET', '/messages', lead)
+    await send('GET', '/messages', holder)
+  }
+  cards = (await state(lead)).cards
+  assert.equal(cards.find(c => c.id === holderUnpinned.id).assignee, holder.id)
+  assert.equal(cards.find(c => c.id === offlineUnpinned.id).assignee, offline.id)
+
+  // Advance past 16m total idle -> recoverIdleHeldCards reclaims both to unassigned Ready.
+  t.mock.timers.tick(60_000)
+  await send('GET', '/messages', lead)
+  await send('GET', '/messages', holder)
+  t.mock.timers.tick(60_000)
+  cards = (await state(lead)).cards
+  assert.equal(cards.find(c => c.id === holderUnpinned.id).assignee, '')
+  assert.equal(cards.find(c => c.id === offlineUnpinned.id).assignee, '')
+  assert.equal(cards.find(c => c.id === holderPinned.id).assignee, holder.id)
+  assert.ok(db.prepare("SELECT 1 FROM idle_monitor_events WHERE workspace=? AND member=? AND card=? AND kind='idle_card_recovered'")
+    .get(wsId, holder.id, holderUnpinned.id))
+  assert.ok(db.prepare("SELECT 1 FROM idle_monitor_events WHERE workspace=? AND member=? AND card=? AND kind='idle_card_recovered'")
+    .get(wsId, offline.id, offlineUnpinned.id))
+  assert.ok((await send('GET', '/messages', holder)).data.messages.some(m => /Idle holder recovery/.test(m.body)))
+  assert.ok((await send('GET', '/messages', lead)).data.messages.some(m => /Idle holder recovery/.test(m.body)))
+
+  // 4. Anti-loop guarantee: even with member_self_pull AND autoAssign enabled, reclaimed card NEVER loops back onto holder.
+  assert.equal((await patch(lead, cards.find(c => c.id === holderPinned.id), { status: 'done' })).status, 200)
+  assert.equal((await patch(lead, cards.find(c => c.id === offlineUnpinned.id), { status: 'done' })).status, 200)
+  db.prepare('INSERT OR REPLACE INTO member_self_pull(member,at) VALUES(?,?)').run(holder.id, Date.now() - 120_000)
+  db.prepare('INSERT INTO workspace_auto_assign(workspace,enabled,updatedAt) VALUES(?,1,?) ON CONFLICT(workspace) DO UPDATE SET enabled=1,updatedAt=excluded.updatedAt')
+    .run(wsId, Date.now())
+  t.mock.timers.tick(60_000)
+  t.mock.timers.tick(60_000)
+  cards = (await state(lead)).cards
+  assert.equal(cards.find(c => c.id === holderUnpinned.id).assignee, '', 'Reclaimed card must not loop back to the same idle holder')
+  assert.ok(!(await state(holder)).memberGuard.issues.some(i => i.cardId === holderUnpinned.id))
+
+  // 5. Manual start by the original reclaimed holder on their recovered unassigned card still succeeds cleanly (200).
+  const manualStart = await patch(holder, cards.find(c => c.id === holderUnpinned.id), { status: 'working' })
+  assert.equal(manualStart.status, 200)
+  assert.equal(manualStart.data.assignee, holder.id)
+
+  // 6. Same-tick tasking of a non-paused free peer when recovery reclaims a held Ready card (with autoAssign disabled).
+  const peer = await enroll(cookie, 'Peer')
+  const lateDrained = await enroll(cookie, 'LateDrained')
+  const freshCard = await add({ title: 'Same-tick handoff', assignee: lateDrained.id })
+  assert.equal((await send('POST', '/rotation', { ...owner, body: { memberId: lateDrained.id, draining: true } })).status, 200)
+  await send('GET', '/messages', peer)
+  db.prepare('INSERT OR REPLACE INTO member_self_pull(member,at) VALUES(?,?)').run(peer.id, Date.now() - 120_000)
+  db.prepare('UPDATE workspace_auto_assign SET enabled=0 WHERE workspace=?').run(wsId)
+  t.mock.timers.tick(60_000)
+  cards = (await state(lead)).cards
+  const handedOff = cards.find(c => c.id === freshCard.id)
+  assert.equal(handedOff.assignee, peer.id, 'Free non-paused peer must be tasked with recovered card in the same monitor tick')
+  assert.ok((await send('GET', '/messages', peer)).data.messages.some(m => m.body.includes(freshCard.id) && /write, review, commit, and push/.test(m.body)))
+})

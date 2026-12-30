@@ -695,7 +695,7 @@ function workStatus(m) {
         <span><bdi>${escape(c.title)}</bdi>${stage?' <small>· <bdi>'+escape(stage.name)+'</bdi></small>':''}${note}</span></div>`
     }).join('')
   }
-  if (state.tone === 'review' && (state.cards.length || state.task?.title)) {
+  if ((state.tone === 'review' || state.label === 'Recovering') && (state.cards.length || state.task?.title)) {
     if (state.cards.length) {
       return state.cards.map(c=>`<div class="activity">${statusBadge(state)}
         <span><bdi>${escape(c.title)}</bdi></span></div>`).join('')
@@ -712,7 +712,8 @@ function enforceTaskInvariant(state, m) {
     ? state.cards.map(c => c?.id ? byId.get(c.id) : null).filter(Boolean)
     : []
   const taskTitle = typeof state?.task?.title === 'string' ? state.task.title.trim() : ''
-  const isWorking = state?.tone === 'working' || /^working$/i.test(String(state?.label || '').trim())
+  const label = String(state?.label || '').trim()
+  const isWorking = state?.tone === 'working' || /^working$/i.test(label)
   if (isWorking) {
     const validWorking = cards.filter(c => c.status === 'working' && (!m || c.assignee === m.id))
     if (!validWorking.length) return { label:'Recovering', tone:'blocked', cards:[] }
@@ -720,6 +721,19 @@ function enforceTaskInvariant(state, m) {
     if (taskTitle) normalized.task = { ...state.task, title:taskTitle }
     else delete normalized.task
     return normalized
+  }
+  const isIdle = /^idle$/i.test(label)
+  if (isIdle) {
+    const unheldBlocked = workspace?.fsm?.blocked ? new Set(workspace.fsm.blocked.map(b => b.id)) : null
+    const heldActive = m ? liveCards.filter(c => c.assignee === m.id && c.id && c.title && (
+      (c.status === 'ready' && !waiting(c).length) ||
+      (c.status === 'blocked' && (unheldBlocked ? unheldBlocked.has(c.id) : true))
+    )) : []
+    const attached = cards.filter(c => c.status !== 'done' && c.status !== 'review' && (!m || c.assignee === m.id))
+    if (heldActive.length || attached.length || taskTitle) {
+      return { label:'Recovering', tone:'blocked', cards: heldActive.length ? heldActive : attached }
+    }
+    return { ...state, cards: [] }
   }
   if (!state) return state
   const normalized = { ...state, cards }
@@ -745,7 +759,7 @@ function agentState(m) {
     const target = reviewing.cardId ? workspace.cards.find(c=>c.id===reviewing.cardId && c.id && c.title) : null
     return { label:'Reviewing', tone:'review', cards: target ? [target] : [] }
   }
-  return { label:'Idle', tone:'', cards:pending }
+  return enforceTaskInvariant({ label:'Idle', tone:'', cards:[] }, m)
 }
 function memberName(m) {
   if (!m) return 'Unassigned'
