@@ -10416,6 +10416,93 @@ test('automatic assignment caches readiness on owner polls and refreshes on swit
   assert.equal((await send('GET', '/state', owner)).data.autoAssign.enabled, false)
 })
 
+test('state repairs orphan work immediately and leaves normal assignments alone', async t => {
+  const { send, workspace, enroll, dbPath } = await setup(t)
+  const cookie = await workspace()
+  const lead = await enroll(cookie, 'Lead', 'coordinator')
+  const worker = await enroll(cookie, 'Worker')
+  const add = async body => (await send('POST', '/cards', { ...lead, body })).data
+  const work = await add({ title: 'Active', status: 'working', assignee: worker.id })
+  const orphan = await add({ title: 'Abandoned' })
+  const db = new DatabaseSync(dbPath)
+  t.after(() => db.close())
+  db.prepare("UPDATE cards SET status='working',assignee='missing' WHERE id=?").run(orphan.id)
+  const snapshot = await send('GET', '/state', worker)
+  assert.equal(snapshot.status, 200)
+  const repaired = snapshot.data.cards.find(c => c.id === orphan.id)
+  assert.equal(repaired.status, 'ready')
+  assert.equal(repaired.assignee, '')
+  assert.equal(repaired.revision, orphan.revision + 1)
+  assert.equal(snapshot.data.cards.find(c => c.id === work.id).revision, work.revision)
+  assert.equal((await send('GET', '/state', lead)).data.cards.find(c => c.id === orphan.id).revision, repaired.revision)
+  assert.equal(db.prepare("SELECT count(*) AS n FROM idle_monitor_events WHERE card=? AND kind='orphan_working_recovered'").get(orphan.id).n, 1)
+})
+
+test('offline members cannot enter claiming while a returning member still gets a real assignment', async t => {
+  t.mock.timers.enable({ apis: ['Date','setInterval'], now: Date.now() })
+  const { send, workspace, enroll } = await setup(t)
+  const cookie = await workspace()
+  const lead = await enroll(cookie, 'Lead', 'coordinator')
+  const worker = await enroll(cookie, 'Worker')
+  const state = async actor => (await send('GET', '/state', actor)).data.fsm.workers.find(w => w.id === worker.id)
+  t.mock.timers.setTime(Date.now() + 16 * 60_000)
+  const card = (await send('POST', '/cards', { ...lead, body: { title: 'Ready' } })).data
+  assert.deepEqual(await state(lead), { id: worker.id, state: 'idle' })
+  assert.deepEqual(await state(worker), { id: worker.id, state: 'claiming', cardId: card.id })
+  t.mock.timers.tick(60_000)
+  assert.deepEqual(await state(lead), { id: worker.id, state: 'working', cardId: card.id })
+})
+
+test('a refused recovery persists through restart and logs an internal timeout before retry', async t => {
+  t.mock.timers.enable({ apis: ['Date', 'setInterval'], now: Date.now() })
+  const { send, workspace, enroll, dbPath, reopen } = await setup(t)
+  const cookie = await workspace()
+  const lead = await enroll(cookie, 'Lead', 'coordinator')
+  const worker = await enroll(cookie, 'Worker')
+  const card = (await send('POST', '/cards', { ...lead, body: { title: 'Interrupted' } })).data
+  const db = new DatabaseSync(dbPath)
+  t.after(() => db.close())
+  db.prepare(`UPDATE cards SET "commit"='invalid' WHERE id=?`).run(card.id)
+  t.mock.timers.tick(60_000)
+  const pending = () => db.prepare('SELECT since FROM fsm_recovery_pending WHERE member=? AND card=?').get(worker.id, card.id)
+  assert.equal(pending().since, Date.now())
+  const timeouts = () => db.prepare("SELECT count(*) AS n FROM idle_monitor_events WHERE kind='critical_recovery_timeout' AND card=?").get(card.id).n
+  assert.equal(timeouts(), 0)
+  reopen()
+  await send('GET', '/messages', lead)
+  t.mock.timers.tick(60_001)
+  assert.equal(timeouts(), 1)
+  const messages = (await send('GET', '/messages', lead)).data.messages
+  assert.ok(messages.some(m => m.body.startsWith('Critical: Idle.')))
+  assert.ok(messages.every(m => !m.body.includes('critical_recovery_timeout')))
+  db.prepare(`UPDATE cards SET "commit"='' WHERE id=?`).run(card.id)
+  t.mock.timers.tick(60_000)
+  assert.equal(timeouts(), 1)
+  assert.equal(pending(), undefined)
+  const result = (await send('GET', '/state', worker)).data
+  assert.equal(result.cards.find(c => c.id === card.id).status, 'working')
+  assert.equal(result.fsm.workers.find(w => w.id === worker.id).state, 'working')
+})
+
+test('an orphan that cannot be repaired alerts the coordinator without exposing internal errors', async t => {
+  t.mock.timers.enable({ apis: ['Date', 'setInterval'], now: Date.now() })
+  const { send, workspace, enroll, dbPath } = await setup(t)
+  const cookie = await workspace()
+  const lead = await enroll(cookie, 'Lead', 'coordinator')
+  const card = (await send('POST', '/cards', { ...lead, body: { title: 'Unassigned' } })).data
+  const db = new DatabaseSync(dbPath)
+  t.after(() => db.close())
+  db.prepare(`UPDATE cards SET status='working',"commit"='invalid' WHERE id=?`).run(card.id)
+  assert.equal((await send('GET', '/state', lead)).status, 200)
+  t.mock.timers.tick(60_001)
+  const messages = (await send('GET', '/messages', lead)).data.messages
+  assert.ok(messages.some(m => m.body.startsWith('Critical: Idle.') && m.body.includes(card.id)))
+  assert.ok(messages.every(m => !m.body.includes('critical_recovery_timeout')))
+  db.prepare(`UPDATE cards SET "commit"='' WHERE id=?`).run(card.id)
+  assert.equal((await send('GET', '/state', lead)).data.cards.find(c => c.id === card.id).status, 'ready')
+  assert.equal(db.prepare('SELECT 1 FROM fsm_recovery_pending WHERE card=?').get(card.id), undefined)
+})
+
 test('idle monitor recovers orphan working cards to ready and fsm workers include review cardId', async t => {
   t.mock.timers.enable({ apis: ['setInterval'] })
   let clockOffset = 0

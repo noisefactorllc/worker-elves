@@ -5,7 +5,7 @@ import { DatabaseSync } from 'node:sqlite'
 import { pipeline } from 'node:stream'
 import { crc32 } from 'node:zlib'
 import { contributeSkill, coordinatorRoutine, memberRoutine, skillReviewFormat, wrapUp } from './guide.mjs'
-import { WORKER_STATES, resolveWorkerState, transitionWorkerState } from './worker-fsm.mjs'
+import { WORKER_STATES, resolveWorkerState, transitionWorkerState, recoveryTimedOut } from './worker-fsm.mjs'
 
 const minute = 60_000
 const hour = 60 * minute
@@ -358,6 +358,12 @@ const schema = `
   CREATE INDEX IF NOT EXISTS completed_cards ON cards(workspace) WHERE status='done';
   CREATE INDEX IF NOT EXISTS ready_cards_by_assignee ON cards(workspace, assignee) WHERE status='ready';
   CREATE INDEX IF NOT EXISTS working_cards_by_assignee ON cards(workspace, assignee) WHERE status='working';
+  CREATE TABLE IF NOT EXISTS fsm_recovery_pending (
+    workspace TEXT NOT NULL REFERENCES workspaces(id) ON DELETE CASCADE,
+    member TEXT NOT NULL, card TEXT NOT NULL REFERENCES cards(id) ON DELETE CASCADE ON UPDATE CASCADE,
+    reason TEXT NOT NULL, since INTEGER NOT NULL, attemptedAt INTEGER NOT NULL,
+    PRIMARY KEY (workspace,member,card,reason)
+  );
   -- Read quota usage from the index without loading every completed result on each refresh.
   CREATE INDEX IF NOT EXISTS card_usage ON cards(workspace, status='done', ${storedCardBytes});
   -- A stage is a named step inside one status. Each rule for a card reads only its status.
@@ -4043,7 +4049,7 @@ export function createApi({ dbPath, origin, basePath, trustProxy = false, client
     const workers = db.prepare(`SELECT m.id,m.role,d.member AS draining FROM members m LEFT JOIN drains d ON d.member=m.id
       WHERE m.workspace=? AND m.role IN ('coordinator','member') ORDER BY m.id`).all(workspace)
     const needsNext = workers.some(({id,role,draining}) =>
-      !draining && role === 'member' && !workingByMember.has(id) &&
+      !draining && role === 'member' && activeMembers.has(id) && !workingByMember.has(id) &&
       !blockedWork.has(id) && !reworkWork.has(id) && !reviewWork.has(id))
     const hasAnyReady = needsNext && Boolean(
       db.prepare("SELECT 1 FROM cards WHERE workspace=? AND status='ready' LIMIT 1").get(workspace)
@@ -4067,7 +4073,7 @@ export function createApi({ dbPath, origin, basePath, trustProxy = false, client
       const reviewCardId = (!draining && !workingCardId && role === 'member') ? (reworkWork.get(id) ?? reviewWork.get(id) ?? null) : null
       let nextCardId = null
       if (hasAnyReady && !draining && !workingCardId && !blockedCardId && !reviewCardId &&
-          role === 'member' && !blockedPullMembers.has(id)) {
+          role === 'member' && activeMembers.has(id) && !blockedPullMembers.has(id)) {
         nextCardId = ownReadyByMember.get(id) ?? sharedOpenCardId
       }
       const resolved = resolveWorkerState({
@@ -4251,6 +4257,31 @@ export function createApi({ dbPath, origin, basePath, trustProxy = false, client
     }
     return changed
   }
+  const idleLog = db.prepare('INSERT INTO idle_monitor_events(createdAt,workspace,member,kind,card,detail) VALUES(?,?,?,?,?,?)')
+  function recoverCard(workspace, actor, member, card, reason, input, now) {
+    const key = [workspace, member, card, reason]
+    const pending = db.prepare(`SELECT since,attemptedAt FROM fsm_recovery_pending
+      WHERE workspace=? AND member=? AND card=? AND reason=?`).get(...key)
+    const overdue = recoveryTimedOut(pending?.since, now)
+    if (overdue && !recoveryTimedOut(pending.since, pending.attemptedAt)) {
+      idleLog.run(now, workspace, member, 'critical_recovery_timeout', card, reason)
+    }
+    try {
+      const result = changeCard(db, workspace, actor, 'PATCH', card, input, null, now)
+      db.prepare('DELETE FROM fsm_recovery_pending WHERE workspace=? AND card=?').run(workspace, card)
+      return result
+    } catch (error) {
+      if (!(error instanceof Problem)) throw error
+      db.prepare(`INSERT INTO fsm_recovery_pending(workspace,member,card,reason,since,attemptedAt)
+        VALUES(?,?,?,?,?,?) ON CONFLICT(workspace,member,card,reason) DO UPDATE SET attemptedAt=excluded.attemptedAt`)
+        .run(...key, now, now)
+      if (overdue && reason !== 'claim') {
+        const lead = db.prepare("SELECT id FROM members WHERE workspace=? AND role='coordinator'").get(workspace)
+        if (lead && !rotation(lead.id)) idleAlert(workspace, lead.id, `Critical: Idle. Check assignment and unblock card ${card}.`, now)
+      }
+      throw error
+    }
+  }
   function recoverOrphanWorkingCards(workspace, now, log) {
     const orphans = db.prepare(`SELECT id, revision, assignee, status, evidence FROM cards c
       WHERE c.workspace=? AND c.status='working'
@@ -4268,8 +4299,8 @@ export function createApi({ dbPath, origin, basePath, trustProxy = false, client
         : `assigned member ${row.assignee} is missing`
       const evidence = appendEvidenceLine(row.evidence, `Recovered from Working (${reason}) to Ready by ${actor.name}.`)
       try {
-        const updated = changeCard(db, workspace, actor, 'PATCH', row.id,
-          { revision: row.revision, status: 'ready', assignee: '', evidence }, null, now)
+        const updated = recoverCard(workspace, actor, row.assignee, row.id, 'orphan',
+          { revision: row.revision, status: 'ready', assignee: '', evidence }, now)
         syncCardWatchEvents(workspace, actor, 'PATCH', prior, updated, now)
         log.run(now, workspace, row.assignee || '', 'orphan_working_recovered', updated.id, `revision ${updated.revision}: ${reason}`)
         recovered++
@@ -4341,8 +4372,8 @@ export function createApi({ dbPath, origin, basePath, trustProxy = false, client
       : `assigned to ${member.name} and auto-started into working by ${actorName}`
     const evidence = appendEvidenceLine(prior.evidence, note)
     try {
-      const claimed = changeCard(db, workspace, actor, 'PATCH', candidate.id,
-        { revision: candidate.revision, assignee: memberId, status: 'working', evidence }, null, now)
+      const claimed = recoverCard(workspace, actor, memberId, candidate.id, 'claim',
+        { revision: candidate.revision, assignee: memberId, status: 'working', evidence }, now)
       db.prepare('INSERT OR REPLACE INTO fsm_auto_claims(card,member,at,baseRevision,claimedRevision,priorAssignee) VALUES(?,?,?,?,?,?)')
         .run(claimed.id, memberId, claimAt, prior.revision, claimed.revision, prior.assignee === memberId ? memberId : '')
       transitionWorkerState(WORKER_STATES.CLAIMING, {
@@ -4455,8 +4486,8 @@ export function createApi({ dbPath, origin, basePath, trustProxy = false, client
       const destination = row.pinned ? 'Ready with the owner assignment preserved' : 'unassigned Ready'
       const evidence = appendEvidenceLine(row.evidence, `Recovered from idle holder ${row.memberName} (${reason}) to ${destination} by ${actor.name}.`)
       try {
-        const updated = changeCard(db, workspace, actor, 'PATCH', row.id,
-          { revision: row.revision, status: 'ready', assignee: row.pinned ? row.assignee : '', evidence }, null, now)
+        const updated = recoverCard(workspace, actor, row.assignee, row.id, 'holder',
+          { revision: row.revision, status: 'ready', assignee: row.pinned ? row.assignee : '', evidence }, now)
         db.prepare('DELETE FROM fsm_auto_claims WHERE card=?').run(updated.id)
         db.prepare('INSERT OR REPLACE INTO idle_card_blocks(card,member,at) VALUES(?,?,?)').run(updated.id, row.assignee, now)
         syncCardWatchEvents(workspace, actor, 'PATCH', prior, updated, now)
@@ -4480,7 +4511,7 @@ export function createApi({ dbPath, origin, basePath, trustProxy = false, client
     return { recoveredIds, reclaimedMembers }
   }
   function monitorWorkspace(workspace, now, counts) {
-    const log = db.prepare('INSERT INTO idle_monitor_events(createdAt,workspace,member,kind,card,detail) VALUES(?,?,?,?,?,?)')
+    const log = idleLog
     recoverOrphanWorkingCards(workspace, now, log)
     reassignStalledReviews(workspace, now, log)
     const runtime = pendingWork(workspace, now)
@@ -4527,6 +4558,8 @@ export function createApi({ dbPath, origin, basePath, trustProxy = false, client
         }
       }
     }
+    // A pending target that is no longer eligible must not age into a later assignment.
+    db.prepare('DELETE FROM fsm_recovery_pending WHERE workspace=? AND attemptedAt<?').run(workspace, now)
   }
   function monitorIdle() {
     if (closingApi) return
@@ -5571,6 +5604,7 @@ export function createApi({ dbPath, origin, basePath, trustProxy = false, client
     if (method === 'GET' && path === '/state') {
       const page = url.searchParams.get('history') ?? '1'
       check(/^[1-9]\d{0,5}$/.test(page), 400, 'Invalid history page')
+      recoverOrphanWorkingCards(workspace, now, idleLog)
       const state = isOwner ? dashboard(workspace, Number(page)) : inspect(workspace, actor, now, Number(page), reply)
       if (url.searchParams.get('brief') === '1') {
         state.cards = state.cards.map(brief)

@@ -5129,7 +5129,7 @@ test('workshop UI shows subtle workshop ID in Workshop tab and Settings dialog w
     assert.equal(await page.eval('document.querySelector("#desk .workspace-id")'), null)
   })
 
-  await t.test('Working status without an associated task is rejected into Recovering and active review tasks show their title', async st => {
+  await t.test('Working status requires a live assigned card and active review tasks show their title', async st => {
     const extScript = `export default function ext(ctx) {
       return {
         panel() { return '' },
@@ -5166,17 +5166,17 @@ test('workshop UI shows subtle workshop ID in Workshop tab and Settings dialog w
     assert.equal(cardRes.status, 201)
     const card = await cardRes.json()
 
-    // An extension attempting to render "Working" with no associated task is forced into "Recovering".
+    // An extension attempting to render "Working" with no associated task falls back to the live state.
     testStates = { [mem.id]: { label: 'Working', tone: 'working', cards: [] } }
     await page.goto(root + '#home')
     await page.goto(root + '#dashboard')
-    await page.waitFor(`document.querySelector('.overview-agent[data-member="${mem.id}"] .status')?.textContent === 'Recovering'`)
-    assert.equal(await page.eval(`document.querySelector('.overview-agent[data-member="${mem.id}"] .status').className`), 'status blocked')
+    await page.waitFor(`document.querySelector('.overview-agent[data-member="${mem.id}"] .status')?.textContent === 'Idle'`)
+    assert.equal(await page.eval(`document.querySelector('.overview-agent[data-member="${mem.id}"] .status').className.trim()`), 'status')
     assert.doesNotMatch(await page.eval(`document.querySelector('.overview-agent[data-member="${mem.id}"]').textContent`), /Working/)
     await page.eval('document.querySelector(".tabs [data-action=team]").click()')
-    await page.waitFor('document.querySelector(".agent .status.blocked")')
+    await page.waitFor('document.querySelector(".agent .status")')
     const teamText = await page.eval(`[...document.querySelectorAll(".agent")].find(el => el.querySelector("h3").textContent === "Scout").textContent`)
-    assert.match(teamText, /Recovering/)
+    assert.match(teamText, /Idle/)
     assert.doesNotMatch(teamText, /Working/)
 
     // A review task with an associated card displays both "Reviewing" and the card title in both views.
@@ -5190,10 +5190,10 @@ test('workshop UI shows subtle workshop ID in Workshop tab and Settings dialog w
     const reviewOverview = await page.eval(`document.querySelector('.overview-agent[data-member="${mem.id}"]').textContent`)
     assert.match(reviewOverview, /Reviewing.*Audit parser bounds/s)
 
-    // Working with a stale/absent card or another member's working card is rejected into Recovering.
+    // Working with a stale/absent card or another member's working card falls back to Idle.
     testStates = { [mem.id]: { label: 'Working', tone: 'working', cards: [{ id: 'gone', title: 'stale', status: 'working' }] } }
     await page.eval('window.dispatchEvent(new Event("visibilitychange"))')
-    await page.waitFor(`document.querySelector('.overview-agent[data-member="${mem.id}"] .status')?.textContent === 'Recovering'`)
+    await page.waitFor(`document.querySelector('.overview-agent[data-member="${mem.id}"] .status')?.textContent === 'Idle'`)
     assert.doesNotMatch(await page.eval(`document.querySelector('.overview-agent[data-member="${mem.id}"]').textContent`), /Working/i)
 
     const leadWorkRes = await fetch(root + '/api/cards', {
@@ -5205,7 +5205,7 @@ test('workshop UI shows subtle workshop ID in Workshop tab and Settings dialog w
     const leadWork = await leadWorkRes.json()
     testStates = { [mem.id]: { label: 'working', tone: 'working', cards: [leadWork], task: { id: leadWork.id, title: leadWork.title } } }
     await page.eval('window.dispatchEvent(new Event("visibilitychange"))')
-    await page.waitFor(`document.querySelector('.overview-agent[data-member="${mem.id}"] .status')?.textContent === 'Recovering'`)
+    await page.waitFor(`document.querySelector('.overview-agent[data-member="${mem.id}"] .status')?.textContent === 'Idle'`)
     assert.doesNotMatch(await page.eval(`document.querySelector('.overview-agent[data-member="${mem.id}"]').textContent`), /Working/i)
 
     // Local FSM reviewer who also has an own submitted review card shows ONLY the exact peer review card as Reviewing (never mislabeling own submission).
@@ -5528,7 +5528,7 @@ test('workshop UI shows subtle workshop ID in Workshop tab and Settings dialog w
     await page.waitFor('document.querySelector("#shade").hidden')
   })
 
-  await t.test('idle workers holding eligible Ready or unheld Blocked cards render Recovering instead of Idle', async st => {
+  await t.test('worker status follows live cards despite contradictory extension data', async st => {
     const extScript = `export default function ext(ctx) {
       return {
         panel() { return '' },
@@ -5558,7 +5558,7 @@ test('workshop UI shows subtle workshop ID in Workshop tab and Settings dialog w
     await approve(lead, 'coordinator')
     await approve(mem, 'member')
 
-    // 1. Holding an eligible Ready card with zero Working cards renders Recovering (never Idle) with the card title.
+    // 1. An unstarted assignment is not active work.
     const readyRes = await fetch(root + '/api/cards', {
       method: 'POST',
       headers: { Authorization: 'Bearer ' + leadTok, 'Content-Type': 'application/json' },
@@ -5569,19 +5569,19 @@ test('workshop UI shows subtle workshop ID in Workshop tab and Settings dialog w
 
     await page.goto(root + '#home')
     await page.goto(root + '#dashboard')
-    await page.waitFor(`document.querySelector('.overview-agent[data-member="${mem.id}"] .status')?.textContent === 'Recovering'`)
-    assert.equal(await page.eval(`document.querySelector('.overview-agent[data-member="${mem.id}"] .status').className`), 'status blocked')
+    await page.waitFor(`document.querySelector('.overview-agent[data-member="${mem.id}"] .status')?.textContent === 'Idle'`)
+    assert.equal(await page.eval(`document.querySelector('.overview-agent[data-member="${mem.id}"] .status').className.trim()`), 'status')
     const readyOverview = await page.eval(`document.querySelector('.overview-agent[data-member="${mem.id}"]').textContent`)
-    assert.match(readyOverview, /Recovering.*Unstarted Ready card/s)
-    assert.doesNotMatch(readyOverview, /\bIdle\b/)
+    assert.match(readyOverview, /Idle/)
+    assert.doesNotMatch(readyOverview, /Unstarted Ready card/)
 
     await page.eval('document.querySelector(".tabs [data-action=team]").click()')
-    await page.waitFor('document.querySelector(".agent .status.blocked")')
+    await page.waitFor('document.querySelector(".agent .status")')
     const readyTeam = await page.eval(`[...document.querySelectorAll(".agent")].find(el => el.querySelector("h3").textContent === "IdleHolder").textContent`)
-    assert.match(readyTeam, /Recovering.*Unstarted Ready card/s)
-    assert.doesNotMatch(readyTeam, /\bIdle\b/)
+    assert.match(readyTeam, /Idle/)
+    assert.doesNotMatch(readyTeam, /Unstarted Ready card/)
 
-    // 2. Holding an unheld Blocked card (with zero Working cards) also renders Recovering (never Idle).
+    // An unheld blocker displays its title.
     const blkRes = await fetch(root + '/api/cards/' + readyCard.id, {
       method: 'PATCH',
       headers: { Authorization: 'Bearer ' + leadTok, 'Content-Type': 'application/json' },
@@ -5592,10 +5592,10 @@ test('workshop UI shows subtle workshop ID in Workshop tab and Settings dialog w
     await page.eval('document.querySelector(".tabs [data-action=board]").click()')
     await page.eval('window.dispatchEvent(new Event("visibilitychange"))')
     await page.waitFor(`document.querySelector('.overview-agent[data-member="${mem.id}"]')?.textContent.includes('Unheld Blocked card')`)
-    assert.equal(await page.eval(`document.querySelector('.overview-agent[data-member="${mem.id}"] .status').textContent`), 'Recovering')
+    assert.equal(await page.eval(`document.querySelector('.overview-agent[data-member="${mem.id}"] .status').textContent`), 'Blocked')
     assert.equal(await page.eval(`document.querySelector('.overview-agent[data-member="${mem.id}"] .status').className`), 'status blocked')
 
-    // 3. Extension returning Idle with an attached card or task.title is rejected into Recovering.
+    // An idle override cannot attach stale cards or a stale task.
     const doneRes = await fetch(root + '/api/cards/' + blkCard.id, {
       method: 'PATCH',
       headers: { Authorization: 'Bearer ' + leadTok, 'Content-Type': 'application/json' },
@@ -5610,8 +5610,8 @@ test('workshop UI shows subtle workshop ID in Workshop tab and Settings dialog w
     const extCard = await extCardRes.json()
     testStates = { [mem.id]: { label: 'Idle', tone: '', cards: [extCard] } }
     await page.eval('window.dispatchEvent(new Event("visibilitychange"))')
-    await page.waitFor(`document.querySelector('.overview-agent[data-member="${mem.id}"] .status')?.textContent === 'Recovering' && document.querySelector('.overview-agent[data-member="${mem.id}"]')?.textContent.includes('Extension idle leak')`)
-    assert.match(await page.eval(`document.querySelector('.overview-agent[data-member="${mem.id}"]').textContent`), /Extension idle leak/)
+    await page.waitFor(`document.querySelector('.overview-agent[data-member="${mem.id}"] .status')?.textContent === 'Idle' && !document.querySelector('.overview-agent[data-member="${mem.id}"]')?.textContent.includes('Extension idle leak')`)
+    assert.doesNotMatch(await page.eval(`document.querySelector('.overview-agent[data-member="${mem.id}"]').textContent`), /Extension idle leak/)
 
     // Unassign extCard and test extension Idle with task.title only.
     const unassignRes = await fetch(root + '/api/cards/' + extCard.id, {
@@ -5622,9 +5622,11 @@ test('workshop UI shows subtle workshop ID in Workshop tab and Settings dialog w
     assert.equal(unassignRes.status, 200)
     testStates = { [mem.id]: { label: 'Idle', tone: '', cards: [], task: { title: 'Orphan idle task' } } }
     await page.eval('window.dispatchEvent(new Event("visibilitychange"))')
-    await page.waitFor(`document.querySelector('.overview-agent[data-member="${mem.id}"] .status')?.textContent === 'Recovering' && !document.querySelector('.overview-agent[data-member="${mem.id}"]')?.textContent.includes('Extension idle leak')`)
+    await page.waitFor(`document.querySelector('.overview-agent[data-member="${mem.id}"] .status')?.textContent === 'Idle' && !document.querySelector('.overview-agent[data-member="${mem.id}"]')?.textContent.includes('Extension idle leak')`)
 
-    // 4. Contradictory Idle extension while holding a live Working card renders Recovering consistently in both overview and Workshop, while normal Working stays intact.
+    assert.doesNotMatch(await page.eval(`document.querySelector('.overview-agent[data-member="${mem.id}"]').textContent`), /Orphan idle task/)
+
+    // A live assignment takes precedence over an Idle override.
     const liveWorkRes = await fetch(root + '/api/cards', {
       method: 'POST',
       headers: { Authorization: 'Bearer ' + leadTok, 'Content-Type': 'application/json' },
@@ -5639,13 +5641,13 @@ test('workshop UI shows subtle workshop ID in Workshop tab and Settings dialog w
       testStates = { [mem.id]: badState }
       await page.eval('document.querySelector(".tabs [data-action=board]").click()')
       await page.eval('window.dispatchEvent(new Event("visibilitychange"))')
-      await page.waitFor(`document.querySelector('.overview-agent[data-member="${mem.id}"] .status')?.textContent === 'Recovering' && document.querySelector('.overview-agent[data-member="${mem.id}"]').textContent.includes('Live working card')`)
-      assert.equal(await page.eval(`document.querySelector('.overview-agent[data-member="${mem.id}"] .status').className`), 'status blocked')
+      await page.waitFor(`document.querySelector('.overview-agent[data-member="${mem.id}"] .status')?.textContent === 'Working' && document.querySelector('.overview-agent[data-member="${mem.id}"]').textContent.includes('Live working card')`)
+      assert.equal(await page.eval(`document.querySelector('.overview-agent[data-member="${mem.id}"] .status').className`), 'status working')
       await page.eval('document.querySelector(".tabs [data-action=team]").click()')
-      await page.waitFor('document.querySelector(".agent .status.blocked")')
+      await page.waitFor('document.querySelector(".agent .status.working")')
       const badTeam = await page.eval(`[...document.querySelectorAll(".agent")].find(el => el.querySelector("h3").textContent === "IdleHolder").textContent`)
-      assert.match(badTeam, /Recovering.*Live working card/s)
-      assert.doesNotMatch(badTeam, /\bWorking\b|\bIdle\b/)
+      assert.match(badTeam, /Working.*Live working card/s)
+      assert.doesNotMatch(badTeam, /\bIdle\b/)
     }
 
     // Normal Working without a contradictory extension stays Working in both overview and Workshop.
@@ -5657,7 +5659,7 @@ test('workshop UI shows subtle workshop ID in Workshop tab and Settings dialog w
     await page.eval('document.querySelector(".tabs [data-action=board]").click()')
     await page.waitFor(`document.querySelector('.overview-agent[data-member="${mem.id}"] .status')?.textContent === 'Working'`)
 
-    // 5. While an unassigned workable Ready card (extCard) still exists on the board, Worker FSM forbids Idle and renders Recovering.
+    // An open card is not a task until a worker takes it.
     const finishWorkRes = await fetch(root + '/api/cards/' + liveWork.id, {
       method: 'PATCH',
       headers: { Authorization: 'Bearer ' + leadTok, 'Content-Type': 'application/json' },
@@ -5665,7 +5667,7 @@ test('workshop UI shows subtle workshop ID in Workshop tab and Settings dialog w
     })
     assert.equal(finishWorkRes.status, 200)
     await page.eval('window.dispatchEvent(new Event("visibilitychange"))')
-    await page.waitFor(`document.querySelector('.overview-agent[data-member="${mem.id}"] .status')?.textContent === 'Recovering' && document.querySelector('.overview-agent[data-member="${mem.id}"]')?.textContent.includes('Extension idle leak')`)
+    await page.waitFor(`document.querySelector('.overview-agent[data-member="${mem.id}"] .status')?.textContent === 'Idle' && !document.querySelector('.overview-agent[data-member="${mem.id}"]')?.textContent.includes('Extension idle leak')`)
 
     // 6. Genuine Idle worker (zero workable cards left on the board) renders compact Idle with zero cards attached.
     const unassignData = await unassignRes.json()

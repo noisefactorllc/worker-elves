@@ -4,11 +4,24 @@ import {
   WORKER_STATES,
   ALLOWED_TRANSITIONS,
   WorkerFsmError,
+  MAX_RECOVERY_MS,
+  recoveryTimedOut,
   canEnterIdle,
   assertWorkerStateAllowed,
   resolveWorkerState,
   transitionWorkerState,
 } from '../worker-fsm.mjs'
+
+test('FSM rejects recovery as a state and detects overdue recovery attempts', () => {
+  assert.equal(MAX_RECOVERY_MS, 60_000)
+  assert.equal(recoveryTimedOut(undefined, 70_000), false)
+  assert.equal(recoveryTimedOut(10_000, 70_000), false)
+  assert.equal(recoveryTimedOut(10_000, 70_001), true)
+  const error = { code: 'FSM_RECOVERING_FORBIDDEN' }
+  assert.throws(() => assertWorkerStateAllowed('recovering'), error)
+  assert.throws(() => transitionWorkerState('recovering'), error)
+  assert.throws(() => transitionWorkerState('idle', {}, { requestedState: 'recovering' }), error)
+})
 
 test('FSM makes it impossible to enter idle state from any state while workable cards or duties remain', () => {
   const contextsWithWork = [

@@ -13,6 +13,11 @@ export const WORKER_STATES = Object.freeze({
 })
 
 const VALID_STATES = new Set(Object.values(WORKER_STATES))
+export const MAX_RECOVERY_MS = 60_000
+
+export function recoveryTimedOut(since, now) {
+  return Number.isFinite(since) && now - since > MAX_RECOVERY_MS
+}
 
 // Explicit transition table: every state's legal successor states.
 // Entering IDLE from any state is additionally guarded by canEnterIdle(ctx),
@@ -132,6 +137,9 @@ export function canEnterIdle(ctx = {}) {
  * idle while workable cards remain, or working without a card).
  */
 export function assertWorkerStateAllowed(state, ctx = {}) {
+  if (state === 'recovering') {
+    throw new WorkerFsmError('FSM_RECOVERING_FORBIDDEN', 'Resolve the worker from its current duties and available work.')
+  }
   const normalized = state === 'critical_idle' ? WORKER_STATES.IDLE : state
   if (!VALID_STATES.has(normalized)) {
     throw new WorkerFsmError('FSM_INVALID_STATE', `Unknown worker FSM state: ${String(state)}`)
@@ -213,6 +221,7 @@ export function resolveWorkerState(ctx = {}) {
  *   non-idle state (CLAIMING with forceGrab: true, or WORKING/REVIEWING/BLOCKED).
  */
 export function transitionWorkerState(fromState, ctx = {}, { requestedState = null, strict = false } = {}) {
+  if (fromState === 'recovering' || requestedState === 'recovering') assertWorkerStateAllowed('recovering')
   if (fromState !== null && fromState !== undefined) {
     if (!VALID_STATES.has(fromState)) {
       throw new WorkerFsmError('FSM_INVALID_STATE', `Unknown source worker FSM state: ${String(fromState)}`)
