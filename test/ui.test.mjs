@@ -5249,16 +5249,19 @@ test('workshop UI shows subtle workshop ID in Workshop tab and Settings dialog w
   })
 
   await t.test('empty board guides existing git repo setup, copies kickoff prompt, and runs starter ticket interview', async st => {
-    const { root } = await startApp(st)
+    let coordOnlyId = null
+    const cloudFactory = () => ({ state() { return {} }, coordinator: { owns: (_ws, id) => Boolean(coordOnlyId && id === coordOnlyId) } })
+    const { root } = await startApp(st, '/elves', cloudFactory)
     const page = await browser.newPage(st)
     const code = await createLiveWorkspace(page, root)
 
-    // Verify empty board layout, guidance, tap targets, and zero horizontal overflow at 1280px and 320px.
+    // Verify empty board layout, qualified capability copy, guidance, tap targets, and zero horizontal overflow at 1280px and 320px.
     for (const [width, height, mobile] of [[1280, 800, false], [320, 568, true]]) {
       await page.cdp('Emulation.setDeviceMetricsOverride', { width, height, deviceScaleFactor: 1, mobile })
       const metrics = await page.eval(`(() => {
         const empty = document.querySelector('.sheet.empty')
         const h2 = empty?.querySelector('h2')?.textContent
+        const lead = empty?.querySelector(':scope > p')?.textContent
         const h3 = empty?.querySelector('.empty-guide h3')?.textContent
         const prompt = empty?.querySelector('#kickoff-prompt')?.textContent?.trim()
         const copyBtn = empty?.querySelector('button[command="--copy"][commandfor="kickoff-prompt"]')
@@ -5269,6 +5272,7 @@ test('workshop UI shows subtle workshop ID in Workshop tab and Settings dialog w
         }))
         return {
           h2,
+          lead,
           h3,
           prompt,
           hasInterview: Boolean(empty?.querySelector('[data-action="starter-interview"]')),
@@ -5280,6 +5284,7 @@ test('workshop UI shows subtle workshop ID in Workshop tab and Settings dialog w
         }
       })()`)
       assert.equal(metrics.h2, 'What’s the first task?')
+      assert.match(metrics.lead, /can require independent review before work finishes/)
       assert.equal(metrics.h3, 'Started in an existing git repo?')
       assert.match(metrics.prompt, /What do you want to do with this project\?/)
       assert.equal(metrics.hasInterview, true)
@@ -5307,17 +5312,44 @@ test('workshop UI shows subtle workshop ID in Workshop tab and Settings dialog w
     const copiedText = await page.eval('window.__copied')
     assert.match(copiedText, /Inspect this local git repository read-only.*What do you want to do with this project\?.*starter tickets/)
 
-    // Approving a local agent updates the empty-board git repo guidance copy cleanly.
+    // A sole coordination-only coordinator does NOT count as a local coding harness.
     const leadTok = randomBytes(32).toString('base64url')
     const lead = await submitJoinRequest(root, code, 'Lead', leadTok)
+    coordOnlyId = lead.id
     await page.eval('window.dispatchEvent(new Event("visibilitychange"))')
     await page.waitFor(`document.querySelector('[data-action="approve"][data-id="${lead.id}"]')`)
     await page.eval(`document.querySelector('[data-action="approve"][data-id="${lead.id}"]').click()`)
     await page.waitFor('!document.querySelector(".requests")')
-    assert.equal(await page.eval('document.querySelector(".empty-guide-actions [data-action=invite]")'), null)
+    assert.ok(await page.eval('document.querySelector(".empty-guide-actions [data-action=invite]")'), 'coordinationOnly coordinator must still show Copy join prompt')
+    assert.match(await page.eval('document.querySelector(".empty-guide p").textContent'), /Connect your first agent/)
+
+    // A real in-rotation local member switches guidance to the connected-harness copy; draining it reverts to join guidance.
+    coordOnlyId = null
+    await page.eval('window.dispatchEvent(new Event("visibilitychange"))')
+    await page.waitFor('!document.querySelector(".empty-guide-actions [data-action=invite]")')
     assert.match(await page.eval('document.querySelector(".empty-guide p").textContent'), /If your agent has not started that kickoff yet/)
 
-    // Open starter interview dialog, inspect responsiveness and <=6 text sizes, switch goal without auto-submitting, validate empty selection, then create cards.
+    const cohortId = await page.eval(`fetch('${root}/api/state').then(r => r.json()).then(s => s.workspaceId)`)
+    const drainStatus = await page.eval(`fetch('${root}/api/rotation', {
+      method: 'POST',
+      headers: { 'Content-Type': 'application/json', 'X-Cohort-Id': ${JSON.stringify(cohortId)} },
+      body: JSON.stringify({ memberId: ${JSON.stringify(lead.id)}, draining: true }),
+    }).then(r => r.status)`)
+    assert.equal(drainStatus, 200)
+    await page.eval('window.dispatchEvent(new Event("visibilitychange"))')
+    await page.waitFor('document.querySelector(".empty-guide-actions [data-action=invite]")')
+    assert.match(await page.eval('document.querySelector(".empty-guide p").textContent'), /Connect your first agent/)
+
+    const allowStatus = await page.eval(`fetch('${root}/api/rotation', {
+      method: 'POST',
+      headers: { 'Content-Type': 'application/json', 'X-Cohort-Id': ${JSON.stringify(cohortId)} },
+      body: JSON.stringify({ memberId: ${JSON.stringify(lead.id)}, draining: false }),
+    }).then(r => r.status)`)
+    assert.equal(allowStatus, 200)
+    await page.eval('window.dispatchEvent(new Event("visibilitychange"))')
+    await page.waitFor('!document.querySelector(".empty-guide-actions [data-action=invite]")')
+
+    // Open starter interview dialog, inspect responsiveness and <=6 text sizes, switch goal without auto-submitting, validate empty selection.
     await page.focus('.empty [data-action="starter-interview"]')
     await page.press('Enter')
     await page.waitFor('!document.querySelector("#shade").hidden && document.querySelector("#starter-tickets input[name=ticket]")')
@@ -5375,20 +5407,54 @@ test('workshop UI shows subtle workshop ID in Workshop tab and Settings dialog w
     await page.waitFor('!document.querySelector("#error").hidden && document.querySelector("#error").textContent.includes("Choose at least one starter ticket")')
     assert.equal(await page.eval('document.querySelector("#shade").hidden'), false)
 
-    // Re-checking two tickets with a project focus creates real ready cards on the live board.
+    // Partial failure on 2nd POST -> switch to Bugs and back to Feature -> retry creates ZERO duplicates and reports exact count.
     await page.eval(`(() => {
-      const boxes = [...document.querySelectorAll('#starter-tickets input[name="ticket"]')]
-      boxes[0].checked = true
-      boxes[1].checked = true
-      boxes[0].dispatchEvent(new Event('change', { bubbles: true }))
+      const origFetch = window.fetch.bind(window)
+      let cardPosts = 0
+      window.__restoreFetch = () => { window.fetch = origFetch }
+      window.fetch = (input, init) => {
+        const url = typeof input === 'string' ? input : input?.url || ''
+        if (url.endsWith('/api/cards') && init?.method === 'POST') {
+          cardPosts++
+          if (cardPosts === 2) {
+            return Promise.resolve(new Response(JSON.stringify({ error: 'Temporary write failure.' }), {
+              status: 500, headers: { 'Content-Type': 'application/json' },
+            }))
+          }
+        }
+        return origFetch(input, init)
+      }
+      for (const box of document.querySelectorAll('#starter-tickets input[name="ticket"]')) box.checked = true
       document.querySelector('#starter-project').value = 'sample CLI'
       document.querySelector('#contents form').requestSubmit()
     })()`)
-    await page.waitFor('document.querySelector("#shade").hidden && document.querySelectorAll(".lanes .card").length === 2')
+    await page.waitFor('!document.querySelector("#error").hidden && document.querySelector("#error").textContent.includes("Created 1 ticket so far")')
+    assert.equal(await page.eval('document.querySelector("#starter-ticket-0").disabled'), true)
+    assert.match(await page.eval('document.querySelector("label[for=starter-ticket-0]").textContent'), /\(Created\)/)
+
+    // Switch goal to Bugs and back to Feature: already-created ticket stays tracked & disabled.
+    await page.eval(`(() => {
+      const bugs = document.querySelector('#starter-goal-bugs')
+      bugs.checked = true
+      bugs.dispatchEvent(new Event('change', { bubbles: true }))
+      const feat = document.querySelector('#starter-goal-feature')
+      feat.checked = true
+      feat.dispatchEvent(new Event('change', { bubbles: true }))
+    })()`)
+    assert.equal(await page.eval('document.querySelector("#starter-ticket-0").disabled'), true)
+    assert.match(await page.eval('document.querySelector("label[for=starter-ticket-0]").textContent'), /\(Created\)/)
+
+    // Retry submits only the 2 remaining tickets -> 3 unique ready cards total and accurate notice.
+    await page.eval(`(() => {
+      window.__restoreFetch()
+      document.querySelector('#contents form').requestSubmit()
+    })()`)
+    await page.waitFor('document.querySelector("#shade").hidden && document.querySelectorAll(".lanes .card").length === 3')
     assert.equal(await page.eval('document.querySelector(".sheet.empty")'), null)
-    assert.match(await page.eval('document.querySelector("#notice").textContent'), /Created 2 starter tickets/)
+    assert.match(await page.eval('document.querySelector("#notice").textContent'), /Created 3 starter tickets\./)
     const liveCards = await page.eval(`fetch('${root}/api/state').then(r => r.json()).then(s => s.cards)`)
-    assert.equal(liveCards.length, 2)
+    assert.equal(liveCards.length, 3)
+    assert.equal(new Set(liveCards.map(c => c.title)).size, 3)
     for (const card of liveCards) {
       assert.equal(card.status, 'ready')
       assert.equal(card.reviewRequired, true)

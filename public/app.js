@@ -1406,13 +1406,16 @@ const starterTracks = [
     ],
   },
 ]
-function starterTicketMarkup(trackId) {
+function starterTicketMarkup(trackId, created = new Set()) {
   const track = starterTracks.find(t => t.id === trackId) || starterTracks[0]
-  return `<legend>Starter tickets to create</legend>${track.tickets.map((ticket, index) => `
+  return `<legend>Starter tickets to create</legend>${track.tickets.map((ticket, index) => {
+    const done = created.has(track.id + ':' + index)
+    return `
     <label for="starter-ticket-${index}">
-      <input id="starter-ticket-${index}" type="checkbox" name="ticket" value="${index}" checked>
-      <span class="choice-copy"><strong>${escape(ticket.title)}</strong><small>${escape(ticket.description)}</small></span>
-    </label>`).join('')}`
+      <input id="starter-ticket-${index}" type="checkbox" name="ticket" value="${index}" checked${done ? ' disabled' : ''}>
+      <span class="choice-copy"><strong>${escape(ticket.title)}${done ? ' (Created)' : ''}</strong><small>${escape(ticket.description)}</small></span>
+    </label>`
+  }).join('')}`
 }
 function starterInterview() {
   const cohort = workspace?.workspaceId
@@ -1431,20 +1434,27 @@ function starterInterview() {
     <label for="starter-project">Project or focus (optional)</label>
     <p id="starter-project-help" class="meta">Add a repository name, feature area, or goal to include on each starter ticket.</p>
     <input id="starter-project" name="project" maxlength="240" autocomplete="off" enterkeyhint="done" aria-describedby="starter-project-help" placeholder="e.g. billing API, mobile checkout, CLI tool">
-    <fieldset class="decision-choices starter-choices" id="starter-tickets">${starterTicketMarkup(activeTrack)}</fieldset>
+    <fieldset class="decision-choices starter-choices" id="starter-tickets">${starterTicketMarkup(activeTrack, created)}</fieldset>
     <label class="choice" for="starter-review"><input id="starter-review" type="checkbox" name="reviewRequired" checked>Require independent review before Done</label>
   </div>`, 'Create starter tickets', async data => {
     const goalId = String(data.get('goal') || starterTracks[0].id)
     const track = starterTracks.find(t => t.id === goalId) || starterTracks[0]
-    const indices = data.getAll('ticket').map(Number).filter(i => Number.isInteger(i) && i >= 0 && i < track.tickets.length)
-    if (!indices.length) throw Error('Choose at least one starter ticket.')
+    const selectedIndices = data.getAll('ticket').map(Number).filter(i => Number.isInteger(i) && i >= 0 && i < track.tickets.length)
+    const pending = selectedIndices.filter(i => !created.has(goalId + ':' + i))
+    if (!pending.length) {
+      if (created.size) {
+        if (!demo && selected === cohort) await refresh()
+        notice(created.size === 1 ? 'Created 1 starter ticket.' : `Created ${created.size} starter tickets.`)
+        return
+      }
+      throw Error('Choose at least one starter ticket.')
+    }
     const project = String(data.get('project') || '').trim()
     const reviewRequired = data.has('reviewRequired')
     const added = []
     try {
-      for (const index of indices) {
+      for (const index of pending) {
         const key = goalId + ':' + index
-        if (created.has(key)) continue
         const ticket = track.tickets[index]
         const description = project ? `Project focus: ${project}\n\n${ticket.description}` : ticket.description
         if (demo) {
@@ -1461,28 +1471,37 @@ function starterInterview() {
         added.push(ticket.title)
       }
     } catch (error) {
+      const box = $('#starter-tickets')
+      if (box) {
+        const checked = new Set(selectedIndices)
+        box.innerHTML = starterTicketMarkup(goalId, created)
+        for (const input of box.querySelectorAll('input[name="ticket"]:not(:disabled)')) {
+          input.checked = checked.has(Number(input.value))
+        }
+      }
       if (!demo && added.length && selected === cohort) await refresh().catch(() => {})
+      if (added.length) {
+        throw Error(`${error.message} Created ${created.size} ${created.size === 1 ? 'ticket' : 'tickets'} so far; retry to add the rest.`)
+      }
       throw error
     }
     if (!demo && selected === cohort) await refresh()
-    const total = created.size || added.length
-    notice(total === 1 ? 'Created 1 starter ticket.' : `Created ${total} starter tickets.`)
+    notice(created.size === 1 ? 'Created 1 starter ticket.' : `Created ${created.size} starter tickets.`)
   }, '<button type="button" class="link" data-action="cancel">Cancel</button>')
   const formEl = contents.querySelector('form')
   formEl?.addEventListener('change', event => {
     $('#error').hidden = true
     if (event.target?.name !== 'goal') return
     activeTrack = event.target.value
-    created.clear()
     const box = $('#starter-tickets')
-    if (box) box.innerHTML = starterTicketMarkup(activeTrack)
+    if (box) box.innerHTML = starterTicketMarkup(activeTrack, created)
   })
 }
 function board() {
   if (!workspace.cards.length) {
-    const hasLocalAgent = workspace.members.some(isMember)
+    const hasLocalAgent = workspace.members.some(m => isMember(m) && !m.coordinationOnly && !m.rotation)
     return `<section class="sheet empty"><canvas width="80" height="80" data-elf="128" aria-hidden="true"></canvas><h2>What’s the first task?</h2>
-      <p>Worker Elves turns a project goal into board cards, coordinates coding agents in parallel, runs tests, and requires independent review before work finishes.</p>
+      <p>Worker Elves turns a project goal into board cards, coordinates coding agents in parallel, runs tests, and can require independent review before work finishes.</p>
       <div class="empty-actions">
         <button type="button" class="primary" data-action="starter-interview">Help me make starter tickets</button>
         <button type="button" class="pill" data-action="new">Create your first card</button>
