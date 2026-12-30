@@ -211,7 +211,8 @@ async function request({ root, token }, path, method = 'GET', data, expectedStat
     if (method === 'PATCH' && /^cards\/[^/]+$/.test(path) && data &&
         Object.hasOwn(data, 'commit') && Object.hasOwn(data, 'evidence')) {
         errors[409] = 'Reload the current card revision, clear or update unchanged evidence when changing commit, and check review approval, ownership and dependencies in the current state.'
-    } else if (method === 'PATCH' && /^cards\/[^/]+$/.test(path) && data?.status === 'working') {
+    } else if (((method === 'PATCH' && /^cards\/[^/]+$/.test(path)) || (method === 'POST' && path === 'cards')) &&
+        data?.status === 'working') {
         errors[409] = 'Run guard and review any waiting card first, or reload the current card revision, ownership and dependencies in the current state.'
     }
     if (method === 'POST' && (path === 'guard/dismiss' || (path === 'messages' && data?.replyTo !== undefined))) {

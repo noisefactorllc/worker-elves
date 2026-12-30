@@ -2098,9 +2098,13 @@ function changeCard(db, workspace, actor, method, id, input, url, now = Date.now
     }
   }
   const addedAuthors = collectAuthors(existing, card, actor)
-  if (patch && actor.role === 'member' && existing.status === 'ready' && card.status === 'working' &&
-      !db.prepare('SELECT 1 FROM drains WHERE member=?').get(actor.id)) {
-    const waiting = pendingReviewForMember(db, workspace, actor.id, now)
+  const startingMemberWork = card.status === 'working' && assignee?.role === 'member' &&
+    (!existing || existing.status !== 'working' || existing.assignee !== card.assignee) &&
+    existing?.status !== 'blocked' &&
+    (actor.role === 'member' || actor.role === 'coordinator')
+  if (startingMemberWork && !db.prepare('SELECT 1 FROM drains WHERE member=?').get(card.assignee) &&
+      !(existing?.status === 'review' && loadCardReviews(db, workspace, existing).state === 'changes_requested')) {
+    const waiting = pendingReviewForMember(db, workspace, card.assignee, now)
     if (waiting) {
       throw new Problem(409,
         `Review waiting card ${waiting.id} (revision ${waiting.revision}) first before starting new work. Run node elf.mjs card ${waiting.id} and node elf.mjs review ${waiting.id}.`)

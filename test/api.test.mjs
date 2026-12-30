@@ -6735,23 +6735,45 @@ test('immediate review routing spreads cards across members, gates ready-to-work
   assert.equal(guardA.issues[0].action,'workCard')
   assert.equal(guardB.issues[0].action,'workCard')
   assert.deepEqual(new Set([guardA.issues[0].cardId,guardB.issues[0].cardId]),new Set([first.id,second.id]))
-  // Hard review-first gate refuses revA starting readyA while unreviewed cards wait, but allows Author on own ready card.
+  // Hard review-first gate refuses revA starting readyA while unreviewed cards wait, AND refuses coordinator bypasses (PATCH ready->working, POST working, working reassignment), while allowing Author on own ready card, owner override, and blocked->working recovery.
   const blockedStart = await patch(revA,readyA,{status:'working'})
   assert.equal(blockedStart.status,409)
   assert.match(blockedStart.data.error,new RegExp(`Review waiting card ${first.id}.*node elf\\.mjs review ${first.id}`))
+  const leadBypassPatch = await patch(lead,readyA,{status:'working'})
+  assert.equal(leadBypassPatch.status,409)
+  assert.match(leadBypassPatch.data.error,new RegExp(`Review waiting card ${first.id}`))
+  const leadBypassPost = await send('POST','/cards',{...lead,body:{title:'Direct working bypass',status:'working',assignee:revA.id}})
+  assert.equal(leadBypassPost.status,409)
+  assert.match(leadBypassPost.data.error,new RegExp(`Review waiting card ${first.id}`))
   const authorStart = await patch(author,readyOwn,{status:'working'})
   assert.equal(authorStart.status,200)
-  // Draining member is never blocked from finishing drain cards, and coordinator is never blocked.
+  const leadBypassReassign = await patch(lead,authorStart.data,{assignee:revA.id})
+  assert.equal(leadBypassReassign.status,409)
+  assert.match(leadBypassReassign.data.error,new RegExp(`Review waiting card ${first.id}`))
+  const ownerOverride = await send('POST','/cards',{...owner,body:{title:'Owner start',status:'working',assignee:revA.id}})
+  assert.equal(ownerOverride.status,201)
+  assert.equal((await patch(owner,ownerOverride.data,{status:'done'})).status,200)
+  const blockedCard = await add({title:'Blocked recovery',status:'blocked',assignee:revA.id})
+  const unblocked = await patch(lead,blockedCard,{status:'working'})
+  assert.equal(unblocked.status,200)
+  assert.equal((await patch(lead,unblocked.data,{status:'done'})).status,200)
+  // Draining member is never blocked from finishing drain cards, and coordinator is never blocked on own cards.
   const coordReady = await add({title:'Lead task',status:'ready',assignee:lead.id})
   assert.equal((await patch(lead,coordReady,{status:'working'})).status,200)
   // Tick monitor: workers receive actionable CLI review commands.
   t.mock.timers.tick(60_000)
   const wakeA = (await send('GET','/messages',revA)).data.messages
   assert.ok(wakeA.some(m=>m.body.includes(`Review now: card ${guardA.issues[0].cardId}`) && m.body.includes('node elf.mjs review')))
-  // Once revA reviews both waiting cards, revA is allowed to start readyA (fresh cloudCard does not block).
+  // Reworking a changes_requested card (review->working) stays allowed even while another review waits.
+  const reworkCard = await add({title:'Rework item',status:'review',assignee:author.id,commit:'7777777'})
+  assert.equal((await send('POST','/cards/'+reworkCard.id+'/reviews',{...revB,body:{revision:reworkCard.revision,verdict:'changes_requested',checks:'Fix'}})).status,201)
+  const reworked = await patch(lead,reworkCard,{status:'working',assignee:revA.id})
+  assert.equal(reworked.status,200)
+  assert.equal((await patch(lead,reworked.data,{status:'done'})).status,200)
+  // Once revA/revB review both waiting cards, coordinator can start readyA (fresh cloudCard does not block).
   assert.equal((await send('POST','/cards/'+first.id+'/reviews',{...revA,body:{revision:first.revision,verdict:'approved',checks:'OK'}})).status,201)
   assert.equal((await send('POST','/cards/'+second.id+'/reviews',{...revB,body:{revision:second.revision,verdict:'changes_requested',checks:'Fix edge case'}})).status,201)
-  readyA = (await patch(revA,readyA,{status:'working'})).data
+  readyA = (await patch(lead,readyA,{status:'working'})).data
   assert.equal(readyA.status,'working')
   // Coordinator receives ONE consolidated prioritized review digest with counts and per-card idle_monitor_events rows.
   const overdue = []
