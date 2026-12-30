@@ -10770,6 +10770,114 @@ test('coordinator cannot reassign recovered Ready card to same idle holder, guar
   assert.equal((await patch(lead, peerBusy2, { status: 'done' })).status, 200)
 })
 
+test('untouched owner-pinned automatic work returns to assigned Ready, alerts, and needs a direct start', async t => {
+  t.mock.timers.enable({ apis: ['Date', 'setInterval'], now: Date.now() })
+  const { send, workspace, enroll, dbPath, reopen } = await setup(t)
+  const cookie = await workspace()
+  const lead = await enroll(cookie, 'Lead', 'coordinator')
+  const worker = await enroll(cookie, 'Worker')
+  const state = async () => (await send('GET', '/state', lead)).data
+  const owner = { cookie, headers: { 'x-cohort-id': (await state()).workspaceId } }
+  const pinned = (await send('POST', '/cards', { ...owner, body: { title: 'Reserved', assignee: worker.id } })).data
+  const latest = async () => (await state()).cards.find(c => c.id === pinned.id)
+  const tick = async () => {
+    await send('GET', '/messages', lead)
+    await send('GET', '/messages', worker)
+    t.mock.timers.tick(60_000)
+  }
+  await tick()
+  assert.equal((await latest()).status, 'working')
+  for (let i = 0; i < 16; i++) await tick()
+  const recovered = await latest()
+  assert.equal(recovered.status, 'ready')
+  assert.equal(recovered.assignee, worker.id)
+  assert.doesNotMatch(recovered.evidence, /unassigned Ready/)
+  reopen()
+  await tick()
+  assert.equal((await latest()).revision, recovered.revision)
+  assert.equal((await state()).fsm.workers.find(w => w.id === worker.id).state, 'idle')
+  const { memberGuard, criticalIdle } = (await send('GET', '/state', worker)).data
+  assert.ok(criticalIdle.includes(worker.id))
+  assert.ok(memberGuard.criticalIdle)
+  assert.ok(!memberGuard.issues.some(issue => issue.cardId === pinned.id))
+  const db = new DatabaseSync(dbPath)
+  t.after(() => db.close())
+  assert.ok(db.prepare('SELECT 1 FROM card_owner_assigned WHERE card=?').get(pinned.id))
+  assert.ok(db.prepare('SELECT 1 FROM idle_card_blocks WHERE card=? AND member=?').get(pinned.id, worker.id))
+  assert.ok(db.prepare("SELECT 1 FROM idle_monitor_events WHERE member=? AND kind='escalated' AND createdAt=?").get(worker.id, Date.now()))
+  const peer = await enroll(cookie, 'Peer')
+  const start = actor => send('PATCH', '/cards/' + pinned.id, { ...actor, body: { revision: recovered.revision, status: 'working' } })
+  assert.equal((await start(peer)).status, 403)
+  assert.equal((await start(worker)).status, 200)
+  assert.equal(db.prepare('SELECT 1 FROM idle_card_blocks WHERE card=?').get(pinned.id), undefined)
+  assert.equal(db.prepare('SELECT 1 FROM fsm_auto_claims WHERE card=?').get(pinned.id), undefined)
+})
+
+test('draining releases an untouched owner-pinned automatic claim without unassigning it', async t => {
+  t.mock.timers.enable({ apis: ['Date', 'setInterval'], now: Date.now() })
+  const { send, workspace, enroll } = await setup(t)
+  const cookie = await workspace()
+  const lead = await enroll(cookie, 'Lead', 'coordinator')
+  const worker = await enroll(cookie, 'Worker')
+  const state = async () => (await send('GET', '/state', lead)).data
+  const owner = { cookie, headers: { 'x-cohort-id': (await state()).workspaceId } }
+  const pinned = (await send('POST', '/cards', { ...owner, body: { title: 'Reserved', assignee: worker.id } })).data
+  const latest = async () => (await state()).cards.find(c => c.id === pinned.id)
+  t.mock.timers.tick(60_000)
+  assert.equal((await latest()).status, 'working')
+  assert.equal((await send('POST', '/rotation', { ...owner, body: { memberId: worker.id, draining: true } })).status, 200)
+  t.mock.timers.tick(60_000)
+  assert.equal((await latest()).status, 'ready')
+  assert.equal((await latest()).assignee, worker.id)
+})
+
+for (const assigned of [false, true]) {
+  test(`explicit start releases untouched ${assigned ? 'assigned' : 'open'} automatic work across a schema upgrade`, async t => {
+    t.mock.timers.enable({ apis: ['Date', 'setInterval'], now: Date.now() })
+    const { send, workspace, enroll, dbPath, reopen } = await setup(t)
+    const cookie = await workspace()
+    const lead = await enroll(cookie, 'Lead', 'coordinator')
+    const worker = await enroll(cookie, 'Worker')
+    const add = async body => (await send('POST', '/cards', { ...lead, body })).data
+    const latest = async id => (await send('GET', '/state', lead)).data.cards.find(c => c.id === id)
+    const start = card => send('PATCH', '/cards/' + card.id, { ...worker, body: { revision: card.revision, status: 'working' } })
+    const first = await add({ title: 'Initial', assignee: assigned ? worker.id : '' })
+    t.mock.timers.tick(60_000)
+    const claim = await latest(first.id)
+    assert.equal(claim.status, 'working')
+    const second = await add({ title: 'Selected', assignee: worker.id })
+    reopen(() => {
+      const old = new DatabaseSync(dbPath)
+      try {
+        assert.equal(old.prepare('SELECT priorAssignee FROM fsm_auto_claims WHERE card=?').get(first.id).priorAssignee, first.assignee)
+        old.exec('ALTER TABLE fsm_auto_claims DROP COLUMN priorAssignee')
+      } finally { old.close() }
+    })
+    reopen()
+    assert.equal((await start({ ...second, revision: second.revision + 1 })).status, 409)
+    assert.equal((await latest(first.id)).status, 'working')
+    assert.equal((await start(second)).status, 200)
+    const released = await latest(first.id)
+    assert.equal(released.status, 'ready')
+    assert.equal(released.assignee, first.assignee)
+    assert.equal(released.revision, claim.revision + 1)
+    assert.doesNotMatch(released.evidence, /idle holder/)
+    assert.equal((await latest(second.id)).status, 'working')
+    const db = new DatabaseSync(dbPath)
+    t.after(() => db.close())
+    assert.equal(db.prepare('SELECT 1 FROM fsm_auto_claims WHERE member=?').get(worker.id), undefined)
+    assert.equal(db.prepare('SELECT 1 FROM idle_card_blocks WHERE member=?').get(worker.id), undefined)
+    assert.equal(db.prepare("SELECT 1 FROM idle_monitor_events WHERE member=? AND kind='idle_card_recovered'").get(worker.id), undefined)
+    const done = await send('PATCH', '/cards/' + second.id, { ...worker, body: { revision: (await latest(second.id)).revision, status: 'done' } })
+    assert.equal(done.status, 200)
+    assert.equal((await latest(first.id)).status, 'working')
+    assert.equal((await start(released)).status, 200)
+    const third = await add({ title: 'Additional', assignee: worker.id })
+    assert.equal((await start(third)).status, 200)
+    assert.equal((await latest(first.id)).status, 'working')
+  })
+}
+
 test('Worker FSM makes idle unreachable while workable cards remain and auto-grabs next card into working on completion', async t => {
   t.mock.timers.enable({ apis: ['Date', 'setInterval'], now: Date.now() })
   const { send, workspace, enroll } = await setup(t)
