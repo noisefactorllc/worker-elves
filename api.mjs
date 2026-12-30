@@ -1622,17 +1622,21 @@ function hasReclaimedCards(db, workspace) {
   return Boolean(db.prepare("SELECT 1 FROM idle_monitor_events WHERE workspace=? AND kind='idle_card_recovered' LIMIT 1").get(workspace))
 }
 
-function openPullCards(db, workspace, coordinator, limit = 1, now = Date.now(), excludeMember = null) {
+function openPullCards(db, workspace, coordinator, limit = 1, now = Date.now(), excludeMember = null, onlyIds = null) {
   const cutoff = now - 15 * minute
-  if (excludeMember && hasReclaimedCards(db, workspace)) {
-    return db.prepare(`SELECT c.id,c.revision FROM cards c WHERE c.workspace=? AND ${openPull}
-      AND NOT ${reclaimedFromMember('?')}
-      ORDER BY CASE c.assignee WHEN ? THEN 0 WHEN '' THEN 1 ELSE 2 END,c.rowid LIMIT ?`)
-      .all(workspace, cutoff, ...zombieArgs(now, cutoff), cutoff, excludeMember, coordinator, limit)
+  const filters = []
+  const extraArgs = []
+  if (onlyIds) {
+    filters.push('AND c.id IN (SELECT value FROM json_each(?))')
+    extraArgs.push(JSON.stringify([...onlyIds]))
   }
-  return db.prepare(`SELECT c.id,c.revision FROM cards c WHERE c.workspace=? AND ${openPull}
+  if (excludeMember && hasReclaimedCards(db, workspace)) {
+    filters.push(`AND NOT ${reclaimedFromMember('?')}`)
+    extraArgs.push(excludeMember)
+  }
+  return db.prepare(`SELECT c.id,c.revision FROM cards c WHERE c.workspace=? AND ${openPull} ${filters.join(' ')}
     ORDER BY CASE c.assignee WHEN ? THEN 0 WHEN '' THEN 1 ELSE 2 END,c.rowid LIMIT ?`)
-    .all(workspace, cutoff, ...zombieArgs(now, cutoff), cutoff, coordinator, limit)
+    .all(workspace, cutoff, ...zombieArgs(now, cutoff), cutoff, ...extraArgs, coordinator, limit)
 }
 
 function isOpenPullCard(db, workspace, cardId, now) {
@@ -4204,7 +4208,7 @@ export function createApi({ dbPath, origin, basePath, trustProxy = false, client
       if (!card && freeIds.has(id)) {
         let offer = offeredSelfPullCard(db, workspace, id, now, coordinator)
         if (!offer && recoveredIds.size) {
-          offer = openPullCards(db, workspace, coordinator, 64, now, id).find(c => recoveredIds.has(c.id)) ?? null
+          offer = openPullCards(db, workspace, coordinator, 1, now, id, recoveredIds)[0] ?? null
         }
         if (offer) {
           const prior = db.prepare('SELECT status,assignee,evidence FROM cards WHERE workspace=? AND id=?').get(workspace, offer.id)
