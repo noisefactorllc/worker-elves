@@ -6950,6 +6950,74 @@ test('non-explicit peer review routing and HTTP 409 gate enforce member host loc
   assert.equal((await patch(lead,readyLegacy2Blocked,{status:'working'})).status,200)
 })
 
+test('hard blocker, rework, coordinator overdue-review gates, idle coordinator-review routing, and 20m stalled-review reassignment', async t => {
+  t.mock.timers.enable({apis:['Date','setInterval'],now:Date.now()})
+  const {send,workspace,enroll,dbPath} = await setup(t)
+  const db = new DatabaseSync(dbPath)
+  t.after(() => db.close())
+  const cookie = await workspace()
+  const lead = await enroll(cookie,'Lead','coordinator')
+  const workerA = await enroll(cookie,'WorkerA')
+  const workerB = await enroll(cookie,'WorkerB')
+  const workerC = await enroll(cookie,'WorkerC')
+  const add = async body => (await send('POST','/cards',{...lead,body})).data
+  const patch = (who,card,body) => send('PATCH','/cards/'+card.id,{...who,body:{revision:card.revision,...body}})
+  const state = async who => (await send('GET','/state',who)).data
+
+  // 1. Member with an unheld blocked card gets HTTP 409 starting other working work until resolved.
+  const blockedA = await add({title:'Blocked A',status:'blocked',assignee:workerA.id})
+  const readyA = await add({title:'Ready A',status:'ready',assignee:workerA.id})
+  assert.equal((await patch(workerA,readyA,{status:'working'})).status,409)
+  assert.equal((await patch(lead,readyA,{status:'working'})).status,409)
+  const unblockedA = await patch(workerA,blockedA,{status:'working'})
+  assert.equal(unblockedA.status,200)
+  assert.equal((await patch(lead,unblockedA.data,{status:'done'})).status,200)
+
+  // 2. Member with changes_requested review card is routed to rework and 409-gated on starting other ready work.
+  const reworkCard = await add({title:'Needs rework',status:'review',assignee:workerA.id,commit:'111aaa1'})
+  assert.equal((await send('POST','/cards/'+reworkCard.id+'/reviews',{...workerB,body:{revision:reworkCard.revision,verdict:'changes_requested',checks:'Fix boundary'}})).status,201)
+  assert.equal((await state(workerA)).memberGuard.issues.find(i=>i.action==='workCard')?.cardId,reworkCard.id)
+  assert.equal((await patch(workerA,readyA,{status:'working'})).status,409)
+  assert.equal((await patch(lead,readyA,{status:'working'})).status,409)
+  t.mock.timers.tick(60_000)
+  assert.ok((await send('GET','/messages',workerA)).data.messages.some(m=>m.body.includes('Return for corrections now') && m.body.includes(reworkCard.id)))
+  const reworked = await patch(workerA,reworkCard,{status:'working'})
+  assert.equal(reworked.status,200)
+  assert.equal((await patch(lead,reworked.data,{status:'done'})).status,200)
+  assert.equal((await patch(lead,readyA,{status:'done'})).status,200)
+
+  // 3. Coordinator with unheld blocked card, approved card >=15m unclosed, or coordinator-assigned review >=45m gets HTTP 409 on POST /cards ready/working.
+  const leadBlocked = await add({title:'Lead blocker',status:'blocked',assignee:lead.id})
+  assert.equal((await send('POST','/cards',{...lead,body:{title:'Blocked creation',status:'ready'}})).status,409)
+  assert.equal((await patch(lead,leadBlocked,{status:'done'})).status,200)
+  const approvedOld = await add({title:'Approved unclosed',status:'review',assignee:workerA.id,commit:'222bbb2'})
+  assert.equal((await send('POST','/cards/'+approvedOld.id+'/reviews',{...workerB,body:{revision:approvedOld.revision,verdict:'approved',checks:'Looks good'}})).status,201)
+  db.prepare('UPDATE card_reviews SET createdAt=? WHERE card=?').run(Date.now()-16*60_000,approvedOld.id)
+  assert.equal((await send('POST','/cards',{...lead,body:{title:'Blocked by unclosed',status:'ready'}})).status,409)
+  assert.equal((await patch(lead,approvedOld,{status:'done'})).status,200)
+
+  // 4. Coordinator-submitted review card routes immediately to completely idle members and 409-gates same-host peers at >=30m and coordinator creation at >=45m.
+  const coordReview = await add({title:'Lead code change',status:'review',assignee:lead.id,commit:'333ccc3'})
+  assert.equal((await state(workerB)).memberGuard.issues.find(i=>i.action==='workCard')?.cardId,coordReview.id)
+  db.prepare("UPDATE card_changes SET at=? WHERE card=? AND status='review'").run(Date.now()-31*60_000,coordReview.id)
+  const readyB = await add({title:'Ready B',status:'ready',assignee:workerB.id})
+  assert.equal((await patch(workerB,readyB,{status:'working'})).status,409)
+  db.prepare("UPDATE card_changes SET at=? WHERE card=? AND status='review'").run(Date.now()-46*60_000,coordReview.id)
+  assert.equal((await send('POST','/cards',{...lead,body:{title:'Blocked by lead review',status:'ready'}})).status,409)
+  assert.equal((await send('POST','/cards/'+coordReview.id+'/reviews',{...workerB,body:{revision:coordReview.revision,verdict:'approved',checks:'Checked'}})).status,201)
+  assert.equal((await patch(lead,coordReview,{status:'done'})).status,200)
+  assert.equal((await patch(lead,readyB,{status:'done'})).status,200)
+
+  // 5. Stalled explicit review assignment (>=20m without verdict) is auto-reassigned by monitorWorkspace to an available eligible reviewer.
+  const stalledRev = await add({title:'Stalled explicit',status:'review',assignee:workerA.id,commit:'444ddd4'})
+  const assignedB = (await patch(lead,stalledRev,{assignee:workerB.id})).data
+  db.prepare('UPDATE card_changes SET at=? WHERE card=?').run(Date.now()-21*60_000,stalledRev.id)
+  t.mock.timers.tick(60_000)
+  const afterReassign = (await state(lead)).cards.find(c=>c.id===stalledRev.id)
+  assert.equal(afterReassign.assignee,workerC.id)
+  assert.equal(afterReassign.revision,assignedB.revision+1)
+})
+
 test('coordinator notes on assigned work preserve independent review of the submitted result', async t => {
   const {send,workspace,enroll} = await setup(t)
   const cookie = await workspace()
@@ -7887,8 +7955,7 @@ test('8e95d13e: vacancy preserves review/blocked/feed watch_events across step-d
 
   // Direct owner handoff transfers pending wakes and bumps handoffTerm; removing coordinator records vacancy blocked wake.
   assert.equal((await send('POST', '/messages', { ...memberC, body: { to: memberA.id, body: 'Ask A' } })).status, 201)
-  const ownWork = (await send('POST', '/cards', { ...memberA, body: { title: 'Lead Own Work', status: 'working', assignee: memberA.id } })).data
-  const { id: wsId } = (await send('GET', '/state', memberA)).data
+  const ownWork = (await send('POST', '/cards', { cookie, headers: { 'x-cohort-id': workspaceId }, body: { title: 'Lead Own Work', status: 'working', assignee: memberA.id } })).data
   assert.equal((await send('DELETE', `/members/${memberA.id}`, { cookie })).status, 200)
   // Elect MemberC by owner delegation -> drains coordinator's own removed Working->Blocked wake!
   const postRemoveTerm = (await send('GET', '/state', memberB)).data.leadership.term

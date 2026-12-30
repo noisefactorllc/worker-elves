@@ -719,10 +719,9 @@ function memberName(m) {
 }
 function agentOverview() {
   const members = workspace.members.filter(m => !m.coordinationOnly && (isMember(m) || m.role === 'cloud'))
-  const urgent = workspace.criticalReviews?.length || workspace.criticalBlocked?.length
   const entries = members.map(m => ({ m, state: agentState(m) }))
-  const critical = urgent || entries.some(e => e.state.tone === 'critical')
-  const alert = critical ? `<div class="idle-alert" role="alert">${urgent?'Check reviews and blockers.':'Check agent assignments.'}</div>` : ''
+  const critical = entries.some(e => e.state.tone === 'critical')
+  const alert = critical ? `<div class="idle-alert" role="alert">Check agent assignments.</div>` : ''
   if (!members.length) return alert
   const needsAttention = critical || entries.some(e => e.state.cards.some(c=>c.status==='blocked'))
   const active = entries.filter(e => e.state.cards.length)
@@ -1023,8 +1022,7 @@ function cardRow(c) {
   const stage = stageOf(c)
   const pending = waiting(c)
   const columns = tab==='board'
-  const urgent = workspace.criticalBlocked?.includes(c.id) ? 'Critical: Blocked'
-    : workspace.criticalReviews?.includes(c.id) ? c.review?.state==='approved' ? 'Critical: Verify delivery' : 'Critical: Review >1h' : ''
+  const urgent = workspace.criticalBlocked?.includes(c.id) ? 'Critical: Blocked' : ''
   let note = columns ? c.description : ''
   if (pending.length) {
     note = columns ? 'Waiting on “'+cardsById.get(pending[0]).title+'”'+(pending.length>1?' and '+(pending.length-1)+' more':'')
