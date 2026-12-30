@@ -2852,14 +2852,15 @@ test('live activity on the dashboard', async t => {
     assert.equal(await page.eval('document.querySelector("#live-updates").textContent'), 'Build dashboard: Done.')
 
     await memberCall('cards/' + card.id, { revision: done.revision, status: 'blocked' })
+    const staleLeadAt = Date.now() - 120_000
+    database.prepare("UPDATE members SET lastSeen=?, lastRead=?, lastWatch=? WHERE role='coordinator'").run(staleLeadAt, staleLeadAt, staleLeadAt)
     await refresh()
-    await page.waitFor('document.querySelector(".card .status.critical")?.textContent==="Critical: Blocked"')
-    assert.ok(await page.eval('!!document.querySelector(\'.card .status.critical svg[aria-hidden="true"]\')'))
-    await page.cdp('Emulation.setEmulatedMedia', { features:[{name:'forced-colors',value:'active'}] })
-    assert.equal(await page.eval('getComputedStyle(document.querySelector(".card .status.critical")).borderStyle'), 'solid')
-    await page.cdp('Emulation.setEmulatedMedia', { features:[] })
-    assert.equal(await page.eval('document.querySelectorAll(".idle-alert[role=alert]").length'), 0)
+    await page.waitFor('document.querySelector(".card .status.blocked")?.textContent==="Needs attention"')
+    assert.equal(await page.eval('document.querySelector(".status.critical, .idle-alert[role=alert]")'), null)
+    assert.equal(await page.eval('document.body.textContent.includes("Critical:")'), false)
+    assert.equal(await page.eval('document.body.textContent.includes("Check agent assignments")'), false)
     assert.equal(await page.eval('document.body.textContent.includes("Check reviews and blockers")'), false)
+    assert.equal(await page.eval(`[...document.querySelectorAll('.overview-agent')].find(r=>r.querySelector('.overview-name').textContent==='River')?.querySelector('.status')?.textContent`), 'Coordinating')
   })
 
   await t.test('recent activity focus survives reorder and removal, and live region stays mounted', async st => {

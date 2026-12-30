@@ -677,8 +677,7 @@ function autoAssignTools() {
   </div>`
 }
 function statusBadge({label,tone}) {
-  const icon = tone === 'critical' ? '<svg aria-hidden="true" viewBox="0 0 16 16" width="14" height="14" fill="currentColor"><path fill-rule="evenodd" d="M8 0 16 15H0ZM7 5v5h2V5Zm0 6v2h2v-2Z"/></svg>' : ''
-  return `<span class="status ${escape(tone)}">${icon}${escape(label)}</span>`
+  return `<span class="status ${escape(tone)}">${escape(label)}</span>`
 }
 function workStatus(m) {
   const custom = extension?.workStatus?.(m)
@@ -706,8 +705,7 @@ function agentState(m) {
   const pending = cards.filter(c=>['review','blocked'].includes(c.status))
   if (m.role === 'coordinator') {
     if (m.coordinationOnly) return { label:'Coordination only', tone:'', cards:[] }
-    return m.unresponsive ? { label:'Critical: Unresponsive', tone:'critical', cards:pending }
-      : { label:'Coordinating', tone:'', cards:pending }
+    return { label:'Coordinating', tone:'', cards:pending }
   }
   if (m.paused) return { label:'Paused', tone:'', cards:[] }
   if (workspace.fsm?.workers.some(w=>w.id===m.id && w.state==='reviewing')) return { label:'Reviewing', tone:'review', cards:pending }
@@ -720,10 +718,8 @@ function memberName(m) {
 function agentOverview() {
   const members = workspace.members.filter(m => !m.coordinationOnly && (isMember(m) || m.role === 'cloud'))
   const entries = members.map(m => ({ m, state: agentState(m) }))
-  const critical = entries.some(e => e.state.tone === 'critical')
-  const alert = critical ? `<div class="idle-alert" role="alert">Check agent assignments.</div>` : ''
-  if (!members.length) return alert
-  const needsAttention = critical || entries.some(e => e.state.cards.some(c=>c.status==='blocked'))
+  if (!members.length) return ''
+  const needsAttention = entries.some(e => e.state.cards.some(c=>c.status==='blocked'))
   const active = entries.filter(e => e.state.cards.length)
   const idle = entries.filter(e => !e.state.cards.length)
   const renderActive = ({ m, state }) => {
@@ -745,7 +741,6 @@ function agentOverview() {
   return `<section class="overview" aria-labelledby="agent-overview-title">
     <details class="section-toggle" data-section="overview"${sectionOpen('overview')?' open':''}>
       <summary data-section="overview">${sectionArrow}<h2 id="agent-overview-title">Agent status</h2>${needsAttention?notifyDot('Needs attention','section-closed-dot'):''}</summary>
-      ${alert}
       ${active.length ? `<ul class="overview-list">${active.map(renderActive).join('')}</ul>` : ''}
       ${idle.length ? `<ul class="overview-idle">${idle.map(renderIdle).join('')}</ul>` : ''}
     </details>
@@ -1022,14 +1017,13 @@ function cardRow(c) {
   const stage = stageOf(c)
   const pending = waiting(c)
   const columns = tab==='board'
-  const urgent = workspace.criticalBlocked?.includes(c.id) ? 'Critical: Blocked' : ''
   let note = columns ? c.description : ''
   if (pending.length) {
     note = columns ? 'Waiting on “'+cardsById.get(pending[0]).title+'”'+(pending.length>1?' and '+(pending.length-1)+' more':'')
       : 'Waiting on prerequisites'
   }
   return `<li><button data-action="edit" data-id="${escape(c.id)}" class="${columns?'card':'row'}">
-    ${urgent ? statusBadge({label:urgent,tone:'critical'}) : `<span class="status ${c.status}${stage?' staged':''}">${states[c.status]}${stage?' · <bdi>'+escape(stage.name)+'</bdi>':''}</span>`}
+    <span class="status ${c.status}${stage?' staged':''}">${states[c.status]}${stage?' · <bdi>'+escape(stage.name)+'</bdi>':''}</span>
     <span class="task">${escape(c.title)}${note?`<small class="${pending.length?'waiting':''}">${escape(note)}</small>`:''}${liveLine(c)}</span>
     <span class="owner">${avatarSlot(c.assignee)}${escape(agent?.name||'Unassigned')}</span>
     <span class="chevron" aria-hidden="true">›</span></button></li>`
