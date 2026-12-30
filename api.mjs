@@ -1796,10 +1796,21 @@ function webLink(value) {
   if (!url.username && !url.password && url.href.length <= 2048) return url.href
 }
 
+function memberHost(identity) {
+  if (!identity) return ''
+  try { return String(JSON.parse(identity)?.host || '').trim().toLowerCase() } catch { return '' }
+}
+
+function sameHostScope(authorHost, reviewerHost) {
+  if ((authorHost || reviewerHost) && authorHost !== reviewerHost) return false
+  return true
+}
+
 function activeLocalMembers(db, workspace, now) {
-  return new Set(db.prepare(`SELECT m.id FROM current_members m
+  return new Map(db.prepare(`SELECT m.id, m.identity FROM current_members m
     WHERE m.workspace=? AND m.role='member' AND ${lastContact}>=?
-      AND NOT EXISTS (SELECT 1 FROM drains d WHERE d.member=m.id)`).all(workspace, now - 15 * minute).map(m => m.id))
+      AND NOT EXISTS (SELECT 1 FROM drains d WHERE d.member=m.id)`).all(workspace, now - 15 * minute)
+    .map(m => [m.id, memberHost(m.identity)]))
 }
 
 function cardSourceLookup(db) {
@@ -1826,6 +1837,7 @@ function pendingReviewForMember(db, workspace, memberId, now, targetCard) {
     ORDER BY CASE WHEN c.assignee=? THEN 0 ELSE 1 END, since, c.rowid`).all(workspace, memberId)
   if (!rows.length) return null
   const activeMembers = activeLocalMembers(db, workspace, now)
+  const reviewerHost = memberHost(db.prepare('SELECT identity FROM members WHERE id=?').get(memberId)?.identity)
   const sourceOf = cardSourceLookup(db)
   const targetRepo = sourceOf ? sourceOf(targetCard?.id) : ''
   const targetProg = targetCard?.program || ''
@@ -1837,6 +1849,7 @@ function pendingReviewForMember(db, workspace, memberId, now, targetCard) {
     if (state === 'approved' || state === 'changes_requested') continue
     if (!explicit) {
       if (!authors.has(row.assignee)) continue
+      if (!sameHostScope(activeMembers.get(row.assignee) || '', reviewerHost)) continue
       if (!sameReviewScope(row.program || '', sourceOf ? sourceOf(row.id) : '', targetProg, targetRepo)) continue
     }
     return row
@@ -3637,12 +3650,14 @@ export function createApi({ dbPath, origin, basePath, trustProxy = false, client
       const writers = new Set(authors.all(id).map(a=>a.actor))
       if (!writers.size) continue
       const explicitReviewer = !writers.has(card.assignee)
+      const authorHost = activeMembers.get(card.assignee) || ''
       const cardProg = card.program || ''
       const cardRepo = sourceOf ? sourceOf(id) : ''
       const eligibleMembers = reviewCandidates(card,writers,roster).eligible.filter(member => {
         if (member.role !== 'member' || working.has(member.id) || writers.has(member.id)) return false
         if (explicitReviewer) return member.id === card.assignee
         if (member.id === card.assignee) return false
+        if (!sameHostScope(authorHost, activeMembers.get(member.id) || '')) return false
         const target = readyScopeByMember.get(member.id)
         if (target && !sameReviewScope(cardProg, cardRepo, target.prog, target.repo)) return false
         return true

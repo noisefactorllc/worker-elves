@@ -6868,6 +6868,75 @@ test('immediate review routing spreads cards across members, gates ready-to-work
   assert.equal((await state(owner)).criticalBlocked.length,0)
 })
 
+test('non-explicit peer review routing and HTTP 409 gate enforce member host locality while explicit assignment overrides', async t => {
+  const {send,workspace,enroll,dbPath} = await setup(t)
+  const db = new DatabaseSync(dbPath)
+  t.after(() => db.close())
+  const cookie = await workspace()
+  const lead = await enroll(cookie,'Lead','coordinator')
+  const hostA1 = await enroll(cookie,'HostA1')
+  const hostA2 = await enroll(cookie,'HostA2')
+  const hostB1 = await enroll(cookie,'HostB1')
+  const hostB2 = await enroll(cookie,'HostB2')
+  const legacyNull = await enroll(cookie,'LegacyNull')
+  const setHost = (m, host) => db.prepare('UPDATE members SET identity=? WHERE id=?')
+    .run(host ? JSON.stringify({host,harness:'CLI',hint:'h-'+m.id.slice(0,6)}) : null, m.id)
+  setHost(hostA1,'workstation-a')
+  setHost(hostA2,'Workstation-A')
+  setHost(hostB1,'workstation-b')
+  setHost(hostB2,'workstation-b')
+  setHost(legacyNull,null)
+  const add = async body => (await send('POST','/cards',{...lead,body})).data
+  const patch = (who,card,body) => send('PATCH','/cards/'+card.id,{...who,body:{revision:card.revision,...body}})
+  const state = async who => (await send('GET','/state',who)).data
+
+  // Host A1 submits a local peer review card.
+  const reviewA = await add({title:'Host A commit',status:'review',assignee:hostA1.id,commit:'aaa1111'})
+  const readyA2 = await add({title:'Host A2 work',status:'ready',assignee:hostA2.id})
+  const readyB1 = await add({title:'Host B1 work',status:'ready',assignee:hostB1.id})
+  const readyLegacy = await add({title:'Legacy work',status:'ready',assignee:legacyNull.id})
+
+  // Same-host peer (case-insensitive Workstation-A === workstation-a) IS routed and HTTP-409-gated for both member and coordinator starts.
+  assert.equal((await state(hostA2)).memberGuard.issues.find(i=>i.action==='workCard')?.cardId,reviewA.id)
+  assert.equal((await patch(hostA2,readyA2,{status:'working'})).status,409)
+  assert.equal((await patch(lead,readyA2,{status:'working'})).status,409)
+
+  // Different-host peer (workstation-b) and legacy identity=null peer are NOT routed to reviewA and NOT 409-blocked.
+  assert.equal((await state(hostB1)).memberGuard.issues.find(i=>i.action==='workCard')?.cardId,readyB1.id)
+  assert.equal((await state(legacyNull)).memberGuard.issues.find(i=>i.action==='workCard')?.cardId,readyLegacy.id)
+  const startedB1 = await patch(lead,readyB1,{status:'working'})
+  assert.equal(startedB1.status,200)
+  assert.equal((await patch(lead,startedB1.data,{status:'done'})).status,200)
+  const startedLegacy = await patch(legacyNull,readyLegacy,{status:'working'})
+  assert.equal(startedLegacy.status,200)
+  assert.equal((await patch(lead,startedLegacy.data,{status:'done'})).status,200)
+
+  // Reverse direction: a legacy identity=null peer review does NOT route or block an identified workstation-b peer.
+  const legacyReview = await add({title:'Legacy commit',status:'review',assignee:legacyNull.id,commit:'bbb2222'})
+  const readyB1Next = await add({title:'Host B1 next',status:'ready',assignee:hostB1.id})
+  assert.equal((await state(hostB1)).memberGuard.issues.find(i=>i.action==='workCard')?.cardId,readyB1Next.id)
+  const startedB1Next = await patch(hostB1,readyB1Next,{status:'working'})
+  assert.equal(startedB1Next.status,200)
+  assert.equal((await patch(lead,startedB1Next.data,{status:'done'})).status,200)
+
+  // Explicit cross-host assignment to hostB1 routes and 409-gates ONLY hostB1 (NOT hostB2, NOT hostA2).
+  const explicitB1 = (await patch(lead,reviewA,{assignee:hostB1.id})).data
+  assert.equal((await state(hostB1)).memberGuard.issues.find(i=>i.action==='workCard')?.cardId,explicitB1.id)
+  const readyB1Blocked = await add({title:'Blocked B1',status:'ready',assignee:hostB1.id})
+  assert.equal((await patch(hostB1,readyB1Blocked,{status:'working'})).status,409)
+  assert.equal((await patch(lead,readyB1Blocked,{status:'working'})).status,409)
+  const readyB2 = await add({title:'Unaffected B2',status:'ready',assignee:hostB2.id})
+  assert.equal((await state(hostB2)).memberGuard.issues.find(i=>i.action==='workCard')?.cardId,readyB2.id)
+  const startedB2 = await patch(lead,readyB2,{status:'working'})
+  assert.equal(startedB2.status,200)
+  assert.equal((await patch(lead,startedB2.data,{status:'done'})).status,200)
+  // Once hostB1 reviews explicitB1, hostB1 is unblocked (legacyReview still does not block workstation-b).
+  assert.equal((await send('POST','/cards/'+explicitB1.id+'/reviews',{...hostB1,body:{revision:explicitB1.revision,verdict:'approved',checks:'Reviewed transferred patch'}})).status,201)
+  assert.equal((await patch(lead,readyB1Blocked,{status:'working'})).status,200)
+  // Cleanup check: legacyReview stays valid in review until reviewed.
+  assert.equal(legacyReview.status,'review')
+})
+
 test('coordinator notes on assigned work preserve independent review of the submitted result', async t => {
   const {send,workspace,enroll} = await setup(t)
   const cookie = await workspace()
