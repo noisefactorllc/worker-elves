@@ -2979,7 +2979,7 @@ test('live activity on the dashboard', async t => {
     }
     const card1 = await call('cards', { title: 'Ship phone layout', assignee: workers[0].id, status: 'working' })
     await agentPatch(workers[0].token, 'cards/' + card1.id, { revision: card1.revision, activity: 'Checking phone layout' })
-    await call('cards', { title: 'Queued card', status: 'ready' })
+    await call('cards', { title: 'Queued card', status: 'ready', dependsOn: [card1.id] })
     await page.eval('window.dispatchEvent(new Event("visibilitychange"))')
     await page.waitFor('document.querySelectorAll(".overview-agent").length === 8 && document.querySelector(".card")')
 
@@ -5657,13 +5657,24 @@ test('workshop UI shows subtle workshop ID in Workshop tab and Settings dialog w
     await page.eval('document.querySelector(".tabs [data-action=board]").click()')
     await page.waitFor(`document.querySelector('.overview-agent[data-member="${mem.id}"] .status')?.textContent === 'Working'`)
 
-    // 5. Genuine Idle worker (no Ready/Working/Blocked cards) renders compact Idle with zero cards attached.
+    // 5. While an unassigned workable Ready card (extCard) still exists on the board, Worker FSM forbids Idle and renders Recovering.
     const finishWorkRes = await fetch(root + '/api/cards/' + liveWork.id, {
       method: 'PATCH',
       headers: { Authorization: 'Bearer ' + leadTok, 'Content-Type': 'application/json' },
       body: JSON.stringify({ revision: liveWork.revision, status: 'done' }),
     })
     assert.equal(finishWorkRes.status, 200)
+    await page.eval('window.dispatchEvent(new Event("visibilitychange"))')
+    await page.waitFor(`document.querySelector('.overview-agent[data-member="${mem.id}"] .status')?.textContent === 'Recovering' && document.querySelector('.overview-agent[data-member="${mem.id}"]')?.textContent.includes('Extension idle leak')`)
+
+    // 6. Genuine Idle worker (zero workable cards left on the board) renders compact Idle with zero cards attached.
+    const unassignData = await unassignRes.json()
+    const finishExtRes = await fetch(root + '/api/cards/' + extCard.id, {
+      method: 'PATCH',
+      headers: { Authorization: 'Bearer ' + leadTok, 'Content-Type': 'application/json' },
+      body: JSON.stringify({ revision: unassignData.revision, status: 'done' }),
+    })
+    assert.equal(finishExtRes.status, 200)
     await page.eval('window.dispatchEvent(new Event("visibilitychange"))')
     await page.waitFor(`document.querySelector('.overview-agent[data-member="${mem.id}"] .status')?.textContent === 'Idle'`)
     assert.equal(await page.eval(`document.querySelector('.overview-agent[data-member="${mem.id}"] .task-link')`), null)

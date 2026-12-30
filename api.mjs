@@ -5,6 +5,7 @@ import { DatabaseSync } from 'node:sqlite'
 import { pipeline } from 'node:stream'
 import { crc32 } from 'node:zlib'
 import { contributeSkill, coordinatorRoutine, memberRoutine, skillReviewFormat, wrapUp } from './guide.mjs'
+import { WORKER_STATES, resolveWorkerState, transitionWorkerState } from './worker-fsm.mjs'
 
 const minute = 60_000
 const hour = 60 * minute
@@ -287,6 +288,15 @@ const schema = `
     PRIMARY KEY (card, member)
   );
   CREATE INDEX IF NOT EXISTS idle_card_blocks_member ON idle_card_blocks(member);
+  -- Cards auto-claimed into working by the Worker FSM until the member records direct progress on them.
+  CREATE TABLE IF NOT EXISTS fsm_auto_claims (
+    card TEXT PRIMARY KEY REFERENCES cards(id) ON DELETE CASCADE ON UPDATE CASCADE,
+    member TEXT NOT NULL REFERENCES members(id) ON DELETE CASCADE,
+    at INTEGER NOT NULL,
+    baseRevision INTEGER NOT NULL DEFAULT 0,
+    claimedRevision INTEGER NOT NULL DEFAULT 0
+  );
+  CREATE INDEX IF NOT EXISTS fsm_auto_claims_member ON fsm_auto_claims(member);
   -- Track self-pull watch wakes sent per (member, card) so a held watch wakes once per card without looping.
   CREATE TABLE IF NOT EXISTS member_pull_wakes (
     member TEXT NOT NULL REFERENCES members(id) ON DELETE CASCADE,
@@ -1575,14 +1585,15 @@ function searchWorkspace(db, workspace, { query: rawQuery, type = 'all', status 
 const readyEligibleOf = alias => `(${alias}.dependsOn='[]' OR NOT EXISTS (SELECT 1 FROM json_each(${alias}.dependsOn) d
   CROSS JOIN cards p ON p.id=d.value AND p.workspace=${alias}.workspace WHERE p.status<>'done'))`
 const readyEligible = readyEligibleOf('c')
-const selfPullDelay = minute
+const selfPullDelay = 0
 const lastContact = 'max(m.lastSeen,coalesce(m.lastWatch,0),coalesce(m.lastRead,0))'
-// A member polling watch without reading unread messages for 15+ minutes while not Working is a zombie watch poller, not live.
+// A member polling watch without reading unread messages for 15+ minutes while not genuinely Working is a zombie watch poller, not live.
 const zombieWatch = (alias, cutoffExpr, nowExpr) => `(${alias}.role='member'
   AND ${alias}.lastWatch IS NOT NULL
   AND ${alias}.lastWatch>=${cutoffExpr}
   AND coalesce(${alias}.lastRead,0)<=${cutoffExpr}
-  AND NOT EXISTS (SELECT 1 FROM cards cw WHERE cw.workspace=${alias}.workspace AND cw.assignee=${alias}.id AND cw.status='working')
+  AND NOT EXISTS (SELECT 1 FROM cards cw WHERE cw.workspace=${alias}.workspace AND cw.assignee=${alias}.id AND cw.status='working'
+    AND NOT EXISTS (SELECT 1 FROM fsm_auto_claims ac WHERE ac.card=cw.id AND ac.member=${alias}.id))
   AND EXISTS (SELECT 1 FROM messages zm
     WHERE zm.workspace=${alias}.workspace AND zm.sender<>${alias}.id
       AND (zm.recipient=${alias}.id OR zm.recipient='all')
@@ -1618,7 +1629,7 @@ function hasZombieWatch(db, workspace, memberId, now) {
     .get(workspace, memberId, ...zombieArgs(now)))
 }
 
-function openPullCards(db, workspace, coordinator, limit = 1, now = Date.now(), excludeMember = null, onlyIds = null) {
+function openPullCards(db, workspace, coordinator, limit = 1, now = Date.now(), excludeMember = null, onlyIds = null, excludeCardId = null) {
   const cutoff = now - 15 * minute
   const filters = []
   const extraArgs = []
@@ -1630,9 +1641,33 @@ function openPullCards(db, workspace, coordinator, limit = 1, now = Date.now(), 
     filters.push('AND NOT EXISTS (SELECT 1 FROM idle_card_blocks b WHERE b.card=c.id AND b.member=?)')
     extraArgs.push(excludeMember)
   }
-  return db.prepare(`SELECT c.id,c.revision FROM cards c WHERE c.workspace=? AND ${openPull} ${filters.join(' ')}
+  if (excludeCardId) {
+    filters.push('AND c.id<>?')
+    extraArgs.push(excludeCardId)
+  }
+  return db.prepare(`SELECT c.id,c.revision,c.evidence,c.status,c.assignee FROM cards c WHERE c.workspace=? AND ${openPull} ${filters.join(' ')}
     ORDER BY CASE c.assignee WHEN ? THEN 0 WHEN '' THEN 1 ELSE 2 END,c.rowid LIMIT ?`)
     .all(workspace, cutoff, ...zombieArgs(now, cutoff), cutoff, ...extraArgs, coordinator, limit)
+}
+
+function nextWorkableCardForMember(db, workspace, memberId, now, coordinator, { excludeCardId = null, onlyIds = null } = {}) {
+  const ownFilters = []
+  const ownArgs = [workspace, memberId]
+  if (excludeCardId) {
+    ownFilters.push('AND c.id<>?')
+    ownArgs.push(excludeCardId)
+  }
+  if (onlyIds) {
+    ownFilters.push('AND c.id IN (SELECT value FROM json_each(?))')
+    ownArgs.push(JSON.stringify([...onlyIds]))
+  }
+  const ownReady = db.prepare(`SELECT c.id,c.revision,c.evidence,c.status,c.assignee FROM cards c
+    WHERE c.workspace=? AND c.assignee=? AND c.status='ready' AND ${readyEligible}
+      AND NOT EXISTS (SELECT 1 FROM card_holds h WHERE h.card=c.id)
+      ${ownFilters.join(' ')}
+    ORDER BY EXISTS (SELECT 1 FROM card_owner_assigned oa WHERE oa.card=c.id), c.rowid LIMIT 1`).get(...ownArgs)
+  if (ownReady) return ownReady
+  return openPullCards(db, workspace, coordinator, 1, now, memberId, onlyIds, excludeCardId)[0] ?? null
 }
 
 function isOpenPullCard(db, workspace, cardId, now) {
@@ -1662,10 +1697,8 @@ function syncReadyIdle(db, workspace, now, runtime) {
   return activeIds
 }
 
-function pullDelay(db, workspace, now) {
-  const lead = db.prepare(`SELECT ${lastContact} AS seen FROM current_members m
-    WHERE m.workspace=? AND m.role='coordinator' AND NOT EXISTS (SELECT 1 FROM drains d WHERE d.member=m.id)`).get(workspace)
-  return lead && now - lead.seen <= minute ? selfPullDelay : 0
+function pullDelay() {
+  return 0
 }
 
 function appendEvidenceLine(existing, line) {
@@ -1727,8 +1760,7 @@ function offeredSelfPullCard(db, workspace, memberId, now, coordinator) {
     FROM member_free_since f
     JOIN members m ON m.id=f.member
     WHERE m.workspace=? AND m.role='member'
-      AND (f.since<=? OR EXISTS (SELECT 1 FROM member_self_pull sp WHERE sp.member=f.member))
-    ORDER BY f.since ASC, f.member ASC`).all(workspace, now - pullDelay(db, workspace, now))
+    ORDER BY f.since ASC, f.member ASC`).all(workspace)
   const idx = pullers.findIndex(r => r.member === memberId)
   if (idx === -1) return null
   const cards = openPullCards(db, workspace, coordinator, pullers.length, now, memberId)
@@ -1852,19 +1884,22 @@ function memberGuard(db, workspace, memberId, now, own, root, runtime) {
     issues.push({ action: 'workCard', cardId: activeReady.id })
   } else if (!own && !blocked) {
     syncFreeMembers(db, workspace, now)
-    const pullOffer = offeredSelfPullCard(db, workspace, memberId, now, coordinator)
+    const pullOffer = offeredSelfPullCard(db, workspace, memberId, now, coordinator) ??
+      openPullCards(db, workspace, coordinator, 1, now, memberId)[0] ?? null
     if (pullOffer) {
       issues.push({ action: 'workCard', cardId: pullOffer.id })
     } else if (coordinator) {
-      const firstOpen = openPullCards(db, workspace, coordinator, 1, now, memberId)[0]
-      issues.push({ action:'requestCard', coordinatorId:coordinator, ...(firstOpen ? { cardId:firstOpen.id } : {}) })
+      issues.push({ action:'requestCard', coordinatorId:coordinator })
     } else issues.push({ action:'watch' })
   }
+  const fsmEntry = runtime.fsm?.workers?.find(w => w.id === memberId)
+  const criticalIdle = !own && !activeWorking.length && !rework && !review &&
+    (fsmEntry ? [WORKER_STATES.CLAIMING, WORKER_STATES.IDLE].includes(fsmEntry.state) : true)
   return {
     instruction: `${own ? wrapUp : memberRoutine} Before ending each turn, run node elf.mjs guard with your profile. See ${root}/start for the verified client and how to stay connected.`,
     issues,
     watchRequired: !drained,
-    criticalIdle: !own && !activeWorking.length && !rework && !review,
+    criticalIdle,
     criticalReviews:runtime.criticalReviews, criticalBlocked:runtime.criticalBlocked, fsm:runtime.fsm,
   }
 }
@@ -2033,16 +2068,15 @@ function changeCard(db, workspace, actor, method, id, input, url, now = Date.now
     taken = actor.role === 'cloud' && patch && existing.assignee === cloudGroup && existing.status === 'ready' && input.status === 'working'
     if (actor.role === 'member' && patch && existing.assignee !== actor.id && input.status === 'working') {
       const { coordinator } = syncFreeMembers(db, workspace, now)
-      const freeRow = db.prepare('SELECT since FROM member_free_since WHERE member=?').get(actor.id)
-      const continuousPull = Boolean(db.prepare('SELECT 1 FROM member_self_pull WHERE member=?').get(actor.id))
-      const canSelfPull = Boolean(freeRow && (now - freeRow.since >= pullDelay(db, workspace, now) || continuousPull))
-      if (canSelfPull) {
+      const isFreeMember = !db.prepare('SELECT 1 FROM drains WHERE member=?').get(actor.id) &&
+        !db.prepare("SELECT 1 FROM cards WHERE workspace=? AND assignee=? AND status='working'").get(workspace, actor.id)
+      if (isFreeMember) {
         check(input.revision === existing.revision, 409, 'Reload this card before editing')
         if (isOpenPullCard(db, workspace, existing.id, now)) {
           taken = true
           memberTaken = true
         }
-      } else if (!freeRow && Number.isInteger(input.revision) && input.revision !== existing.revision &&
+      } else if (Number.isInteger(input.revision) && input.revision !== existing.revision &&
           existing.status === 'working' && openPullCards(db, workspace, coordinator, 1, now).length === 0 &&
           idleMembers(db, workspace, now).some(m => m.id === actor.id && !m.stale && !m.ready)) {
         throw new Problem(409, 'Reload this card before editing')
@@ -2070,6 +2104,24 @@ function changeCard(db, workspace, actor, method, id, input, url, now = Date.now
     : input.assignee === actor.id)
   if (actor.role === 'member' || actor.role === 'cloud' || ownCoordinatorCard) allowed.push('activity')
   if (patch) {
+    // Idempotent confirmation when a member explicitly starts a card the Worker FSM just auto-claimed for them.
+    if (actor.role === 'member' && existing.assignee === actor.id && existing.status === 'working' &&
+        input.status === 'working' && Object.keys(input).every(k => k === 'revision' || k === 'status')) {
+      const claim = db.prepare('SELECT baseRevision, claimedRevision FROM fsm_auto_claims WHERE card=? AND member=?')
+        .get(existing.id, actor.id)
+      if (claim && claim.baseRevision === input.revision && claim.claimedRevision === existing.revision) {
+        db.prepare('DELETE FROM fsm_auto_claims WHERE card=?').run(existing.id)
+        db.prepare('DELETE FROM idle_card_blocks WHERE card=?').run(existing.id)
+        db.prepare('DELETE FROM idle_card_blocks WHERE member=?').run(actor.id)
+        db.prepare('INSERT OR IGNORE INTO card_authors(card,actor) VALUES(?,?)').run(existing.id, actor.id)
+        db.prepare(`INSERT INTO card_progress(card,member,at,nudgedAt,lastActivity) VALUES(?,?,?,NULL,'')
+          ON CONFLICT(card) DO UPDATE SET member=excluded.member,at=excluded.at,nudgedAt=NULL`).run(existing.id, actor.id, now)
+        const confirmed = { ...existing }
+        const { summary } = loadCardReviews(db, workspace, confirmed)
+        if (summary) confirmed.review = summary
+        return confirmed
+      }
+    }
     check(input.revision === existing.revision, 409, 'Reload this card before editing')
     allowed.push('revision')
   }
@@ -2130,6 +2182,7 @@ function changeCard(db, workspace, actor, method, id, input, url, now = Date.now
             .run(existing.id, existing.assignee, now, nextActivity)
           if (actor.role === 'member' && actor.id === existing.assignee) {
             db.prepare('DELETE FROM idle_card_blocks WHERE member=?').run(actor.id)
+            db.prepare('DELETE FROM fsm_auto_claims WHERE card=?').run(existing.id)
           }
         }
       }
@@ -2361,10 +2414,17 @@ function changeCard(db, workspace, actor, method, id, input, url, now = Date.now
       db.prepare('DELETE FROM idle_card_blocks WHERE card=?').run(card.id)
     }
   }
+  let confirmedAutoClaim = false
   if (card.status === 'done') {
     db.prepare('DELETE FROM idle_card_blocks WHERE card=?').run(card.id)
-  } else if (card.status === 'working' && (actor.role === 'member' || actor.role === 'cloud')) {
-    db.prepare('DELETE FROM idle_card_blocks WHERE card=?').run(card.id)
+    db.prepare('DELETE FROM fsm_auto_claims WHERE card=?').run(card.id)
+  } else if (card.status !== 'working' || (existing && card.assignee !== existing.assignee)) {
+    db.prepare('DELETE FROM fsm_auto_claims WHERE card=?').run(card.id)
+  } else if (card.status === 'working' && (actor.role === 'member' || actor.role === 'cloud' || actor.role === 'owner')) {
+    confirmedAutoClaim = db.prepare('DELETE FROM fsm_auto_claims WHERE card=?').run(card.id).changes > 0
+    if (actor.role === 'member' || actor.role === 'cloud') {
+      db.prepare('DELETE FROM idle_card_blocks WHERE card=?').run(card.id)
+    }
     if (actor.role === 'member' && card.assignee === actor.id) {
       db.prepare('DELETE FROM idle_card_blocks WHERE member=?').run(actor.id)
     }
@@ -2384,12 +2444,12 @@ function changeCard(db, workspace, actor, method, id, input, url, now = Date.now
   } else {
     db.prepare('DELETE FROM card_activity WHERE card=?').run(card.id)
   }
-  if (card.status === 'working' && assignee && (assignee.role === 'member' || assignee.role === 'coordinator')) {
+  if (card.status === 'working' && actor.role !== 'monitor' && assignee && (assignee.role === 'member' || assignee.role === 'coordinator')) {
     const prevCredited = continuingWork
       ? (db.prepare('SELECT lastActivity FROM card_progress WHERE card=? AND member=?').get(card.id, card.assignee)?.lastActivity ?? '')
       : ''
     const activityCredited = Boolean(card.activity) && card.activity !== existing?.activity && card.activity !== prevCredited
-    const otherMeaningful = !continuingWork ||
+    const otherMeaningful = !continuingWork || confirmedAutoClaim ||
       card.evidence !== existing.evidence ||
       card.commit !== existing.commit ||
       card.description !== existing.description ||
@@ -2402,8 +2462,11 @@ function changeCard(db, workspace, actor, method, id, input, url, now = Date.now
         ON CONFLICT(card) DO UPDATE SET member=excluded.member,at=excluded.at,nudgedAt=NULL,lastActivity=excluded.lastActivity`)
         .run(card.id, card.assignee, now, nextLastActivity)
     }
-  } else {
+  } else if (card.status !== 'working') {
     db.prepare('DELETE FROM card_progress WHERE card=?').run(card.id)
+  }
+  if (confirmedAutoClaim && actor.role === 'member' && card.assignee === actor.id) {
+    addedAuthors.add(actor.id)
   }
   if (reviewRequired) db.prepare('INSERT OR IGNORE INTO card_review_policy(card) VALUES(?)').run(card.id)
   else db.prepare('DELETE FROM card_review_policy WHERE card=?').run(card.id)
@@ -3377,6 +3440,12 @@ export function createApi({ dbPath, origin, basePath, trustProxy = false, client
   if (lacks('card_progress', 'lastActivity')) {
     db.exec("ALTER TABLE card_progress ADD COLUMN lastActivity TEXT NOT NULL DEFAULT ''")
   }
+  if (lacks('fsm_auto_claims', 'baseRevision')) {
+    db.exec('ALTER TABLE fsm_auto_claims ADD COLUMN baseRevision INTEGER NOT NULL DEFAULT 0')
+  }
+  if (lacks('fsm_auto_claims', 'claimedRevision')) {
+    db.exec('ALTER TABLE fsm_auto_claims ADD COLUMN claimedRevision INTEGER NOT NULL DEFAULT 0')
+  }
   if (createdIdleBlocks) {
     db.exec(`INSERT OR IGNORE INTO idle_card_blocks(card, member, at)
       SELECT e.card, e.member, max(e.createdAt)
@@ -3401,7 +3470,8 @@ export function createApi({ dbPath, origin, basePath, trustProxy = false, client
     FROM cards c
     JOIN members m ON m.id=c.assignee AND m.workspace=c.workspace
     LEFT JOIN card_activity ca ON ca.card=c.id
-    WHERE c.status='working' AND m.role IN ('member','coordinator')`).run(Date.now())
+    WHERE c.status='working' AND m.role IN ('member','coordinator')
+      AND NOT EXISTS (SELECT 1 FROM fsm_auto_claims ac WHERE ac.card=c.id AND ac.member=c.assignee)`).run(Date.now())
   db.exec(`INSERT OR IGNORE INTO member_history(workspace, member, name) SELECT workspace, id, name FROM members;
     INSERT OR IGNORE INTO member_history(workspace, member, name)
       SELECT workspace, reviewerId, reviewer FROM card_reviews ORDER BY createdAt DESC, rowid DESC;`)
@@ -3769,8 +3839,10 @@ export function createApi({ dbPath, origin, basePath, trustProxy = false, client
         if (!db.prepare('INSERT OR IGNORE INTO drains VALUES(?)').run(target.id).changes) continue
         // Snapshot the active assignments once. Review corrections and retries
         // stay with the same worker until completion or an explicit handoff.
-        db.prepare(`INSERT INTO drain_cards(card,member) SELECT id,assignee FROM cards
-          WHERE workspace=? AND assignee=? AND status IN ('working','review')`).run(workspace, target.id)
+        // Untouched FSM auto-claims are excluded so drained workers release unstarted work immediately.
+        db.prepare(`INSERT INTO drain_cards(card,member) SELECT c.id,c.assignee FROM cards c
+          WHERE c.workspace=? AND c.assignee=? AND c.status IN ('working','review')
+            AND NOT EXISTS (SELECT 1 FROM fsm_auto_claims ac WHERE ac.card=c.id AND ac.member=c.assignee)`).run(workspace, target.id)
       } else if (!db.prepare('DELETE FROM drains WHERE member=?').run(target.id).changes) continue
       changed.push(target)
     }
@@ -3859,7 +3931,11 @@ export function createApi({ dbPath, origin, basePath, trustProxy = false, client
       ORDER BY since,c.rowid`).all(workspace)
     const byId = new Map(cards.map(c=>[c.id,c]))
     const roster = activeReviewers(workspace, now)
-    const working = new Set(db.prepare("SELECT DISTINCT assignee FROM cards WHERE workspace=? AND status='working'").all(workspace).map(c=>c.assignee))
+    const workingByMember = new Map()
+    for (const row of db.prepare("SELECT id, assignee FROM cards WHERE workspace=? AND status='working' AND assignee<>'' ORDER BY rowid").all(workspace)) {
+      if (!workingByMember.has(row.assignee)) workingByMember.set(row.assignee, row.id)
+    }
+    const working = new Set(workingByMember.keys())
     const activeMembers = activeLocalMembers(db, workspace, now)
     const activeOwners = activeLocalOwners(db, workspace, now)
     const sourceOf = cardSourceLookup(db)
@@ -3947,15 +4023,28 @@ export function createApi({ dbPath, origin, basePath, trustProxy = false, client
         if (!reviewWork.has(member.id)) reviewWork.set(member.id,id)
       }
     }
+    const coordinatorId = db.prepare("SELECT id FROM members WHERE workspace=? AND role='coordinator'").get(workspace)?.id ?? null
     const workers = db.prepare(`SELECT m.id,m.role,d.member AS draining FROM members m LEFT JOIN drains d ON d.member=m.id
       WHERE m.workspace=? AND m.role IN ('coordinator','member') ORDER BY m.id`).all(workspace)
     for (const {id,role,draining} of workers) {
-      const state = draining ? 'drained' : working.has(id) ? 'working' : role === 'coordinator' ? 'coordinating'
-        : (reworkWork.has(id) || reviewWork.has(id)) ? 'reviewing' : 'critical_idle'
-      if (state !== 'reviewing') { reviewWork.delete(id); reworkWork.delete(id) }
+      const workingCardId = workingByMember.get(id) ?? null
+      const blockedCardId = !draining ? ([...(blockedWork.get(id) ?? [])][0] ?? null) : null
+      const reviewCardId = (!draining && !workingCardId && role === 'member') ? (reworkWork.get(id) ?? reviewWork.get(id) ?? null) : null
+      const nextCard = (!draining && !workingCardId && !blockedCardId && !reviewCardId && role === 'member')
+        ? nextWorkableCardForMember(db, workspace, id, now, coordinatorId)
+        : null
+      const resolved = resolveWorkerState({
+        role,
+        draining: Boolean(draining),
+        workingCardId,
+        blockedCardId,
+        reviewCardId,
+        nextCardId: nextCard?.id ?? null,
+        hasWorkableCards: Boolean(nextCard),
+      })
+      if (resolved.state !== WORKER_STATES.REVIEWING) { reviewWork.delete(id); reworkWork.delete(id) }
       if (draining) blockedWork.delete(id)
-      const cardId = state === 'reviewing' ? (reworkWork.get(id) ?? reviewWork.get(id) ?? null) : null
-      fsm.workers.push(cardId ? {id,state,cardId} : {id,state})
+      fsm.workers.push(resolved.cardId ? { id, state: resolved.state, cardId: resolved.cardId } : { id, state: resolved.state })
     }
     return {fsm,criticalReviews,criticalBlocked,reviewWork,reworkWork,blockedWork,byId}
   }
@@ -4154,66 +4243,186 @@ export function createApi({ dbPath, origin, basePath, trustProxy = false, client
     }
     return recovered
   }
+  function forceGrabNextCard(workspace, memberId, now, {
+    excludeCardId = null,
+    onlyIds = null,
+    runtime = null,
+    forceOnline = false,
+    notifyChat = false,
+    log = null,
+    actorName = 'Worker FSM',
+  } = {}) {
+    const cutoff = now - 15 * minute
+    const member = db.prepare(`SELECT m.id, m.name, m.role,
+        EXISTS (SELECT 1 FROM drains d WHERE d.member=m.id) AS drained,
+        (${lastContact}<? OR ${zombieWatch('m', '?', '?')}) AS stale
+      FROM current_members m WHERE m.workspace=? AND m.id=?`)
+      .get(cutoff, ...zombieArgs(now, cutoff), workspace, memberId)
+    if (!member || member.role !== 'member' || member.drained) return null
+    if (!forceOnline && member.stale) return null
+    const existingWorking = db.prepare("SELECT id FROM cards WHERE workspace=? AND assignee=? AND status='working' LIMIT 1").get(workspace, memberId)
+    if (existingWorking) return null
+    const activeRuntime = runtime ?? pendingWork(workspace, now)
+    if (activeRuntime.blockedWork.has(memberId) || activeRuntime.reworkWork?.has(memberId) || activeRuntime.reviewWork.has(memberId)) {
+      return null
+    }
+    const coordinatorId = db.prepare("SELECT id FROM members WHERE workspace=? AND role='coordinator'").get(workspace)?.id ?? null
+    const candidate = (onlyIds && onlyIds.size
+      ? nextWorkableCardForMember(db, workspace, memberId, now, coordinatorId, { excludeCardId, onlyIds })
+      : null) ?? nextWorkableCardForMember(db, workspace, memberId, now, coordinatorId, { excludeCardId })
+    if (!candidate) {
+      resolveWorkerState({
+        role: 'member',
+        draining: false,
+        workingCardId: null,
+        blockedCardId: null,
+        reviewCardId: null,
+        nextCardId: null,
+        hasWorkableCards: false,
+      })
+      return null
+    }
+    // FSM guard: refusing any idle transition while workable cards exist, forcing claim -> working.
+    transitionWorkerState(WORKER_STATES.CLAIMING, {
+      role: 'member',
+      draining: false,
+      workingCardId: null,
+      blockedCardId: null,
+      reviewCardId: null,
+      nextCardId: candidate.id,
+      hasWorkableCards: true,
+    })
+    const prior = db.prepare('SELECT status,assignee,evidence,revision FROM cards WHERE workspace=? AND id=?').get(workspace, candidate.id)
+    const readyIdleSince = prior.assignee === memberId
+      ? (db.prepare('SELECT since FROM member_ready_idle_since WHERE member=?').get(memberId)?.since ?? null)
+      : null
+    const claimAt = readyIdleSince !== null ? Math.min(readyIdleSince, now) : now
+    const actor = { role: 'monitor', name: actorName }
+    const note = prior.assignee === memberId
+      ? `auto-started into working by ${actorName}`
+      : `assigned to ${member.name} and auto-started into working by ${actorName}`
+    const evidence = appendEvidenceLine(prior.evidence, note)
+    try {
+      const claimed = changeCard(db, workspace, actor, 'PATCH', candidate.id,
+        { revision: candidate.revision, assignee: memberId, status: 'working', evidence }, null, now)
+      db.prepare('INSERT OR REPLACE INTO fsm_auto_claims(card,member,at,baseRevision,claimedRevision) VALUES(?,?,?,?,?)')
+        .run(claimed.id, memberId, claimAt, prior.revision, claimed.revision)
+      transitionWorkerState(WORKER_STATES.CLAIMING, {
+        role: 'member',
+        draining: false,
+        workingCardId: claimed.id,
+        blockedCardId: null,
+        reviewCardId: null,
+        nextCardId: null,
+        hasWorkableCards: false,
+      })
+      syncCardWatchEvents(workspace, actor, 'PATCH', prior, claimed, now)
+      recordWatchEvent(workspace, memberId, claimed.id, claimed.revision, 'assigned', now)
+      let sent = false
+      if (notifyChat) {
+        const body = `Continue working now: card ${claimed.id} revision ${claimed.revision} is now Working (idle state is forbidden while workable cards remain). Write, review, commit, and push.`
+        sent = idleAlert(workspace, memberId, body, now)
+        if (log) {
+          log.run(now, workspace, memberId, 'assigned', claimed.id, `revision ${claimed.revision}`)
+          if (sent) log.run(now, workspace, memberId, 'nudged', claimed.id, body)
+        }
+      } else if (log) {
+        log.run(now, workspace, memberId, 'assigned', claimed.id, `revision ${claimed.revision}`)
+      }
+      markWake(workspace)
+      return { card: claimed, nudged: sent }
+    } catch (error) {
+      if (!(error instanceof Problem)) throw error
+      if (log) log.run(now, workspace, memberId, 'refused', candidate.id, error.message)
+      return null
+    }
+  }
   function recoverIdleHeldCards(workspace, now, runtime, alertLead, coordinator, log) {
-    const reclaimCutoff = now - (coordinatorTimeout + selfPullDelay)
+    const reclaimCutoff = now - (coordinatorTimeout + minute)
     const rows = db.prepare(`SELECT c.id, c.revision, c.assignee, c.status, c.evidence,
         m.name AS memberName,
         EXISTS (SELECT 1 FROM drains d WHERE d.member=m.id) AS drained,
         (${lastContact}<? OR ${zombieWatch('m', '?', '?')}) AS stale,
-        r.since AS readyIdleSince
+        r.since AS readyIdleSince,
+        ac.at AS autoClaimedAt
       FROM cards c
       JOIN current_members m ON m.workspace=c.workspace AND m.id=c.assignee AND m.role='member'
       LEFT JOIN member_ready_idle_since r ON r.member=m.id
-      WHERE c.workspace=? AND c.status='ready' AND ${readyEligible}
+      LEFT JOIN fsm_auto_claims ac ON ac.card=c.id AND ac.member=m.id
+      WHERE c.workspace=?
         AND NOT EXISTS (SELECT 1 FROM card_holds h WHERE h.card=c.id)
         AND NOT EXISTS (SELECT 1 FROM card_owner_assigned oa WHERE oa.card=c.id)
-        AND NOT EXISTS (SELECT 1 FROM cards cw WHERE cw.workspace=c.workspace AND cw.assignee=m.id AND cw.status='working')
         AND NOT EXISTS (SELECT 1 FROM drain_cards dc WHERE dc.member=m.id AND dc.card=c.id)
         AND (
-          EXISTS (SELECT 1 FROM drains d WHERE d.member=m.id)
-          OR (${lastContact}<? OR ${zombieWatch('m', '?', '?')})
-          OR (r.since IS NOT NULL AND r.since<=?)
+          (
+            c.status='ready' AND ${readyEligible}
+            AND NOT EXISTS (SELECT 1 FROM cards cw WHERE cw.workspace=c.workspace AND cw.assignee=m.id AND cw.status='working')
+            AND (
+              EXISTS (SELECT 1 FROM drains d WHERE d.member=m.id)
+              OR (${lastContact}<? OR ${zombieWatch('m', '?', '?')})
+              OR (r.since IS NOT NULL AND r.since<=?)
+            )
+          )
+          OR (
+            c.status='working' AND ac.card IS NOT NULL
+            AND (
+              EXISTS (SELECT 1 FROM drains d WHERE d.member=m.id)
+              OR (${lastContact}<? OR ${zombieWatch('m', '?', '?')})
+              OR ac.at<=?
+            )
+          )
         )
       ORDER BY c.rowid`).all(
         reclaimCutoff, ...zombieArgs(now, reclaimCutoff),
         workspace,
         reclaimCutoff, ...zombieArgs(now, reclaimCutoff),
+        reclaimCutoff,
+        reclaimCutoff, ...zombieArgs(now, reclaimCutoff),
         reclaimCutoff
       )
-    if (!rows.length) return new Set()
+    if (!rows.length) return { recoveredIds: new Set(), reclaimedMembers: new Set() }
     const actor = { role:'monitor', name:'1-minute idle monitor' }
-    const recovered = new Set()
+    const recoveredIds = new Set()
+    const reclaimedMembers = new Set()
     for (const row of rows) {
-      if (!row.drained && (runtime.reviewWork.has(row.assignee) || runtime.reworkWork?.has(row.assignee) || runtime.blockedWork.has(row.assignee))) {
+      if (!row.drained && (
+          runtime.reviewWork.has(row.assignee) ||
+          runtime.reworkWork?.has(row.assignee) ||
+          runtime.blockedWork.has(row.assignee) ||
+          pendingReviewForMember(db, workspace, row.assignee, now, null)
+      )) {
         continue
       }
       const prior = { status: row.status, assignee: row.assignee, evidence: row.evidence }
-      const reason = row.drained ? 'drained member cannot start Ready cards'
+      const idleSince = row.status === 'working' ? row.autoClaimedAt : row.readyIdleSince
+      const reason = row.drained ? 'drained member cannot work cards'
         : row.stale ? 'offline or unresponsive idle holder'
-        : `idle holder failed to start Ready card for ${Math.max(15, Math.floor((now - row.readyIdleSince) / minute))}m`
+        : `worker made no progress for ${Math.max(15, Math.floor((now - idleSince) / minute))}m`
       const evidence = appendEvidenceLine(row.evidence, `Recovered from idle holder ${row.memberName} (${reason}) to unassigned Ready by ${actor.name}.`)
       try {
         const updated = changeCard(db, workspace, actor, 'PATCH', row.id,
-          { revision: row.revision, assignee: '', evidence }, null, now)
+          { revision: row.revision, status: 'ready', assignee: '', evidence }, null, now)
+        db.prepare('DELETE FROM fsm_auto_claims WHERE card=?').run(updated.id)
         db.prepare('INSERT OR REPLACE INTO idle_card_blocks(card,member,at) VALUES(?,?,?)').run(updated.id, row.assignee, now)
         syncCardWatchEvents(workspace, actor, 'PATCH', prior, updated, now)
         log.run(now, workspace, row.assignee, 'idle_card_recovered', updated.id, `revision ${updated.revision}: ${reason}`)
         if (alertLead) {
-          const leadBody = `Critical: Idle holder recovery. Reclaimed Ready card ${updated.id} revision ${updated.revision} from idle worker ${row.memberName} (${row.assignee}) (${reason}) to unassigned Ready.`
+          const leadBody = `Critical: Idle holder recovery. Reclaimed card ${updated.id} revision ${updated.revision} from idle worker ${row.memberName} (${row.assignee}) (${reason}) to unassigned Ready.`
           idleAlert(workspace, coordinator, leadBody, now)
         }
         if (!row.drained && !row.stale) {
-          const memberBody = `Critical: Idle holder recovery. Ready card ${updated.id} revision ${updated.revision} was reclaimed to unassigned Ready because idle workers are banned from holding cards.`
+          const memberBody = `Critical: Idle holder recovery. Card ${updated.id} revision ${updated.revision} was reclaimed to unassigned Ready because idle workers are banned from holding cards.`
           idleAlert(workspace, row.assignee, memberBody, now)
         }
         markWake(workspace)
-        recovered.add(updated.id)
+        recoveredIds.add(updated.id)
+        reclaimedMembers.add(row.assignee)
       } catch (error) {
         if (!(error instanceof Problem)) throw error
         log.run(now, workspace, row.assignee, 'refused', row.id, error.message)
       }
     }
-    return recovered
+    return { recoveredIds, reclaimedMembers }
   }
   function monitorWorkspace(workspace, now, counts) {
     const log = db.prepare('INSERT INTO idle_monitor_events(createdAt,workspace,member,kind,card,detail) VALUES(?,?,?,?,?,?)')
@@ -4223,58 +4432,44 @@ export function createApi({ dbPath, origin, basePath, trustProxy = false, client
     syncReadyIdle(db, workspace, now, runtime)
     const leadId = db.prepare("SELECT id FROM members WHERE workspace=? AND role='coordinator'").get(workspace)?.id ?? null
     const alertLead = Boolean(leadId && !rotation(leadId))
-    const recoveredIds = recoverIdleHeldCards(workspace, now, runtime, alertLead, leadId, log)
+    const { recoveredIds, reclaimedMembers } = recoverIdleHeldCards(workspace, now, runtime, alertLead, leadId, log)
     if (recoveredIds.size) syncReadyIdle(db, workspace, now, runtime)
     const assignments = assignRecommended(workspace, now, runtime)
     counts.autoAssigned += assignments.length
-    const idle = idleMembers(db, workspace, now).filter(m=>!runtime.reviewWork.has(m.id) && !runtime.reworkWork?.has(m.id))
-    const { coordinator, freeIds } = syncFreeMembers(db, workspace, now, idle)
-    counts.criticalIdle += idle.length
     for (const {assignee,cardId,revision} of assignments) {
       log.run(now,workspace,assignee,'assigned',cardId,`revision ${revision}`)
       recoveredIds.delete(cardId)
     }
+    const idle = idleMembers(db, workspace, now).filter(m=>!runtime.reviewWork.has(m.id) && !runtime.reworkWork?.has(m.id))
+    const { coordinator } = syncFreeMembers(db, workspace, now, idle)
+    counts.criticalIdle += idle.length
     alertPendingWork(workspace, now, counts, runtime, alertLead ? coordinator : null, log)
     for (const member of idle) {
       if (runtime.blockedWork.has(member.id)) continue
       const { id, name, stale } = member
-      let card = member.ready && db.prepare('SELECT id,revision FROM cards WHERE workspace=? AND id=?').get(workspace, member.ready)
-      if (!card && freeIds.has(id)) {
-        let offer = offeredSelfPullCard(db, workspace, id, now, coordinator)
-        if (!offer && recoveredIds.size) {
-          offer = openPullCards(db, workspace, coordinator, 1, now, id, recoveredIds)[0] ?? null
-        }
-        if (offer) {
-          const prior = db.prepare('SELECT status,assignee,evidence FROM cards WHERE workspace=? AND id=?').get(workspace, offer.id)
-          const actor = { role:'monitor', name:'1-minute idle monitor' }
-          const evidence = appendEvidenceLine(prior.evidence, `assigned to ${name} by ${actor.name}`)
-          try {
-            card = changeCard(db, workspace, actor, 'PATCH', offer.id,
-              { revision:offer.revision, assignee:id, evidence }, null, now)
-            syncCardWatchEvents(workspace, actor, 'PATCH', prior, card, now)
-            recoveredIds.delete(card.id)
-            counts.autoAssigned++
-            log.run(now, workspace, id, 'assigned', card.id, `revision ${card.revision}`)
-          } catch (error) {
-            if (!(error instanceof Problem)) throw error
-            log.run(now, workspace, id, 'refused', offer.id, error.message)
-          }
+      let claimed = null
+      if (!stale && !reclaimedMembers.has(id)) {
+        const grabbed = forceGrabNextCard(workspace, id, now, {
+          onlyIds: recoveredIds.size ? recoveredIds : null,
+          runtime,
+          notifyChat: true,
+          log,
+          actorName: '1-minute idle monitor',
+        })
+        if (grabbed) {
+          claimed = grabbed.card
+          recoveredIds.delete(claimed.id)
+          if (!assignments.some(a => a.cardId === claimed.id && a.assignee === id)) counts.autoAssigned++
+          if (grabbed.nudged) counts.nudged++
         }
       }
-      if (card && !stale) {
-        const body = `Critical: Idle. Start card ${card.id} revision ${card.revision} now (set status to working immediately, then write, review, commit, and push; idle workers are banned from holding cards and unstarted cards are reclaimed).`
-        if (idleAlert(workspace, id, body, now)) {
-          counts.nudged++
-          log.run(now, workspace, id, 'nudged', card.id, body)
+      if (!claimed && (stale || !reclaimedMembers.has(id))) {
+        const action = stale ? 'Reconnect or drain this member.' : 'Task this non-paused idle worker immediately with approved work.'
+        const body = `Critical: Idle. ${name} (${id}). ${action}`
+        if (alertLead && idleAlert(workspace, coordinator, body, now)) {
+          counts.escalated++
+          log.run(now, workspace, id, 'escalated', null, body)
         }
-        if (member.ready) recordWatchEvent(workspace, id, card.id, card.revision, 'assigned', now)
-        markWake(workspace)
-      }
-      const action = stale ? 'Reconnect or drain this member.' : card ? `Force start of ${card.id} now (write, review, commit, and push).` : 'Task this non-paused idle worker immediately with approved work.'
-      const body = `Critical: Idle. ${name} (${id}). ${action}`
-      if (alertLead && idleAlert(workspace, coordinator, body, now)) {
-        counts.escalated++
-        log.run(now, workspace, id, 'escalated', card?.id ?? null, body)
       }
     }
   }
@@ -4492,6 +4687,8 @@ export function createApi({ dbPath, origin, basePath, trustProxy = false, client
         if (peer.name !== promoted.name) syncChannelName(successor, promoted.name)
       }
       db.prepare('DELETE FROM resend WHERE member=?').run(successor)
+      db.prepare('DELETE FROM fsm_auto_claims WHERE member=?').run(successor)
+      db.prepare("DELETE FROM watch_events WHERE workspace=? AND recipient=? AND kind='assigned'").run(workspace, successor)
       db.prepare("DELETE FROM invites WHERE workspace=? AND role='coordinator'").run(workspace)
       const vacantEvents = db.prepare(`SELECT e.card,e.revision,e.kind,e.createdAt,c.status
         FROM watch_events e JOIN cards c ON c.id=e.card AND c.workspace=e.workspace
@@ -4683,7 +4880,7 @@ export function createApi({ dbPath, origin, basePath, trustProxy = false, client
     const runtime = runtimeState(workspace, now, board.cards)
     if (actor.role === 'member') syncReadyIdle(db, workspace, now, runtime)
     const {fsm,criticalReviews,criticalBlocked} = runtime
-    const idle = fsm.workers.filter(m => m.state === 'critical_idle').map(m=>m.id)
+    const idle = fsm.workers.filter(m => m.state === WORKER_STATES.CLAIMING || m.state === WORKER_STATES.IDLE).map(m=>m.id)
     const criticalIdle = [...idle, ...(cloud?.criticalIdle?.(workspace) ?? [])]
     const alerts = {criticalIdle,criticalReviews,criticalBlocked,fsm}
     const notices = db.prepare("SELECT body FROM messages WHERE workspace=? AND sender='system' AND recipient='all' AND expiresAt>? ORDER BY id")
@@ -5445,6 +5642,7 @@ export function createApi({ dbPath, origin, basePath, trustProxy = false, client
       run(`UPDATE card_advice SET chosenAssignee=?, chosenAt=?
         WHERE id=(SELECT id FROM card_advice WHERE workspace=? AND card=? AND phase='review' AND chosenAssignee IS NULL ORDER BY id DESC LIMIT 1)`,
         actor.id, now, workspace, card.id)
+      run('UPDATE fsm_auto_claims SET at=? WHERE member=?', now, actor.id)
       syncReadyIdle(db, workspace, now, pendingWork(workspace, now))
       syncFreeMembers(db, workspace, now)
       const { summary, items: [created] } = loadCardReviews(db, workspace, card)
@@ -6121,6 +6319,17 @@ export function createApi({ dbPath, origin, basePath, trustProxy = false, client
           card.revision = picked.revision
         }
       }
+      // FSM continuation: when an active member leaves their working card (review, done, or ready),
+      // immediately force-grab the next workable card into working so they cannot enter idle while cards remain.
+      if (method === 'PATCH' && actor.role === 'member' && prior?.status === 'working' &&
+          prior.assignee === actor.id && (card.status !== 'working' || card.assignee !== prior.assignee)) {
+        forceGrabNextCard(workspace, prior.assignee, now, {
+          excludeCardId: card.id,
+          forceOnline: true,
+          notifyChat: false,
+          actorName: 'Worker FSM',
+        })
+      }
       syncReadyIdle(db, workspace, now, pendingWork(workspace, now))
       syncFreeMembers(db, workspace, now)
       if (post && ownerRecord?.pending) {
@@ -6141,10 +6350,6 @@ export function createApi({ dbPath, origin, basePath, trustProxy = false, client
       check(leader, 403, 'Coordinator only')
       fields(input, ['revision','reason'])
       return cloud.defer(workspace, actor.id, input)
-    }
-    if (post && path === '/guard/idle') {
-      check(leader, 403, 'Coordinator only')
-      throw new Problem(409, 'Assign work or ask the owner to drain the member.')
     }
     if (post && path === '/guard/dismiss') {
       check(leader, 403, 'Coordinator only')
@@ -6275,6 +6480,7 @@ export function createApi({ dbPath, origin, basePath, trustProxy = false, client
               FROM cards c
               JOIN current_members m ON m.id=c.assignee AND m.workspace=c.workspace
               WHERE c.workspace=? AND c.status='working' AND m.role='member'
+                AND NOT EXISTS (SELECT 1 FROM fsm_auto_claims ac WHERE ac.card=c.id AND ac.member=m.id)
                 AND max(coalesce(m.lastSeen,0), coalesce(m.lastWatch,0), coalesce(m.lastRead,0))<=?
               ORDER BY c.rowid`).all(currentActor.workspace, silenceCutoff)
             for (const row of silentCards) {
@@ -6414,6 +6620,10 @@ export function createApi({ dbPath, origin, basePath, trustProxy = false, client
               ON CONFLICT(member) DO UPDATE SET lastId=excluded.lastId WHERE excluded.lastId>member_reads.lastId`,
               currentActor.id, readThrough)
           }
+          if (watchFlag && !review && afterEvent > 0) {
+            run('DELETE FROM watch_events WHERE workspace=? AND recipient=? AND id<=?',
+              currentActor.workspace, currentActor.id, afterEvent)
+          }
           let events, duties
           if (!review && currentActor.role === 'member') {
             if (watchFlag) {
@@ -6431,18 +6641,13 @@ export function createApi({ dbPath, origin, basePath, trustProxy = false, client
             }
           }
           if (watchFlag && !review) {
-            if (afterEvent > 0) {
-              run('DELETE FROM watch_events WHERE workspace=? AND recipient=? AND id<=?',
-                currentActor.workspace, currentActor.id, afterEvent)
-            }
             const rows = db.prepare(`SELECT e.id,e.card,e.revision,e.kind,c.status,c.assignee
               FROM watch_events e JOIN cards c ON c.id=e.card AND c.workspace=e.workspace
               WHERE e.workspace=? AND e.recipient=? AND e.id>? ORDER BY e.id LIMIT 50`)
               .all(currentActor.workspace, currentActor.id, afterEvent)
             const selfPullReady = !isLead && !duties.reviewWork.has(currentActor.id) && !duties.reworkWork?.has(currentActor.id) && !duties.blockedWork.has(currentActor.id) && Boolean(query(
-              `SELECT 1 FROM member_free_since f
-               WHERE f.member=? AND (f.since<=? OR EXISTS (SELECT 1 FROM member_self_pull sp WHERE sp.member=f.member))`,
-              currentActor.id, stamp - pullDelay(db, currentActor.workspace, stamp)))
+              `SELECT 1 FROM member_free_since f WHERE f.member=?`,
+              currentActor.id))
             const live = []
             for (const row of rows) {
               const valid = (row.kind === 'assigned' && (
@@ -6487,6 +6692,7 @@ export function createApi({ dbPath, origin, basePath, trustProxy = false, client
             const oldestWorking = query(`SELECT min(max(coalesce(m.lastSeen,0), coalesce(m.lastWatch,0), coalesce(m.lastRead,0))) AS oldest
               FROM cards c JOIN current_members m ON m.id=c.assignee AND m.workspace=c.workspace
               WHERE c.workspace=? AND c.status='working' AND m.role='member'
+                AND NOT EXISTS (SELECT 1 FROM fsm_auto_claims ac WHERE ac.card=c.id AND ac.member=m.id)
                 AND NOT EXISTS (SELECT 1 FROM card_silence s WHERE s.card=c.id)`, workspace)?.oldest
             if (oldestWorking !== null && oldestWorking !== undefined) {
               holdMs = Math.min(holdMs, Math.max(0, oldestWorking + 15 * minute - now))

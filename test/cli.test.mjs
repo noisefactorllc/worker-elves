@@ -988,7 +988,7 @@ test('service guard & error copy: dismiss and send --reply-to 400/409 map to fix
     assert.doesNotMatch(fullConnect.error, /card revision|UNTRUSTED_SERVER_CANARY_999/)
 })
 
-test('guard keeps the turn open for a member without a card and records a reason', async t => {
+test('guard keeps the turn open for a member without a card and idle command is removed', async t => {
     const {run, enroll, replies, requests} = await fixture(t)
     await enroll(undefined, true, 'river')
     const profile = ['--profile', 'river']
@@ -997,12 +997,9 @@ test('guard keeps the turn open for a member without a card and records a reason
     ], guard:{issues:[], dispatch:{memberIds:['agent-b'], members:['agent-b'], revision:'a'.repeat(64)}}}
     replies.set('/elves/api/state', () => ({status:200, data}))
     assert.deepEqual(await run(['guard',...profile], '', 2), {clear:false, issues:[{memberId:'agent-b', action:'assign'}]})
-    await run(['idle','agent-b',...profile], ' ', false)
-    await run(['idle','agent-b',...profile], 'Waiting for the owner')
-    assert.equal(requests.at(-1).url, '/elves/api/guard/idle')
-    assert.deepEqual(requests.at(-1).body, {memberId:'agent-b', reason:'Waiting for the owner'})
-    replies.set('/elves/api/guard/idle', () => ({status:409, data:{}}))
-    assert.match((await run(['idle','agent-b',...profile], 'Late', false)).error, /Run guard again/)
+    const beforeCount = requests.length
+    assert.match((await run(['idle','agent-b',...profile], 'Waiting for the owner', false)).error, /Unknown command/)
+    assert.equal(requests.length, beforeCount)
     for (const members of [['agent-a'], ['stranger'], 'agent-b']) {
         data.guard.dispatch.members = members
         await run(['guard',...profile], '', false)

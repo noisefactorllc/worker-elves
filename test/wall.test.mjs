@@ -66,7 +66,6 @@ const MUTATION_ONLY_ROUTES = Object.freeze([
   '/cards',
   '/decisions/:id/action',
   '/guard/defer',
-  '/guard/idle',
   '/guard/dismiss',
   '/service',
   '/cloud',

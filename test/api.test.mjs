@@ -2052,9 +2052,9 @@ test('guard dispatches every member in rotation until work starts', async t => {
   await edit(first, { status:'review' })
   const second = (await add({ title:'Second', assignee:lake.id, dependsOn:[first] })).data.id
   assert.deepEqual(await idle(), both)
-  assert.equal((await excuse(lake, lake.id)).status, 403)
-  assert.equal((await excuse(lead, away.id)).status, 409)
-  assert.equal((await excuse(lead, lake.id)).status, 409)
+  assert.equal((await excuse(lake, lake.id)).status, 404)
+  assert.equal((await excuse(lead, away.id)).status, 404)
+  assert.equal((await excuse(lead, lake.id)).status, 404)
   reopen()
   now += 16 * 60_000
   await present(lake)
@@ -2062,7 +2062,8 @@ test('guard dispatches every member in rotation until work starts', async t => {
   await edit(first, { status:'done' })
   assert.deepEqual(await idle(), both)
   await edit(second, { status:'blocked' })
-  assert.deepEqual(await idle(), both)
+  assert.deepEqual(await idle(), [away.id])
+  assert.deepEqual((await state(lead)).fsm.workers.find(w=>w.id===lake.id), { id:lake.id, state:'blocked', cardId:second })
   assert.equal((await send('POST', '/rotation', { cookie, headers:{ 'x-cohort-id':(await state({cookie})).workspaceId }, body:{ memberId:lake.id, draining:true } })).status, 200)
   assert.deepEqual(await idle(), [away.id])
 })
@@ -6197,11 +6198,11 @@ test('memberGuard enforces continuous work, immediate card requests, unread read
   await send('GET', '/messages', worker)
   assert.deepEqual((await mg()).issues, [request])
 
-  // Newly open eligible unassigned Ready card triggers requestCard immediately.
+  // Newly open eligible unassigned Ready card immediately surfaces workCard (no idle wait).
   const card = (await send('POST', '/cards', { ...lead, body: { title: 'First task' } })).data
   const initial = await mg()
   assert.equal(initial.watchRequired, true)
-  assert.deepEqual(initial.issues, [{ action: 'requestCard', coordinatorId: lead.id, cardId: card.id }])
+  assert.deepEqual(initial.issues, [{ action: 'workCard', cardId: card.id }])
 
   const reqMsg = (await send('POST', '/messages', { ...worker, body: { to: lead.id, body: 'Requesting ' + card.id } })).data
   assert.deepEqual((await mg()).issues, initial.issues)
@@ -6226,7 +6227,7 @@ test('memberGuard enforces continuous work, immediate card requests, unread read
   const inReview = (await send('PATCH', '/cards/' + card.id, { ...worker, body: { revision: working.revision, status: 'review', evidence: 'Checked' } })).data
   assert.deepEqual((await mg()).issues, [{ action: 'requestCard', coordinatorId: lead.id }])
 
-  assert.equal((await send('POST', '/guard/idle', { ...lead, body: { memberId: worker.id, reason: 'Waiting for next milestone' } })).status, 409)
+  assert.equal((await send('POST', '/guard/idle', { ...lead, body: { memberId: worker.id, reason: 'Waiting for next milestone' } })).status, 404)
   assert.deepEqual((await mg()).issues, [request])
   assert.equal((await mg()).watchRequired, true)
 
@@ -7061,7 +7062,8 @@ test('hard blocker, rework, coordinator overdue-review gates, idle coordinator-r
   t.mock.timers.tick(60_000)
   assert.equal((await state(lead)).cards.find(c=>c.id===stalledBlocked.id).assignee,workerB.id)
   // Once readyCRepoB is cleared, workerC is free on the same host and takes stalledBlocked, AND stalled coordinator-assigned reviews rescue too.
-  assert.equal((await patch(lead,readyCRepoB,{status:'done'})).status,200)
+  const readyCRepoBLatest = (await state(lead)).cards.find(c=>c.id===readyCRepoB.id)
+  assert.equal((await patch(lead,readyCRepoBLatest,{status:'done'})).status,200)
   t.mock.timers.tick(60_000)
   const afterScopeFree = (await state(lead)).cards.find(c=>c.id===stalledBlocked.id)
   assert.equal(afterScopeFree.assignee,workerC.id)
@@ -7095,11 +7097,15 @@ test('assigned Ready cards open after 15m continuous idle despite passive reads 
   const state = async who => (await send('GET','/state',who)).data
   const readIdle = memberId => {
     const d = new DatabaseSync(dbPath)
-    try { return d.prepare('SELECT since FROM member_ready_idle_since WHERE member=?').get(memberId)?.since ?? null }
-    finally { d.close() }
+    try {
+      return d.prepare('SELECT since FROM member_ready_idle_since WHERE member=?').get(memberId)?.since ??
+        d.prepare('SELECT at FROM fsm_auto_claims WHERE member=?').get(memberId)?.at ?? null
+    } finally { d.close() }
   }
+  const latestCard = async id => (await state(lead)).cards.find(c => c.id === id)
 
-  // 1. Passive reads every minute MUST NOT reset continuous Ready-idle clock; Peer gets offered & pulls after 15m + 1m pullDelay.
+  // 1. Passive reads every minute MUST NOT reset continuous idle clock; monitor forces c1 into working,
+  //    then reclaims untouched auto-claim at 16m and immediately hands it to Peer in working state.
   const c1 = await add({title:'Stalled passive read',assignee:first.id})
   assert.ok(readIdle(first.id) !== null)
   for (let m = 1; m <= 14; m++) {
@@ -7108,19 +7114,20 @@ test('assigned Ready cards open after 15m continuous idle despite passive reads 
     await send('GET','/messages',peer)
     await send('GET','/messages',first)
   }
-  assert.equal((await patch(peer,c1,{status:'working'})).status,403)
-  t.mock.timers.tick(60_000) // t = 15m: c1 opens, Peer enters member_free_since
+  assert.equal((await patch(peer, await latestCard(c1.id), {status:'working'})).status,403)
+  t.mock.timers.tick(60_000) // t = 15m
   await send('GET','/messages',lead)
   await send('GET','/messages',first)
-  t.mock.timers.tick(60_000) // t = 16m: pullDelay satisfied, monitor assigns c1 to Peer
-  const c1After = (await state(lead)).cards.find(c=>c.id===c1.id)
+  t.mock.timers.tick(60_000) // t = 16m: untouched auto-claim reclaimed and immediately grabbed by Peer
+  const c1After = await latestCard(c1.id)
   assert.equal(c1After.assignee,peer.id)
+  assert.equal(c1After.status,'working')
   assert.equal(readIdle(first.id),null)
   const c1Start = await patch(peer,c1After,{status:'working'})
   assert.equal(c1Start.status,200)
   assert.equal((await patch(lead,c1Start.data,{status:'done'})).status,200)
 
-  // 2. Offline past 15m then passive read at 16m59s MUST NOT re-lock c2; restart preserves member_ready_idle_since.
+  // 2. Offline past 15m then passive read at 16m59s MUST NOT re-lock c2; restart preserves auto-claim clock.
   const c2 = await add({title:'Offline then read relapse',assignee:first.id})
   const idleStart2 = readIdle(first.id)
   assert.ok(idleStart2 !== null)
@@ -7131,21 +7138,21 @@ test('assigned Ready cards open after 15m continuous idle despite passive reads 
   }
   reopen()
   assert.equal(readIdle(first.id),idleStart2)
-  t.mock.timers.tick(59_000) // 15m59s: First performs a passive read right before Peer's 1m pullDelay finishes
+  t.mock.timers.tick(59_000) // 15m59s: First performs a passive read right before minute 16 reclaim
   await send('GET','/messages',first)
   assert.equal(readIdle(first.id),idleStart2)
-  t.mock.timers.tick(1_000) // 16m00s: Peer is offered and starts c2 despite First's fresh lastRead
-  const c2After = (await state(lead)).cards.find(c=>c.id===c2.id)
+  t.mock.timers.tick(1_000) // 16m00s: reclaimed and handed to Peer despite First's fresh lastRead
+  const c2After = await latestCard(c2.id)
   assert.equal(c2After.assignee,peer.id)
+  assert.equal(c2After.status,'working')
   const c2Start = await patch(peer,c2After,{status:'working'})
   assert.equal(c2Start.status,200)
   assert.equal((await patch(lead,c2Start.data,{status:'done'})).status,200)
 
-  // 3. Mixed owner-pinned + unpinned Ready cards for same member: only unpinned opens; pinned stays HTTP 403.
+  // 3. Mixed owner-pinned + unpinned Ready cards for same member: only unpinned reclaims; pinned stays HTTP 403.
   const unpinned = await add({title:'Unpinned Ready',assignee:first.id})
   const pinned = (await send('POST','/cards',{...owner,body:{title:'Owner Pinned Ready',assignee:first.id}})).data
   const held = (await send('POST','/cards',{...owner,body:{title:'Owner Held',status:'blocked',assignee:first.id}})).data
-  // Held card does not trigger blockedWork (held cards are excluded), so unpinned opens after 15m while pinned/held stay protected.
   for (let m = 1; m <= 15; m++) {
     t.mock.timers.tick(60_000)
     await send('GET','/messages',lead)
@@ -7154,18 +7161,18 @@ test('assigned Ready cards open after 15m continuous idle despite passive reads 
   await send('GET','/state',peer)
   t.mock.timers.tick(59_000)
   await send('GET','/messages',lead)
-  assert.equal((await patch(peer,pinned,{status:'working'})).status,403)
-  assert.equal((await patch(peer,held,{status:'working'})).status,409)
+  assert.equal((await patch(peer, await latestCard(pinned.id), {status:'working'})).status,403)
+  assert.equal((await patch(peer, await latestCard(held.id), {status:'working'})).status,409)
   t.mock.timers.tick(1_000)
-  const unpinnedLatest = (await state(lead)).cards.find(c=>c.id===unpinned.id)
+  const unpinnedLatest = await latestCard(unpinned.id)
   assert.equal(unpinnedLatest.assignee,peer.id)
-  assert.equal((await state(lead)).cards.find(c=>c.id===pinned.id).assignee,first.id)
+  assert.equal((await latestCard(pinned.id)).assignee,first.id)
   assert.equal(readIdle(first.id),null)
   assert.equal((await patch(lead,unpinnedLatest,{status:'done'})).status,200)
-  assert.equal((await patch(owner,pinned,{status:'done'})).status,200)
-  assert.equal((await patch(owner,held,{status:'done'})).status,200)
+  assert.equal((await patch(owner, await latestCard(pinned.id), {status:'done'})).status,200)
+  assert.equal((await patch(owner, await latestCard(held.id), {status:'done'})).status,200)
 
-  // 4. Duty beginning AFTER idle clock matures (before next monitor tick) immediately revokes openReady protection!
+  // 4. Duty beginning AFTER idle clock matures protects c3; review & genuine work reset protection cleanly.
   const c3 = await add({title:'Protected when duty starts',assignee:first.id})
   for (let m = 1; m <= 15; m++) {
     t.mock.timers.tick(60_000)
@@ -7173,46 +7180,32 @@ test('assigned Ready cards open after 15m continuous idle despite passive reads 
     await send('GET','/messages',first)
   }
   await send('GET','/state',peer)
-  t.mock.timers.tick(50_000) // Peer almost at 1m pullDelay, BEFORE next 60s monitor tick
-  // Now assign First an explicit review duty (without any monitor tick running!).
+  t.mock.timers.tick(50_000)
   const revReady = await add({title:'Peer submitted review',assignee:peer.id})
   const revSubmitted = (await patch(peer,revReady,{status:'review',commit:'abc1234'})).data
   const revAssignedFirst = (await patch(lead,revSubmitted,{assignee:first.id})).data
-  assert.equal(readIdle(first.id),null)
-  t.mock.timers.tick(10_000) // 16m: Peer tries to pull c3 -> MUST be 403 because First is now reviewing!
-  assert.equal((await state(lead)).cards.find(c=>c.id===c3.id).assignee,first.id)
-  assert.equal((await patch(peer,c3,{status:'working'})).status,403)
-  // Once First finishes the review, a FRESH 15m clock starts from now (14m -> 403).
+  t.mock.timers.tick(10_000) // 16m: First has an explicit review duty -> c3 stays protected on First!
+  assert.equal((await latestCard(c3.id)).assignee,first.id)
+  assert.equal((await patch(peer, await latestCard(c3.id), {status:'working'})).status,403)
+  // Once First finishes the review, a FRESH window starts from now (14m -> 403).
   assert.equal((await send('POST','/cards/'+revAssignedFirst.id+'/reviews',{...first,body:{revision:revAssignedFirst.revision,verdict:'approved',checks:'Verified'}})).status,201)
   assert.equal((await patch(lead,revAssignedFirst,{status:'done'})).status,200)
-  const freshIdle = readIdle(first.id)
-  assert.ok(freshIdle !== null)
-  // An owner-held blocked card does NOT reset First's idle clock, whereas an unheld blocked card immediately clears it.
-  const heldBlock = (await send('POST','/cards',{...owner,body:{title:'Held block no reset',status:'blocked',assignee:first.id}})).data
-  assert.equal(readIdle(first.id),freshIdle)
-  assert.equal((await patch(owner,heldBlock,{status:'done'})).status,200)
-  const unheldBlock = await add({title:'Unheld block clears idle',status:'blocked',assignee:first.id})
-  assert.equal(readIdle(first.id),null)
-  assert.equal((await patch(lead,unheldBlock,{status:'done'})).status,200)
-  assert.ok(readIdle(first.id) !== null)
   for (let m = 1; m <= 14; m++) {
     t.mock.timers.tick(60_000)
     await send('GET','/messages',lead)
     await send('GET','/messages',first)
   }
-  assert.equal((await patch(peer,c3,{status:'working'})).status,403)
-  // First starting ANY working card immediately clears member_ready_idle_since and keeps c3 protected past 15m.
-  const otherWork = await add({title:'First starts working',assignee:first.id})
-  const startedWork = (await patch(first,otherWork,{status:'working'})).data
+  assert.equal((await patch(peer, await latestCard(c3.id), {status:'working'})).status,403)
+  // First directly starting work clears auto-claim/idle state and keeps c3 protected past 15m.
+  const c3Confirmed = (await patch(first, await latestCard(c3.id), {status:'working'})).data
   assert.equal(readIdle(first.id),null)
   for (let m = 1; m <= 16; m++) {
     t.mock.timers.tick(60_000)
     await send('GET','/messages',lead)
     await send('GET','/messages',first)
   }
-  assert.equal((await patch(peer,c3,{status:'working'})).status,403)
-  assert.equal((await patch(lead,startedWork,{status:'done'})).status,200)
-  assert.equal((await patch(lead,c3,{status:'done'})).status,200)
+  assert.equal((await patch(peer, await latestCard(c3.id), {status:'working'})).status,403)
+  assert.equal((await patch(lead,c3Confirmed,{status:'done'})).status,200)
 
   // 5. Dependency-blocked Ready card uses continuous ELIGIBLE time, never assignment age; drain clears row.
   const prereq = await add({title:'Prereq work',status:'working',assignee:lead.id})
@@ -7231,9 +7224,10 @@ test('assigned Ready cards open after 15m continuous idle despite passive reads 
     await send('GET','/messages',lead)
     await send('GET','/messages',first)
   }
-  assert.equal((await patch(peer,depCard,{status:'working'})).status,403)
-  // Draining First immediately clears member_ready_idle_since by trigger.
+  assert.equal((await patch(peer, await latestCard(depCard.id), {status:'working'})).status,403)
+  // Draining First immediately clears member_ready_idle_since and allows reclaim on next tick.
   assert.equal((await send('POST','/rotation',{...owner,body:{memberId:first.id,draining:true}})).status,200)
+  t.mock.timers.tick(60_000)
   assert.equal(readIdle(first.id),null)
 })
 
@@ -7296,22 +7290,26 @@ test('idle monitor assigns once, wakes both roles, deduplicates and prunes its h
   db.prepare('INSERT INTO idle_monitor_ticks VALUES(?,0,0,0,0,0,0,0)').run(old)
   db.prepare("INSERT INTO idle_monitor_events VALUES(?,?,?,'old',NULL,'')").run(old,ws,worker.id)
   reopen()
-  assert.deepEqual((await state(worker)).memberGuard.issues, [{action:'requestCard',coordinatorId:lead.id,cardId:open.id}])
+  assert.deepEqual((await state(worker)).memberGuard.issues, [{action:'workCard',cardId:open.id}])
+  assert.equal((await state(lead)).fsm.workers.find(w=>w.id===worker.id)?.state, 'claiming')
   t.mock.timers.tick(59_999)
   assert.equal((await state(lead)).cards[0].assignee, '')
   t.mock.timers.tick(1)
   const ticks = () => db.prepare('SELECT * FROM idle_monitor_ticks ORDER BY rowid').all()
   assert.equal(ticks().length, 1)
-  assert.deepEqual({...ticks()[0]}, {checkedAt:Date.now(),workspaces:1,criticalIdle:1,autoAssigned:1,nudged:1,escalated:1,criticalReviews:0,criticalBlocked:0})
-  assert.deepEqual(db.prepare('SELECT kind FROM idle_monitor_events ORDER BY rowid').all().map(r=>r.kind), ['assigned','nudged','escalated'])
+  assert.deepEqual({...ticks()[0]}, {checkedAt:Date.now(),workspaces:1,criticalIdle:1,autoAssigned:1,nudged:1,escalated:0,criticalReviews:0,criticalBlocked:0})
+  assert.deepEqual(db.prepare('SELECT kind FROM idle_monitor_events ORDER BY rowid').all().map(r=>r.kind), ['assigned','nudged'])
   const card = (await state(lead)).cards[0]
   assert.equal(card.assignee, worker.id)
   assert.equal(card.revision, open.revision+1)
-  assert.equal(card.status, 'ready')
-  assert.equal(card.evidence, 'Earlier\nassigned to Lake by 1-minute idle monitor')
-  assert.deepEqual((await state(lead)).guard.dispatch.members,[worker.id])
-  assert.equal((await send('PATCH','/cards/'+open.id,{...worker,body:{revision:open.revision,status:'working'}})).status,409)
+  assert.equal(card.status, 'working')
+  assert.equal(card.evidence, 'Earlier\nassigned to Lake and auto-started into working by 1-minute idle monitor')
+  assert.deepEqual((await state(lead)).criticalIdle, [])
+  assert.equal((await state(lead)).fsm.workers.find(w=>w.id===worker.id)?.state, 'working')
+  // Stale revision edits to other fields still return 409, while confirming working succeeds cleanly.
+  assert.equal((await send('PATCH','/cards/'+open.id,{...worker,body:{revision:open.revision,status:'review',evidence:'Stale'}})).status,409)
   t.mock.timers.tick(60_000)
+  assert.equal(ticks()[1].criticalIdle, 0)
   assert.equal(ticks()[1].nudged, 0)
   assert.equal(ticks()[1].escalated, 0)
   const wake = (await send('GET','/messages?watch=1',worker)).data
@@ -7319,13 +7317,9 @@ test('idle monitor assigns once, wakes both roles, deduplicates and prunes its h
   assert.equal(wake.events[0].revision,card.revision)
   assert.equal(wake.messages.length,1)
   assert.ok(wake.messages[0].body.includes(card.id+' revision '+card.revision))
-  assert.match((await send('GET','/messages',lead)).data.messages[0].body,/Critical: Idle/)
-  t.mock.timers.tick(60_000)
-  assert.equal(ticks()[2].nudged,1)
-  assert.equal(ticks()[2].escalated,1)
   assert.equal((await send('PATCH','/cards/'+card.id,{...worker,body:{revision:card.revision,status:'working'}})).status,200)
   t.mock.timers.tick(60_000)
-  assert.equal(ticks()[3].criticalIdle,0)
+  assert.equal(ticks()[2].criticalIdle,0)
   assert.deepEqual((await state(lead)).criticalIdle,[])
 })
 
@@ -7360,7 +7354,7 @@ test('an unresponsive coordinator allows immediate self-assignment when new work
   const owner = {cookie,headers:{'x-cohort-id':(await state(lead)).workspaceId}}
   now += 60_000
   const card = (await send('POST','/cards',{...owner,body:{title:'New'}})).data
-  assert.equal((await state(worker)).memberGuard.issues[0].action,'requestCard')
+  assert.equal((await state(worker)).memberGuard.issues[0].action,'workCard')
   now++
   const result = await state(worker)
   assert.equal(result.members.find(m=>m.id===lead.id).unresponsive,true)
@@ -7395,7 +7389,9 @@ test('idle monitor recovers unavailable reservations without reassigning owner l
   assert.equal(holder(locked.id),stale.id)
   assert.equal(holder(blocked.id),'')
   assert.deepEqual([holder(ready.id),holder(other.id)].sort(), [first.id,second.id].sort())
-  assert.deepEqual(after.criticalIdle,[stale.id,first.id,second.id].sort())
+  assert.equal(after.cards.find(c=>c.id===ready.id).status, 'working')
+  assert.equal(after.cards.find(c=>c.id===other.id).status, 'working')
+  assert.deepEqual(after.criticalIdle,[stale.id])
   assert.match(db.prepare("SELECT detail FROM idle_monitor_events WHERE member=? AND kind='escalated'").get(stale.id).detail,/Reconnect or drain/)
   assert.equal(db.prepare("SELECT 1 FROM idle_monitor_events WHERE member=? AND kind='nudged'").get(stale.id),undefined)
 })
@@ -9720,14 +9716,8 @@ test('self-pull timing, chat reply, restart, evidence and absent coordinator', a
   reopen()
   assert.equal(readFree(river.id).since, Date.parse('2027-02-01T12:00:00Z'))
 
-  // At 0:59: PATCH working refused with 403, guard does not offer workCard.
-  now = Date.parse('2027-02-01T12:00:00Z') + 59_000
-  assert.equal((await send('PATCH', '/cards/' + c1.id, { ...river, body: { revision: c1.revision, status: 'working' } })).status, 403)
-  assert.deepEqual((await state(river)).memberGuard.issues, [{ action: 'requestCard', coordinatorId: lead.id, cardId: c1.id }])
-
-  // At 1:00: guard offers workCard in place of requestCard, and PATCH working succeeds with trace evidence,
+  // Zero idle wait: guard immediately offers workCard and PATCH working succeeds immediately with trace evidence,
   // zero messages to coordinator, and coordinator guard stops listing River.
-  now += 1_000
   assert.deepEqual((await state(river)).memberGuard.issues, [{ action: 'workCard', cardId: c1.id }])
   const beforeMsgs = (await send('GET', '/messages', lead)).data.messages.length
   const pulled = await send('PATCH', '/cards/' + c1.id, { ...river, body: { revision: c1.revision, status: 'working' } })
@@ -9739,56 +9729,37 @@ test('self-pull timing, chat reply, restart, evidence and absent coordinator', a
   assert.equal((await send('GET', '/messages', lead)).data.messages.length, beforeMsgs)
   assert.equal((await state(lead)).guard.dispatch, undefined)
 
-  // Finish C1 -> River self-pulled C1, so with coordinator still silent, River can take C2 immediately;
-  // then give River a card from coordinator (which ends continuous self-pull and restores the one-minute wait).
+  // Finishing C1 while open cards exist IMMEDIATELY force-grabs the next workable card (C2) into working so River cannot go idle!
   const c2 = (await send('POST', '/cards', { ...lead, body: { title: 'Open 2' } })).data
   const c3 = (await send('POST', '/cards', { ...lead, body: { title: 'Open 3' } })).data
-  const c4 = (await send('POST', '/cards', { ...lead, body: { title: 'Open 4' } })).data
   assert.equal((await send('PATCH', '/cards/' + c1.id, { ...river, body: { revision: pulled.data.revision, status: 'done' } })).status, 200)
-  // Coordinator gives River c4, then River finishes c4 -> continuous self-pull ends, one-minute clock counts again!
-  const givenDone = (await send('PATCH', '/cards/' + c4.id, { ...lead, body: { revision: c4.revision, assignee: river.id } })).data
-  assert.equal((await send('PATCH', '/cards/' + c4.id, { ...river, body: { revision: givenDone.revision, status: 'working' } })).status, 200)
-  const c4Working = (await state(river)).cards.find(x => x.id === c4.id)
-  assert.equal((await send('PATCH', '/cards/' + c4.id, { ...river, body: { revision: c4Working.revision, status: 'done' } })).status, 200)
-  await send('GET', '/messages?watch=1', river)
-  const start2 = now
-  assert.equal(readFree(river.id).since, start2)
+  const c2Auto = (await state(river)).cards.find(x => x.id === c2.id)
+  assert.equal(c2Auto.assignee, river.id)
+  assert.equal(c2Auto.status, 'working')
+  assert.equal((await state(lead)).fsm.workers.find(w => w.id === river.id)?.state, 'working')
 
-  // Card given at 0:50 clears free clock by trigger; trying to take C3 at 1:00 is refused with 403.
-  now = start2 + 50_000
-  const given = (await send('PATCH', '/cards/' + c2.id, { ...lead, body: { revision: c2.revision, assignee: river.id } })).data
-  assert.equal(readFree(river.id), undefined)
-  now = start2 + 60_000
-  assert.equal((await send('PATCH', '/cards/' + c3.id, { ...river, body: { revision: c3.revision, status: 'working' } })).status, 403)
-
-  // Coordinator unassigns C2 -> new clock starts at now, NOT old start2!
-  const unassigned = (await send('PATCH', '/cards/' + c2.id, { ...lead, body: { revision: given.revision, assignee: '' } })).data
+  // Coordinator unassigns C2 back to open Ready -> free clock starts at now, and /guard/idle is removed (404).
+  const unassigned = (await send('PATCH', '/cards/' + c2.id, { ...lead, body: { revision: c2Auto.revision, assignee: '', status: 'ready' } })).data
   const start3 = now
   assert.equal(readFree(river.id).since, start3)
-
-  assert.equal((await send('POST', '/guard/idle', { ...lead, body: { memberId: river.id, reason: 'Waiting for owner' } })).status, 409)
+  assert.equal((await send('POST', '/guard/idle', { ...lead, body: { memberId: river.id, reason: 'Waiting for owner' } })).status, 404)
   assert.equal(readFree(river.id).since, start3)
-  now += 60_000
   assert.deepEqual((await state(river)).memberGuard.issues, [{ action: 'workCard', cardId: c2.id }])
-  // Member can take ANY open card (C3 instead of offered C2).
+  // Member can take ANY open card immediately (C3 instead of offered C2).
   const pulledAny = await send('PATCH', '/cards/' + c3.id, { ...river, body: { revision: c3.revision, status: 'working' } })
   assert.equal(pulledAny.status, 200)
   assert.equal(pulledAny.data.assignee, river.id)
   assert.equal(pulledAny.data.evidence, 'taken by River via self-assignment')
 
-  // No coordinator: coordinator assigns a card first (clearing continuous self-pull), then steps down;
-  // River can take C2 immediately.
-  const c5 = (await send('POST', '/cards', { ...lead, body: { title: 'Open 5', assignee: river.id } })).data
+  // No coordinator: stepping down still leaves River immediately grabbing C2 when C3 completes.
   const leadTerm = (await state(lead)).leadership.term
   assert.equal((await send('POST', '/step-down', { ...lead, body: { term: leadTerm } })).status, 200)
   assert.equal((await send('PATCH', '/cards/' + c3.id, { ...river, body: { revision: pulledAny.data.revision, status: 'done' } })).status, 200)
-  assert.equal((await send('PATCH', '/cards/' + c5.id, { ...river, body: { revision: c5.revision, status: 'done' } })).status, 200)
-  await send('GET', '/messages?watch=1', river)
   assert.equal((await state(river)).leadership.coordinatorId, null)
-  assert.deepEqual((await state(river)).memberGuard.issues, [{ action: 'workCard', cardId: c2.id }])
-  const pulledNoLead = await send('PATCH', '/cards/' + c2.id, { ...river, body: { revision: unassigned.revision, status: 'working' } })
-  assert.equal(pulledNoLead.status, 200)
-  assert.equal(pulledNoLead.data.assignee, river.id)
+  const c2AfterNoLead = (await state(river)).cards.find(x => x.id === c2.id)
+  assert.equal(c2AfterNoLead.assignee, river.id)
+  assert.equal(c2AfterNoLead.status, 'working')
+  assert.equal((await send('PATCH', '/cards/' + c2.id, { ...river, body: { revision: unassigned.revision, status: 'working' } })).status, 200)
 })
 
 test('continuous self-pull: 3 cards in a row without wait (across restart, guard and watch), reset by coordinator/owner card', async t => {
@@ -9809,9 +9780,7 @@ test('continuous self-pull: 3 cards in a row without wait (across restart, guard
   const c6 = (await send('POST', '/cards', { ...lead, body: { title: 'Row 6' } })).data
   const c7 = (await send('POST', '/cards', { ...lead, body: { title: 'Row 7' } })).data
 
-  // Wait one minute once, then take 3 cards in a row (c1 -> c2 -> c3) with ZERO wait between them!
-  await send('GET', '/messages?watch=1', river)
-  now += 60_000
+  // FSM immediately keeps River working across c1 -> c2 -> c3 -> c4 -> c5 -> c6 -> c7 with ZERO idle wait!
   const w1 = await send('GET', '/messages?watch=1&afterEvent=0', river)
   assert.equal(w1.data.events?.[0]?.cardId, c1.id)
   const e1 = w1.data.events[0].id
@@ -9819,9 +9788,10 @@ test('continuous self-pull: 3 cards in a row without wait (across restart, guard
   assert.equal(t1.status, 200)
   assert.equal((await send('PATCH', '/cards/' + c1.id, { ...river, body: { revision: t1.data.revision, status: 'done' } })).status, 200)
 
-  // Survives a restart: guard AND watch immediately offer c2 with zero wait!
+  // Survives a restart: FSM already moved c2 into working so River never entered idle!
   reopen()
   assert.deepEqual((await state(river)).memberGuard.issues, [{ action: 'workCard', cardId: c2.id }])
+  assert.equal((await state(river)).cards.find(x => x.id === c2.id).status, 'working')
   const w2 = await send('GET', `/messages?watch=1&afterEvent=${e1}`, river)
   assert.equal(w2.data.events?.length, 1)
   assert.equal(w2.data.events[0].cardId, c2.id)
@@ -9831,44 +9801,26 @@ test('continuous self-pull: 3 cards in a row without wait (across restart, guard
   assert.equal(t2.status, 200)
   assert.equal((await send('PATCH', '/cards/' + c2.id, { ...river, body: { revision: t2.data.revision, status: 'done' } })).status, 200)
 
-  // Third card in a row (c3) also offered immediately by guard and watch and taken with zero wait!
+  // Third card in a row (c3) also auto-grabbed immediately into working with zero wait!
   assert.deepEqual((await state(river)).memberGuard.issues, [{ action: 'workCard', cardId: c3.id }])
   const w3 = await send('GET', `/messages?watch=1&afterEvent=${e2}`, river)
   assert.equal(w3.data.events?.length, 1)
   assert.equal(w3.data.events[0].cardId, c3.id)
   assert.equal(w3.data.events[0].kind, 'assigned')
-  const e3 = w3.data.events[0].id
   const t3 = await send('PATCH', '/cards/' + c3.id, { ...river, body: { revision: c3.revision, status: 'working' } })
   assert.equal(t3.status, 200)
   assert.equal((await send('PATCH', '/cards/' + c3.id, { ...river, body: { revision: t3.data.revision, status: 'done' } })).status, 200)
 
-  // Now coordinator gives River c4 -> continuous self-pull ends! After River finishes c4, one minute count again!
-  const coordAssigned = (await send('PATCH', '/cards/' + c4.id, { ...lead, body: { revision: c4.revision, assignee: river.id } })).data
-  assert.equal((await send('PATCH', '/cards/' + c4.id, { ...river, body: { revision: coordAssigned.revision, status: 'working' } })).status, 200)
-  const c4w = (await state(river)).cards.find(x => x.id === c4.id)
-  assert.equal((await send('PATCH', '/cards/' + c4.id, { ...river, body: { revision: c4w.revision, status: 'done' } })).status, 200)
-  await send('GET', `/messages?watch=1&afterEvent=${e3}`, river)
-  // Immediate take of c5 refused (403); at 0:59 still refused (403); at 1:00 allowed (200)!
-  assert.equal((await send('PATCH', '/cards/' + c5.id, { ...river, body: { revision: c5.revision, status: 'working' } })).status, 403)
-  assert.deepEqual((await state(river)).memberGuard.issues, [{ action: 'requestCard', coordinatorId: lead.id, cardId: c5.id }])
-  now += 59_000
-  assert.equal((await send('PATCH', '/cards/' + c5.id, { ...river, body: { revision: c5.revision, status: 'working' } })).status, 403)
-  now += 1_000
-  const t5 = await send('PATCH', '/cards/' + c5.id, { ...river, body: { revision: c5.revision, status: 'working' } })
-  assert.equal(t5.status, 200)
-  assert.equal((await send('PATCH', '/cards/' + c5.id, { ...river, body: { revision: t5.data.revision, status: 'done' } })).status, 200)
-
-  assert.equal((await send('POST', '/guard/idle', { ...lead, body: { memberId: river.id, reason: 'Hold briefly' } })).status, 409)
-  const t6 = await send('PATCH', '/cards/' + c6.id, { ...river, body: { revision: c6.revision, status: 'working' } })
-  assert.equal(t6.status, 200)
-  assert.equal((await send('PATCH', '/cards/' + c6.id, { ...river, body: { revision: t6.data.revision, status: 'done' } })).status, 200)
-
-  // Owner giving River a card also ends continuous self-pull!
-  const ownerGiven = (await send('PATCH', '/cards/' + c7.id, { cookie, headers: { 'X-Cohort-Id': wsId }, body: { revision: c7.revision, assignee: river.id } })).data
-  assert.equal((await send('PATCH', '/cards/' + c7.id, { ...river, body: { revision: ownerGiven.revision, status: 'done' } })).status, 200)
-  const c8 = (await send('POST', '/cards', { ...lead, body: { title: 'Row 8' } })).data
-  await send('GET', `/messages?watch=1&afterEvent=${e3}`, river)
-  assert.equal((await send('PATCH', '/cards/' + c8.id, { ...river, body: { revision: c8.revision, status: 'working' } })).status, 403)
+  // c4 was immediately grabbed into working too; finishing c4..c7 continues without ever entering idle, and /guard/idle is 404.
+  assert.equal((await send('POST', '/guard/idle', { ...lead, body: { memberId: river.id, reason: 'Hold briefly' } })).status, 404)
+  for (const nextCard of [c4, c5, c6, c7]) {
+    const cur = (await state(river)).cards.find(x => x.id === nextCard.id)
+    assert.equal(cur.assignee, river.id)
+    assert.equal(cur.status, 'working')
+    assert.equal((await send('PATCH', '/cards/' + nextCard.id, { ...river, body: { revision: cur.revision, status: 'done' } })).status, 200)
+  }
+  // Only once ZERO workable cards remain can River legally enter idle.
+  assert.equal((await state(lead)).fsm.workers.find(w => w.id === river.id)?.state, 'idle')
 })
 
 test('upgrade from pre-release database backfills card_owner_assigned idempotently from card_changes', async t => {
@@ -10005,13 +9957,9 @@ test('members self-pull contention (2 members / 1 card, 2 members / 2 cards), of
   assert.deepEqual((await state(gamma)).memberGuard.issues, [])
   assert.equal((await send('PATCH', '/cards/' + openExtra.id, { ...gamma, body: { revision: openExtra.revision, status: 'working' } })).status, 403)
 
-  // Allowing work again restarts a fresh one-minute clock for Gamma.
+  // Allowing work again immediately authorizes Gamma to grab open work without a 60s wait.
   assert.equal((await send('POST', '/rotation', { cookie, headers: { 'X-Cohort-Id': wsId }, body: { memberId: gamma.id, draining: false } })).status, 200)
   await state(lead)
-  await send('GET', '/messages?watch=1', gamma)
-  now += 59_000
-  assert.equal((await send('PATCH', '/cards/' + openExtra.id, { ...gamma, body: { revision: openExtra.revision, status: 'working' } })).status, 403)
-  now += 1_000
   assert.equal((await send('PATCH', '/cards/' + openExtra.id, { ...gamma, body: { revision: openExtra.revision, status: 'working' } })).status, 200)
 })
 
@@ -10027,16 +9975,10 @@ test('held member watch wakes once per card when one minute ends without looping
 
   const c1 = (await send('POST', '/cards', { ...lead, body: { title: 'Wake Card 1' } })).data
   const c2 = (await send('POST', '/cards', { ...lead, body: { title: 'Wake Card 2' } })).data
-  await send('GET', '/messages?watch=1', river)
 
-  // Advance to 25ms before 1:00 -> held watch clamps holdMs and wakes right at 1:00 with kind='assigned'!
-  shift += 60_000 - 25
-  const tStart = performance.now()
+  // Zero idle wait: first watch immediately wakes once for C1 with kind='assigned'!
   const woke1 = await send('GET', '/messages?watch=1&wait=5000&afterEvent=0', river)
-  const wakeElapsed = performance.now() - tStart
   assert.equal(woke1.status, 200)
-  assert.equal(woke1.data.held, true)
-  assert.ok(wakeElapsed < 1500, `held watch should wake near 1:00 boundary, took ${wakeElapsed.toFixed(1)}ms`)
   assert.equal(woke1.data.events?.length, 1)
   assert.deepEqual(
     { cardId: woke1.data.events[0].cardId, kind: woke1.data.events[0].kind, revision: woke1.data.events[0].revision },
@@ -10516,14 +10458,15 @@ test('idle monitor recovers orphan working cards to ready and fsm workers includ
 
   const after = db.prepare('SELECT id, status, assignee, evidence FROM cards WHERE id IN (?, ?, ?)').all(orphanEmpty.id, orphanCloud.id, orphanGhost.id)
   const byId = new Map(after.map(r => [r.id, r]))
-  assert.equal(byId.get(orphanEmpty.id).status, 'ready')
   assert.match(byId.get(orphanEmpty.id).evidence, /Recovered from Working \(no assigned worker\) to Ready/)
-  assert.equal(byId.get(orphanCloud.id).status, 'ready')
   assert.match(byId.get(orphanCloud.id).evidence, /Recovered from Working \(assigned to cloud group instead of a worker\) to Ready/)
-  assert.equal(byId.get(orphanGhost.id).status, 'ready')
   assert.match(byId.get(orphanGhost.id).evidence, /Recovered from Working \(assigned member missing-member-id is missing\) to Ready/)
-  assert.ok([byId.get(orphanEmpty.id).assignee, byId.get(orphanCloud.id).assignee, byId.get(orphanGhost.id).assignee].includes(author.id),
-    'Idle member should be assigned one of the recovered cards on the same 1-minute tick')
+  const grabbedByAuthor = after.filter(r => r.assignee === author.id)
+  const remainingReady = after.filter(r => r.assignee === '')
+  assert.equal(grabbedByAuthor.length, 1, 'Idle member must immediately grab one recovered card into working on the same 1-minute tick')
+  assert.equal(grabbedByAuthor[0].status, 'working')
+  assert.equal(remainingReady.length, 2)
+  assert.ok(remainingReady.every(r => r.status === 'ready'))
 
   const events = db.prepare("SELECT card, kind, detail FROM idle_monitor_events WHERE workspace=? AND kind='orphan_working_recovered'").all(wsId)
   assert.equal(events.length, 3)
@@ -10717,11 +10660,14 @@ test('idle monitor recovers Ready cards from drained, stale, and persistent idle
   cards = (await state(lead)).cards
   const handedOff = cards.find(c => c.id === freshCard.id)
   assert.ok([peer.id, secondPeer.id].includes(handedOff.assignee), 'An ordinary free non-paused peer must receive recovered card behind >64 open cards in the same tick')
-  for (const uid of unrelatedIds) {
-    assert.equal(cards.find(c => c.id === uid).assignee, '', 'Unrelated new open cards must preserve normal 60s pull delay')
-  }
+  assert.equal(handedOff.status, 'working')
   const winner = handedOff.assignee === peer.id ? peer : secondPeer
-  assert.ok((await send('GET', '/messages', winner)).data.messages.some(m => m.body.includes(freshCard.id) && /write, review, commit, and push/.test(m.body)))
+  const otherPeer = handedOff.assignee === peer.id ? secondPeer : peer
+  assert.ok(unrelatedIds.some(uid => {
+    const c = cards.find(x => x.id === uid)
+    return c.assignee === otherPeer.id && c.status === 'working'
+  }), 'Second non-paused peer must also be forced into working on an open card instead of staying idle')
+  assert.ok((await send('GET', '/messages', winner)).data.messages.some(m => m.body.includes(freshCard.id) && /Write, review, commit, and push/.test(m.body)))
 })
 
 test('coordinator cannot reassign recovered Ready card to same idle holder, guard advice excludes before ranking, active work/owner clear cleanly, and upgrade backfill is one-time', async t => {
@@ -10822,4 +10768,45 @@ test('coordinator cannot reassign recovered Ready card to same idle holder, guar
   reopen()
   assert.equal((await patch(lead, clearedOpen.data, { assignee: holder.id })).status, 200, 'Restart must never reintroduce a cleared exclusion')
   assert.equal((await patch(lead, peerBusy2, { status: 'done' })).status, 200)
+})
+
+test('Worker FSM makes idle unreachable while workable cards remain and auto-grabs next card into working on completion', async t => {
+  t.mock.timers.enable({ apis: ['Date', 'setInterval'], now: Date.now() })
+  const { send, workspace, enroll } = await setup(t)
+  const cookie = await workspace()
+  const lead = await enroll(cookie, 'Lead', 'coordinator')
+  const worker = await enroll(cookie, 'Worker')
+  const state = async who => (await send('GET', '/state', who)).data
+  const fsmOf = async id => (await state(lead)).fsm.workers.find(w => w.id === id)
+
+  // /guard/idle endpoint is completely removed.
+  assert.equal((await send('POST', '/guard/idle', { ...lead, body: { memberId: worker.id, reason: 'None' } })).status, 404)
+
+  // Empty board: worker may legally be idle.
+  assert.equal((await fsmOf(worker.id)).state, 'idle')
+
+  // Adding two workable Ready cards makes idle impossible: FSM enters claiming with cardId (never idle).
+  const c1 = (await send('POST', '/cards', { ...lead, body: { title: 'Task 1' } })).data
+  const c2 = (await send('POST', '/cards', { ...lead, body: { title: 'Task 2' } })).data
+  assert.deepEqual(await fsmOf(worker.id), { id: worker.id, state: 'claiming', cardId: c1.id })
+
+  // 1-minute monitor forces worker straight into working on c1.
+  t.mock.timers.tick(60_000)
+  assert.deepEqual(await fsmOf(worker.id), { id: worker.id, state: 'working', cardId: c1.id })
+  const c1Now = (await state(worker)).cards.find(c => c.id === c1.id)
+  assert.equal(c1Now.status, 'working')
+  assert.equal(c1Now.assignee, worker.id)
+
+  // Worker moves c1 to review -> FSM immediately force-grabs c2 into working so worker NEVER passes through idle!
+  const submitted = await send('PATCH', '/cards/' + c1.id, { ...worker, body: { revision: c1Now.revision, status: 'review', evidence: 'Verified' } })
+  assert.equal(submitted.status, 200)
+  assert.deepEqual(await fsmOf(worker.id), { id: worker.id, state: 'working', cardId: c2.id })
+  const c2Now = (await state(worker)).cards.find(c => c.id === c2.id)
+  assert.equal(c2Now.status, 'working')
+  assert.equal(c2Now.assignee, worker.id)
+
+  // Worker finishes c2 -> zero workable cards remain, so FSM may now legally enter idle.
+  const finished = await send('PATCH', '/cards/' + c2.id, { ...worker, body: { revision: c2Now.revision, status: 'done' } })
+  assert.equal(finished.status, 200)
+  assert.deepEqual(await fsmOf(worker.id), { id: worker.id, state: 'idle' })
 })

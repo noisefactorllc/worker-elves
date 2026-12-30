@@ -194,7 +194,6 @@ async function request({ root, token }, path, method = 'GET', data, expectedStat
         errors[409] = 'This workshop already has a stage with that name, or it has the limit of up to 16 stages. Run stages list.'
     }
     if (data?.stage) errors[400] = 'Check the fields. The stage belongs to the status that stages list shows.'
-    if (path === 'guard/idle') errors[409] = 'Run guard again. Assign work or ask the owner to drain the member.'
     if (path === 'guard/defer') errors[409] = 'Check the dispatch reason and run guard again for the current assignments.'
     if (method === 'POST' && path === 'step-down') {
         errors[409] = 'Run state and check your role and the current leadership term before stepping down.'
@@ -1265,11 +1264,6 @@ async function main(args) {
         const seconds = Number(target ?? 60)
         requireThat(positive(seconds) && seconds <= 300, 'Watch duration must be 1–300 seconds.')
         return messages(session, file + '.cursor', seconds)
-    }
-    if (command === 'idle' && args.length === 1 && identifier(target)) {
-        const reason = await stdin()
-        requireThat(reason.length && reason.length <= 300, 'Give a reason of 1–300 characters.')
-        return print(await request(session, 'guard/idle', 'POST', { memberId:target, reason }))
     }
     const reply = command === 'send' && args.length === 3 && args[1] === '--reply-to'
     const dismiss = command === 'dismiss' && args.length === 2

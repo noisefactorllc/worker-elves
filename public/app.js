@@ -705,6 +705,19 @@ function workStatus(m) {
   }
   return `<div class="activity">${statusBadge(state)}</div>`
 }
+function workableCardsFor(m, liveCards = Array.isArray(workspace?.cards) ? workspace.cards : []) {
+  if (!m || m.rotation || m.paused || m.role === 'coordinator') return { heldActive: [], openWorkable: [] }
+  const unheldBlocked = workspace?.fsm?.blocked ? new Set(workspace.fsm.blocked.map(b => b.id)) : null
+  const heldActive = liveCards.filter(c => c && c.assignee === m.id && c.id && c.title && (
+    c.status === 'working' ||
+    (c.status === 'ready' && !waiting(c).length) ||
+    (c.status === 'blocked' && (unheldBlocked ? unheldBlocked.has(c.id) : true))
+  ))
+  const openWorkable = liveCards.filter(c => c && c.id && c.title && c.status === 'ready' && !waiting(c).length && (
+    m.role === 'cloud' ? c.assignee === cloudGroup.id : !c.assignee
+  ))
+  return { heldActive, openWorkable }
+}
 function enforceTaskInvariant(state, m) {
   const liveCards = Array.isArray(workspace?.cards) ? workspace.cards : []
   const byId = new Map(liveCards.filter(c=>c && c.id && c.title).map(c=>[c.id,c]))
@@ -724,15 +737,20 @@ function enforceTaskInvariant(state, m) {
   }
   const isIdle = /^idle$/i.test(label)
   if (isIdle) {
-    const unheldBlocked = workspace?.fsm?.blocked ? new Set(workspace.fsm.blocked.map(b => b.id)) : null
-    const heldActive = m ? liveCards.filter(c => c.assignee === m.id && c.id && c.title && (
-      c.status === 'working' ||
-      (c.status === 'ready' && !waiting(c).length) ||
-      (c.status === 'blocked' && (unheldBlocked ? unheldBlocked.has(c.id) : true))
-    )) : []
+    const { heldActive, openWorkable } = workableCardsFor(m, liveCards)
+    const fsmWorker = m ? workspace?.fsm?.workers?.find(w => w.id === m.id) : null
+    const fsmTarget = fsmWorker?.cardId ? byId.get(fsmWorker.cardId) : null
+    const fsmForbidsIdle = Boolean(fsmWorker && ['claiming', 'blocked', 'reviewing', 'working'].includes(fsmWorker.state))
     const attached = cards.filter(c => c.status !== 'done' && c.status !== 'review' && (!m || c.assignee === m.id))
-    if (heldActive.length || attached.length || taskTitle) {
-      return { label:'Recovering', tone:'blocked', cards: heldActive.length ? heldActive : attached }
+    if (heldActive.length || attached.length || taskTitle || fsmForbidsIdle || openWorkable.length) {
+      if (!heldActive.length && !attached.length && taskTitle) {
+        return { label:'Recovering', tone:'blocked', cards:[], task:{ ...state.task, title:taskTitle } }
+      }
+      const recovered = heldActive.length ? heldActive
+        : attached.length ? attached
+        : fsmTarget ? [fsmTarget]
+        : openWorkable.slice(0, 1)
+      return { label:'Recovering', tone:'blocked', cards: recovered }
     }
     return { ...state, cards: [] }
   }
@@ -746,7 +764,9 @@ function agentState(m) {
   if (m.rotation) return { label:rotationLabel(m), tone:'', cards:[] }
   const custom = extension?.agentState?.(m)
   if (custom) return enforceTaskInvariant(custom, m)
-  const cards = workspace.cards.filter(c=>c.assignee===m.id && c.id && c.title)
+  const liveCards = Array.isArray(workspace?.cards) ? workspace.cards : []
+  const byId = new Map(liveCards.filter(c=>c && c.id && c.title).map(c=>[c.id,c]))
+  const cards = liveCards.filter(c=>c.assignee===m.id && c.id && c.title)
   const working = cards.filter(c=>c.status==='working')
   if (working.length) return { label:'Working', tone:'working', cards:working }
   const pending = cards.filter(c=>['review','blocked'].includes(c.status))
@@ -755,10 +775,20 @@ function agentState(m) {
     return { label:'Coordinating', tone:'', cards:pending }
   }
   if (m.paused) return { label:'Paused', tone:'', cards:[] }
-  const reviewing = workspace.fsm?.workers?.find(w=>w.id===m.id && w.state==='reviewing')
-  if (reviewing) {
-    const target = reviewing.cardId ? workspace.cards.find(c=>c.id===reviewing.cardId && c.id && c.title) : null
+  const fsmWorker = workspace.fsm?.workers?.find(w=>w.id===m.id)
+  if (fsmWorker?.state === 'reviewing') {
+    const target = fsmWorker.cardId ? byId.get(fsmWorker.cardId) : null
     return { label:'Reviewing', tone:'review', cards: target ? [target] : [] }
+  }
+  if (fsmWorker?.state === 'blocked' || fsmWorker?.state === 'claiming') {
+    const target = fsmWorker.cardId ? byId.get(fsmWorker.cardId) : null
+    const { heldActive, openWorkable } = workableCardsFor(m, liveCards)
+    const nextCards = target ? [target] : (heldActive.length ? heldActive : openWorkable.slice(0, 1))
+    return { label:'Recovering', tone:'blocked', cards: nextCards }
+  }
+  const { heldActive, openWorkable } = workableCardsFor(m, liveCards)
+  if (heldActive.length || openWorkable.length) {
+    return { label:'Recovering', tone:'blocked', cards: heldActive.length ? heldActive : openWorkable.slice(0, 1) }
   }
   return enforceTaskInvariant({ label:'Idle', tone:'', cards:[] }, m)
 }
