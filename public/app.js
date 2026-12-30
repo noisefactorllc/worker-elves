@@ -706,17 +706,23 @@ function workStatus(m) {
   return `<div class="activity">${statusBadge(state)}</div>`
 }
 function enforceTaskInvariant(state) {
-  const hasTask = Boolean(state?.cards?.length || state?.task?.title)
-  if ((state?.tone === 'working' || state?.label === 'Working') && !hasTask) {
+  const cards = Array.isArray(state?.cards) ? state.cards.filter(c=>c && c.id && c.title) : []
+  const taskTitle = typeof state?.task?.title === 'string' ? state.task.title.trim() : ''
+  const isWorking = state?.tone === 'working' || /^working$/i.test(String(state?.label || '').trim())
+  if (isWorking && !cards.some(c=>c.status==='working')) {
     return { label:'Recovering', tone:'blocked', cards:[] }
   }
-  return state
+  if (!state) return state
+  const normalized = { ...state, cards }
+  if (taskTitle) normalized.task = { ...state.task, title:taskTitle }
+  else delete normalized.task
+  return normalized
 }
 function agentState(m) {
   if (m.rotation) return { label:rotationLabel(m), tone:'', cards:[] }
   const custom = extension?.agentState?.(m)
   if (custom) return enforceTaskInvariant(custom)
-  const cards = workspace.cards.filter(c=>c.assignee===m.id)
+  const cards = workspace.cards.filter(c=>c.assignee===m.id && c.id && c.title)
   const working = cards.filter(c=>c.status==='working')
   if (working.length) return { label:'Working', tone:'working', cards:working }
   const pending = cards.filter(c=>['review','blocked'].includes(c.status))
@@ -725,7 +731,12 @@ function agentState(m) {
     return { label:'Coordinating', tone:'', cards:pending }
   }
   if (m.paused) return { label:'Paused', tone:'', cards:[] }
-  if (workspace.fsm?.workers.some(w=>w.id===m.id && w.state==='reviewing')) return { label:'Reviewing', tone:'review', cards:pending }
+  const reviewing = workspace.fsm?.workers?.find(w=>w.id===m.id && w.state==='reviewing')
+  if (reviewing) {
+    const target = reviewing.cardId ? workspace.cards.find(c=>c.id===reviewing.cardId && c.id && c.title) : null
+    const reviewCards = target && !pending.some(c=>c.id===target.id) ? [target, ...pending] : pending
+    return { label:'Reviewing', tone:'review', cards:reviewCards }
+  }
   return { label:'Idle', tone:'', cards:pending }
 }
 function memberName(m) {

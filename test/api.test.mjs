@@ -10473,3 +10473,56 @@ test('automatic assignment caches readiness on owner polls and refreshes on swit
   assert.equal(off.data.enabled, false)
   assert.equal((await send('GET', '/state', owner)).data.autoAssign.enabled, false)
 })
+
+test('idle monitor recovers orphan working cards to ready and fsm workers include review cardId', async t => {
+  t.mock.timers.enable({ apis: ['setInterval'] })
+  let clockOffset = 0
+  const realNow = Date.now
+  t.mock.method(Date, 'now', () => realNow() + clockOffset)
+
+  const { send, workspace, enroll, dbPath } = await recordSetup(t)
+  const cookie = await workspace()
+  const lead = await enroll(cookie, 'Lead', 'coordinator')
+  const author = await enroll(cookie, 'Author')
+  const reviewer = await enroll(cookie, 'Reviewer')
+  const wsId = (await send('GET', '/state', { cookie })).data.workspaceId
+  const owner = { cookie, headers: { 'X-Cohort-Id': wsId } }
+
+  // 1. Seed a review card authored by author so reviewer is matched as fsm.workers state='reviewing' with cardId.
+  const reviewCard = (await send('POST', '/cards', { ...lead, body: { title: 'Review target card', assignee: author.id } })).data
+  const started = (await send('PATCH', '/cards/' + reviewCard.id, { ...author, body: { revision: reviewCard.revision, status: 'working' } })).data
+  const submitted = (await send('PATCH', '/cards/' + reviewCard.id, { ...author, body: { revision: started.revision, status: 'review', commit: 'abc1234', evidence: 'Checks passed' } })).data
+  assert.equal(submitted.status, 'review')
+
+  const stBefore = (await send('GET', '/state', owner)).data
+  const revWorker = stBefore.fsm.workers.find(w => w.id === reviewer.id)
+  assert.equal(revWorker?.state, 'reviewing')
+  assert.equal(revWorker?.cardId, reviewCard.id)
+
+  // 2. Seed two orphan working cards directly in SQLite (empty assignee and nonexistent member).
+  const db = new DatabaseSync(dbPath)
+  t.after(() => db.close())
+  const orphanEmpty = (await send('POST', '/cards', { ...lead, body: { title: 'Orphan unassigned work' } })).data
+  const orphanGhost = (await send('POST', '/cards', { ...lead, body: { title: 'Orphan missing member work' } })).data
+  db.prepare("UPDATE cards SET status='working', assignee='' WHERE id=?").run(orphanEmpty.id)
+  db.prepare("UPDATE cards SET status='working', assignee='missing-member-id' WHERE id=?").run(orphanGhost.id)
+
+  // Let author sit free past self-pull delay so 1-minute monitor recovers orphans AND assigns one on the same tick.
+  await send('GET', '/state', author)
+  clockOffset += 70_000
+  t.mock.timers.tick(60_000)
+
+  const after = db.prepare('SELECT id, status, assignee, evidence FROM cards WHERE id IN (?, ?)').all(orphanEmpty.id, orphanGhost.id)
+  const byId = new Map(after.map(r => [r.id, r]))
+  assert.equal(byId.get(orphanEmpty.id).status, 'ready')
+  assert.match(byId.get(orphanEmpty.id).evidence, /Recovered from Working \(no assigned worker\) to Ready/)
+  assert.equal(byId.get(orphanGhost.id).status, 'ready')
+  assert.match(byId.get(orphanGhost.id).evidence, /Recovered from Working \(assigned member missing-member-id is missing\) to Ready/)
+  assert.ok([byId.get(orphanEmpty.id).assignee, byId.get(orphanGhost.id).assignee].includes(author.id),
+    'Idle member should be assigned one of the recovered cards on the same 1-minute tick')
+
+  const events = db.prepare("SELECT card, kind, detail FROM idle_monitor_events WHERE workspace=? AND kind='orphan_working_recovered'").all(wsId)
+  assert.equal(events.length, 2)
+  assert.ok(events.some(e => e.card === orphanEmpty.id))
+  assert.ok(events.some(e => e.card === orphanGhost.id))
+})

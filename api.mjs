@@ -3864,7 +3864,8 @@ export function createApi({ dbPath, origin, basePath, trustProxy = false, client
         : (reworkWork.has(id) || reviewWork.has(id)) ? 'reviewing' : 'critical_idle'
       if (state !== 'reviewing') { reviewWork.delete(id); reworkWork.delete(id) }
       if (draining) blockedWork.delete(id)
-      fsm.workers.push({id,state})
+      const cardId = state === 'reviewing' ? (reworkWork.get(id) ?? reviewWork.get(id) ?? null) : null
+      fsm.workers.push(cardId ? {id,state,cardId} : {id,state})
     }
     return {fsm,criticalReviews,criticalBlocked,reviewWork,reworkWork,blockedWork,byId}
   }
@@ -4034,8 +4035,38 @@ export function createApi({ dbPath, origin, basePath, trustProxy = false, client
     }
     return changed
   }
+  function recoverOrphanWorkingCards(workspace, now, log) {
+    const orphans = db.prepare(`SELECT id, revision, assignee, status, evidence FROM cards c
+      WHERE c.workspace=? AND c.status='working'
+        AND NOT EXISTS (SELECT 1 FROM card_holds h WHERE h.card=c.id)
+        AND (c.assignee='' OR c.assignee=? OR NOT EXISTS (
+          SELECT 1 FROM members m WHERE m.workspace=c.workspace AND m.id=c.assignee
+        ))`).all(workspace, cloudGroup)
+    if (!orphans.length) return 0
+    const actor = { role:'monitor', name:'1-minute idle monitor' }
+    let recovered = 0
+    for (const row of orphans) {
+      const prior = { status: row.status, assignee: row.assignee, evidence: row.evidence }
+      const reason = !row.assignee ? 'no assigned worker'
+        : row.assignee === cloudGroup ? 'assigned to cloud group instead of a worker'
+        : `assigned member ${row.assignee} is missing`
+      const evidence = appendEvidenceLine(row.evidence, `Recovered from Working (${reason}) to Ready by ${actor.name}.`)
+      try {
+        const updated = changeCard(db, workspace, actor, 'PATCH', row.id,
+          { revision: row.revision, status: 'ready', assignee: '', evidence }, null, now)
+        syncCardWatchEvents(workspace, actor, 'PATCH', prior, updated, now)
+        log.run(now, workspace, row.assignee || '', 'orphan_working_recovered', updated.id, `revision ${updated.revision}: ${reason}`)
+        recovered++
+      } catch (error) {
+        if (!(error instanceof Problem)) throw error
+        log.run(now, workspace, row.assignee || '', 'refused', row.id, error.message)
+      }
+    }
+    return recovered
+  }
   function monitorWorkspace(workspace, now, counts) {
     const log = db.prepare('INSERT INTO idle_monitor_events(createdAt,workspace,member,kind,card,detail) VALUES(?,?,?,?,?,?)')
+    recoverOrphanWorkingCards(workspace, now, log)
     reassignStalledReviews(workspace, now, log)
     const runtime = pendingWork(workspace, now)
     syncReadyIdle(db, workspace, now, runtime)
@@ -4094,7 +4125,7 @@ export function createApi({ dbPath, origin, basePath, trustProxy = false, client
       db.exec('BEGIN IMMEDIATE')
       const workshops = db.prepare(`SELECT w.id AS workspace FROM workspaces w WHERE w.expires>? AND
         (EXISTS (SELECT 1 FROM members m WHERE m.workspace=w.id AND m.role='member')
-          OR EXISTS (SELECT 1 FROM cards c WHERE c.workspace=w.id AND c.status IN ('review','blocked')))`).all(now)
+          OR EXISTS (SELECT 1 FROM cards c WHERE c.workspace=w.id AND c.status IN ('working','review','blocked')))`).all(now)
       for (const { workspace } of workshops) monitorWorkspace(workspace, now, counts)
       db.prepare(`INSERT INTO idle_monitor_ticks(checkedAt,workspaces,criticalIdle,autoAssigned,nudged,escalated,
         criticalReviews,criticalBlocked) VALUES(?,?,?,?,?,?,?,?)`)

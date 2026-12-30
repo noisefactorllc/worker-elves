@@ -5188,5 +5188,33 @@ test('workshop UI shows subtle workshop ID in Workshop tab and Settings dialog w
     await page.waitFor(`document.querySelector('.overview-agent[data-member="${mem.id}"] .status.review')`)
     const reviewOverview = await page.eval(`document.querySelector('.overview-agent[data-member="${mem.id}"]').textContent`)
     assert.match(reviewOverview, /Reviewing.*Audit parser bounds/s)
+
+    // Working with only a non-working card or task object is still rejected into Recovering; local fsm reviewing shows exact card title.
+    testStates = { [mem.id]: { label: 'working', tone: 'working', cards: [card], task: { id: card.id, title: card.title } } }
+    await page.eval('window.dispatchEvent(new Event("visibilitychange"))')
+    await page.waitFor(`document.querySelector('.overview-agent[data-member="${mem.id}"] .status')?.textContent === 'Recovering'`)
+    assert.doesNotMatch(await page.eval(`document.querySelector('.overview-agent[data-member="${mem.id}"]').textContent`), /Working/i)
+
+    // Clear extension override and submit a real review card authored by Lead so local member Scout is matched via fsm.workers[].cardId.
+    testStates = {}
+    const peerCardRes = await fetch(root + '/api/cards', {
+      method: 'POST',
+      headers: { Authorization: 'Bearer ' + leadTok, 'Content-Type': 'application/json' },
+      body: JSON.stringify({ title: 'Verify local reviewer title', status: 'working', assignee: lead.id }),
+    })
+    assert.equal(peerCardRes.status, 201)
+    const peerCard = await peerCardRes.json()
+    const subRes = await fetch(root + '/api/cards/' + peerCard.id, {
+      method: 'PATCH',
+      headers: { Authorization: 'Bearer ' + leadTok, 'Content-Type': 'application/json' },
+      body: JSON.stringify({ revision: peerCard.revision, status: 'review', commit: 'def5678', evidence: 'Tests passed' }),
+    })
+    assert.equal(subRes.status, 200)
+    await page.eval('window.dispatchEvent(new Event("visibilitychange"))')
+    await page.waitFor(`document.querySelector('.overview-agent[data-member="${mem.id}"] .status.review') && document.querySelector('.overview-agent[data-member="${mem.id}"]').textContent.includes('Verify local reviewer title')`)
+    await page.eval('document.querySelector(".tabs [data-action=team]").click()')
+    await page.waitFor('document.querySelector(".agent .status.review")')
+    const localRevTeam = await page.eval(`[...document.querySelectorAll(".agent")].find(el => el.querySelector("h3").textContent === "Scout").textContent`)
+    assert.match(localRevTeam, /Reviewing.*Verify local reviewer title/s)
   })
 })
