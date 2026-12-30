@@ -7081,6 +7081,162 @@ test('hard blocker, rework, coordinator overdue-review gates, idle coordinator-r
   assert.equal((await send('POST','/cards/'+stalledCoord.id+'/reviews',{...rescuer,body:{revision:rescuedCoord.revision,verdict:'approved',checks:'Rescued review verified'}})).status,201)
 })
 
+test('assigned Ready cards open after 15m continuous idle despite passive reads while preserving pins, duties, working, dependencies and restart', async t => {
+  t.mock.timers.enable({apis:['Date','setInterval'],now:Date.parse('2027-02-03T12:00:00Z')})
+  const {send,workspace,enroll,reopen,dbPath} = await setup(t)
+  const cookie = await workspace('ReadyIdle')
+  const wsId = (await send('GET','/state',{cookie})).data.workspaceId
+  const owner = {cookie,headers:{'X-Cohort-Id':wsId}}
+  const lead = await enroll(cookie,'Lead','coordinator')
+  const first = await enroll(cookie,'First')
+  const peer = await enroll(cookie,'Peer')
+  const add = async body => (await send('POST','/cards',{...lead,body})).data
+  const patch = (who,card,body) => send('PATCH','/cards/'+card.id,{...who,body:{revision:card.revision,...body}})
+  const state = async who => (await send('GET','/state',who)).data
+  const readIdle = memberId => {
+    const d = new DatabaseSync(dbPath)
+    try { return d.prepare('SELECT since FROM member_ready_idle_since WHERE member=?').get(memberId)?.since ?? null }
+    finally { d.close() }
+  }
+
+  // 1. Passive reads every minute MUST NOT reset continuous Ready-idle clock; Peer gets offered & pulls after 15m + 1m pullDelay.
+  const c1 = await add({title:'Stalled passive read',assignee:first.id})
+  assert.ok(readIdle(first.id) !== null)
+  for (let m = 1; m <= 14; m++) {
+    t.mock.timers.tick(60_000)
+    await send('GET','/messages',lead)
+    await send('GET','/messages',peer)
+    await send('GET','/messages',first)
+  }
+  assert.equal((await patch(peer,c1,{status:'working'})).status,403)
+  t.mock.timers.tick(60_000) // t = 15m: c1 opens, Peer enters member_free_since
+  await send('GET','/messages',lead)
+  await send('GET','/messages',first)
+  t.mock.timers.tick(60_000) // t = 16m: pullDelay satisfied, monitor assigns c1 to Peer
+  const c1After = (await state(lead)).cards.find(c=>c.id===c1.id)
+  assert.equal(c1After.assignee,peer.id)
+  assert.equal(readIdle(first.id),null)
+  const c1Start = await patch(peer,c1After,{status:'working'})
+  assert.equal(c1Start.status,200)
+  assert.equal((await patch(lead,c1Start.data,{status:'done'})).status,200)
+
+  // 2. Offline past 15m then passive read at 16m59s MUST NOT re-lock c2; restart preserves member_ready_idle_since.
+  const c2 = await add({title:'Offline then read relapse',assignee:first.id})
+  const idleStart2 = readIdle(first.id)
+  assert.ok(idleStart2 !== null)
+  for (let m = 1; m <= 15; m++) {
+    t.mock.timers.tick(60_000)
+    await send('GET','/messages',lead)
+    await send('GET','/messages',peer)
+  }
+  reopen()
+  assert.equal(readIdle(first.id),idleStart2)
+  t.mock.timers.tick(59_000) // 15m59s: First performs a passive read right before Peer's 1m pullDelay finishes
+  await send('GET','/messages',first)
+  assert.equal(readIdle(first.id),idleStart2)
+  t.mock.timers.tick(1_000) // 16m00s: Peer is offered and starts c2 despite First's fresh lastRead
+  const c2After = (await state(lead)).cards.find(c=>c.id===c2.id)
+  assert.equal(c2After.assignee,peer.id)
+  const c2Start = await patch(peer,c2After,{status:'working'})
+  assert.equal(c2Start.status,200)
+  assert.equal((await patch(lead,c2Start.data,{status:'done'})).status,200)
+
+  // 3. Mixed owner-pinned + unpinned Ready cards for same member: only unpinned opens; pinned stays HTTP 403.
+  const unpinned = await add({title:'Unpinned Ready',assignee:first.id})
+  const pinned = (await send('POST','/cards',{...owner,body:{title:'Owner Pinned Ready',assignee:first.id}})).data
+  const held = (await send('POST','/cards',{...owner,body:{title:'Owner Held',status:'blocked',assignee:first.id}})).data
+  // Held card does not trigger blockedWork (held cards are excluded), so unpinned opens after 15m while pinned/held stay protected.
+  for (let m = 1; m <= 15; m++) {
+    t.mock.timers.tick(60_000)
+    await send('GET','/messages',lead)
+    await send('GET','/messages',first)
+  }
+  await send('GET','/state',peer)
+  t.mock.timers.tick(59_000)
+  await send('GET','/messages',lead)
+  assert.equal((await patch(peer,pinned,{status:'working'})).status,403)
+  assert.equal((await patch(peer,held,{status:'working'})).status,409)
+  t.mock.timers.tick(1_000)
+  const unpinnedLatest = (await state(lead)).cards.find(c=>c.id===unpinned.id)
+  assert.equal(unpinnedLatest.assignee,peer.id)
+  assert.equal((await state(lead)).cards.find(c=>c.id===pinned.id).assignee,first.id)
+  assert.equal(readIdle(first.id),null)
+  assert.equal((await patch(lead,unpinnedLatest,{status:'done'})).status,200)
+  assert.equal((await patch(owner,pinned,{status:'done'})).status,200)
+  assert.equal((await patch(owner,held,{status:'done'})).status,200)
+
+  // 4. Duty beginning AFTER idle clock matures (before next monitor tick) immediately revokes openReady protection!
+  const c3 = await add({title:'Protected when duty starts',assignee:first.id})
+  for (let m = 1; m <= 15; m++) {
+    t.mock.timers.tick(60_000)
+    await send('GET','/messages',lead)
+    await send('GET','/messages',first)
+  }
+  await send('GET','/state',peer)
+  t.mock.timers.tick(50_000) // Peer almost at 1m pullDelay, BEFORE next 60s monitor tick
+  // Now assign First an explicit review duty (without any monitor tick running!).
+  const revReady = await add({title:'Peer submitted review',assignee:peer.id})
+  const revSubmitted = (await patch(peer,revReady,{status:'review',commit:'abc1234'})).data
+  const revAssignedFirst = (await patch(lead,revSubmitted,{assignee:first.id})).data
+  assert.equal(readIdle(first.id),null)
+  t.mock.timers.tick(10_000) // 16m: Peer tries to pull c3 -> MUST be 403 because First is now reviewing!
+  assert.equal((await state(lead)).cards.find(c=>c.id===c3.id).assignee,first.id)
+  assert.equal((await patch(peer,c3,{status:'working'})).status,403)
+  // Once First finishes the review, a FRESH 15m clock starts from now (14m -> 403).
+  assert.equal((await send('POST','/cards/'+revAssignedFirst.id+'/reviews',{...first,body:{revision:revAssignedFirst.revision,verdict:'approved',checks:'Verified'}})).status,201)
+  assert.equal((await patch(lead,revAssignedFirst,{status:'done'})).status,200)
+  const freshIdle = readIdle(first.id)
+  assert.ok(freshIdle !== null)
+  // An owner-held blocked card does NOT reset First's idle clock, whereas an unheld blocked card immediately clears it.
+  const heldBlock = (await send('POST','/cards',{...owner,body:{title:'Held block no reset',status:'blocked',assignee:first.id}})).data
+  assert.equal(readIdle(first.id),freshIdle)
+  assert.equal((await patch(owner,heldBlock,{status:'done'})).status,200)
+  const unheldBlock = await add({title:'Unheld block clears idle',status:'blocked',assignee:first.id})
+  assert.equal(readIdle(first.id),null)
+  assert.equal((await patch(lead,unheldBlock,{status:'done'})).status,200)
+  assert.ok(readIdle(first.id) !== null)
+  for (let m = 1; m <= 14; m++) {
+    t.mock.timers.tick(60_000)
+    await send('GET','/messages',lead)
+    await send('GET','/messages',first)
+  }
+  assert.equal((await patch(peer,c3,{status:'working'})).status,403)
+  // First starting ANY working card immediately clears member_ready_idle_since and keeps c3 protected past 15m.
+  const otherWork = await add({title:'First starts working',assignee:first.id})
+  const startedWork = (await patch(first,otherWork,{status:'working'})).data
+  assert.equal(readIdle(first.id),null)
+  for (let m = 1; m <= 16; m++) {
+    t.mock.timers.tick(60_000)
+    await send('GET','/messages',lead)
+    await send('GET','/messages',first)
+  }
+  assert.equal((await patch(peer,c3,{status:'working'})).status,403)
+  assert.equal((await patch(lead,startedWork,{status:'done'})).status,200)
+  assert.equal((await patch(lead,c3,{status:'done'})).status,200)
+
+  // 5. Dependency-blocked Ready card uses continuous ELIGIBLE time, never assignment age; drain clears row.
+  const prereq = await add({title:'Prereq work',status:'working',assignee:lead.id})
+  const depCard = await add({title:'Dependent Ready',assignee:first.id,dependsOn:[prereq.id]})
+  assert.equal(readIdle(first.id),null)
+  for (let m = 1; m <= 20; m++) {
+    t.mock.timers.tick(60_000)
+    await send('GET','/messages',lead)
+    await send('GET','/messages',first)
+  }
+  assert.equal(readIdle(first.id),null)
+  assert.equal((await patch(lead,prereq,{status:'done'})).status,200)
+  assert.ok(readIdle(first.id) !== null)
+  for (let m = 1; m <= 14; m++) {
+    t.mock.timers.tick(60_000)
+    await send('GET','/messages',lead)
+    await send('GET','/messages',first)
+  }
+  assert.equal((await patch(peer,depCard,{status:'working'})).status,403)
+  // Draining First immediately clears member_ready_idle_since by trigger.
+  assert.equal((await send('POST','/rotation',{...owner,body:{memberId:first.id,draining:true}})).status,200)
+  assert.equal(readIdle(first.id),null)
+})
+
 test('coordinator notes on assigned work preserve independent review of the submitted result', async t => {
   const {send,workspace,enroll} = await setup(t)
   const cookie = await workspace()

@@ -274,6 +274,11 @@ const schema = `
     member TEXT PRIMARY KEY REFERENCES members(id) ON DELETE CASCADE,
     since INTEGER NOT NULL
   );
+  -- When a non-draining idle member with no working, blocked, rework, or review duty first held an eligible Ready card.
+  CREATE TABLE IF NOT EXISTS member_ready_idle_since (
+    member TEXT PRIMARY KEY REFERENCES members(id) ON DELETE CASCADE,
+    since INTEGER NOT NULL
+  );
   -- Track self-pull watch wakes sent per (member, card) so a held watch wakes once per card without looping.
   CREATE TABLE IF NOT EXISTS member_pull_wakes (
     member TEXT NOT NULL REFERENCES members(id) ON DELETE CASCADE,
@@ -1564,26 +1569,55 @@ const readyEligibleOf = alias => `(${alias}.dependsOn='[]' OR NOT EXISTS (SELECT
 const readyEligible = readyEligibleOf('c')
 const selfPullDelay = minute
 const lastContact = 'max(m.lastSeen,coalesce(m.lastWatch,0),coalesce(m.lastRead,0))'
+const memberHasEligibleReady = (ws, member) => `EXISTS (SELECT 1 FROM cards c WHERE c.workspace=${ws} AND c.assignee=${member}
+  AND c.status='ready' AND ${readyEligible}
+  AND NOT EXISTS (SELECT 1 FROM card_holds h WHERE h.card=c.id)
+  AND NOT EXISTS (SELECT 1 FROM card_owner_assigned oa WHERE oa.card=c.id))`
 // Persistent triggers run on legacy schemas too. Only the live view can check pending reads and watches.
 const openReady = (table, cutoff) => `c.status='ready' AND ${readyEligible}
   AND NOT EXISTS (SELECT 1 FROM card_holds h WHERE h.card=c.id)
   AND NOT EXISTS (SELECT 1 FROM card_owner_assigned oa WHERE oa.card=c.id)
   AND (c.assignee='' OR EXISTS (SELECT 1 FROM ${table} m
     WHERE m.workspace=c.workspace AND m.id=c.assignee AND (m.role='coordinator' OR
-      (m.role='member' AND (${table === 'members' ? 'm.lastSeen' : lastContact}<${cutoff} OR EXISTS (SELECT 1 FROM drains d WHERE d.member=m.id))))))`
+      (m.role='member' AND (${table === 'members' ? 'm.lastSeen' : lastContact}<${cutoff}
+        OR EXISTS (SELECT 1 FROM drains d WHERE d.member=m.id)
+        OR EXISTS (SELECT 1 FROM member_ready_idle_since r WHERE r.member=m.id AND r.since<=${cutoff}))))))`
 const hasOpenPullSql = ws => `EXISTS (SELECT 1 FROM cards c WHERE c.workspace=${ws}
   AND ${openReady('members', `unixepoch('subsec')*1000-${15 * minute}`)})`
 const openPull = openReady('current_members', '?')
 
 function openPullCards(db, workspace, coordinator, limit = 1, now = Date.now()) {
+  const cutoff = now - 15 * minute
   return db.prepare(`SELECT c.id,c.revision FROM cards c WHERE c.workspace=? AND ${openPull}
     ORDER BY CASE c.assignee WHEN ? THEN 0 WHEN '' THEN 1 ELSE 2 END,c.rowid LIMIT ?`)
-    .all(workspace, now - 15 * minute, coordinator, limit)
+    .all(workspace, cutoff, cutoff, coordinator, limit)
 }
 
 function isOpenPullCard(db, workspace, cardId, now) {
+  const cutoff = now - 15 * minute
   return Boolean(db.prepare(`SELECT 1 FROM cards c
-    WHERE c.workspace=? AND c.id=? AND ${openPull}`).get(workspace, cardId, now - 15 * minute))
+    WHERE c.workspace=? AND c.id=? AND ${openPull}`).get(workspace, cardId, cutoff, cutoff))
+}
+
+function syncReadyIdle(db, workspace, now, runtime) {
+  const rows = db.prepare(`SELECT m.id FROM members m
+    WHERE m.workspace=? AND m.role='member'
+      AND NOT EXISTS (SELECT 1 FROM drains d WHERE d.member=m.id)
+      AND NOT EXISTS (SELECT 1 FROM cards c WHERE c.workspace=m.workspace AND c.assignee=m.id AND c.status='working')
+      AND ${memberHasEligibleReady('m.workspace', 'm.id')}`).all(workspace)
+  const activeIds = new Set(rows.map(r => r.id).filter(id =>
+    !runtime.blockedWork.has(id) && !runtime.reworkWork?.has(id) && !runtime.reviewWork.has(id)))
+  const existing = db.prepare(`SELECT r.member FROM member_ready_idle_since r
+    JOIN members m ON m.id=r.member WHERE m.workspace=? AND m.role='member'`).all(workspace)
+  const existingSet = new Set(existing.map(r => r.member))
+  for (const { member } of existing) {
+    if (!activeIds.has(member)) db.prepare('DELETE FROM member_ready_idle_since WHERE member=?').run(member)
+  }
+  const insert = db.prepare('INSERT OR IGNORE INTO member_ready_idle_since(member,since) VALUES(?,?)')
+  for (const id of activeIds) {
+    if (!existingSet.has(id)) insert.run(id, now)
+  }
+  return activeIds
 }
 
 function pullDelay(db, workspace, now) {
@@ -3052,6 +3086,7 @@ const recordSchema = `
   END;
   DROP TRIGGER IF EXISTS clear_free_on_drain;
   CREATE TRIGGER clear_free_on_drain AFTER INSERT ON drains BEGIN
+    DELETE FROM member_ready_idle_since WHERE member=NEW.member;
     DELETE FROM member_free_since WHERE member=NEW.member;
   END;
   DROP TRIGGER IF EXISTS clear_free_on_idle_ins;
@@ -3059,6 +3094,7 @@ const recordSchema = `
   DROP TRIGGER IF EXISTS clear_free_on_role_change;
   CREATE TRIGGER clear_free_on_role_change AFTER UPDATE OF role ON members
     WHEN NEW.role<>OLD.role BEGIN
+    DELETE FROM member_ready_idle_since WHERE member=NEW.id AND NEW.role<>'member';
     DELETE FROM member_free_since WHERE member=NEW.id AND NEW.role<>'member';
     DELETE FROM member_self_pull WHERE member=NEW.id AND NEW.role<>'member';
     DELETE FROM member_free_since
@@ -3072,6 +3108,11 @@ const recordSchema = `
       WHERE member IN (SELECT id FROM members WHERE workspace=OLD.workspace AND role='member')
         AND NOT ${hasOpenPullSql('OLD.workspace')};
   END;
+  DROP TRIGGER IF EXISTS clear_ready_idle_on_card_ins;
+  CREATE TRIGGER clear_ready_idle_on_card_ins AFTER INSERT ON cards
+    WHEN NEW.assignee<>'' AND NEW.status='working' BEGIN
+    DELETE FROM member_ready_idle_since WHERE member=NEW.assignee;
+  END;
   DROP TRIGGER IF EXISTS clear_free_on_card_ins;
   CREATE TRIGGER clear_free_on_card_ins AFTER INSERT ON cards
     WHEN NEW.assignee<>'' AND (NEW.status='working' OR (NEW.status='ready' AND ${readyEligibleOf('NEW')})) BEGIN
@@ -3080,6 +3121,15 @@ const recordSchema = `
   DROP TRIGGER IF EXISTS clear_free_on_card_upd;
   CREATE TRIGGER clear_free_on_card_upd AFTER UPDATE OF status, assignee, dependsOn ON cards
     WHEN NEW.status<>OLD.status OR NEW.assignee<>OLD.assignee OR NEW.dependsOn<>OLD.dependsOn BEGIN
+    DELETE FROM member_ready_idle_since
+      WHERE member=NEW.assignee AND NEW.assignee<>'' AND NEW.status='working';
+    DELETE FROM member_ready_idle_since
+      WHERE OLD.assignee<>'' AND (OLD.status='ready' OR NEW.assignee<>OLD.assignee)
+        AND member=OLD.assignee AND NOT ${memberHasEligibleReady('OLD.workspace', 'OLD.assignee')};
+    DELETE FROM member_ready_idle_since
+      WHERE OLD.status='done' AND NEW.status<>'done'
+        AND member IN (SELECT id FROM members WHERE workspace=NEW.workspace AND role='member')
+        AND NOT ${memberHasEligibleReady('NEW.workspace', 'member_ready_idle_since.member')};
     DELETE FROM member_free_since
       WHERE member=NEW.assignee AND NEW.assignee<>''
         AND (NEW.status='working' OR (NEW.status='ready' AND ${readyEligibleOf('NEW')}));
@@ -3096,18 +3146,26 @@ const recordSchema = `
   DROP TRIGGER IF EXISTS clear_free_on_card_del;
   CREATE TRIGGER clear_free_on_card_del AFTER DELETE ON cards
     WHEN OLD.status='ready' BEGIN
+    DELETE FROM member_ready_idle_since
+      WHERE OLD.assignee<>'' AND member=OLD.assignee AND NOT ${memberHasEligibleReady('OLD.workspace', 'OLD.assignee')};
     DELETE FROM member_free_since
       WHERE member IN (SELECT id FROM members WHERE workspace=OLD.workspace AND role='member')
         AND NOT ${hasOpenPullSql('OLD.workspace')};
   END;
   DROP TRIGGER IF EXISTS clear_free_on_hold_ins;
   CREATE TRIGGER clear_free_on_hold_ins AFTER INSERT ON card_holds BEGIN
+    DELETE FROM member_ready_idle_since
+      WHERE member IN (SELECT assignee FROM cards WHERE id=NEW.card AND assignee<>'')
+        AND NOT ${memberHasEligibleReady('(SELECT workspace FROM cards WHERE id=NEW.card)', 'member_ready_idle_since.member')};
     DELETE FROM member_free_since
       WHERE member IN (SELECT id FROM members WHERE workspace=(SELECT workspace FROM cards WHERE id=NEW.card) AND role='member')
         AND NOT ${hasOpenPullSql('(SELECT workspace FROM cards WHERE id=NEW.card)')};
   END;
   DROP TRIGGER IF EXISTS clear_free_on_owner_assigned_ins;
   CREATE TRIGGER clear_free_on_owner_assigned_ins AFTER INSERT ON card_owner_assigned BEGIN
+    DELETE FROM member_ready_idle_since
+      WHERE member IN (SELECT assignee FROM cards WHERE id=NEW.card AND assignee<>'')
+        AND NOT ${memberHasEligibleReady('(SELECT workspace FROM cards WHERE id=NEW.card)', 'member_ready_idle_since.member')};
     DELETE FROM member_free_since
       WHERE member IN (SELECT id FROM members WHERE workspace=(SELECT workspace FROM cards WHERE id=NEW.card) AND role='member')
         AND NOT ${hasOpenPullSql('(SELECT workspace FROM cards WHERE id=NEW.card)')};
@@ -3583,6 +3641,7 @@ export function createApi({ dbPath, origin, basePath, trustProxy = false, client
     if (targetDb === db) {
       const stamp = Date.now()
       syncCardWatchEvents(workspace, actor, method, prior, card, stamp)
+      syncReadyIdle(db, workspace, stamp, pendingWork(workspace, stamp))
       syncFreeMembers(db, workspace, stamp)
       markWake(workspace)
     }
@@ -3639,7 +3698,10 @@ export function createApi({ dbPath, origin, basePath, trustProxy = false, client
         if (lead) rotationMessage(workspace, lead.id, refresh + ' Assign new tasks only to agents without a rotation field. Finish reviews for work already underway.', now)
       }
     }
-    if (changed.length) syncFreeMembers(db, workspace, now)
+    if (changed.length) {
+      syncReadyIdle(db, workspace, now, pendingWork(workspace, now))
+      syncFreeMembers(db, workspace, now)
+    }
     return { ok: true }
   }
   function ownerActive(workspace, browserId, now = Date.now()) {
@@ -3976,6 +4038,7 @@ export function createApi({ dbPath, origin, basePath, trustProxy = false, client
     const log = db.prepare('INSERT INTO idle_monitor_events(createdAt,workspace,member,kind,card,detail) VALUES(?,?,?,?,?,?)')
     reassignStalledReviews(workspace, now, log)
     const runtime = pendingWork(workspace, now)
+    syncReadyIdle(db, workspace, now, runtime)
     const assignments = assignRecommended(workspace, now, runtime)
     counts.autoAssigned += assignments.length
     const idle = idleMembers(db, workspace, now).filter(m=>!runtime.reviewWork.has(m.id) && !runtime.reworkWork?.has(m.id))
@@ -4256,6 +4319,7 @@ export function createApi({ dbPath, origin, basePath, trustProxy = false, client
     } else {
       db.prepare('UPDATE leadership SET activeAt=?,retired=? WHERE workspace=?').run(now, retired, workspace)
     }
+    syncReadyIdle(db, workspace, now, pendingWork(workspace, now))
     syncFreeMembers(db, workspace, now)
   }
 
@@ -4421,6 +4485,7 @@ export function createApi({ dbPath, origin, basePath, trustProxy = false, client
     const own = members.find(m=>m.id===actor.id)?.rotation
     const board = boardPage(db, workspace, historyPage, actor.role === 'owner')
     const runtime = runtimeState(workspace, now, board.cards)
+    if (actor.role === 'member') syncReadyIdle(db, workspace, now, runtime)
     const {fsm,criticalReviews,criticalBlocked} = runtime
     const idle = fsm.workers.filter(m => m.state === 'critical_idle').map(m=>m.id)
     const criticalIdle = [...idle, ...(cloud?.criticalIdle?.(workspace) ?? [])]
@@ -5181,6 +5246,8 @@ export function createApi({ dbPath, origin, basePath, trustProxy = false, client
       run(`UPDATE card_advice SET chosenAssignee=?, chosenAt=?
         WHERE id=(SELECT id FROM card_advice WHERE workspace=? AND card=? AND phase='review' AND chosenAssignee IS NULL ORDER BY id DESC LIMIT 1)`,
         actor.id, now, workspace, card.id)
+      syncReadyIdle(db, workspace, now, pendingWork(workspace, now))
+      syncFreeMembers(db, workspace, now)
       const { summary, items: [created] } = loadCardReviews(db, workspace, card)
       reply.status = 201
       return { ...created, review: summary }
@@ -5748,6 +5815,7 @@ export function createApi({ dbPath, origin, basePath, trustProxy = false, client
       run("UPDATE card_changes SET actor='Owner' WHERE workspace=? AND at>=? AND actor=''", workspace, now)
       const lead = query("SELECT id FROM members WHERE workspace=? AND role='coordinator'", workspace)?.id ?? null
       for (const c of blockedCards) recordWatchEvent(workspace, lead, c.id, c.revision, 'blocked', now)
+      syncReadyIdle(db, workspace, now, pendingWork(workspace, now))
       syncFreeMembers(db, workspace, now)
       return { ok: true }
     }
@@ -5826,6 +5894,9 @@ export function createApi({ dbPath, origin, basePath, trustProxy = false, client
       const attach = leader && method !== 'DELETE' && cloud?.selectProject && Object.hasOwn(cardInput, 'project')
       const { project, ...rest } = cardInput
       const delegated = post && actor.role === 'member' && cloud?.coordinator?.consumeRequest?.(workspace,actor.id)
+      if (actor.role === 'member' && method === 'PATCH' && cardInput?.status === 'working' && prior && prior.assignee !== actor.id) {
+        syncReadyIdle(db, workspace, now, pendingWork(workspace, now))
+      }
       const card = changeCard(db, workspace, actor, method, cardId, attach ? rest : cardInput, url, now, delegated)
       const warnings = []
       if (hookResult?.warning) warnings.push(hookResult.warning)
@@ -5851,6 +5922,7 @@ export function createApi({ dbPath, origin, basePath, trustProxy = false, client
           card.revision = picked.revision
         }
       }
+      syncReadyIdle(db, workspace, now, pendingWork(workspace, now))
       syncFreeMembers(db, workspace, now)
       if (post && ownerRecord?.pending) {
         // No agent has joined yet. Count one day from creation, not from this card.
@@ -6145,9 +6217,12 @@ export function createApi({ dbPath, origin, basePath, trustProxy = false, client
           }
           let events, duties
           if (!review && currentActor.role === 'member') {
-            const { coordinator: syncedLead } = syncFreeMembers(db, currentActor.workspace, stamp)
             if (watchFlag) {
               duties = pendingWork(currentActor.workspace, stamp)
+              syncReadyIdle(db, currentActor.workspace, stamp, duties)
+            }
+            const { coordinator: syncedLead } = syncFreeMembers(db, currentActor.workspace, stamp)
+            if (watchFlag) {
               const pullOffer = !duties.reviewWork.has(currentActor.id) && !duties.reworkWork?.has(currentActor.id) && !duties.blockedWork.has(currentActor.id) &&
                 offeredSelfPullCard(db, currentActor.workspace, currentActor.id, stamp, syncedLead)
               if (pullOffer && run('INSERT OR IGNORE INTO member_pull_wakes(member,card) VALUES(?,?)',
