@@ -4026,21 +4026,46 @@ export function createApi({ dbPath, origin, basePath, trustProxy = false, client
     const coordinatorId = db.prepare("SELECT id FROM members WHERE workspace=? AND role='coordinator'").get(workspace)?.id ?? null
     const workers = db.prepare(`SELECT m.id,m.role,d.member AS draining FROM members m LEFT JOIN drains d ON d.member=m.id
       WHERE m.workspace=? AND m.role IN ('coordinator','member') ORDER BY m.id`).all(workspace)
+    const needsNext = workers.some(({id,role,draining}) =>
+      !draining && role === 'member' && !workingByMember.has(id) &&
+      !blockedWork.has(id) && !reworkWork.has(id) && !reviewWork.has(id))
+    const hasAnyReady = needsNext && Boolean(
+      db.prepare("SELECT 1 FROM cards WHERE workspace=? AND status='ready' LIMIT 1").get(workspace)
+    )
+    const ownReadyByMember = new Map()
+    let sharedOpenCardId = null
+    let blockedPullMembers = null
+    if (hasAnyReady) {
+      for (const r of db.prepare(`SELECT c.id, c.assignee FROM cards c
+        WHERE c.workspace=? AND c.status='ready' AND c.assignee<>'' AND ${readyEligible}
+          AND NOT EXISTS (SELECT 1 FROM card_holds h WHERE h.card=c.id)
+        ORDER BY EXISTS (SELECT 1 FROM card_owner_assigned oa WHERE oa.card=c.id), c.rowid`).all(workspace)) {
+        if (!ownReadyByMember.has(r.assignee)) ownReadyByMember.set(r.assignee, r.id)
+      }
+      sharedOpenCardId = openPullCards(db, workspace, coordinatorId, 1, now)[0]?.id ?? null
+      blockedPullMembers = new Set(db.prepare(`SELECT DISTINCT b.member FROM idle_card_blocks b
+        JOIN cards c ON c.id=b.card WHERE c.workspace=?`).all(workspace).map(r => r.member))
+    }
     for (const {id,role,draining} of workers) {
       const workingCardId = workingByMember.get(id) ?? null
       const blockedCardId = !draining ? ([...(blockedWork.get(id) ?? [])][0] ?? null) : null
       const reviewCardId = (!draining && !workingCardId && role === 'member') ? (reworkWork.get(id) ?? reviewWork.get(id) ?? null) : null
-      const nextCard = (!draining && !workingCardId && !blockedCardId && !reviewCardId && role === 'member')
-        ? nextWorkableCardForMember(db, workspace, id, now, coordinatorId)
-        : null
+      let nextCardId = null
+      if (hasAnyReady && !draining && !workingCardId && !blockedCardId && !reviewCardId && role === 'member') {
+        nextCardId = ownReadyByMember.get(id) ?? (
+          blockedPullMembers.has(id)
+            ? (openPullCards(db, workspace, coordinatorId, 1, now, id)[0]?.id ?? null)
+            : sharedOpenCardId
+        )
+      }
       const resolved = resolveWorkerState({
         role,
         draining: Boolean(draining),
         workingCardId,
         blockedCardId,
         reviewCardId,
-        nextCardId: nextCard?.id ?? null,
-        hasWorkableCards: Boolean(nextCard),
+        nextCardId,
+        hasWorkableCards: Boolean(nextCardId),
       })
       if (resolved.state !== WORKER_STATES.REVIEWING) { reviewWork.delete(id); reworkWork.delete(id) }
       if (draining) blockedWork.delete(id)
