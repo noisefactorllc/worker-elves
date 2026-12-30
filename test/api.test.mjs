@@ -10665,17 +10665,18 @@ test('idle monitor recovers Ready cards from drained, stale, and persistent idle
   assert.equal(cards.find(c => c.id === holderUnpinned.id).assignee, holder.id)
   assert.equal(cards.find(c => c.id === offlineUnpinned.id).assignee, offline.id)
 
-  // Advance past 16m total idle -> recoverIdleHeldCards reclaims both to unassigned Ready.
-  t.mock.timers.tick(60_000)
-  await send('GET', '/messages', lead)
-  await send('GET', '/messages', holder)
+  // Advance to 16m total idle -> recoverIdleHeldCards runs BEFORE nudges/escalations, reclaiming both without issuing contradictory Start/Force-start in the same tick.
+  const reclaimTickAt = Date.now() + 60_000
   t.mock.timers.tick(60_000)
   cards = (await state(lead)).cards
   assert.equal(cards.find(c => c.id === holderUnpinned.id).assignee, '')
   assert.equal(cards.find(c => c.id === offlineUnpinned.id).assignee, '')
   assert.equal(cards.find(c => c.id === holderPinned.id).assignee, holder.id)
-  assert.ok(db.prepare("SELECT 1 FROM idle_monitor_events WHERE workspace=? AND member=? AND card=? AND kind='idle_card_recovered'")
-    .get(wsId, holder.id, holderUnpinned.id))
+  const reclaimTickEvents = db.prepare('SELECT kind, card, detail FROM idle_monitor_events WHERE workspace=? AND member=? AND createdAt=? ORDER BY rowid')
+    .all(wsId, holder.id, reclaimTickAt)
+  assert.ok(reclaimTickEvents.some(e => e.kind === 'idle_card_recovered' && e.card === holderUnpinned.id))
+  assert.ok(!reclaimTickEvents.some(e => e.kind === 'nudged' && e.card === holderUnpinned.id), 'Reclaim tick must not also nudge holder to start the reclaimed card')
+  assert.ok(!reclaimTickEvents.some(e => e.kind === 'escalated' && e.card === holderUnpinned.id), 'Reclaim tick must not also tell coordinator to force-start the reclaimed card')
   assert.ok(db.prepare("SELECT 1 FROM idle_monitor_events WHERE workspace=? AND member=? AND card=? AND kind='idle_card_recovered'")
     .get(wsId, offline.id, offlineUnpinned.id))
   assert.ok((await send('GET', '/messages', holder)).data.messages.some(m => /Idle holder recovery/.test(m.body)))
@@ -10698,17 +10699,23 @@ test('idle monitor recovers Ready cards from drained, stale, and persistent idle
   assert.equal(manualStart.status, 200)
   assert.equal(manualStart.data.assignee, holder.id)
 
-  // 6. Same-tick tasking of a non-paused free peer when recovery reclaims a held Ready card (with autoAssign disabled).
+  // 6. Same-tick tasking of an ordinary non-paused free peer (NO member_self_pull, active lead, drain at 54s, tick 60.001s)
+  //    while preserving normal 60s pullDelay for unrelated open Ready cards.
   const peer = await enroll(cookie, 'Peer')
+  const secondPeer = await enroll(cookie, 'SecondPeer')
   const lateDrained = await enroll(cookie, 'LateDrained')
   const freshCard = await add({ title: 'Same-tick handoff', assignee: lateDrained.id })
-  assert.equal((await send('POST', '/rotation', { ...owner, body: { memberId: lateDrained.id, draining: true } })).status, 200)
-  await send('GET', '/messages', peer)
-  db.prepare('INSERT OR REPLACE INTO member_self_pull(member,at) VALUES(?,?)').run(peer.id, Date.now() - 120_000)
   db.prepare('UPDATE workspace_auto_assign SET enabled=0 WHERE workspace=?').run(wsId)
-  t.mock.timers.tick(60_000)
+  t.mock.timers.tick(54_000)
+  const unrelatedCard = await add({ title: 'Normal pull-delay card' })
+  assert.equal((await send('POST', '/rotation', { ...owner, body: { memberId: lateDrained.id, draining: true } })).status, 200)
+  await send('GET', '/messages', lead)
+  await send('GET', '/messages', peer)
+  await send('GET', '/messages', secondPeer)
+  t.mock.timers.tick(6_001)
   cards = (await state(lead)).cards
   const handedOff = cards.find(c => c.id === freshCard.id)
-  assert.equal(handedOff.assignee, peer.id, 'Free non-paused peer must be tasked with recovered card in the same monitor tick')
+  assert.equal(handedOff.assignee, peer.id, 'Ordinary free non-paused peer must receive recovered card in the same monitor tick without member_self_pull')
+  assert.equal(cards.find(c => c.id === unrelatedCard.id).assignee, '', 'Unrelated new open card must preserve normal 60s pull delay')
   assert.ok((await send('GET', '/messages', peer)).data.messages.some(m => m.body.includes(freshCard.id) && /write, review, commit, and push/.test(m.body)))
 })

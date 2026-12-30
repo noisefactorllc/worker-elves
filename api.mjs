@@ -3993,16 +3993,12 @@ export function createApi({ dbPath, origin, basePath, trustProxy = false, client
     const actor = {role:'monitor',name:'Automatic assignment'}
     const advice = buildGuardAdvice(db, workspace, workshopMembers(workspace,actor,now), now, available)
     const isReclaimed = hasReclaimedCards(db, workspace)
-      ? db.prepare(`SELECT 1 FROM idle_monitor_events e
-          WHERE e.workspace=? AND e.member=? AND e.card=? AND e.kind='idle_card_recovered'
-            AND e.createdAt>=coalesce((SELECT max(ch.at) FROM card_changes ch
-              WHERE ch.card=? AND ch.actor NOT IN ('1-minute idle monitor','Automatic assignment')),0)
-          LIMIT 1`)
+      ? db.prepare(`SELECT 1 FROM (SELECT ? AS ws, ? AS member, ? AS card) q WHERE ${reclaimedFromMember('q.member', 'q.card', 'q.ws')}`)
       : null
     const assigned = []
     const taken = new Set()
     for (const {cardId,cardRevision,agents} of advice) {
-      const pick = agents.find(a => !taken.has(a.memberId) && (!isReclaimed || !isReclaimed.get(workspace, a.memberId, cardId, cardId)))
+      const pick = agents.find(a => !taken.has(a.memberId) && (!isReclaimed || !isReclaimed.get(workspace, a.memberId, cardId)))
       if (!pick) continue
       const {memberId:assignee,reason} = pick
       taken.add(assignee)
@@ -4147,9 +4143,9 @@ export function createApi({ dbPath, origin, basePath, trustProxy = false, client
         reclaimCutoff, ...zombieArgs(now, reclaimCutoff),
         reclaimCutoff
       )
-    if (!rows.length) return 0
+    if (!rows.length) return new Set()
     const actor = { role:'monitor', name:'1-minute idle monitor' }
-    let recovered = 0
+    const recovered = new Set()
     for (const row of rows) {
       if (!row.drained && (runtime.reviewWork.has(row.assignee) || runtime.reworkWork?.has(row.assignee) || runtime.blockedWork.has(row.assignee))) {
         continue
@@ -4173,7 +4169,7 @@ export function createApi({ dbPath, origin, basePath, trustProxy = false, client
           idleAlert(workspace, row.assignee, memberBody, now)
         }
         markWake(workspace)
-        recovered++
+        recovered.add(updated.id)
       } catch (error) {
         if (!(error instanceof Problem)) throw error
         log.run(now, workspace, row.assignee, 'refused', row.id, error.message)
@@ -4187,20 +4183,29 @@ export function createApi({ dbPath, origin, basePath, trustProxy = false, client
     reassignStalledReviews(workspace, now, log)
     const runtime = pendingWork(workspace, now)
     syncReadyIdle(db, workspace, now, runtime)
+    const leadId = db.prepare("SELECT id FROM members WHERE workspace=? AND role='coordinator'").get(workspace)?.id ?? null
+    const alertLead = Boolean(leadId && !rotation(leadId))
+    const recoveredIds = recoverIdleHeldCards(workspace, now, runtime, alertLead, leadId, log)
+    if (recoveredIds.size) syncReadyIdle(db, workspace, now, runtime)
     const assignments = assignRecommended(workspace, now, runtime)
     counts.autoAssigned += assignments.length
     const idle = idleMembers(db, workspace, now).filter(m=>!runtime.reviewWork.has(m.id) && !runtime.reworkWork?.has(m.id))
     const { coordinator, freeIds } = syncFreeMembers(db, workspace, now, idle)
     counts.criticalIdle += idle.length
-    const alertLead = coordinator && !rotation(coordinator)
-    for (const {assignee,cardId,revision} of assignments) log.run(now,workspace,assignee,'assigned',cardId,`revision ${revision}`)
+    for (const {assignee,cardId,revision} of assignments) {
+      log.run(now,workspace,assignee,'assigned',cardId,`revision ${revision}`)
+      recoveredIds.delete(cardId)
+    }
     alertPendingWork(workspace, now, counts, runtime, alertLead ? coordinator : null, log)
     for (const member of idle) {
       if (runtime.blockedWork.has(member.id)) continue
       const { id, name, stale } = member
       let card = member.ready && db.prepare('SELECT id,revision FROM cards WHERE workspace=? AND id=?').get(workspace, member.ready)
-      if (freeIds.has(id)) {
-        const offer = offeredSelfPullCard(db, workspace, id, now, coordinator)
+      if (!card && freeIds.has(id)) {
+        let offer = offeredSelfPullCard(db, workspace, id, now, coordinator)
+        if (!offer && recoveredIds.size) {
+          offer = openPullCards(db, workspace, coordinator, 64, now, id).find(c => recoveredIds.has(c.id)) ?? null
+        }
         if (offer) {
           const prior = db.prepare('SELECT status,assignee,evidence FROM cards WHERE workspace=? AND id=?').get(workspace, offer.id)
           const actor = { role:'monitor', name:'1-minute idle monitor' }
@@ -4209,6 +4214,7 @@ export function createApi({ dbPath, origin, basePath, trustProxy = false, client
             card = changeCard(db, workspace, actor, 'PATCH', offer.id,
               { revision:offer.revision, assignee:id, evidence }, null, now)
             syncCardWatchEvents(workspace, actor, 'PATCH', prior, card, now)
+            recoveredIds.delete(card.id)
             counts.autoAssigned++
             log.run(now, workspace, id, 'assigned', card.id, `revision ${card.revision}`)
           } catch (error) {
@@ -4231,41 +4237,6 @@ export function createApi({ dbPath, origin, basePath, trustProxy = false, client
       if (alertLead && idleAlert(workspace, coordinator, body, now)) {
         counts.escalated++
         log.run(now, workspace, id, 'escalated', card?.id ?? null, body)
-      }
-    }
-    if (recoverIdleHeldCards(workspace, now, runtime, alertLead, coordinator, log) > 0) {
-      syncReadyIdle(db, workspace, now, runtime)
-      const reassigned = assignRecommended(workspace, now, runtime)
-      counts.autoAssigned += reassigned.length
-      for (const {assignee,cardId,revision} of reassigned) log.run(now,workspace,assignee,'assigned',cardId,`revision ${revision}`)
-      const remainingIdle = idleMembers(db, workspace, now).filter(m=>!runtime.reviewWork.has(m.id) && !runtime.reworkWork?.has(m.id))
-      const { freeIds: postFreeIds } = syncFreeMembers(db, workspace, now, remainingIdle)
-      for (const member of remainingIdle) {
-        if (runtime.blockedWork.has(member.id) || !postFreeIds.has(member.id)) continue
-        const { id, name, stale } = member
-        const offer = offeredSelfPullCard(db, workspace, id, now, coordinator)
-        if (!offer) continue
-        const prior = db.prepare('SELECT status,assignee,evidence FROM cards WHERE workspace=? AND id=?').get(workspace, offer.id)
-        const actor = { role:'monitor', name:'1-minute idle monitor' }
-        const evidence = appendEvidenceLine(prior.evidence, `assigned to ${name} by ${actor.name}`)
-        try {
-          const assignedCard = changeCard(db, workspace, actor, 'PATCH', offer.id,
-            { revision:offer.revision, assignee:id, evidence }, null, now)
-          syncCardWatchEvents(workspace, actor, 'PATCH', prior, assignedCard, now)
-          counts.autoAssigned++
-          log.run(now, workspace, id, 'assigned', assignedCard.id, `revision ${assignedCard.revision}`)
-          if (!stale) {
-            const body = `Critical: Idle. Start card ${assignedCard.id} revision ${assignedCard.revision} now (set status to working immediately, then write, review, commit, and push; idle workers are banned from holding cards and unstarted cards are reclaimed).`
-            if (idleAlert(workspace, id, body, now)) {
-              counts.nudged++
-              log.run(now, workspace, id, 'nudged', assignedCard.id, body)
-            }
-            markWake(workspace)
-          }
-        } catch (error) {
-          if (!(error instanceof Problem)) throw error
-          log.run(now, workspace, id, 'refused', offer.id, error.message)
-        }
       }
     }
   }

@@ -685,7 +685,7 @@ function workStatus(m) {
   const state = agentState(m)
   const cards = m.rotation?.status==='draining'
     ? workspace.cards.filter(c=>c.assignee===m.id && c.status==='working')
-    : state.cards.filter(c=>c.status==='working')
+    : state.label === 'Recovering' ? [] : state.cards.filter(c=>c.status==='working')
   if (!cards.length && m.rotation) return ''
   if (cards.length) {
     return cards.map(c=>{
@@ -726,6 +726,7 @@ function enforceTaskInvariant(state, m) {
   if (isIdle) {
     const unheldBlocked = workspace?.fsm?.blocked ? new Set(workspace.fsm.blocked.map(b => b.id)) : null
     const heldActive = m ? liveCards.filter(c => c.assignee === m.id && c.id && c.title && (
+      c.status === 'working' ||
       (c.status === 'ready' && !waiting(c).length) ||
       (c.status === 'blocked' && (unheldBlocked ? unheldBlocked.has(c.id) : true))
     )) : []

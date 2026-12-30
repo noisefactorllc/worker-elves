@@ -5624,8 +5624,46 @@ test('workshop UI shows subtle workshop ID in Workshop tab and Settings dialog w
     await page.eval('window.dispatchEvent(new Event("visibilitychange"))')
     await page.waitFor(`document.querySelector('.overview-agent[data-member="${mem.id}"] .status')?.textContent === 'Recovering'`)
 
-    // 4. Genuine Idle worker (no Ready/Working/Blocked cards) renders compact Idle with zero cards attached.
+    // 4. Contradictory Idle extension while holding a live Working card renders Recovering consistently in both overview and Workshop, while normal Working stays intact.
+    const liveWorkRes = await fetch(root + '/api/cards', {
+      method: 'POST',
+      headers: { Authorization: 'Bearer ' + leadTok, 'Content-Type': 'application/json' },
+      body: JSON.stringify({ title: 'Live working card', status: 'working', assignee: mem.id }),
+    })
+    assert.equal(liveWorkRes.status, 201)
+    const liveWork = await liveWorkRes.json()
+    for (const badState of [
+      { label: 'Idle', tone: '', cards: [] },
+      { label: 'Idle', tone: '', cards: [liveWork] },
+    ]) {
+      testStates = { [mem.id]: badState }
+      await page.eval('document.querySelector(".tabs [data-action=board]").click()')
+      await page.eval('window.dispatchEvent(new Event("visibilitychange"))')
+      await page.waitFor(`document.querySelector('.overview-agent[data-member="${mem.id}"] .status')?.textContent === 'Recovering' && document.querySelector('.overview-agent[data-member="${mem.id}"]').textContent.includes('Live working card')`)
+      assert.equal(await page.eval(`document.querySelector('.overview-agent[data-member="${mem.id}"] .status').className`), 'status blocked')
+      await page.eval('document.querySelector(".tabs [data-action=team]").click()')
+      await page.waitFor('document.querySelector(".agent .status.blocked")')
+      const badTeam = await page.eval(`[...document.querySelectorAll(".agent")].find(el => el.querySelector("h3").textContent === "IdleHolder").textContent`)
+      assert.match(badTeam, /Recovering.*Live working card/s)
+      assert.doesNotMatch(badTeam, /\bWorking\b|\bIdle\b/)
+    }
+
+    // Normal Working without a contradictory extension stays Working in both overview and Workshop.
     testStates = {}
+    await page.eval('window.dispatchEvent(new Event("visibilitychange"))')
+    await page.waitFor('document.querySelector(".agent .status.working")')
+    const normalTeam = await page.eval(`[...document.querySelectorAll(".agent")].find(el => el.querySelector("h3").textContent === "IdleHolder").textContent`)
+    assert.match(normalTeam, /Working.*Live working card/s)
+    await page.eval('document.querySelector(".tabs [data-action=board]").click()')
+    await page.waitFor(`document.querySelector('.overview-agent[data-member="${mem.id}"] .status')?.textContent === 'Working'`)
+
+    // 5. Genuine Idle worker (no Ready/Working/Blocked cards) renders compact Idle with zero cards attached.
+    const finishWorkRes = await fetch(root + '/api/cards/' + liveWork.id, {
+      method: 'PATCH',
+      headers: { Authorization: 'Bearer ' + leadTok, 'Content-Type': 'application/json' },
+      body: JSON.stringify({ revision: liveWork.revision, status: 'done' }),
+    })
+    assert.equal(finishWorkRes.status, 200)
     await page.eval('window.dispatchEvent(new Event("visibilitychange"))')
     await page.waitFor(`document.querySelector('.overview-agent[data-member="${mem.id}"] .status')?.textContent === 'Idle'`)
     assert.equal(await page.eval(`document.querySelector('.overview-agent[data-member="${mem.id}"] .task-link')`), null)
