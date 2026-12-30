@@ -10531,3 +10531,73 @@ test('idle monitor recovers orphan working cards to ready and fsm workers includ
   assert.ok(events.some(e => e.card === orphanCloud.id))
   assert.ok(events.some(e => e.card === orphanGhost.id))
 })
+
+test('zombie watch pollers ignoring unread messages for 15 minutes are rejected with 409, marked stale, and lose watching status', async t => {
+  t.mock.timers.enable({ apis: ['Date', 'setInterval'], now: Date.parse('2027-02-04T12:00:00Z') })
+  const { send, workspace, enroll, dbPath } = await setup(t)
+  const cookie = await workspace('ZombieWatch')
+  const wsId = (await send('GET', '/state', { cookie })).data.workspaceId
+  const lead = await enroll(cookie, 'Lead', 'coordinator')
+  const zombie = await enroll(cookie, 'Zombie')
+  const active = await enroll(cookie, 'Active')
+  const peer = await enroll(cookie, 'Peer')
+  const state = async who => (await send('GET', '/state', who)).data
+  const memberOf = async (who, id) => (await state(who)).members.find(m => m.id === id)
+
+  // Baseline read for all members, plus an active working card for Active and a Ready card for Zombie.
+  await send('GET', '/messages', zombie)
+  await send('GET', '/messages', active)
+  await send('GET', '/messages', peer)
+  const activeCard = (await send('POST', '/cards', { ...lead, body: { title: 'Active work', assignee: active.id } })).data
+  assert.equal((await send('PATCH', '/cards/' + activeCard.id, { ...active, body: { revision: activeCard.revision, status: 'working' } })).status, 200)
+  const zombieCard = (await send('POST', '/cards', { ...lead, body: { title: 'Stranded on zombie', assignee: zombie.id } })).data
+
+  // Coordinator sends unread messages to both Zombie and Active at t=0.
+  assert.equal((await send('POST', '/messages', { ...lead, body: { to: zombie.id, body: 'Start your card now.' } })).status, 201)
+  assert.equal((await send('POST', '/messages', { ...lead, body: { to: active.id, body: 'Status check while working.' } })).status, 201)
+
+  // For 14 minutes, watch=1 polls keep succeeding (200) and watching stays true.
+  for (let m = 1; m <= 14; m++) {
+    t.mock.timers.tick(60_000)
+    await send('GET', '/messages', lead)
+    await send('GET', '/messages', peer)
+    const w = await send('GET', '/messages?watch=1', zombie)
+    assert.equal(w.status, 200)
+    assert.equal((await memberOf({ cookie }, zombie.id)).watching, true)
+  }
+  const seenBefore = (await memberOf({ cookie }, zombie.id)).lastSeen
+  const watchBefore = (await memberOf({ cookie }, zombie.id)).lastWatch
+
+  // At t=15m, Zombie has ignored unread messages for 15 minutes with no working card.
+  t.mock.timers.tick(60_000)
+  await send('GET', '/messages', lead)
+  await send('GET', '/messages', peer)
+
+  // 1. Active member with a Working card can still watch=1 past 15m without 409.
+  assert.equal((await send('GET', '/messages?watch=1', active)).status, 200)
+
+  // 2. Zombie watch=1 is rejected with HTTP 409 and does NOT refresh lastSeen or lastWatch.
+  const rejected = await send('GET', '/messages?watch=1', zombie)
+  assert.equal(rejected.status, 409)
+  assert.match(rejected.data.error, /Unread messages have been waiting for 15 minutes without a read/)
+  const zState = await memberOf({ cookie }, zombie.id)
+  assert.equal(zState.watching, false)
+  assert.equal(zState.lastSeen, seenBefore)
+  assert.equal(zState.lastWatch, watchBefore)
+
+  // 3. On the next 1-minute monitor tick, Zombie is escalated as stale (Reconnect or drain) and its Ready card moves to Peer.
+  const db = new DatabaseSync(dbPath)
+  t.after(() => db.close())
+  const nudgesBefore = db.prepare("SELECT count(*) AS n FROM idle_monitor_events WHERE workspace=? AND member=? AND kind='nudged'").get(wsId, zombie.id).n
+  t.mock.timers.tick(60_000)
+  const nudgesAfter = db.prepare("SELECT count(*) AS n FROM idle_monitor_events WHERE workspace=? AND member=? AND kind='nudged'").get(wsId, zombie.id).n
+  assert.equal(nudgesAfter, nudgesBefore, 'Zombie poller must stop receiving idle nudges once stale')
+  const latestEsc = db.prepare("SELECT detail FROM idle_monitor_events WHERE workspace=? AND member=? AND kind='escalated' ORDER BY rowid DESC LIMIT 1").get(wsId, zombie.id)
+  assert.match(latestEsc.detail, /Reconnect or drain/)
+  assert.equal((await state(lead)).cards.find(c => c.id === zombieCard.id).assignee, peer.id)
+
+  // 4. Calling read clears the zombie state immediately so watch=1 succeeds again.
+  assert.equal((await send('GET', '/messages', zombie)).status, 200)
+  assert.equal((await send('GET', '/messages?watch=1', zombie)).status, 200)
+  assert.equal((await memberOf({ cookie }, zombie.id)).watching, true)
+})

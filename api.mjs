@@ -1569,34 +1569,58 @@ const readyEligibleOf = alias => `(${alias}.dependsOn='[]' OR NOT EXISTS (SELECT
 const readyEligible = readyEligibleOf('c')
 const selfPullDelay = minute
 const lastContact = 'max(m.lastSeen,coalesce(m.lastWatch,0),coalesce(m.lastRead,0))'
+// A member polling watch without reading unread messages for 15+ minutes while not Working is a zombie watch poller, not live.
+const zombieWatch = (alias, cutoffExpr, nowExpr) => `(${alias}.role='member'
+  AND ${alias}.lastWatch IS NOT NULL
+  AND ${alias}.lastWatch>=${cutoffExpr}
+  AND coalesce(${alias}.lastRead,0)<=${cutoffExpr}
+  AND NOT EXISTS (SELECT 1 FROM cards cw WHERE cw.workspace=${alias}.workspace AND cw.assignee=${alias}.id AND cw.status='working')
+  AND EXISTS (SELECT 1 FROM messages zm
+    WHERE zm.workspace=${alias}.workspace AND zm.sender<>${alias}.id
+      AND (zm.recipient=${alias}.id OR zm.recipient='all')
+      AND (zm.expiresAt IS NULL OR zm.expiresAt>${nowExpr})
+      AND ((EXISTS (SELECT 1 FROM member_reads mr WHERE mr.member=${alias}.id)
+            AND zm.id>max((SELECT mr.lastId FROM member_reads mr WHERE mr.member=${alias}.id),${alias}.joinedAfter))
+        OR (NOT EXISTS (SELECT 1 FROM member_reads mr WHERE mr.member=${alias}.id)
+            AND zm.id>${alias}.joinedAfter AND zm.createdAt>coalesce(${alias}.lastRead,0)))
+      AND zm.createdAt<=${cutoffExpr}))`
 const memberHasEligibleReady = (ws, member) => `EXISTS (SELECT 1 FROM cards c WHERE c.workspace=${ws} AND c.assignee=${member}
   AND c.status='ready' AND ${readyEligible}
   AND NOT EXISTS (SELECT 1 FROM card_holds h WHERE h.card=c.id)
   AND NOT EXISTS (SELECT 1 FROM card_owner_assigned oa WHERE oa.card=c.id))`
 // Persistent triggers run on legacy schemas too. Only the live view can check pending reads and watches.
-const openReady = (table, cutoff) => `c.status='ready' AND ${readyEligible}
+const openReady = (table, cutoff, nowExpr = null) => `c.status='ready' AND ${readyEligible}
   AND NOT EXISTS (SELECT 1 FROM card_holds h WHERE h.card=c.id)
   AND NOT EXISTS (SELECT 1 FROM card_owner_assigned oa WHERE oa.card=c.id)
   AND (c.assignee='' OR EXISTS (SELECT 1 FROM ${table} m
     WHERE m.workspace=c.workspace AND m.id=c.assignee AND (m.role='coordinator' OR
       (m.role='member' AND (${table === 'members' ? 'm.lastSeen' : lastContact}<${cutoff}
+        ${nowExpr ? `OR ${zombieWatch('m', cutoff, nowExpr)}` : ''}
         OR EXISTS (SELECT 1 FROM drains d WHERE d.member=m.id)
         OR EXISTS (SELECT 1 FROM member_ready_idle_since r WHERE r.member=m.id AND r.since<=${cutoff}))))))`
 const hasOpenPullSql = ws => `EXISTS (SELECT 1 FROM cards c WHERE c.workspace=${ws}
   AND ${openReady('members', `unixepoch('subsec')*1000-${15 * minute}`)})`
-const openPull = openReady('current_members', '?')
+const openPull = openReady('current_members', '?', '?')
+
+const zombieArgs = (now, cutoff = now - 15 * minute) => [cutoff, cutoff, now, cutoff]
+
+function hasZombieWatch(db, workspace, memberId, now) {
+  return Boolean(db.prepare(`SELECT 1 FROM current_members m
+    WHERE m.workspace=? AND m.id=? AND ${zombieWatch('m', '?', '?')}`)
+    .get(workspace, memberId, ...zombieArgs(now)))
+}
 
 function openPullCards(db, workspace, coordinator, limit = 1, now = Date.now()) {
   const cutoff = now - 15 * minute
   return db.prepare(`SELECT c.id,c.revision FROM cards c WHERE c.workspace=? AND ${openPull}
     ORDER BY CASE c.assignee WHEN ? THEN 0 WHEN '' THEN 1 ELSE 2 END,c.rowid LIMIT ?`)
-    .all(workspace, cutoff, cutoff, coordinator, limit)
+    .all(workspace, cutoff, ...zombieArgs(now, cutoff), cutoff, coordinator, limit)
 }
 
 function isOpenPullCard(db, workspace, cardId, now) {
   const cutoff = now - 15 * minute
   return Boolean(db.prepare(`SELECT 1 FROM cards c
-    WHERE c.workspace=? AND c.id=? AND ${openPull}`).get(workspace, cardId, cutoff, cutoff))
+    WHERE c.workspace=? AND c.id=? AND ${openPull}`).get(workspace, cardId, cutoff, ...zombieArgs(now, cutoff), cutoff))
 }
 
 function syncReadyIdle(db, workspace, now, runtime) {
@@ -1644,14 +1668,15 @@ function appendEvidenceLine(existing, line) {
 }
 
 function idleMembers(db, workspace, now) {
-  return db.prepare(`SELECT m.id,m.name,${lastContact}<? AS stale,
+  const cutoff = now - 15 * minute
+  return db.prepare(`SELECT m.id,m.name,(${lastContact}<? OR ${zombieWatch('m', '?', '?')}) AS stale,
       (SELECT c.id FROM cards c WHERE c.workspace=m.workspace AND c.assignee=m.id
         AND c.status='ready' AND ${readyEligible} AND NOT EXISTS (SELECT 1 FROM card_holds h WHERE h.card=c.id)
         ORDER BY c.rowid LIMIT 1) AS ready
     FROM current_members m WHERE m.workspace=? AND m.role='member'
       AND NOT EXISTS (SELECT 1 FROM drains d WHERE d.member=m.id)
       AND NOT EXISTS (SELECT 1 FROM cards c WHERE c.workspace=m.workspace AND c.assignee=m.id AND c.status='working')
-    ORDER BY m.id`).all(now - 15 * minute, workspace)
+    ORDER BY m.id`).all(cutoff, ...zombieArgs(now, cutoff), workspace)
 }
 
 function syncFreeMembers(db, workspace, now, idle = idleMembers(db, workspace, now)) {
@@ -1843,16 +1868,18 @@ function sameHostScope(authorHost, reviewerHost) {
 }
 
 function activeLocalMembers(db, workspace, now) {
+  const cutoff = now - 15 * minute
   return new Map(db.prepare(`SELECT m.id, m.identity FROM current_members m
-    WHERE m.workspace=? AND m.role='member' AND ${lastContact}>=?
-      AND NOT EXISTS (SELECT 1 FROM drains d WHERE d.member=m.id)`).all(workspace, now - 15 * minute)
+    WHERE m.workspace=? AND m.role='member' AND ${lastContact}>=? AND NOT ${zombieWatch('m', '?', '?')}
+      AND NOT EXISTS (SELECT 1 FROM drains d WHERE d.member=m.id)`).all(workspace, cutoff, ...zombieArgs(now, cutoff))
     .map(m => [m.id, memberHost(m.identity)]))
 }
 
 function activeLocalOwners(db, workspace, now) {
+  const cutoff = now - 15 * minute
   return new Map(db.prepare(`SELECT m.id, m.role, m.identity FROM current_members m
-    WHERE m.workspace=? AND m.role IN ('member','coordinator') AND ${lastContact}>=?
-      AND NOT EXISTS (SELECT 1 FROM drains d WHERE d.member=m.id)`).all(workspace, now - 15 * minute)
+    WHERE m.workspace=? AND m.role IN ('member','coordinator') AND ${lastContact}>=? AND NOT ${zombieWatch('m', '?', '?')}
+      AND NOT EXISTS (SELECT 1 FROM drains d WHERE d.member=m.id)`).all(workspace, cutoff, ...zombieArgs(now, cutoff))
     .map(m => [m.id, { role: m.role, host: memberHost(m.identity) }]))
 }
 
@@ -3745,9 +3772,10 @@ export function createApi({ dbPath, origin, basePath, trustProxy = false, client
     return true
   }
   function activeReviewers(workspace, now) {
+    const cutoff = now - 15 * minute
     return db.prepare(`SELECT m.id,m.role,m.name FROM current_members m
-      WHERE m.workspace=? AND m.role IN ('member','coordinator') AND ${lastContact}>=?
-        AND NOT EXISTS (SELECT 1 FROM drains d WHERE d.member=m.id)`).all(workspace, now - 15 * minute)
+      WHERE m.workspace=? AND m.role IN ('member','coordinator') AND ${lastContact}>=? AND NOT ${zombieWatch('m', '?', '?')}
+        AND NOT EXISTS (SELECT 1 FROM drains d WHERE d.member=m.id)`).all(workspace, cutoff, ...zombieArgs(now, cutoff))
       .filter(m => m.role !== 'coordinator' || !cloud?.coordinator?.owns?.(workspace, m.id))
   }
   function reviewCandidates(card, authors, roster) {
@@ -4477,7 +4505,8 @@ export function createApi({ dbPath, origin, basePath, trustProxy = false, client
     } else {
       if (member.role === 'coordinator' && cloud?.coordinator?.owns?.(workspace,member.id)) member.coordinationOnly = true
       if (member.role === 'coordinator') member.unresponsive = now - Math.max(member.lastSeen, member.lastWatch, member.lastRead) > minute
-      member.watching = member.lastWatch !== null && now - member.lastWatch <= 45_000
+      const zombie = member.role === 'member' && hasZombieWatch(db, workspace, member.id, now)
+      member.watching = member.lastWatch !== null && now - member.lastWatch <= 45_000 && !zombie
     }
   }
   function workshopMembers(workspace, actor, now) {
@@ -5137,6 +5166,9 @@ export function createApi({ dbPath, origin, basePath, trustProxy = false, client
       else run('INSERT OR REPLACE INTO activity(workspace,deadline) VALUES(?,?)', workspace, now + retention)
       const poll = path === '/messages'
       const watch = poll && url.searchParams.get('watch') === '1'
+      if (watch && actor.role === 'member' && hasZombieWatch(db, workspace, actor.id, now)) {
+        throw new Problem(409, 'Unread messages have been waiting for 15 minutes without a read. Run read before restarting watch.')
+      }
       // Watch and read have exact timestamps. State is also a coordinator heartbeat.
       const seen = (leader && !poll) || now - actor.lastSeen >= 15_000 ? now : actor.lastSeen
       if (poll || seen !== actor.lastSeen) {
