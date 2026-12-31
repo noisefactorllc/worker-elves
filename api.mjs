@@ -474,6 +474,10 @@ const schema = `
     workspace TEXT PRIMARY KEY REFERENCES workspaces(id) ON DELETE CASCADE,
     last INTEGER NOT NULL
   );
+  CREATE TABLE IF NOT EXISTS watch_change_cursors (
+    workspace TEXT PRIMARY KEY REFERENCES workspaces(id) ON DELETE CASCADE,
+    lastChangeId INTEGER NOT NULL
+  );
   -- Alert-once suppression for Working cards whose assigned member has been silent for 15 minutes.
   CREATE TABLE IF NOT EXISTS card_silence (
     card TEXT PRIMARY KEY REFERENCES cards(id) ON DELETE CASCADE ON UPDATE CASCADE,
@@ -1592,6 +1596,12 @@ function searchWorkspace(db, workspace, { query: rawQuery, type = 'all', status 
 const readyEligibleOf = alias => `(${alias}.dependsOn='[]' OR NOT EXISTS (SELECT 1 FROM json_each(${alias}.dependsOn) d
   CROSS JOIN cards p ON p.id=d.value AND p.workspace=${alias}.workspace WHERE p.status<>'done'))`
 const readyEligible = readyEligibleOf('c')
+const readyWatchEligibleOf = alias => `${alias}.status='ready' AND ${alias}.assignee<>''
+  AND ${readyEligibleOf(alias)}
+  AND NOT EXISTS (SELECT 1 FROM card_holds h WHERE h.card=${alias}.id)
+  AND EXISTS (SELECT 1 FROM members m WHERE m.workspace=${alias}.workspace AND m.id=${alias}.assignee AND m.role IN ('member','coordinator'))
+  AND (NOT EXISTS (SELECT 1 FROM drains dr WHERE dr.member=${alias}.assignee)
+    OR EXISTS (SELECT 1 FROM drain_cards dc WHERE dc.member=${alias}.assignee AND dc.card=${alias}.id))`
 const ownReadyEligible = `${readyEligible}
   AND NOT EXISTS (SELECT 1 FROM card_holds h WHERE h.card=c.id)
   AND NOT EXISTS (SELECT 1 FROM idle_card_blocks b WHERE b.card=c.id AND b.member=c.assignee)`
@@ -2414,6 +2424,7 @@ function changeCard(db, workspace, actor, method, id, input, url, now = Date.now
   if (actor.role === 'owner') {
     if (card.status === 'blocked' && (!existing || existing.status !== 'blocked')) {
       db.prepare('INSERT OR REPLACE INTO card_holds(card,at) VALUES(?,?)').run(card.id, now)
+      db.prepare("DELETE FROM watch_events WHERE workspace=? AND card=? AND kind='assigned'").run(workspace, card.id)
     } else if (card.status !== 'blocked') {
       db.prepare('DELETE FROM card_holds WHERE card=?').run(card.id)
     }
@@ -3403,6 +3414,7 @@ export function createApi({ dbPath, origin, basePath, trustProxy = false, client
   if (dbPath !== ':memory:') closeSync(openSync(dbPath, 'a', 0o600))
   const db = new DatabaseSync(dbPath)
   const createdIdleBlocks = !db.prepare("SELECT 1 FROM sqlite_master WHERE type='table' AND name='idle_card_blocks'").get()
+  const createdWatchChangeCursors = !db.prepare("SELECT 1 FROM sqlite_master WHERE type='table' AND name='watch_change_cursors'").get()
   db.exec(schema)
   openSkillHistory(db)
   // A cohort from before browser sign-in has one browser, which holds the owner credential.
@@ -3445,6 +3457,11 @@ export function createApi({ dbPath, origin, basePath, trustProxy = false, client
   }
   db.exec('CREATE UNIQUE INDEX IF NOT EXISTS watch_events_vacancy_card ON watch_events(workspace, card) WHERE recipient IS NULL')
   db.exec(recordSchema)
+  if (createdWatchChangeCursors) {
+    db.exec(`INSERT OR IGNORE INTO watch_change_cursors(workspace, lastChangeId)
+      SELECT w.id, coalesce((SELECT max(id) FROM card_changes ch WHERE ch.workspace=w.id AND ch.status IS NOT NULL), 0)
+      FROM workspaces w`)
+  }
   db.exec(`INSERT OR IGNORE INTO card_owner_assigned(card)
     SELECT c.id FROM cards c
     WHERE c.status<>'done' AND c.assignee<>'' AND c.assignee<>'cloud'
@@ -3750,15 +3767,85 @@ export function createApi({ dbPath, origin, basePath, trustProxy = false, client
     db.prepare('INSERT INTO watch_events(id,workspace,recipient,card,revision,kind,createdAt) VALUES(?,?,?,?,?,?,?)')
       .run(watchEventId(workspace), workspace, recipient, card, revision, kind, now)
   }
+  function isReadyCardActionable(workspace, cardId) {
+    return Boolean(db.prepare(`SELECT 1 FROM cards c WHERE c.workspace=? AND c.id=? AND ${readyWatchEligibleOf('c')}`)
+      .get(workspace, cardId))
+  }
+  function syncDependentsForPrerequisite(workspace, prereqId, now) {
+    const prereq = db.prepare('SELECT status FROM cards WHERE workspace=? AND id=?').get(workspace, prereqId)
+    if (!prereq) return false
+    const dependents = db.prepare(`SELECT c.id, c.revision, c.status, c.assignee,
+      (${readyWatchEligibleOf('c')}) AS actionable
+      FROM cards c
+      WHERE c.workspace=? AND c.id<>? AND c.status<>'done' AND c.dependsOn<>'[]'
+        AND EXISTS (SELECT 1 FROM json_each(c.dependsOn) d WHERE d.value=?)`)
+      .all(workspace, prereqId, prereqId)
+    let notified = false
+    for (const dep of dependents) {
+      if (prereq.status === 'done' && dep.actionable) {
+        recordWatchEvent(workspace, dep.assignee, dep.id, dep.revision, 'assigned', now)
+        notified = true
+      } else if (prereq.status !== 'done' && dep.status === 'ready') {
+        db.prepare("DELETE FROM watch_events WHERE workspace=? AND card=? AND kind='assigned'").run(workspace, dep.id)
+      }
+    }
+    return notified
+  }
+  function reconcileDependencyWatchEvents(workspace, now = Date.now()) {
+    const cursorRow = db.prepare('SELECT lastChangeId FROM watch_change_cursors WHERE workspace=?').get(workspace)
+    const lastId = cursorRow?.lastChangeId ?? 0
+    const rows = db.prepare(`SELECT id, card, status FROM card_changes
+      WHERE workspace=? AND id>? AND status IS NOT NULL ORDER BY id ASC`).all(workspace, lastId)
+    if (!rows.length) {
+      if (!cursorRow && db.prepare('SELECT 1 FROM workspaces WHERE id=?').get(workspace)) {
+        db.prepare('INSERT OR IGNORE INTO watch_change_cursors(workspace,lastChangeId) VALUES(?,0)').run(workspace)
+      }
+      return false
+    }
+    const apply = () => {
+      const freshCursor = db.prepare('SELECT lastChangeId FROM watch_change_cursors WHERE workspace=?').get(workspace)?.lastChangeId ?? 0
+      const freshRows = db.prepare(`SELECT id, card, status FROM card_changes
+        WHERE workspace=? AND id>? AND status IS NOT NULL ORDER BY id ASC`).all(workspace, freshCursor)
+      if (!freshRows.length) return false
+      const maxId = freshRows.at(-1).id
+      const touched = new Set()
+      for (const row of freshRows) touched.add(row.card)
+      let woke = false
+      for (const cardId of touched) {
+        if (syncDependentsForPrerequisite(workspace, cardId, now)) woke = true
+      }
+      db.prepare(`INSERT INTO watch_change_cursors(workspace,lastChangeId) VALUES(?,?)
+        ON CONFLICT(workspace) DO UPDATE SET lastChangeId=excluded.lastChangeId WHERE excluded.lastChangeId>watch_change_cursors.lastChangeId`)
+        .run(workspace, maxId)
+      return woke
+    }
+    let woke = false
+    if (db.isTransaction) {
+      woke = apply()
+    } else {
+      db.exec('BEGIN IMMEDIATE')
+      try {
+        woke = apply()
+        db.exec('COMMIT')
+      } catch (error) {
+        if (db.isTransaction) db.exec('ROLLBACK')
+        throw error
+      }
+    }
+    if (woke) markWake(workspace)
+    return woke
+  }
   function notify(workspace, memberId, body, recipientId = null) {
     check(db.prepare("SELECT 1 FROM members WHERE workspace=? AND id=? AND role='cloud'").get(workspace, memberId),
       403, 'Unknown cloud worker')
     const target = recipientId
       ? db.prepare("SELECT id FROM members WHERE workspace=? AND id=? AND role IN ('coordinator','member')").get(workspace, recipientId)
       : db.prepare("SELECT id FROM members WHERE workspace=? AND role='coordinator'").get(workspace)
+    const now = Date.now()
+    reconcileDependencyWatchEvents(workspace, now)
     if (!target) return false
     db.prepare('INSERT INTO messages(id,workspace,sender,recipient,body,createdAt) VALUES(?,?,?,?,?,?)')
-      .run(messageId('messages', workspace), workspace, memberId, target.id, text(body, 'message', 4000, true), Date.now())
+      .run(messageId('messages', workspace), workspace, memberId, target.id, text(body, 'message', 4000, true), now)
     markWake(workspace)
     return true
   }
@@ -3788,6 +3875,7 @@ export function createApi({ dbPath, origin, basePath, trustProxy = false, client
     if (method === 'DELETE') return
     if (card.status === 'done') {
       db.prepare('DELETE FROM watch_events WHERE workspace=? AND card=?').run(workspace, card.id)
+      reconcileDependencyWatchEvents(workspace, now)
       return
     }
     if (!['review', 'blocked'].includes(card.status)) {
@@ -3808,16 +3896,26 @@ export function createApi({ dbPath, origin, basePath, trustProxy = false, client
         recordWatchEvent(workspace, lead?.id ?? null, card.id, card.revision, card.status, now)
       }
     }
-    if (['ready', 'working'].includes(card.status) && card.assignee && card.assignee !== actor.id &&
-        (card.assignee !== prior?.assignee || card.status !== prior?.status)) {
+    const nowActionable = card.status === 'ready' ? isReadyCardActionable(workspace, card.id) : false
+    if (card.status === 'ready' && !nowActionable) {
+      db.prepare("DELETE FROM watch_events WHERE workspace=? AND card=? AND kind='assigned'").run(workspace, card.id)
+    }
+    const notifyAssigned =
+      (card.status === 'working' && card.assignee && card.assignee !== actor.id &&
+        (card.assignee !== prior?.assignee || card.status !== prior?.status)) ||
+      (card.status === 'ready' && nowActionable && card.assignee !== actor.id &&
+        (card.assignee !== prior?.assignee || card.status !== prior?.status || !prior?.actionable))
+    if (notifyAssigned) {
       const target = db.prepare("SELECT id FROM members WHERE workspace=? AND id=? AND role IN ('member','coordinator')").get(workspace, card.assignee)
       if (target) {
         recordWatchEvent(workspace, target.id, card.id, card.revision, 'assigned', now)
       }
     }
+    reconcileDependencyWatchEvents(workspace, now)
   }
   function cloudChangeCard(targetDb, workspace, actor, method, id, input, url) {
-    const prior = id ? targetDb.prepare('SELECT status,assignee FROM cards WHERE workspace=? AND id=?').get(workspace, id) : null
+    const prior = id ? targetDb.prepare(`SELECT c.status,c.assignee,(${readyWatchEligibleOf('c')}) AS actionable
+      FROM cards c WHERE c.workspace=? AND c.id=?`).get(workspace, id) : null
     const card = changeCard(targetDb, workspace, actor, method, id, input, url)
     if (targetDb === db) {
       const stamp = Date.now()
@@ -3865,6 +3963,10 @@ export function createApi({ dbPath, origin, basePath, trustProxy = false, client
         db.prepare(`INSERT INTO drain_cards(card,member) SELECT c.id,c.assignee FROM cards c
           WHERE c.workspace=? AND c.assignee=? AND c.status IN ('working','review')
             AND NOT EXISTS (SELECT 1 FROM fsm_auto_claims ac WHERE ac.card=c.id AND ac.member=c.assignee)`).run(workspace, target.id)
+        db.prepare(`DELETE FROM watch_events
+          WHERE workspace=? AND recipient=? AND kind='assigned'
+            AND card IN (SELECT id FROM cards WHERE workspace=? AND status='ready')
+            AND NOT EXISTS (SELECT 1 FROM drain_cards dc WHERE dc.member=? AND dc.card=watch_events.card)`).run(workspace, target.id, workspace, target.id)
       } else if (!db.prepare('DELETE FROM drains WHERE member=?').run(target.id).changes) continue
       changed.push(target)
     }
@@ -4512,6 +4614,7 @@ export function createApi({ dbPath, origin, basePath, trustProxy = false, client
   }
   function monitorWorkspace(workspace, now, counts) {
     const log = idleLog
+    reconcileDependencyWatchEvents(workspace, now)
     recoverOrphanWorkingCards(workspace, now, log)
     reassignStalledReviews(workspace, now, log)
     const runtime = pendingWork(workspace, now)
@@ -5488,7 +5591,11 @@ export function createApi({ dbPath, origin, basePath, trustProxy = false, client
         const lead = query("SELECT id FROM members WHERE workspace=? AND role='coordinator'", feed.workspace)
         if (result.card?.id) {
           recordWatchEvent(feed.workspace, lead?.id ?? null, result.card.id, result.card.revision, 'feed_' + result.result, now)
+          if (result.card.status === 'ready' && !isReadyCardActionable(feed.workspace, result.card.id)) {
+            run("DELETE FROM watch_events WHERE workspace=? AND card=? AND kind='assigned'", feed.workspace, result.card.id)
+          }
         }
+        reconcileDependencyWatchEvents(feed.workspace, now)
         syncFreeMembers(db, feed.workspace, now)
         markWake(feed.workspace)
       }
@@ -6363,7 +6470,8 @@ export function createApi({ dbPath, origin, basePath, trustProxy = false, client
     }
     const cardId = path.match(/^\/cards\/([a-f0-9-]+)$/)?.[1]
     if ((post && path === '/cards') || (cardId && ['PATCH', 'DELETE'].includes(method))) {
-      const prior = cardId ? query('SELECT id,status,assignee,evidence FROM cards WHERE workspace=? AND id=?', workspace, cardId) : null
+      const prior = cardId ? query(`SELECT c.id,c.status,c.assignee,c.evidence,(${readyWatchEligibleOf('c')}) AS actionable
+        FROM cards c WHERE c.workspace=? AND c.id=?`, workspace, cardId) : null
       let cardInput = input
       let hookResult = null
       if (method !== 'DELETE' && cloud?.beforeCardChange) {
@@ -6738,7 +6846,9 @@ export function createApi({ dbPath, origin, basePath, trustProxy = false, client
             }
           }
           if (watchFlag && !review) {
-            const rows = db.prepare(`SELECT e.id,e.card,e.revision,e.kind,c.status,c.assignee
+            reconcileDependencyWatchEvents(currentActor.workspace, stamp)
+            const rows = db.prepare(`SELECT e.id,e.card,e.revision,e.kind,c.status,c.assignee,
+              (${readyWatchEligibleOf('c')}) AS readyActionable
               FROM watch_events e JOIN cards c ON c.id=e.card AND c.workspace=e.workspace
               WHERE e.workspace=? AND e.recipient=? AND e.id>? ORDER BY e.id LIMIT 50`)
               .all(currentActor.workspace, currentActor.id, afterEvent)
@@ -6748,7 +6858,7 @@ export function createApi({ dbPath, origin, basePath, trustProxy = false, client
             const live = []
             for (const row of rows) {
               const valid = (row.kind === 'assigned' && (
-                  (row.assignee === currentActor.id && ['ready', 'working'].includes(row.status)) ||
+                  (row.assignee === currentActor.id && (row.status === 'working' || (row.status === 'ready' && Boolean(row.readyActionable)))) ||
                   (selfPullReady && row.status === 'ready' && isOpenPullCard(db, currentActor.workspace, row.card, stamp))
                 )) ||
                 (row.kind === 'review' && row.status === 'review' && (isLead || duties?.reviewWork.get(currentActor.id) === row.card || duties?.reworkWork?.get(currentActor.id) === row.card)) ||
@@ -7012,6 +7122,21 @@ export function createApi({ dbPath, origin, basePath, trustProxy = false, client
     res.end(JSON.stringify(result))
   }
 
+  {
+    const bootNow = Date.now()
+    db.exec('BEGIN IMMEDIATE')
+    try {
+      const pendingWorkspaces = db.prepare(`SELECT DISTINCT ch.workspace FROM card_changes ch
+        JOIN workspaces w ON w.id=ch.workspace
+        LEFT JOIN watch_change_cursors c ON c.workspace=ch.workspace
+        WHERE w.expires>? AND ch.status IS NOT NULL AND ch.id>coalesce(c.lastChangeId,0)`).all(bootNow)
+      for (const { workspace } of pendingWorkspaces) reconcileDependencyWatchEvents(workspace, bootNow)
+      db.exec('COMMIT')
+    } catch (error) {
+      if (db.isTransaction) db.exec('ROLLBACK')
+      throw error
+    }
+  }
   const lastCheck = db.prepare('SELECT checkedAt FROM idle_monitor_ticks ORDER BY rowid DESC LIMIT 1').get()
   const start = Date.now()
   const delay = idleMonitorDeadline(lastCheck?.checkedAt, idleMonitorInterval, start) - start

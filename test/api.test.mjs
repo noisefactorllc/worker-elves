@@ -6399,6 +6399,247 @@ test('card transitions and change-only feed updates emit coalesced watch events 
   assert.equal(feedEv2[0].revision, 2)
 })
 
+test('dependency handoff defers assigned watch events until the final prerequisite clears and wakes held watches', async t => {
+  const { send, workspace, enroll } = await setup(t)
+  const cookie = await workspace()
+  const lead = await enroll(cookie, 'Lead', 'coordinator')
+  const builder = await enroll(cookie, 'Builder')
+  const tester = await enroll(cookie, 'Tester')
+  const workspaceId = (await send('GET', '/state', { cookie })).data.workspaceId
+  const owner = { cookie, headers: { 'x-cohort-id': workspaceId } }
+
+  // Open a shared channel to verify dependency handoffs produce zero extra Backchannel traffic.
+  const peerCookie = await workspace()
+  await enroll(peerCookie, 'PeerLead', 'coordinator')
+  const { code: chanCode } = (await send('POST', '/channel/invite', { cookie: peerCookie, body: {} })).data
+  const peerReq = await send('POST', '/channel/join', { ...lead, body: { code: chanCode } })
+  assert.equal(peerReq.status, 201)
+  assert.equal((await send('POST', '/channel/peers/' + peerReq.data.id, { cookie: peerCookie, body: { verification: peerReq.data.verification } })).status, 200)
+  const peerId = peerReq.data.id
+
+  const buildA = (await send('POST', '/cards', { ...lead, body: { title: 'Build A', assignee: builder.id } })).data
+  const buildB = (await send('POST', '/cards', { ...lead, body: { title: 'Build B', assignee: builder.id } })).data
+  const testCard = (await send('POST', '/cards', {
+    ...lead,
+    body: { title: 'Run tests', assignee: tester.id, dependsOn: [buildA.id, buildB.id] },
+  })).data
+
+  // Assignment is visible on the board, notification is deferred, and start is refused until prerequisites finish.
+  assert.equal(testCard.assignee, tester.id)
+  assert.equal((await send('GET', '/messages?watch=1&afterEvent=0', tester)).data.events, undefined)
+  assert.deepEqual((await send('GET', '/messages', tester)).data.messages, [])
+  assert.equal((await send('PATCH', '/cards/' + testCard.id, { ...tester, body: { revision: testCard.revision, status: 'working' } })).status, 409)
+
+  // While blocked on prerequisites, tester remains free to take and finish an unrelated open Ready card.
+  const openSide = (await send('POST', '/cards', { ...lead, body: { title: 'Open side task' } })).data
+  const claimedSide = await send('PATCH', '/cards/' + openSide.id, { ...tester, body: { revision: openSide.revision, status: 'working' } })
+  assert.equal(claimedSide.status, 200)
+  assert.equal(claimedSide.data.assignee, tester.id)
+  const finishedSide = await send('PATCH', '/cards/' + openSide.id, { ...lead, body: { revision: claimedSide.data.revision, status: 'done' } })
+  assert.equal(finishedSide.status, 200)
+
+  // First prerequisite completion stays quiet; final prerequisite wakes the held watch immediately.
+  const held = send('GET', '/messages?watch=1&wait=2000&afterEvent=0', tester)
+  await new Promise(resolve => setTimeout(resolve, 40))
+  let settled = false
+  held.then(() => { settled = true })
+  await send('PATCH', '/cards/' + buildA.id, { ...lead, body: { revision: buildA.revision, status: 'done' } })
+  await new Promise(resolve => setTimeout(resolve, 80))
+  assert.equal(settled, false)
+
+  await send('PATCH', '/cards/' + buildB.id, { ...lead, body: { revision: buildB.revision, status: 'done' } })
+  const woke = await held
+  assert.equal(woke.status, 200)
+  assert.equal(woke.data.events.length, 1)
+  assert.equal(woke.data.events[0].cardId, testCard.id)
+  assert.equal(woke.data.events[0].kind, 'assigned')
+  assert.equal(woke.data.events[0].revision, testCard.revision)
+
+  // Dropped response replays the same event until afterEvent advances.
+  assert.deepEqual((await send('GET', '/messages?watch=1&afterEvent=0', tester)).data.events, woke.data.events)
+  assert.equal((await send('GET', '/messages?watch=1&afterEvent=' + woke.data.events[0].id, tester)).data.events, undefined)
+
+  // Claim succeeds after handoff.
+  const started = await send('PATCH', '/cards/' + testCard.id, { ...tester, body: { revision: testCard.revision, status: 'working' } })
+  assert.equal(started.status, 200)
+  assert.equal(started.data.status, 'working')
+
+  // Unrelated completion and evidence-only edit on an already-finished prerequisite emit no extra notifications.
+  const followUp = (await send('POST', '/cards', {
+    ...lead,
+    body: { title: 'Follow-up check', assignee: tester.id, dependsOn: [buildA.id] },
+  })).data
+  const fEv = (await send('GET', '/messages?watch=1&afterEvent=' + woke.data.events[0].id, tester)).data.events
+  assert.equal(fEv.length, 1)
+  assert.equal(fEv[0].cardId, followUp.id)
+  assert.equal((await send('GET', '/messages?watch=1&afterEvent=' + fEv[0].id, tester)).data.events, undefined)
+
+  const unrelated = (await send('POST', '/cards', { ...lead, body: { title: 'Unrelated' } })).data
+  await send('PATCH', '/cards/' + unrelated.id, { ...lead, body: { revision: unrelated.revision, status: 'done' } })
+  await send('PATCH', '/cards/' + buildA.id, { ...lead, body: { revision: buildA.revision + 1, evidence: 'Added note' } })
+  assert.equal((await send('GET', '/messages?watch=1&afterEvent=' + fEv[0].id, tester)).data.events, undefined)
+  assert.deepEqual((await send('GET', '/channel/messages', lead)).data.messages.filter(m => m.sender === peerId), [])
+})
+
+test('dependency handoff invalidates stale events on reopen, dependency edits, holds, feed merges, reassignment and drain', async t => {
+  const { send, workspace, enroll } = await setup(t)
+  const cookie = await workspace()
+  const lead = await enroll(cookie, 'Lead', 'coordinator')
+  const builder = await enroll(cookie, 'Builder')
+  const tester = await enroll(cookie, 'Tester')
+  const other = await enroll(cookie, 'Other')
+  const workspaceId = (await send('GET', '/state', { cookie })).data.workspaceId
+  const owner = { cookie, headers: { 'x-cohort-id': workspaceId } }
+
+  // Reopening a finished prerequisite withdraws a pending assigned notification.
+  const p1 = (await send('POST', '/cards', { ...lead, body: { title: 'Prereq 1', assignee: builder.id } })).data
+  const dep = (await send('POST', '/cards', { ...lead, body: { title: 'Dependent 1', assignee: tester.id, dependsOn: [p1.id] } })).data
+  await send('PATCH', '/cards/' + p1.id, { ...lead, body: { revision: p1.revision, status: 'done' } })
+  assert.equal((await send('GET', '/messages?watch=1&afterEvent=0', tester)).data.events?.[0]?.cardId, dep.id)
+  await send('PATCH', '/cards/' + p1.id, { ...lead, body: { revision: p1.revision + 1, status: 'working' } })
+  assert.equal((await send('GET', '/messages?watch=1&afterEvent=0', tester)).data.events, undefined)
+  assert.equal((await send('PATCH', '/cards/' + dep.id, { ...tester, body: { revision: dep.revision, status: 'working' } })).status, 409)
+  await send('PATCH', '/cards/' + p1.id, { ...lead, body: { revision: p1.revision + 2, status: 'done' } })
+  const reEv = (await send('GET', '/messages?watch=1&afterEvent=0', tester)).data.events
+  assert.equal(reEv.length, 1)
+  assert.equal(reEv[0].cardId, dep.id)
+  assert.equal((await send('GET', '/messages?watch=1&afterEvent=' + reEv[0].id, tester)).data.events, undefined)
+  await send('PATCH', '/cards/' + dep.id, { ...lead, body: { revision: dep.revision, status: 'done' } })
+
+  // Direct dependency removal notifies even with status and assignee unchanged; adding an unfinished dependency invalidates it.
+  const p2 = (await send('POST', '/cards', { ...lead, body: { title: 'Prereq 2', assignee: builder.id } })).data
+  const dep2 = (await send('POST', '/cards', { ...lead, body: { title: 'Dependent 2', assignee: tester.id, dependsOn: [p2.id] } })).data
+  assert.equal((await send('GET', '/messages?watch=1&afterEvent=' + reEv[0].id, tester)).data.events, undefined)
+  const unlinked = (await send('PATCH', '/cards/' + dep2.id, { ...lead, body: { revision: dep2.revision, dependsOn: [] } })).data
+  const directEv = (await send('GET', '/messages?watch=1&afterEvent=' + reEv[0].id, tester)).data.events
+  assert.equal(directEv.length, 1)
+  assert.equal(directEv[0].cardId, dep2.id)
+  assert.equal(directEv[0].revision, unlinked.revision)
+  const relinked = (await send('PATCH', '/cards/' + dep2.id, { ...lead, body: { revision: unlinked.revision, dependsOn: [p2.id] } })).data
+  assert.equal((await send('GET', '/messages?watch=1&afterEvent=' + reEv[0].id, tester)).data.events, undefined)
+
+  // Reassigning a deferred card notifies only the new assignee once the prerequisite finishes.
+  const moved = (await send('PATCH', '/cards/' + dep2.id, { ...lead, body: { revision: relinked.revision, assignee: other.id } })).data
+  assert.equal((await send('GET', '/messages?watch=1&afterEvent=0', other)).data.events, undefined)
+  await send('PATCH', '/cards/' + p2.id, { ...lead, body: { revision: p2.revision, status: 'done' } })
+  assert.equal((await send('GET', '/messages?watch=1&afterEvent=' + reEv[0].id, tester)).data.events, undefined)
+  const otherEv = (await send('GET', '/messages?watch=1&afterEvent=0', other)).data.events
+  assert.equal(otherEv.length, 1)
+  assert.equal(otherEv[0].cardId, dep2.id)
+  assert.equal(otherEv[0].revision, moved.revision)
+
+  // Owner hold invalidates pending assigned notification; unblocking re-notifies.
+  const held = (await send('PATCH', '/cards/' + dep2.id, { ...owner, body: { revision: moved.revision, status: 'blocked' } })).data
+  assert.equal((await send('GET', '/messages?watch=1&afterEvent=0', other)).data.events, undefined)
+  const unheld = (await send('PATCH', '/cards/' + dep2.id, { ...owner, body: { revision: held.revision, status: 'ready' } })).data
+  const unheldEv = (await send('GET', '/messages?watch=1&afterEvent=0', other)).data.events
+  assert.equal(unheldEv.length, 1)
+  assert.equal(unheldEv[0].cardId, dep2.id)
+  assert.equal(unheldEv[0].revision, unheld.revision)
+
+  // Feed merge adding an unfinished dependency withdraws the pending notification until the blocker finishes.
+  const feedKey = (await send('POST', '/feeds', { ...owner, body: { name: 'Pipeline' } })).data.key
+  const blockerFeed = (await send('POST', '/feed', { token: feedKey, body: { key: 'build', title: 'Feed build', to: 'b1' } })).data.card
+  await send('PATCH', '/cards/' + blockerFeed.id, { ...lead, body: { revision: blockerFeed.revision, assignee: builder.id } })
+  const testFeed = (await send('POST', '/feed', { token: feedKey, body: { key: 'test', title: 'Feed test', to: 't1' } })).data.card
+  await send('PATCH', '/cards/' + testFeed.id, { ...lead, body: { revision: testFeed.revision, assignee: tester.id } })
+  assert.equal((await send('GET', '/messages?watch=1&afterEvent=' + reEv[0].id, tester)).data.events?.[0]?.cardId, testFeed.id)
+  const mergedFeed = (await send('POST', '/feed', { token: feedKey, body: { key: 'test', title: 'Feed test', from: 't1', to: 't2', dependsOn: ['build'] } })).data.card
+  assert.equal((await send('GET', '/messages?watch=1&afterEvent=' + reEv[0].id, tester)).data.events, undefined)
+  await send('PATCH', '/cards/' + blockerFeed.id, { ...lead, body: { revision: blockerFeed.revision + 1, status: 'done' } })
+  const feedReadyEv = (await send('GET', '/messages?watch=1&afterEvent=' + reEv[0].id, tester)).data.events
+  assert.equal(feedReadyEv.length, 1)
+  assert.equal(feedReadyEv[0].cardId, testFeed.id)
+  assert.equal(feedReadyEv[0].revision, mergedFeed.revision)
+
+  // Draining a member clears pending Ready notifications and suppresses new Ready handoffs during drain.
+  const p3 = (await send('POST', '/cards', { ...lead, body: { title: 'Prereq 3', assignee: builder.id } })).data
+  const dep3 = (await send('POST', '/cards', { ...lead, body: { title: 'Dependent 3', assignee: tester.id, dependsOn: [p3.id] } })).data
+  assert.equal((await send('POST', '/rotation', { ...owner, body: { memberId: tester.id, draining: true } })).status, 200)
+  assert.equal((await send('GET', '/messages?watch=1&afterEvent=0', tester)).data.events, undefined)
+  await send('PATCH', '/cards/' + p3.id, { ...lead, body: { revision: p3.revision, status: 'done' } })
+  assert.equal((await send('GET', '/messages?watch=1&afterEvent=0', tester)).data.events, undefined)
+  assert.equal(dep3.assignee, tester.id)
+})
+
+test('dependency handoff handles direct completion, immediate automatic claim, restart reconciliation and workshop isolation', async t => {
+  let hostApi
+  const { send, workspace, enroll, dbPath, reopen } = await setup(t, {
+    cloudFactory(deps) {
+      hostApi = deps
+      return {
+        state() {},
+        close() {},
+      }
+    },
+  })
+  const cookieA = await workspace()
+  const leadA = await enroll(cookieA, 'LeadA', 'coordinator')
+  const workerA = await enroll(cookieA, 'WorkerA')
+  const testerA = await enroll(cookieA, 'TesterA')
+  const wsA = (await send('GET', '/state', { cookie: cookieA })).data.workspaceId
+
+  // Second isolated workshop with its own deferred dependent card.
+  const cookieB = await workspace()
+  const leadB = await enroll(cookieB, 'LeadB', 'coordinator')
+  const builderB = await enroll(cookieB, 'BuilderB')
+  const testerB = await enroll(cookieB, 'TesterB')
+  const pB = (await send('POST', '/cards', { ...leadB, body: { title: 'Build B', assignee: builderB.id } })).data
+  await send('POST', '/cards', { ...leadB, body: { title: 'Test B', assignee: testerB.id, dependsOn: [pB.id] } })
+  assert.equal((await send('GET', '/messages?watch=1&afterEvent=0', testerB)).data.events, undefined)
+
+  // Hosted direct DB completion + notify() wakes held watch immediately after commit.
+  const cloudWorkerId = '00000000-0000-4000-8000-000000000001'
+  hostApi.db.prepare("INSERT INTO members(id,workspace,name,role,digest,lastSeen,joinedAfter) VALUES(?,?,?,'cloud','',?,0)")
+    .run(cloudWorkerId, wsA, 'Worker', Date.now())
+  const pCloud = (await send('POST', '/cards', { ...leadA, body: { title: 'Direct prereq', assignee: cloudWorkerId } })).data
+  const depCloud = (await send('POST', '/cards', { ...leadA, body: { title: 'After direct prereq', assignee: testerA.id, dependsOn: [pCloud.id] } })).data
+  const heldCloud = send('GET', '/messages?watch=1&wait=2000&afterEvent=0', testerA)
+  await new Promise(resolve => setTimeout(resolve, 40))
+  hostApi.db.exec('BEGIN IMMEDIATE')
+  hostApi.db.prepare("UPDATE cards SET status='done',revision=revision+1 WHERE id=? AND workspace=?").run(pCloud.id, wsA)
+  hostApi.notify(wsA, cloudWorkerId, 'Completed direct prerequisite.')
+  hostApi.db.exec('COMMIT')
+  const wokeCloud = await heldCloud
+  assert.equal(wokeCloud.status, 200)
+  assert.equal(wokeCloud.data.events.length, 1)
+  assert.equal(wokeCloud.data.events[0].cardId, depCloud.id)
+  assert.equal(wokeCloud.data.events[0].kind, 'assigned')
+  assert.equal(wokeCloud.data.events[0].revision, depCloud.revision)
+  assert.equal((await send('GET', '/messages?watch=1&afterEvent=0', testerB)).data.events, undefined)
+  assert.equal((await send('GET', '/messages?watch=1&afterEvent=' + wokeCloud.data.events[0].id, testerA)).data.events, undefined)
+
+  // Immediate automatic claim coalesces onto the claimed revision without duplicate events.
+  const pAuto = (await send('POST', '/cards', { ...leadA, body: { title: 'Auto prereq', status: 'working', assignee: workerA.id } })).data
+  const depAuto = (await send('POST', '/cards', { ...leadA, body: { title: 'Auto dependent', assignee: workerA.id, dependsOn: [pAuto.id] } })).data
+  await send('GET', '/messages?watch=1&afterEvent=0', workerA)
+  const doneAuto = await send('PATCH', '/cards/' + pAuto.id, { ...workerA, body: { revision: pAuto.revision, status: 'done' } })
+  assert.equal(doneAuto.status, 200)
+  const stateAuto = (await send('GET', '/state', workerA)).data.cards.find(c => c.id === depAuto.id)
+  assert.equal(stateAuto.status, 'working')
+  assert.equal(stateAuto.revision, depAuto.revision + 1)
+  const autoEv = (await send('GET', '/messages?watch=1&afterEvent=0', workerA)).data.events
+  assert.equal(autoEv.length, 1)
+  assert.equal(autoEv[0].cardId, depAuto.id)
+  assert.equal(autoEv[0].kind, 'assigned')
+  assert.equal(autoEv[0].revision, stateAuto.revision)
+
+  // Restart reconciliation recovers a prerequisite completion recorded directly before reopen.
+  const pRestart = (await send('POST', '/cards', { ...leadA, body: { title: 'Restart prereq', assignee: cloudWorkerId } })).data
+  const depRestart = (await send('POST', '/cards', { ...leadA, body: { title: 'Restart dependent', assignee: testerA.id, dependsOn: [pRestart.id] } })).data
+  assert.equal((await send('GET', '/messages?watch=1&afterEvent=' + wokeCloud.data.events[0].id, testerA)).data.events, undefined)
+  const raw = new DatabaseSync(dbPath)
+  raw.prepare("UPDATE cards SET status='done',revision=revision+1 WHERE id=? AND workspace=?").run(pRestart.id, wsA)
+  raw.close()
+  reopen()
+  const restartEv = (await send('GET', '/messages?watch=1&afterEvent=' + wokeCloud.data.events[0].id, testerA)).data.events
+  assert.equal(restartEv.length, 1)
+  assert.equal(restartEv[0].cardId, depRestart.id)
+  assert.equal(restartEv[0].kind, 'assigned')
+  assert.equal(restartEv[0].revision, depRestart.revision)
+  assert.equal((await send('GET', '/messages?watch=1&afterEvent=0', testerB)).data.events, undefined)
+})
+
 test('bounded watch long-poll wakes on messages, card transitions, leadership changes, revocation and keeps waiter cap intact', async t => {
   const { send, workspace, enroll, reopen } = await setup(t, { maxWatchWaiters: 2 })
   const cookie = await workspace()
