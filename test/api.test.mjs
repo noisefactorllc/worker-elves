@@ -6405,8 +6405,6 @@ test('dependency handoff defers assigned watch events until the final prerequisi
   const lead = await enroll(cookie, 'Lead', 'coordinator')
   const builder = await enroll(cookie, 'Builder')
   const tester = await enroll(cookie, 'Tester')
-  const workspaceId = (await send('GET', '/state', { cookie })).data.workspaceId
-  const owner = { cookie, headers: { 'x-cohort-id': workspaceId } }
 
   // Open a shared channel to verify dependency handoffs produce zero extra Backchannel traffic.
   const peerCookie = await workspace()
@@ -6415,7 +6413,9 @@ test('dependency handoff defers assigned watch events until the final prerequisi
   const peerReq = await send('POST', '/channel/join', { ...lead, body: { code: chanCode } })
   assert.equal(peerReq.status, 201)
   assert.equal((await send('POST', '/channel/peers/' + peerReq.data.id, { cookie: peerCookie, body: { verification: peerReq.data.verification } })).status, 200)
-  const peerId = peerReq.data.id
+  const channelBefore = (await send('GET', '/channel/messages', lead)).data.messages
+  const testerInboxBefore = (await send('GET', '/messages', tester)).data.messages
+  const leadInboxBefore = (await send('GET', '/messages', lead)).data.messages
 
   const buildA = (await send('POST', '/cards', { ...lead, body: { title: 'Build A', assignee: builder.id } })).data
   const buildB = (await send('POST', '/cards', { ...lead, body: { title: 'Build B', assignee: builder.id } })).data
@@ -6455,7 +6455,10 @@ test('dependency handoff defers assigned watch events until the final prerequisi
   assert.equal(woke.data.events[0].kind, 'assigned')
   assert.equal(woke.data.events[0].revision, testCard.revision)
 
-  // Dropped response replays the same event until afterEvent advances.
+  // Dropped response replays the same event until afterEvent advances, with zero extra chat or Backchannel messages.
+  assert.deepEqual((await send('GET', '/messages', tester)).data.messages, testerInboxBefore)
+  assert.deepEqual((await send('GET', '/messages', lead)).data.messages, leadInboxBefore)
+  assert.deepEqual((await send('GET', '/channel/messages', lead)).data.messages, channelBefore)
   assert.deepEqual((await send('GET', '/messages?watch=1&afterEvent=0', tester)).data.events, woke.data.events)
   assert.equal((await send('GET', '/messages?watch=1&afterEvent=' + woke.data.events[0].id, tester)).data.events, undefined)
 
@@ -6478,7 +6481,9 @@ test('dependency handoff defers assigned watch events until the final prerequisi
   await send('PATCH', '/cards/' + unrelated.id, { ...lead, body: { revision: unrelated.revision, status: 'done' } })
   await send('PATCH', '/cards/' + buildA.id, { ...lead, body: { revision: buildA.revision + 1, evidence: 'Added note' } })
   assert.equal((await send('GET', '/messages?watch=1&afterEvent=' + fEv[0].id, tester)).data.events, undefined)
-  assert.deepEqual((await send('GET', '/channel/messages', lead)).data.messages.filter(m => m.sender === peerId), [])
+  assert.deepEqual((await send('GET', '/messages', tester)).data.messages, testerInboxBefore)
+  assert.deepEqual((await send('GET', '/messages', lead)).data.messages, leadInboxBefore)
+  assert.deepEqual((await send('GET', '/channel/messages', lead)).data.messages, channelBefore)
 })
 
 test('dependency handoff invalidates stale events on reopen, dependency edits, holds, feed merges, reassignment and drain', async t => {
