@@ -6777,6 +6777,35 @@ test('dependency handoff handles direct completion, cloudChangeCard, immediate a
   assert.equal(restartEv[0].kind, 'assigned')
   assert.equal(restartEv[0].revision, depRestart.revision)
   assert.equal((await send('GET', '/messages?watch=1&afterEvent=0', testerB)).data.events, undefined)
+
+  // Bulk status changes (both empty-dependent and active-dependent boards) reconcile in one pass without quadratic scans.
+  const bulkPre = (await send('POST', '/cards', { ...leadA, body: { title: 'Bulk prereq', status: 'working', assignee: leadA.id } })).data
+  const bulkDep = (await send('POST', '/cards', {
+    ...leadA,
+    body: { title: 'Bulk dependent', status: 'ready', assignee: testerA.id, dependsOn: [bulkPre.id] },
+  })).data
+  seedCards(dbPath, wsA, 'done', 2000)
+  seedCards(dbPath, wsA, 'ready', 1000)
+  {
+    const db = new DatabaseSync(dbPath)
+    try {
+      db.exec('BEGIN')
+      const depJson = JSON.stringify(['done0'])
+      const link = db.prepare('UPDATE cards SET dependsOn=? WHERE workspace=? AND id=?')
+      for (let i = 0; i < 200; i++) link.run(depJson, wsA, 'ready' + i)
+      db.prepare("UPDATE cards SET status='done',revision=revision+1 WHERE workspace=? AND id=?").run(wsA, bulkPre.id)
+      db.exec('COMMIT')
+    } finally { db.close() }
+  }
+  const scaleStart = Date.now()
+  reopen()
+  const bulkEv = (await send('GET', '/messages?watch=1&afterEvent=' + restartEv[0].id, testerA)).data.events
+  assert.ok(Date.now() - scaleStart < 5000, 'bulk dependency reconciliation must stay linear')
+  assert.equal(bulkEv.length, 1)
+  assert.equal(bulkEv[0].cardId, bulkDep.id)
+  assert.equal(bulkEv[0].kind, 'assigned')
+  assert.equal(bulkEv[0].revision, bulkDep.revision)
+  assert.equal((await send('GET', '/messages?watch=1&afterEvent=0', testerB)).data.events, undefined)
 })
 
 test('bounded watch long-poll wakes on messages, card transitions, leadership changes, revocation and keeps waiter cap intact', async t => {

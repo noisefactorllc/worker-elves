@@ -3791,32 +3791,12 @@ export function createApi({ dbPath, origin, basePath, trustProxy = false, client
       clearPendingAssignedWatchEvents(db, workspace, row.id)
     }
   }
-  function syncDependentsForPrerequisite(workspace, prereqId, now) {
-    const prereq = db.prepare('SELECT status FROM cards WHERE workspace=? AND id=?').get(workspace, prereqId)
-    if (!prereq) return false
-    const dependents = db.prepare(`SELECT c.id, c.revision, c.status, c.assignee,
-      (${readyWatchEligibleOf('c')}) AS actionable
-      FROM cards c
-      WHERE c.workspace=? AND c.id<>? AND c.status<>'done' AND c.dependsOn<>'[]'
-        AND EXISTS (SELECT 1 FROM json_each(c.dependsOn) d WHERE d.value=?)`)
-      .all(workspace, prereqId, prereqId)
-    let notified = false
-    for (const dep of dependents) {
-      if (prereq.status === 'done' && dep.actionable) {
-        recordWatchEvent(workspace, dep.assignee, dep.id, dep.revision, 'assigned', now)
-        notified = true
-      } else if (prereq.status !== 'done' && dep.status === 'ready') {
-        clearPendingAssignedWatchEvents(db, workspace, dep.id)
-      }
-    }
-    return notified
-  }
   function reconcileDependencyWatchEvents(workspace, now = Date.now()) {
     const cursorRow = db.prepare('SELECT lastChangeId FROM watch_change_cursors WHERE workspace=?').get(workspace)
     const lastId = cursorRow?.lastChangeId ?? 0
-    const rows = db.prepare(`SELECT id, card, status FROM card_changes
-      WHERE workspace=? AND id>? AND status IS NOT NULL ORDER BY id ASC`).all(workspace, lastId)
-    if (!rows.length) {
+    const pending = db.prepare(`SELECT 1 FROM card_changes
+      WHERE workspace=? AND id>? AND status IS NOT NULL LIMIT 1`).get(workspace, lastId)
+    if (!pending) {
       if (!cursorRow && db.prepare('SELECT 1 FROM workspaces WHERE id=?').get(workspace)) {
         db.prepare('INSERT OR IGNORE INTO watch_change_cursors(workspace,lastChangeId) VALUES(?,0)').run(workspace)
       }
@@ -3824,15 +3804,31 @@ export function createApi({ dbPath, origin, basePath, trustProxy = false, client
     }
     const apply = () => {
       const freshCursor = db.prepare('SELECT lastChangeId FROM watch_change_cursors WHERE workspace=?').get(workspace)?.lastChangeId ?? 0
-      const freshRows = db.prepare(`SELECT id, card, status FROM card_changes
-        WHERE workspace=? AND id>? AND status IS NOT NULL ORDER BY id ASC`).all(workspace, freshCursor)
-      if (!freshRows.length) return false
-      const maxId = freshRows.at(-1).id
-      const touched = new Set()
-      for (const row of freshRows) touched.add(row.card)
+      const maxId = db.prepare(`SELECT max(id) AS id FROM card_changes
+        WHERE workspace=? AND id>? AND status IS NOT NULL`).get(workspace, freshCursor)?.id
+      if (!maxId) return false
+      const candidates = db.prepare(`SELECT c.id, c.revision, c.assignee, c.dependsOn
+        FROM cards c
+        WHERE c.workspace=? AND c.status='ready' AND c.dependsOn<>'[]'`).all(workspace)
       let woke = false
-      for (const cardId of touched) {
-        if (syncDependentsForPrerequisite(workspace, cardId, now)) woke = true
+      if (candidates.length) {
+        const touched = new Set(db.prepare(`SELECT DISTINCT card FROM card_changes
+          WHERE workspace=? AND id>? AND id<=? AND status IS NOT NULL`).all(workspace, freshCursor, maxId).map(r => r.card))
+        for (const dep of candidates) {
+          let deps
+          try { deps = JSON.parse(dep.dependsOn) } catch { continue }
+          if (!Array.isArray(deps) || !deps.some(id => id !== dep.id && touched.has(id))) continue
+          if (dep.assignee) {
+            if (isReadyCardActionable(workspace, dep.id)) {
+              recordWatchEvent(workspace, dep.assignee, dep.id, dep.revision, 'assigned', now)
+              woke = true
+            } else {
+              clearPendingAssignedWatchEvents(db, workspace, dep.id)
+            }
+          } else if (!isOpenPullCard(db, workspace, dep.id, now)) {
+            clearPendingAssignedWatchEvents(db, workspace, dep.id)
+          }
+        }
       }
       db.prepare(`INSERT INTO watch_change_cursors(workspace,lastChangeId) VALUES(?,?)
         ON CONFLICT(workspace) DO UPDATE SET lastChangeId=excluded.lastChangeId WHERE excluded.lastChangeId>watch_change_cursors.lastChangeId`)
