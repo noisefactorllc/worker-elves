@@ -7162,24 +7162,26 @@ export function createApi({ dbPath, origin, basePath, trustProxy = false, client
     }
   }
   const lastCheck = db.prepare('SELECT checkedAt FROM idle_monitor_ticks ORDER BY rowid DESC LIMIT 1').get()
-  const start = Date.now()
-  const delay = idleMonitorDeadline(lastCheck?.checkedAt, idleMonitorInterval, start) - start
-  let firstIdleTimer, idleTimer
-  function repeatIdle() {
-    idleTimer = setInterval(monitorIdle, idleMonitorInterval)
+  const interval = Math.max(1, idleMonitorInterval)
+  let nextIdleCheck = idleMonitorDeadline(lastCheck?.checkedAt, interval, Date.now())
+  let idleTimer
+  function scheduleIdle() {
+    idleTimer = setTimeout(runIdle, Math.max(0, nextIdleCheck - Date.now()))
     idleTimer.unref?.()
   }
-  if (delay === idleMonitorInterval) repeatIdle()
-  else {
-    firstIdleTimer = setTimeout(() => {
-      repeatIdle()
+  function runIdle() {
+    if (closingApi) return
+    if (Date.now() >= nextIdleCheck) {
       monitorIdle()
-    }, delay)
-    firstIdleTimer.unref?.()
+      // Skip elapsed deadlines without moving the schedule to the callback time.
+      const elapsed = Math.max(0, Date.now() - nextIdleCheck)
+      nextIdleCheck += (Math.floor(elapsed / interval) + 1) * interval
+    }
+    scheduleIdle()
   }
+  scheduleIdle()
   function drain() {
-    clearTimeout(firstIdleTimer)
-    clearInterval(idleTimer)
+    clearTimeout(idleTimer)
     closingApi = true
     try { cloud?.drain?.() } catch {}
     for (const workspace of [...watchWaiters.keys()]) wakeWorkspace(workspace)

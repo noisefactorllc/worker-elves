@@ -11,6 +11,7 @@ import { DatabaseSync } from 'node:sqlite'
 import { createApi, adviseAgentsForCard, wilsonLower95 } from '../api.mjs'
 
 const clientHash = 'a'.repeat(64)
+const realSetTimeout = setTimeout
 const fresh = () => randomBytes(32).toString('base64url')
 const connection = { host: 'studio-2', harness: 'Terminal', hint: 'pid-72' }
 const shortCode = /^[A-HJ-NP-Z2-9]{4}-[A-HJ-NP-Z2-9]{4}$/
@@ -50,6 +51,8 @@ async function setup(t, { secure = false, trustProxy = false, cloudFactory, maxW
   })
   async function send(method, path, { body, cookie, token, headers = {}, raw, signal } = {}) {
     const requestHeaders = { ...headers }
+    // Keep HTTP keep-alive timers off the monitor's mock clock.
+    if (setTimeout !== realSetTimeout) requestHeaders.connection = 'close'
     if (token) requestHeaders.authorization = 'Bearer ' + token
     if (cookie) requestHeaders.cookie = cookie
     if (body !== undefined) requestHeaders['content-type'] = 'application/json'
@@ -7026,7 +7029,7 @@ test('per-member watch waiter cap prevents one member from starving another work
 })
 
 test('cloud and local monitors share pending work and send a single alert', async t => {
-  t.mock.timers.enable({apis:['Date','setInterval'],now:Date.now()})
+  t.mock.timers.enable({apis:['Date','setTimeout'],now:Date.now()})
   let host
   const {send,workspace,enroll} = await setup(t,{cloudFactory(ctx){host=ctx;return {state(){},close(){}}}})
   const cookie = await workspace()
@@ -7047,7 +7050,7 @@ test('cloud and local monitors share pending work and send a single alert', asyn
 })
 
 test('review and blocker transitions wake eligible agents, preserve holds and require verified closure', async t => {
-  t.mock.timers.enable({apis:['Date','setInterval'],now:Date.now()})
+  t.mock.timers.enable({apis:['Date','setTimeout'],now:Date.now()})
   const {send,workspace,enroll,dbPath} = await setup(t)
   const cookie = await workspace()
   const lead = await enroll(cookie,'Lead','coordinator')
@@ -7116,7 +7119,7 @@ test('review and blocker transitions wake eligible agents, preserve holds and re
 })
 
 test('immediate review routing spreads cards across members, gates ready-to-working, and consolidates coordinator digests', async t => {
-  t.mock.timers.enable({apis:['Date','setInterval'],now:Date.now()})
+  t.mock.timers.enable({apis:['Date','setTimeout'],now:Date.now()})
   const {send,workspace,enroll,dbPath} = await setup(t)
   const cookie = await workspace()
   const lead = await enroll(cookie,'Lead','coordinator')
@@ -7361,7 +7364,7 @@ test('non-explicit peer review routing and HTTP 409 gate enforce member host loc
 })
 
 test('hard blocker, rework, coordinator overdue-review gates, idle coordinator-review routing, and 20m stalled-review reassignment', async t => {
-  t.mock.timers.enable({apis:['Date','setInterval'],now:Date.now()})
+  t.mock.timers.enable({apis:['Date','setTimeout'],now:Date.now()})
   const {send,workspace,enroll,dbPath} = await setup(t)
   const db = new DatabaseSync(dbPath)
   t.after(() => db.close())
@@ -7493,7 +7496,7 @@ test('hard blocker, rework, coordinator overdue-review gates, idle coordinator-r
 })
 
 test('assigned Ready cards open after 15m continuous idle despite passive reads while preserving pins, duties, working, dependencies and restart', async t => {
-  t.mock.timers.enable({apis:['Date','setInterval'],now:Date.parse('2027-02-03T12:00:00Z')})
+  t.mock.timers.enable({apis:['Date','setTimeout'],now:Date.parse('2027-02-03T12:00:00Z')})
   const {send,workspace,enroll,reopen,dbPath} = await setup(t)
   const cookie = await workspace('ReadyIdle')
   const wsId = (await send('GET','/state',{cookie})).data.workspaceId
@@ -7682,9 +7685,38 @@ test('only an all-author roster can record independent fallback checks on the ex
   assert.equal((await send('PATCH','/cards/'+card.id,{...lead,body:{revision:changed.data.revision,status:'done'}})).status,409)
 })
 
+test('idle monitor keeps recurring deadlines after a late tick and skips missed passes', async t => {
+  const start = Date.now()
+  let now = start
+  t.mock.timers.enable({ apis: ['setTimeout', 'setInterval'] })
+  t.mock.method(Date, 'now', () => now)
+  const { dbPath, drain } = await setup(t)
+  const db = new DatabaseSync(dbPath)
+  t.after(() => db.close())
+  const ticks = () => db.prepare('SELECT checkedAt FROM idle_monitor_ticks ORDER BY rowid').all().map(r => r.checkedAt - start)
+  // Advance the wall clock past the timer deadline before delivering the callback.
+  function advance(ms, late = 0) {
+    now += ms + late
+    t.mock.timers.tick(ms)
+  }
+
+  advance(60_000, 2_500)
+  advance(57_499)
+  assert.deepEqual(ticks(), [62_500])
+  advance(1)
+  assert.deepEqual(ticks(), [62_500, 120_000])
+  advance(60_000, 120_500)
+  assert.deepEqual(ticks(), [62_500, 120_000, 300_500])
+  advance(59_500)
+  assert.deepEqual(ticks(), [62_500, 120_000, 300_500, 360_000])
+  drain()
+  advance(60_000)
+  assert.deepEqual(ticks(), [62_500, 120_000, 300_500, 360_000])
+})
+
 test('idle monitor keeps its deadline across restarts and runs once when overdue', async t => {
   const start = Date.now()
-  t.mock.timers.enable({ apis:['Date','setInterval','setTimeout'], now:start })
+  t.mock.timers.enable({ apis:['Date','setTimeout'], now:start })
   const { dbPath, reopen } = await setup(t)
   const db = new DatabaseSync(dbPath)
   t.after(() => db.close())
@@ -7712,7 +7744,7 @@ test('idle monitor keeps its deadline across restarts and runs once when overdue
 })
 
 test('idle monitor assigns once, wakes both roles, deduplicates and prunes its history', async t => {
-  t.mock.timers.enable({ apis:['Date','setInterval'], now:Date.now() })
+  t.mock.timers.enable({ apis:['Date','setTimeout'], now:Date.now() })
   const { send, workspace, enroll, reopen, dbPath } = await setup(t)
   const cookie = await workspace()
   const lead = await enroll(cookie, 'Lead', 'coordinator')
@@ -7762,7 +7794,7 @@ test('idle monitor assigns once, wakes both roles, deduplicates and prunes its h
 })
 
 test('a vacant workshop keeps guard active without a fictitious coordinator and expiry stops assignment', async t => {
-  t.mock.timers.enable({apis:['Date','setInterval'],now:Date.now()})
+  t.mock.timers.enable({apis:['Date','setTimeout'],now:Date.now()})
   const {send,workspace,enroll,dbPath} = await setup(t)
   const cookie = await workspace()
   const lead = await enroll(cookie,'Lead','coordinator')
@@ -7802,7 +7834,7 @@ test('an unresponsive coordinator allows immediate self-assignment when new work
 })
 
 test('idle monitor recovers unavailable reservations without reassigning owner locks or blocking dependencies', async t => {
-  t.mock.timers.enable({ apis:['Date','setInterval'], now:Date.now() })
+  t.mock.timers.enable({ apis:['Date','setTimeout'], now:Date.now() })
   const { send, workspace, enroll, dbPath } = await setup(t)
   const cookie = await workspace()
   const lead = await enroll(cookie, 'Lead', 'coordinator')
@@ -10667,7 +10699,7 @@ test('working cards enforce real progress every 15m across passive watches, coor
 })
 
 test('automatic assignment checks agreement and first-round approvals and respects the owner switch', async t => {
-  t.mock.timers.enable({apis:['Date','setInterval'],now:Date.now()})
+  t.mock.timers.enable({apis:['Date','setTimeout'],now:Date.now()})
   assert.equal(wilsonLower95(0, 0), 0)
   assert.ok(wilsonLower95(170, 200) <= 0.80, '170/200 (85%) has Wilson lower95 ~0.794 <= 0.80')
   assert.ok(wilsonLower95(175, 200) > 0.80, '175/200 (87.5%) has Wilson lower95 ~0.822 > 0.80')
@@ -10884,7 +10916,7 @@ test('agent state repairs orphan work immediately while owner reads preserve edi
 })
 
 test('offline members cannot enter claiming while a returning member still gets a real assignment', async t => {
-  t.mock.timers.enable({ apis: ['Date','setInterval'], now: Date.now() })
+  t.mock.timers.enable({ apis: ['Date','setTimeout'], now: Date.now() })
   const { send, workspace, enroll } = await setup(t)
   const cookie = await workspace()
   const lead = await enroll(cookie, 'Lead', 'coordinator')
@@ -10899,7 +10931,7 @@ test('offline members cannot enter claiming while a returning member still gets 
 })
 
 test('a refused recovery persists through restart and logs an internal timeout before retry', async t => {
-  t.mock.timers.enable({ apis: ['Date', 'setInterval'], now: Date.now() })
+  t.mock.timers.enable({ apis: ['Date', 'setTimeout'], now: Date.now() })
   const { send, workspace, enroll, dbPath, reopen } = await setup(t)
   const cookie = await workspace()
   const lead = await enroll(cookie, 'Lead', 'coordinator')
@@ -10930,7 +10962,7 @@ test('a refused recovery persists through restart and logs an internal timeout b
 })
 
 test('an orphan that cannot be repaired alerts the coordinator without exposing internal errors', async t => {
-  t.mock.timers.enable({ apis: ['Date', 'setInterval'], now: Date.now() })
+  t.mock.timers.enable({ apis: ['Date', 'setTimeout'], now: Date.now() })
   const { send, workspace, enroll, dbPath } = await setup(t)
   const cookie = await workspace()
   const lead = await enroll(cookie, 'Lead', 'coordinator')
@@ -10949,7 +10981,7 @@ test('an orphan that cannot be repaired alerts the coordinator without exposing 
 })
 
 test('idle monitor recovers orphan working cards to ready and fsm workers include review cardId', async t => {
-  t.mock.timers.enable({ apis: ['setInterval'] })
+  t.mock.timers.enable({ apis: ['setTimeout'] })
   let clockOffset = 0
   const realNow = Date.now
   t.mock.method(Date, 'now', () => realNow() + clockOffset)
@@ -11008,7 +11040,7 @@ test('idle monitor recovers orphan working cards to ready and fsm workers includ
 })
 
 test('zombie watch pollers ignoring unread messages for 15 minutes are rejected with 409, marked stale, and lose watching status', async t => {
-  t.mock.timers.enable({ apis: ['Date', 'setInterval'], now: Date.parse('2027-02-04T12:00:00Z') })
+  t.mock.timers.enable({ apis: ['Date', 'setTimeout'], now: Date.parse('2027-02-04T12:00:00Z') })
   const { send, workspace, enroll, dbPath } = await setup(t)
   const cookie = await workspace('ZombieWatch')
   const wsId = (await send('GET', '/state', { cookie })).data.workspaceId
@@ -11079,7 +11111,7 @@ test('zombie watch pollers ignoring unread messages for 15 minutes are rejected 
 
 for (const claimed of [false, true]) {
   test(`a same-host review does not reserve ${claimed ? 'auto-claimed' : 'Ready'} work for an offline member`, async t => {
-    t.mock.timers.enable({ apis: ['Date', 'setInterval'], now: Date.now() })
+    t.mock.timers.enable({ apis: ['Date', 'setTimeout'], now: Date.now() })
     const { send, workspace, enroll, dbPath } = await setup(t)
     const cookie = await workspace()
     const lead = await enroll(cookie, 'Lead', 'coordinator')
@@ -11114,7 +11146,7 @@ for (const claimed of [false, true]) {
 }
 
 test('idle monitor recovers Ready cards from drained, stale, and persistent idle holders, prevents re-assignment loops, and tasks free peers immediately', async t => {
-  t.mock.timers.enable({ apis: ['Date', 'setInterval'], now: Date.now() })
+  t.mock.timers.enable({ apis: ['Date', 'setTimeout'], now: Date.now() })
   const { send, workspace, enroll, dbPath } = await setup(t)
   const cookie = await workspace()
   const lead = await enroll(cookie, 'Lead', 'coordinator')
@@ -11239,7 +11271,7 @@ test('idle monitor recovers Ready cards from drained, stale, and persistent idle
 })
 
 test('coordinator cannot reassign recovered Ready card to same idle holder, guard advice excludes before ranking, active work/owner clear cleanly, and upgrade backfill is one-time', async t => {
-  t.mock.timers.enable({ apis: ['Date', 'setInterval'], now: Date.now() })
+  t.mock.timers.enable({ apis: ['Date', 'setTimeout'], now: Date.now() })
   const { send, workspace, enroll, reopen, dbPath } = await setup(t)
   const cookie = await workspace()
   const lead = await enroll(cookie, 'Lead', 'coordinator')
@@ -11339,7 +11371,7 @@ test('coordinator cannot reassign recovered Ready card to same idle holder, guar
 })
 
 test('idle recovery blocks fresh automatic claims until a direct pull restores work', async t => {
-  t.mock.timers.enable({ apis: ['Date', 'setInterval'], now: Date.now() })
+  t.mock.timers.enable({ apis: ['Date', 'setTimeout'], now: Date.now() })
   const { send, workspace, enroll, dbPath, reopen } = await setup(t)
   const cookie = await workspace()
   const lead = await enroll(cookie, 'Lead', 'coordinator')
@@ -11382,7 +11414,7 @@ test('idle recovery blocks fresh automatic claims until a direct pull restores w
 })
 
 test('untouched owner-pinned automatic work returns to assigned Ready, alerts, and needs a direct start', async t => {
-  t.mock.timers.enable({ apis: ['Date', 'setInterval'], now: Date.now() })
+  t.mock.timers.enable({ apis: ['Date', 'setTimeout'], now: Date.now() })
   const { send, workspace, enroll, dbPath, reopen } = await setup(t)
   const cookie = await workspace()
   const lead = await enroll(cookie, 'Lead', 'coordinator')
@@ -11425,7 +11457,7 @@ test('untouched owner-pinned automatic work returns to assigned Ready, alerts, a
 })
 
 test('draining releases an untouched owner-pinned automatic claim without unassigning it', async t => {
-  t.mock.timers.enable({ apis: ['Date', 'setInterval'], now: Date.now() })
+  t.mock.timers.enable({ apis: ['Date', 'setTimeout'], now: Date.now() })
   const { send, workspace, enroll } = await setup(t)
   const cookie = await workspace()
   const lead = await enroll(cookie, 'Lead', 'coordinator')
@@ -11444,7 +11476,7 @@ test('draining releases an untouched owner-pinned automatic claim without unassi
 
 for (const assigned of [false, true]) {
   test(`explicit start releases untouched ${assigned ? 'assigned' : 'open'} automatic work across a schema upgrade`, async t => {
-    t.mock.timers.enable({ apis: ['Date', 'setInterval'], now: Date.now() })
+    t.mock.timers.enable({ apis: ['Date', 'setTimeout'], now: Date.now() })
     const { send, workspace, enroll, dbPath, reopen } = await setup(t)
     const cookie = await workspace()
     const lead = await enroll(cookie, 'Lead', 'coordinator')
@@ -11490,7 +11522,7 @@ for (const assigned of [false, true]) {
 }
 
 test('Worker FSM makes idle unreachable while workable cards remain and auto-grabs next card into working on completion', async t => {
-  t.mock.timers.enable({ apis: ['Date', 'setInterval'], now: Date.now() })
+  t.mock.timers.enable({ apis: ['Date', 'setTimeout'], now: Date.now() })
   const { send, workspace, enroll } = await setup(t)
   const cookie = await workspace()
   const lead = await enroll(cookie, 'Lead', 'coordinator')
