@@ -2424,6 +2424,11 @@ function changeCard(db, workspace, actor, method, id, input, url, now = Date.now
   if (actor.role === 'owner') {
     if (card.status === 'blocked' && (!existing || existing.status !== 'blocked')) {
       db.prepare('INSERT OR REPLACE INTO card_holds(card,at) VALUES(?,?)').run(card.id, now)
+      db.prepare(`DELETE FROM member_pull_wakes
+        WHERE card=? AND member IN (
+          SELECT recipient FROM watch_events
+          WHERE workspace=? AND card=? AND kind='assigned' AND recipient IS NOT NULL
+        )`).run(card.id, workspace, card.id)
       db.prepare("DELETE FROM watch_events WHERE workspace=? AND card=? AND kind='assigned'").run(workspace, card.id)
     } else if (card.status !== 'blocked') {
       db.prepare('DELETE FROM card_holds WHERE card=?').run(card.id)
@@ -3771,15 +3776,23 @@ export function createApi({ dbPath, origin, basePath, trustProxy = false, client
     return Boolean(db.prepare(`SELECT 1 FROM cards c WHERE c.workspace=? AND c.id=? AND ${readyWatchEligibleOf('c')}`)
       .get(workspace, cardId))
   }
+  function clearPendingAssignedWatchEvents(workspace, cardId) {
+    db.prepare(`DELETE FROM member_pull_wakes
+      WHERE card=? AND member IN (
+        SELECT recipient FROM watch_events
+        WHERE workspace=? AND card=? AND kind='assigned' AND recipient IS NOT NULL
+      )`).run(cardId, workspace, cardId)
+    db.prepare("DELETE FROM watch_events WHERE workspace=? AND card=? AND kind='assigned'").run(workspace, cardId)
+  }
   function invalidateIneligibleReadyWatch(workspace, cardId, now) {
     const row = db.prepare('SELECT id,status,assignee FROM cards WHERE workspace=? AND id=?').get(workspace, cardId)
     if (!row || row.status !== 'ready') return
     if (row.assignee) {
       if (!isReadyCardActionable(workspace, row.id)) {
-        db.prepare("DELETE FROM watch_events WHERE workspace=? AND card=? AND kind='assigned'").run(workspace, row.id)
+        clearPendingAssignedWatchEvents(workspace, row.id)
       }
     } else if (!isOpenPullCard(db, workspace, row.id, now)) {
-      db.prepare("DELETE FROM watch_events WHERE workspace=? AND card=? AND kind='assigned'").run(workspace, row.id)
+      clearPendingAssignedWatchEvents(workspace, row.id)
     }
   }
   function syncDependentsForPrerequisite(workspace, prereqId, now) {
@@ -3797,7 +3810,7 @@ export function createApi({ dbPath, origin, basePath, trustProxy = false, client
         recordWatchEvent(workspace, dep.assignee, dep.id, dep.revision, 'assigned', now)
         notified = true
       } else if (prereq.status !== 'done' && dep.status === 'ready') {
-        db.prepare("DELETE FROM watch_events WHERE workspace=? AND card=? AND kind='assigned'").run(workspace, dep.id)
+        clearPendingAssignedWatchEvents(workspace, dep.id)
       }
     }
     return notified
@@ -6881,7 +6894,10 @@ export function createApi({ dbPath, origin, basePath, trustProxy = false, client
                 (row.kind === 'blocked' && row.status === 'blocked' && (isLead || duties?.blockedWork.get(currentActor.id)?.has(row.card))) ||
                 ((row.kind === 'feed_added' || row.kind === 'feed_merged') && isLead && row.status !== 'done')
               if (valid) live.push({ id: row.id, cardId: row.card, kind: row.kind, revision: row.revision })
-              else run('DELETE FROM watch_events WHERE workspace=? AND id=?', currentActor.workspace, row.id)
+              else {
+                if (row.kind === 'assigned') run('DELETE FROM member_pull_wakes WHERE member=? AND card=?', currentActor.id, row.card)
+                run('DELETE FROM watch_events WHERE workspace=? AND id=?', currentActor.workspace, row.id)
+              }
             }
             if (live.length) events = live
           }

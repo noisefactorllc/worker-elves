@@ -6581,7 +6581,7 @@ test('dependency handoff invalidates stale events on reopen, dependency edits, h
   assert.equal(feedReadyEv[0].revision, mergedFeed.revision)
 
   // Draining a member clears pending Ready notifications and suppresses new Ready handoffs during drain;
-  // returning to rotation re-notifies for Ready cards whose prerequisites cleared while drained.
+  // returning to rotation wakes a held watch with Ready cards whose prerequisites cleared while drained.
   const p3 = (await send('POST', '/cards', { ...lead, body: { title: 'Prereq 3', assignee: builder.id } })).data
   const dep3 = (await send('POST', '/cards', { ...lead, body: { title: 'Dependent 3', assignee: tester.id, dependsOn: [p3.id] } })).data
   assert.equal((await send('POST', '/rotation', { ...owner, body: { memberId: tester.id, draining: true } })).status, 200)
@@ -6591,12 +6591,19 @@ test('dependency handoff invalidates stale events on reopen, dependency edits, h
   const freshAfterDrain = (await send('GET', '/state', lead)).data.cards.find(c => c.id === dep3.id)
   assert.equal(freshAfterDrain.status, 'ready')
   assert.equal(freshAfterDrain.assignee, tester.id)
+  // Consume old drain notices so the held watch genuinely waits until undrain fires.
+  const drainMsgs = (await send('GET', '/messages', tester)).data.messages
+  const afterDrainId = drainMsgs.at(-1)?.id ?? 0
+  const { req: heldUndrain } = await startHeldWatch(send, lead, tester, '/messages?watch=1&wait=2000&after=' + afterDrainId + '&afterEvent=0')
   assert.equal((await send('POST', '/rotation', { ...owner, body: { memberId: tester.id, draining: false } })).status, 200)
-  const undrainEv = (await send('GET', '/messages?watch=1&afterEvent=0', tester)).data.events
-  assert.ok(undrainEv?.some(e => e.cardId === dep3.id && e.kind === 'assigned' && e.revision === dep3.revision))
+  const wokeUndrain = await heldUndrain
+  assert.equal(wokeUndrain.status, 200)
+  assert.equal(wokeUndrain.data.held, true)
+  assert.ok(wokeUndrain.data.events?.some(e => e.cardId === dep3.id && e.kind === 'assigned' && e.revision === dep3.revision))
 
   // Unassigned open-pull watch events survive ordinary edits and dependency-free feed merges,
-  // and are invalidated when a feed merge adds an unfinished dependency.
+  // clear unacknowledged pull latches on invalidation (both single-card and multi-card),
+  // re-offer when the blocker finishes, and preserve latches already acknowledged via afterEvent.
   const { send: sendPull, workspace: wsPull, enroll: enrollPull, dbPath: pullDb } = await setup(t)
   const pullCookie = await wsPull()
   const pullLead = await enrollPull(pullCookie, 'PullLead', 'coordinator')
@@ -6608,9 +6615,12 @@ test('dependency handoff invalidates stale events on reopen, dependency edits, h
   const pullCard = (await sendPull('POST', '/feed', { token: pullFeedKey, body: { key: 'task', title: 'Open feed task', to: 'v1' } })).data.card
   const pullBlocker = (await sendPull('POST', '/feed', { token: pullFeedKey, body: { key: 'dep', title: 'Feed blocker', to: 'd1' } })).data.card
   assert.equal((await sendPull('PATCH', '/cards/' + pullBlocker.id, { ...pullLead, body: { revision: pullBlocker.revision, assignee: pullBuilder.id } })).status, 200)
-  const pDb = new DatabaseSync(pullDb)
-  pDb.prepare('INSERT OR REPLACE INTO member_free_since(member,since) VALUES(?,?)').run(pullWorker.id, Date.now() - 120_000)
-  pDb.close()
+  const backdateFree = () => {
+    const pDb = new DatabaseSync(pullDb)
+    pDb.prepare('INSERT OR REPLACE INTO member_free_since(member,since) VALUES(?,?)').run(pullWorker.id, Date.now() - 120_000)
+    pDb.close()
+  }
+  backdateFree()
   const pullEv1 = (await sendPull('GET', '/messages?watch=1&afterEvent=0', pullWorker)).data.events
   assert.equal(pullEv1?.length, 1)
   assert.equal(pullEv1[0].cardId, pullCard.id)
@@ -6622,10 +6632,49 @@ test('dependency handoff invalidates stale events on reopen, dependency edits, h
   const quietMerge = await sendPull('POST', '/feed', { token: pullFeedKey, body: { key: 'task', title: 'Open feed task', from: 'v1', to: 'v2' } })
   assert.equal(quietMerge.status, 200)
   assert.deepEqual((await sendPull('GET', '/messages?watch=1&afterEvent=0', pullWorker)).data.events, pullEv1)
-  // Feed merge adding an unfinished dependency invalidates the unassigned open-pull event.
+  // Single open-card case: feed merge adding an unfinished dependency invalidates event & latch; finishing blocker re-offers.
   const blockedMerge = await sendPull('POST', '/feed', { token: pullFeedKey, body: { key: 'task', title: 'Open feed task', from: 'v2', to: 'v3', dependsOn: ['dep'] } })
   assert.equal(blockedMerge.status, 200)
   assert.equal((await sendPull('GET', '/messages?watch=1&afterEvent=0', pullWorker)).data.events, undefined)
+  assert.equal((await sendPull('PATCH', '/cards/' + pullBlocker.id, { ...pullLead, body: { revision: pullBlocker.revision + 1, status: 'done' } })).status, 200)
+  backdateFree()
+  const pullReoffered1 = (await sendPull('GET', '/messages?watch=1&afterEvent=0', pullWorker)).data.events
+  assert.equal(pullReoffered1?.length, 1)
+  assert.equal(pullReoffered1[0].cardId, pullCard.id)
+  assert.equal(pullReoffered1[0].kind, 'assigned')
+
+  // Multi open-card case: a second open card keeps member_free_since alive while the first card is blocked & unblocked.
+  assert.equal((await sendPull('PATCH', '/cards/' + pullCard.id, { ...pullLead, body: { revision: blockedMerge.data.card.revision, status: 'done' } })).status, 200)
+  const multiBlocker = (await sendPull('POST', '/cards', { ...pullLead, body: { title: 'Multi blocker', assignee: pullBuilder.id } })).data
+  const multiCard1 = (await sendPull('POST', '/cards', { ...pullLead, body: { title: 'Multi open 1' } })).data
+  const multiCard2 = (await sendPull('POST', '/cards', { ...pullLead, body: { title: 'Multi open 2' } })).data
+  backdateFree()
+  const multiEv1 = (await sendPull('GET', '/messages?watch=1&afterEvent=0', pullWorker)).data.events
+  assert.equal(multiEv1?.length, 1)
+  assert.equal(multiEv1[0].cardId, multiCard1.id)
+  // Block multiCard1 without ACKing multiEv1: member_free_since stays alive via multiCard2, while multiCard1's unacked latch clears.
+  const multiBlocked = await sendPull('PATCH', '/cards/' + multiCard1.id, { ...pullLead, body: { revision: multiCard1.revision, dependsOn: [multiBlocker.id] } })
+  assert.equal(multiBlocked.status, 200)
+  {
+    const pDb = new DatabaseSync(pullDb)
+    assert.ok(pDb.prepare('SELECT since FROM member_free_since WHERE member=?').get(pullWorker.id))
+    assert.equal(pDb.prepare('SELECT 1 FROM member_pull_wakes WHERE member=? AND card=?').get(pullWorker.id, multiCard1.id), undefined)
+    pDb.close()
+  }
+  // Finish multiBlocker -> multiCard1 is re-offered even though member_free_since never dropped.
+  assert.equal((await sendPull('PATCH', '/cards/' + multiBlocker.id, { ...pullLead, body: { revision: multiBlocker.revision, status: 'done' } })).status, 200)
+  const multiReoffered = (await sendPull('GET', '/messages?watch=1&afterEvent=0', pullWorker)).data.events
+  assert.equal(multiReoffered?.length, 1)
+  assert.equal(multiReoffered[0].cardId, multiCard1.id)
+  // Acknowledge multiReoffered via afterEvent, then invalidate via owner hold: cursor ACK preserves member_pull_wakes!
+  assert.equal((await sendPull('GET', '/messages?watch=1&afterEvent=' + multiReoffered[0].id, pullWorker)).data.events, undefined)
+  assert.equal((await sendPull('PATCH', '/cards/' + multiCard1.id, { ...pullOwner, body: { revision: multiBlocked.data.revision, status: 'blocked' } })).status, 200)
+  {
+    const pDb = new DatabaseSync(pullDb)
+    assert.ok(pDb.prepare('SELECT 1 FROM member_pull_wakes WHERE member=? AND card=?').get(pullWorker.id, multiCard1.id))
+    pDb.close()
+  }
+  assert.ok(multiCard2.id)
 })
 
 test('dependency handoff handles direct completion, cloudChangeCard, immediate automatic claim, restart reconciliation and workshop isolation', async t => {
