@@ -4599,7 +4599,7 @@ export function createApi({ dbPath, origin, basePath, trustProxy = false, client
           runtime.reviewWork.has(row.assignee) ||
           runtime.reworkWork?.has(row.assignee) ||
           runtime.blockedWork.has(row.assignee) ||
-          pendingReviewForMember(db, workspace, row.assignee, now, null)
+          (!row.stale && pendingReviewForMember(db, workspace, row.assignee, now, null))
       )) {
         continue
       }

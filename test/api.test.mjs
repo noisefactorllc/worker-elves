@@ -11077,6 +11077,42 @@ test('zombie watch pollers ignoring unread messages for 15 minutes are rejected 
   assert.equal((await memberOf({ cookie }, zombie.id)).watching, true)
 })
 
+for (const claimed of [false, true]) {
+  test(`a same-host review does not reserve ${claimed ? 'auto-claimed' : 'Ready'} work for an offline member`, async t => {
+    t.mock.timers.enable({ apis: ['Date', 'setInterval'], now: Date.now() })
+    const { send, workspace, enroll, dbPath } = await setup(t)
+    const cookie = await workspace()
+    const lead = await enroll(cookie, 'Lead', 'coordinator')
+    const author = await enroll(cookie, 'Author')
+    const holder = await enroll(cookie, 'Holder')
+    const add = async body => (await send('POST', '/cards', { ...lead, body })).data
+    const db = new DatabaseSync(dbPath)
+    t.after(() => db.close())
+
+    const ready = await add({ title: 'Reserved work', assignee: holder.id })
+    const busy = await add({ title: 'Ongoing work', assignee: author.id })
+    assert.equal((await send('PATCH', '/cards/' + busy.id, { ...author, body: { revision: busy.revision, status: 'working' } })).status, 200)
+    const state = async () => (await send('GET', '/state', lead)).data
+    if (claimed) t.mock.timers.tick(60_000)
+    const review = await add({ title: 'Pending review', status: 'review', assignee: author.id, commit: '1234567' })
+    const before = await state()
+    const reserved = before.cards.find(c => c.id === ready.id)
+    assert.equal(reserved.assignee, holder.id)
+    assert.equal(reserved.status, claimed ? 'working' : 'ready')
+    if (!claimed) assert.equal(before.fsm.workers.find(w => w.id === holder.id).cardId, review.id)
+
+    const offline = Date.now() - 20 * 60_000
+    db.prepare('UPDATE members SET lastSeen=?, lastWatch=?, lastRead=? WHERE id=?').run(offline, offline, offline, holder.id)
+    t.mock.timers.tick(60_000)
+    const after = await state()
+    const recovered = after.cards.find(c => c.id === ready.id)
+    assert.equal(recovered.status, 'ready')
+    assert.equal(recovered.assignee, '')
+    assert.ok(db.prepare("SELECT 1 FROM idle_monitor_events WHERE member=? AND card=? AND kind='idle_card_recovered'").get(holder.id, ready.id))
+    assert.equal(after.cards.find(c => c.id === review.id).assignee, author.id)
+  })
+}
+
 test('idle monitor recovers Ready cards from drained, stale, and persistent idle holders, prevents re-assignment loops, and tasks free peers immediately', async t => {
   t.mock.timers.enable({ apis: ['Date', 'setInterval'], now: Date.now() })
   const { send, workspace, enroll, dbPath } = await setup(t)
