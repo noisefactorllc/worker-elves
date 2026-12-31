@@ -6399,6 +6399,28 @@ test('card transitions and change-only feed updates emit coalesced watch events 
   assert.equal(feedEv2[0].revision, 2)
 })
 
+async function startHeldWatch(send, observer, member, path) {
+  const before = (await send('GET', '/state', observer)).data.members.find(m => m.id === member.id)?.lastWatch ?? 0
+  const tickLimit = Date.now() + 500
+  while (Date.now() <= before) {
+    if (Date.now() > tickLimit) throw new Error('Clock did not advance past previous lastWatch')
+    await new Promise(r => setImmediate(r))
+  }
+  const req = send('GET', path, member)
+  let early = false
+  req.then(() => { early = true })
+  const regLimit = Date.now() + 2000
+  while (true) {
+    if (early) throw new Error('Held watch settled before registration')
+    const cur = (await send('GET', '/state', observer)).data.members.find(m => m.id === member.id)?.lastWatch ?? 0
+    if (cur > before) break
+    if (Date.now() > regLimit) throw new Error('Timed out waiting for held watch registration')
+    await new Promise(r => setImmediate(r))
+  }
+  if (early) throw new Error('Held watch settled before registration')
+  return { req }
+}
+
 test('dependency handoff defers assigned watch events until the final prerequisite clears and wakes held watches', async t => {
   const { send, workspace, enroll } = await setup(t)
   const cookie = await workspace()
@@ -6439,18 +6461,7 @@ test('dependency handoff defers assigned watch events until the final prerequisi
   assert.equal(finishedSide.status, 200)
 
   // First prerequisite completion stays quiet; final prerequisite wakes the held watch immediately.
-  const startHeldWatch = async (observer, member, path) => {
-    const before = (await send('GET', '/state', observer)).data.members.find(m => m.id === member.id)?.lastWatch ?? 0
-    while (Date.now() <= before) await new Promise(r => setImmediate(r))
-    const req = send('GET', path, member)
-    while (true) {
-      const cur = (await send('GET', '/state', observer)).data.members.find(m => m.id === member.id)?.lastWatch ?? 0
-      if (cur > before) break
-      await new Promise(r => setImmediate(r))
-    }
-    return { req }
-  }
-  const { req: held } = await startHeldWatch(lead, tester, '/messages?watch=1&wait=2000&afterEvent=0')
+  const { req: held } = await startHeldWatch(send, lead, tester, '/messages?watch=1&wait=2000&afterEvent=0')
   let settled = false
   held.then(() => { settled = true })
   assert.equal((await send('PATCH', '/cards/' + buildA.id, { ...lead, body: { revision: buildA.revision, status: 'done' } })).status, 200)
@@ -6633,17 +6644,6 @@ test('dependency handoff handles direct completion, cloudChangeCard, immediate a
   const workerA = await enroll(cookieA, 'WorkerA')
   const testerA = await enroll(cookieA, 'TesterA')
   const wsA = (await send('GET', '/state', { cookie: cookieA })).data.workspaceId
-  const startHeldWatch = async (observer, member, path) => {
-    const before = (await send('GET', '/state', observer)).data.members.find(m => m.id === member.id)?.lastWatch ?? 0
-    while (Date.now() <= before) await new Promise(r => setImmediate(r))
-    const req = send('GET', path, member)
-    while (true) {
-      const cur = (await send('GET', '/state', observer)).data.members.find(m => m.id === member.id)?.lastWatch ?? 0
-      if (cur > before) break
-      await new Promise(r => setImmediate(r))
-    }
-    return { req }
-  }
 
   // Second isolated workshop with its own deferred dependent card.
   const cookieB = await workspace()
@@ -6660,7 +6660,7 @@ test('dependency handoff handles direct completion, cloudChangeCard, immediate a
     .run(cloudWorkerId, wsA, 'Worker', Date.now())
   const pCloud = (await send('POST', '/cards', { ...leadA, body: { title: 'Direct prereq', assignee: cloudWorkerId } })).data
   const depCloud = (await send('POST', '/cards', { ...leadA, body: { title: 'After direct prereq', assignee: testerA.id, dependsOn: [pCloud.id] } })).data
-  const { req: heldCloud } = await startHeldWatch(leadA, testerA, '/messages?watch=1&wait=2000&afterEvent=0')
+  const { req: heldCloud } = await startHeldWatch(send, leadA, testerA, '/messages?watch=1&wait=2000&afterEvent=0')
   hostApi.db.exec('BEGIN IMMEDIATE')
   hostApi.db.prepare("UPDATE cards SET status='done',revision=revision+1 WHERE id=? AND workspace=?").run(pCloud.id, wsA)
   hostApi.notify(wsA, cloudWorkerId, 'Completed direct prerequisite.')
@@ -6678,7 +6678,7 @@ test('dependency handoff handles direct completion, cloudChangeCard, immediate a
   // Real cloudChangeCard hook completing a prerequisite wakes held watch immediately.
   const pHook = (await send('POST', '/cards', { ...leadA, body: { title: 'CloudChange prereq', assignee: cloudWorkerId } })).data
   const depHook = (await send('POST', '/cards', { ...leadA, body: { title: 'After cloudChange', assignee: testerA.id, dependsOn: [pHook.id] } })).data
-  const { req: heldHook } = await startHeldWatch(leadA, testerA, '/messages?watch=1&wait=2000&afterEvent=' + wokeCloud.data.events[0].id)
+  const { req: heldHook } = await startHeldWatch(send, leadA, testerA, '/messages?watch=1&wait=2000&afterEvent=' + wokeCloud.data.events[0].id)
   hostApi.db.exec('BEGIN IMMEDIATE')
   hostApi.changeCard(hostApi.db, wsA, { id: leadA.id, role: 'coordinator' }, 'PATCH', pHook.id,
     { revision: pHook.revision, status: 'done', evidence: 'Completed via cloudChangeCard' }, new URL('http://localhost/cards/' + pHook.id))
