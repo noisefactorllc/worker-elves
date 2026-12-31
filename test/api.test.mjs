@@ -6439,17 +6439,29 @@ test('dependency handoff defers assigned watch events until the final prerequisi
   assert.equal(finishedSide.status, 200)
 
   // First prerequisite completion stays quiet; final prerequisite wakes the held watch immediately.
-  const held = send('GET', '/messages?watch=1&wait=2000&afterEvent=0', tester)
-  await new Promise(resolve => setTimeout(resolve, 40))
+  const startHeldWatch = async (observer, member, path) => {
+    const before = (await send('GET', '/state', observer)).data.members.find(m => m.id === member.id)?.lastWatch ?? 0
+    while (Date.now() <= before) await new Promise(r => setImmediate(r))
+    const req = send('GET', path, member)
+    while (true) {
+      const cur = (await send('GET', '/state', observer)).data.members.find(m => m.id === member.id)?.lastWatch ?? 0
+      if (cur > before) break
+      await new Promise(r => setImmediate(r))
+    }
+    return { req }
+  }
+  const { req: held } = await startHeldWatch(lead, tester, '/messages?watch=1&wait=2000&afterEvent=0')
   let settled = false
   held.then(() => { settled = true })
-  await send('PATCH', '/cards/' + buildA.id, { ...lead, body: { revision: buildA.revision, status: 'done' } })
-  await new Promise(resolve => setTimeout(resolve, 80))
+  assert.equal((await send('PATCH', '/cards/' + buildA.id, { ...lead, body: { revision: buildA.revision, status: 'done' } })).status, 200)
+  // Observe post-commit server state without fixed sleep: held watch remains pending with zero events.
+  assert.equal((await send('GET', '/messages?watch=1&afterEvent=0', tester)).data.events, undefined)
   assert.equal(settled, false)
 
-  await send('PATCH', '/cards/' + buildB.id, { ...lead, body: { revision: buildB.revision, status: 'done' } })
+  assert.equal((await send('PATCH', '/cards/' + buildB.id, { ...lead, body: { revision: buildB.revision, status: 'done' } })).status, 200)
   const woke = await held
   assert.equal(woke.status, 200)
+  assert.equal(woke.data.held, true)
   assert.equal(woke.data.events.length, 1)
   assert.equal(woke.data.events[0].cardId, testCard.id)
   assert.equal(woke.data.events[0].kind, 'assigned')
@@ -6478,8 +6490,8 @@ test('dependency handoff defers assigned watch events until the final prerequisi
   assert.equal((await send('GET', '/messages?watch=1&afterEvent=' + fEv[0].id, tester)).data.events, undefined)
 
   const unrelated = (await send('POST', '/cards', { ...lead, body: { title: 'Unrelated' } })).data
-  await send('PATCH', '/cards/' + unrelated.id, { ...lead, body: { revision: unrelated.revision, status: 'done' } })
-  await send('PATCH', '/cards/' + buildA.id, { ...lead, body: { revision: buildA.revision + 1, evidence: 'Added note' } })
+  assert.equal((await send('PATCH', '/cards/' + unrelated.id, { ...lead, body: { revision: unrelated.revision, status: 'done' } })).status, 200)
+  assert.equal((await send('PATCH', '/cards/' + buildA.id, { ...lead, body: { revision: buildA.revision + 1, evidence: 'Added note' } })).status, 200)
   assert.equal((await send('GET', '/messages?watch=1&afterEvent=' + fEv[0].id, tester)).data.events, undefined)
   assert.deepEqual((await send('GET', '/messages', tester)).data.messages, testerInboxBefore)
   assert.deepEqual((await send('GET', '/messages', lead)).data.messages, leadInboxBefore)
@@ -6557,17 +6569,55 @@ test('dependency handoff invalidates stale events on reopen, dependency edits, h
   assert.equal(feedReadyEv[0].cardId, testFeed.id)
   assert.equal(feedReadyEv[0].revision, mergedFeed.revision)
 
-  // Draining a member clears pending Ready notifications and suppresses new Ready handoffs during drain.
+  // Draining a member clears pending Ready notifications and suppresses new Ready handoffs during drain;
+  // returning to rotation re-notifies for Ready cards whose prerequisites cleared while drained.
   const p3 = (await send('POST', '/cards', { ...lead, body: { title: 'Prereq 3', assignee: builder.id } })).data
   const dep3 = (await send('POST', '/cards', { ...lead, body: { title: 'Dependent 3', assignee: tester.id, dependsOn: [p3.id] } })).data
   assert.equal((await send('POST', '/rotation', { ...owner, body: { memberId: tester.id, draining: true } })).status, 200)
   assert.equal((await send('GET', '/messages?watch=1&afterEvent=0', tester)).data.events, undefined)
-  await send('PATCH', '/cards/' + p3.id, { ...lead, body: { revision: p3.revision, status: 'done' } })
+  assert.equal((await send('PATCH', '/cards/' + p3.id, { ...lead, body: { revision: p3.revision, status: 'done' } })).status, 200)
   assert.equal((await send('GET', '/messages?watch=1&afterEvent=0', tester)).data.events, undefined)
-  assert.equal(dep3.assignee, tester.id)
+  const freshAfterDrain = (await send('GET', '/state', lead)).data.cards.find(c => c.id === dep3.id)
+  assert.equal(freshAfterDrain.status, 'ready')
+  assert.equal(freshAfterDrain.assignee, tester.id)
+  assert.equal((await send('POST', '/rotation', { ...owner, body: { memberId: tester.id, draining: false } })).status, 200)
+  const undrainEv = (await send('GET', '/messages?watch=1&afterEvent=0', tester)).data.events
+  assert.ok(undrainEv?.some(e => e.cardId === dep3.id && e.kind === 'assigned' && e.revision === dep3.revision))
+
+  // Unassigned open-pull watch events survive ordinary edits and dependency-free feed merges,
+  // and are invalidated when a feed merge adds an unfinished dependency.
+  const { send: sendPull, workspace: wsPull, enroll: enrollPull, dbPath: pullDb } = await setup(t)
+  const pullCookie = await wsPull()
+  const pullLead = await enrollPull(pullCookie, 'PullLead', 'coordinator')
+  const pullBuilder = await enrollPull(pullCookie, 'PullBuilder')
+  const pullWorker = await enrollPull(pullCookie, 'PullWorker')
+  const pullWsId = (await sendPull('GET', '/state', { cookie: pullCookie })).data.workspaceId
+  const pullOwner = { cookie: pullCookie, headers: { 'x-cohort-id': pullWsId } }
+  const pullFeedKey = (await sendPull('POST', '/feeds', { ...pullOwner, body: { name: 'PullFeed' } })).data.key
+  const pullCard = (await sendPull('POST', '/feed', { token: pullFeedKey, body: { key: 'task', title: 'Open feed task', to: 'v1' } })).data.card
+  const pullBlocker = (await sendPull('POST', '/feed', { token: pullFeedKey, body: { key: 'dep', title: 'Feed blocker', to: 'd1' } })).data.card
+  assert.equal((await sendPull('PATCH', '/cards/' + pullBlocker.id, { ...pullLead, body: { revision: pullBlocker.revision, assignee: pullBuilder.id } })).status, 200)
+  const pDb = new DatabaseSync(pullDb)
+  pDb.prepare('INSERT OR REPLACE INTO member_free_since(member,since) VALUES(?,?)').run(pullWorker.id, Date.now() - 120_000)
+  pDb.close()
+  const pullEv1 = (await sendPull('GET', '/messages?watch=1&afterEvent=0', pullWorker)).data.events
+  assert.equal(pullEv1?.length, 1)
+  assert.equal(pullEv1[0].cardId, pullCard.id)
+  assert.equal(pullEv1[0].kind, 'assigned')
+  // Ordinary edit and dependency-free feed merge must NOT delete the unassigned open-pull event.
+  const editedPull = await sendPull('PATCH', '/cards/' + pullCard.id, { ...pullLead, body: { revision: pullCard.revision, description: 'Clarified scope' } })
+  assert.equal(editedPull.status, 200)
+  assert.deepEqual((await sendPull('GET', '/messages?watch=1&afterEvent=0', pullWorker)).data.events, pullEv1)
+  const quietMerge = await sendPull('POST', '/feed', { token: pullFeedKey, body: { key: 'task', title: 'Open feed task', from: 'v1', to: 'v2' } })
+  assert.equal(quietMerge.status, 200)
+  assert.deepEqual((await sendPull('GET', '/messages?watch=1&afterEvent=0', pullWorker)).data.events, pullEv1)
+  // Feed merge adding an unfinished dependency invalidates the unassigned open-pull event.
+  const blockedMerge = await sendPull('POST', '/feed', { token: pullFeedKey, body: { key: 'task', title: 'Open feed task', from: 'v2', to: 'v3', dependsOn: ['dep'] } })
+  assert.equal(blockedMerge.status, 200)
+  assert.equal((await sendPull('GET', '/messages?watch=1&afterEvent=0', pullWorker)).data.events, undefined)
 })
 
-test('dependency handoff handles direct completion, immediate automatic claim, restart reconciliation and workshop isolation', async t => {
+test('dependency handoff handles direct completion, cloudChangeCard, immediate automatic claim, restart reconciliation and workshop isolation', async t => {
   let hostApi
   const { send, workspace, enroll, dbPath, reopen } = await setup(t, {
     cloudFactory(deps) {
@@ -6583,6 +6633,17 @@ test('dependency handoff handles direct completion, immediate automatic claim, r
   const workerA = await enroll(cookieA, 'WorkerA')
   const testerA = await enroll(cookieA, 'TesterA')
   const wsA = (await send('GET', '/state', { cookie: cookieA })).data.workspaceId
+  const startHeldWatch = async (observer, member, path) => {
+    const before = (await send('GET', '/state', observer)).data.members.find(m => m.id === member.id)?.lastWatch ?? 0
+    while (Date.now() <= before) await new Promise(r => setImmediate(r))
+    const req = send('GET', path, member)
+    while (true) {
+      const cur = (await send('GET', '/state', observer)).data.members.find(m => m.id === member.id)?.lastWatch ?? 0
+      if (cur > before) break
+      await new Promise(r => setImmediate(r))
+    }
+    return { req }
+  }
 
   // Second isolated workshop with its own deferred dependent card.
   const cookieB = await workspace()
@@ -6599,20 +6660,37 @@ test('dependency handoff handles direct completion, immediate automatic claim, r
     .run(cloudWorkerId, wsA, 'Worker', Date.now())
   const pCloud = (await send('POST', '/cards', { ...leadA, body: { title: 'Direct prereq', assignee: cloudWorkerId } })).data
   const depCloud = (await send('POST', '/cards', { ...leadA, body: { title: 'After direct prereq', assignee: testerA.id, dependsOn: [pCloud.id] } })).data
-  const heldCloud = send('GET', '/messages?watch=1&wait=2000&afterEvent=0', testerA)
-  await new Promise(resolve => setTimeout(resolve, 40))
+  const { req: heldCloud } = await startHeldWatch(leadA, testerA, '/messages?watch=1&wait=2000&afterEvent=0')
   hostApi.db.exec('BEGIN IMMEDIATE')
   hostApi.db.prepare("UPDATE cards SET status='done',revision=revision+1 WHERE id=? AND workspace=?").run(pCloud.id, wsA)
   hostApi.notify(wsA, cloudWorkerId, 'Completed direct prerequisite.')
   hostApi.db.exec('COMMIT')
   const wokeCloud = await heldCloud
   assert.equal(wokeCloud.status, 200)
+  assert.equal(wokeCloud.data.held, true)
   assert.equal(wokeCloud.data.events.length, 1)
   assert.equal(wokeCloud.data.events[0].cardId, depCloud.id)
   assert.equal(wokeCloud.data.events[0].kind, 'assigned')
   assert.equal(wokeCloud.data.events[0].revision, depCloud.revision)
   assert.equal((await send('GET', '/messages?watch=1&afterEvent=0', testerB)).data.events, undefined)
   assert.equal((await send('GET', '/messages?watch=1&afterEvent=' + wokeCloud.data.events[0].id, testerA)).data.events, undefined)
+
+  // Real cloudChangeCard hook completing a prerequisite wakes held watch immediately.
+  const pHook = (await send('POST', '/cards', { ...leadA, body: { title: 'CloudChange prereq', assignee: cloudWorkerId } })).data
+  const depHook = (await send('POST', '/cards', { ...leadA, body: { title: 'After cloudChange', assignee: testerA.id, dependsOn: [pHook.id] } })).data
+  const { req: heldHook } = await startHeldWatch(leadA, testerA, '/messages?watch=1&wait=2000&afterEvent=' + wokeCloud.data.events[0].id)
+  hostApi.db.exec('BEGIN IMMEDIATE')
+  hostApi.changeCard(hostApi.db, wsA, { id: leadA.id, role: 'coordinator' }, 'PATCH', pHook.id,
+    { revision: pHook.revision, status: 'done', evidence: 'Completed via cloudChangeCard' }, new URL('http://localhost/cards/' + pHook.id))
+  hostApi.db.exec('COMMIT')
+  const wokeHook = await heldHook
+  assert.equal(wokeHook.status, 200)
+  assert.equal(wokeHook.data.held, true)
+  assert.equal(wokeHook.data.events.length, 1)
+  assert.equal(wokeHook.data.events[0].cardId, depHook.id)
+  assert.equal(wokeHook.data.events[0].kind, 'assigned')
+  assert.equal(wokeHook.data.events[0].revision, depHook.revision)
+  assert.equal((await send('GET', '/messages?watch=1&afterEvent=' + wokeHook.data.events[0].id, testerA)).data.events, undefined)
 
   // Immediate automatic claim coalesces onto the claimed revision without duplicate events.
   const pAuto = (await send('POST', '/cards', { ...leadA, body: { title: 'Auto prereq', status: 'working', assignee: workerA.id } })).data
@@ -6629,15 +6707,22 @@ test('dependency handoff handles direct completion, immediate automatic claim, r
   assert.equal(autoEv[0].kind, 'assigned')
   assert.equal(autoEv[0].revision, stateAuto.revision)
 
-  // Restart reconciliation recovers a prerequisite completion recorded directly before reopen.
+  // Restart reconciliation recovers a prerequisite completion at boot BEFORE any watch runs.
   const pRestart = (await send('POST', '/cards', { ...leadA, body: { title: 'Restart prereq', assignee: cloudWorkerId } })).data
   const depRestart = (await send('POST', '/cards', { ...leadA, body: { title: 'Restart dependent', assignee: testerA.id, dependsOn: [pRestart.id] } })).data
-  assert.equal((await send('GET', '/messages?watch=1&afterEvent=' + wokeCloud.data.events[0].id, testerA)).data.events, undefined)
+  assert.equal((await send('GET', '/messages?watch=1&afterEvent=' + wokeHook.data.events[0].id, testerA)).data.events, undefined)
   const raw = new DatabaseSync(dbPath)
   raw.prepare("UPDATE cards SET status='done',revision=revision+1 WHERE id=? AND workspace=?").run(pRestart.id, wsA)
+  const restartChangeId = raw.prepare("SELECT max(id) AS id FROM card_changes WHERE workspace=? AND card=? AND status='done'")
+    .get(wsA, pRestart.id).id
   raw.close()
   reopen()
-  const restartEv = (await send('GET', '/messages?watch=1&afterEvent=' + wokeCloud.data.events[0].id, testerA)).data.events
+  const preWatchRow = hostApi.db.prepare("SELECT card, kind, revision, recipient FROM watch_events WHERE workspace=? AND recipient=? AND card=?")
+    .get(wsA, testerA.id, depRestart.id)
+  assert.deepEqual({ ...preWatchRow }, { card: depRestart.id, kind: 'assigned', revision: depRestart.revision, recipient: testerA.id })
+  const cursorAfterBoot = hostApi.db.prepare('SELECT lastChangeId FROM watch_change_cursors WHERE workspace=?').get(wsA)?.lastChangeId
+  assert.ok(cursorAfterBoot >= restartChangeId)
+  const restartEv = (await send('GET', '/messages?watch=1&afterEvent=' + wokeHook.data.events[0].id, testerA)).data.events
   assert.equal(restartEv.length, 1)
   assert.equal(restartEv[0].cardId, depRestart.id)
   assert.equal(restartEv[0].kind, 'assigned')

@@ -3771,6 +3771,17 @@ export function createApi({ dbPath, origin, basePath, trustProxy = false, client
     return Boolean(db.prepare(`SELECT 1 FROM cards c WHERE c.workspace=? AND c.id=? AND ${readyWatchEligibleOf('c')}`)
       .get(workspace, cardId))
   }
+  function invalidateIneligibleReadyWatch(workspace, cardId, now) {
+    const row = db.prepare('SELECT id,status,assignee FROM cards WHERE workspace=? AND id=?').get(workspace, cardId)
+    if (!row || row.status !== 'ready') return
+    if (row.assignee) {
+      if (!isReadyCardActionable(workspace, row.id)) {
+        db.prepare("DELETE FROM watch_events WHERE workspace=? AND card=? AND kind='assigned'").run(workspace, row.id)
+      }
+    } else if (!isOpenPullCard(db, workspace, row.id, now)) {
+      db.prepare("DELETE FROM watch_events WHERE workspace=? AND card=? AND kind='assigned'").run(workspace, row.id)
+    }
+  }
   function syncDependentsForPrerequisite(workspace, prereqId, now) {
     const prereq = db.prepare('SELECT status FROM cards WHERE workspace=? AND id=?').get(workspace, prereqId)
     if (!prereq) return false
@@ -3898,7 +3909,7 @@ export function createApi({ dbPath, origin, basePath, trustProxy = false, client
     }
     const nowActionable = card.status === 'ready' ? isReadyCardActionable(workspace, card.id) : false
     if (card.status === 'ready' && !nowActionable) {
-      db.prepare("DELETE FROM watch_events WHERE workspace=? AND card=? AND kind='assigned'").run(workspace, card.id)
+      invalidateIneligibleReadyWatch(workspace, card.id, now)
     }
     const notifyAssigned =
       (card.status === 'working' && card.assignee && card.assignee !== actor.id &&
@@ -3967,7 +3978,14 @@ export function createApi({ dbPath, origin, basePath, trustProxy = false, client
           WHERE workspace=? AND recipient=? AND kind='assigned'
             AND card IN (SELECT id FROM cards WHERE workspace=? AND status='ready')
             AND NOT EXISTS (SELECT 1 FROM drain_cards dc WHERE dc.member=? AND dc.card=watch_events.card)`).run(workspace, target.id, workspace, target.id)
-      } else if (!db.prepare('DELETE FROM drains WHERE member=?').run(target.id).changes) continue
+      } else {
+        if (!db.prepare('DELETE FROM drains WHERE member=?').run(target.id).changes) continue
+        const readyCards = db.prepare(`SELECT c.id, c.revision FROM cards c
+          WHERE c.workspace=? AND c.assignee=? AND ${readyWatchEligibleOf('c')}`).all(workspace, target.id)
+        for (const card of readyCards) {
+          recordWatchEvent(workspace, target.id, card.id, card.revision, 'assigned', now)
+        }
+      }
       changed.push(target)
     }
     if (changed.some(m => m.role === 'member')) nextTerm(workspace)
@@ -5591,9 +5609,7 @@ export function createApi({ dbPath, origin, basePath, trustProxy = false, client
         const lead = query("SELECT id FROM members WHERE workspace=? AND role='coordinator'", feed.workspace)
         if (result.card?.id) {
           recordWatchEvent(feed.workspace, lead?.id ?? null, result.card.id, result.card.revision, 'feed_' + result.result, now)
-          if (result.card.status === 'ready' && !isReadyCardActionable(feed.workspace, result.card.id)) {
-            run("DELETE FROM watch_events WHERE workspace=? AND card=? AND kind='assigned'", feed.workspace, result.card.id)
-          }
+          invalidateIneligibleReadyWatch(feed.workspace, result.card.id, now)
         }
         reconcileDependencyWatchEvents(feed.workspace, now)
         syncFreeMembers(db, feed.workspace, now)
