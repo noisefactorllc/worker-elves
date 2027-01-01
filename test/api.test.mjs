@@ -8,7 +8,7 @@ import { runInNewContext } from 'node:vm'
 import { join } from 'node:path'
 import { tmpdir } from 'node:os'
 import { DatabaseSync } from 'node:sqlite'
-import { createApi, adviseAgentsForCard, wilsonLower95 } from '../api.mjs'
+import { createApi, adviseAgentsForCard, wilsonLower95, projectPoolGraph, orderedPoolTasks } from '../api.mjs'
 
 const clientHash = 'a'.repeat(64)
 const realSetTimeout = setTimeout
@@ -237,6 +237,238 @@ test('dispatch contract scopes changes to the selected owner or Manager and reje
   assert.deepEqual((await change({ workspaceId: outside }, { cookie: other, headers: { ...headers, 'x-cohort-id': outside } })).data,
     { mode: body.mode, generation: 1 })
   assert.equal((await state(cookie)).dispatch.generation, 2)
+})
+
+test('pool graph releases a diamond on verified outputs and replays every completion in any row order', () => {
+  const root = id => ({ id, title: id, description: '', status: 'ready', dependsOn: [], commit: '', evidence: '' })
+  const child = (id,...dependsOn) => ({ ...root(id), dependsOn })
+  const cards = [
+    root('slow'), root('base'), child('left','base'), child('right','base'),
+    child('join','left','right'), child('missing','gone'), { ...root('held'), held: true }
+  ]
+  let graph
+  const checkTasks = (...ids) => {
+    const rebuilt = projectPoolGraph('team', [...cards].reverse())
+    graph = projectPoolGraph('team', cards, graph)
+    assert.deepEqual(orderedPoolTasks(graph), orderedPoolTasks(rebuilt))
+    assert.deepEqual(orderedPoolTasks(graph).map(task => task.cardId), ids)
+  }
+  checkTasks('base','slow')
+  cards.push({ ...root('gone'), workspace: 'other', status: 'done', commit: '1000000', finishedAt: 10 })
+  checkTasks('base','slow')
+  const base = cards[1]
+  for (const status of ['working','blocked','canceled','done']) {
+    base.status = status
+    checkTasks('slow')
+  }
+  Object.assign(base, { evidence: 'Complete', finishedAt: 20, reviewRequired: true, review: { state: 'stale' } })
+  checkTasks('slow')
+  base.review.state = 'approved'
+  checkTasks('left','right','slow')
+  const adjacency = graph.successors
+  Object.assign(cards[2], { status: 'done', commit: '1234abc', finishedAt: 40 })
+  checkTasks('right','slow')
+  assert.equal(graph.successors, adjacency)
+  Object.assign(cards[3], { status: 'done', commit: '1234def', finishedAt: 80 })
+  checkTasks('join','slow')
+  const original = orderedPoolTasks(graph)[0]
+  base.status = 'blocked'
+  checkTasks('slow')
+  Object.assign(base, { status: 'done', evidence: 'Second result', finishedAt: 100 })
+  checkTasks('join','slow')
+  assert.notEqual(orderedPoolTasks(graph)[0].inputKey, original.inputKey)
+  cards[4].dependsOn.push('slow')
+  checkTasks('slow')
+  cards[4].dependsOn = ['right','left']
+  checkTasks('join','slow')
+  const before = orderedPoolTasks(graph)
+  cards[4].dependsOn.reverse()
+  checkTasks('join','slow')
+  assert.deepEqual(orderedPoolTasks(graph), before)
+})
+
+test('pool graph binds phases to immutable inputs and review targets and measures rebuild separately', t => {
+  const source = { id: 'task', title: 'Build', description: 'Check', dependsOn: [], status: 'ready',
+    commit: '', evidence: '', repository: 'source', branch: 'main', revision: 1 }
+  const task = (patch, workspace = 'team') => orderedPoolTasks(projectPoolGraph(workspace, [{...source,...patch}]))[0]
+  const execute = task({})
+  assert.equal(execute.phase, 'execute')
+  assert.deepEqual(task({ assignee: 'builder', activity: 'started', revision: 4, evidence: 'progress' }), execute)
+  assert.notEqual(task({},'another').inputKey, execute.inputKey)
+  for (const change of [{ title: 'Check' }, { description: 'New criteria' }, { repository: 'other' },
+    { branch: 'release' }, { reviewRequired: true }]) assert.notEqual(task(change).inputKey, execute.inputKey)
+  const result = { status: 'review', commit: 'c001bee', evidence: 'Ready' }
+  const review = task(result)
+  assert.equal(review.phase, 'review')
+  assert.equal(review.inputKey, execute.inputKey)
+  assert.notEqual(review.taskKey, execute.taskKey)
+  assert.deepEqual(task({ ...result, evidence: 'Latest note' }), review)
+  assert.notEqual(task({ ...result, commit: 'c001ffa' }).taskKey, review.taskKey)
+  assert.notEqual(task({ ...result, commit: '' }).taskKey, task({ ...result, commit: '', evidence: 'New result' }).taskKey)
+  for (const [state, phase] of [['changes_requested','rework'],['approved','delivery'],['stale','review']]) {
+    const next = task({ ...result, review: { state } })
+    assert.equal(next.phase, phase)
+    assert.equal(next.inputKey, execute.inputKey)
+    if (phase !== 'review') assert.notEqual(next.taskKey, review.taskKey)
+  }
+  const cards = Array.from({length: 1024}, (_,i) => ({...source, id: String(i)}))
+  const start = performance.now()
+  const graph = projectPoolGraph('team', cards)
+  const built = performance.now()
+  const ordered = orderedPoolTasks(graph)
+  const end = performance.now()
+  assert.equal(ordered.length, cards.length)
+  assert.deepEqual(ordered.map(t=>t.cardId), cards.map(c=>c.id).sort())
+  t.diagnostic(`Pool graph for ${cards.length} roots, rebuild ${(built-start).toFixed(2)} ms, ordering ${(end-built).toFixed(2)} ms`)
+})
+
+test('pool graph serializes opposite edits, protects active inputs, and rebuilds the workshop after restart', async t => {
+  let host
+  const { workspace, send, enroll, reopen } = await setup(t, {
+    executorPool: { available: () => true },
+    cloudFactory(ctx) { host = ctx }
+  })
+  const cookie = await workspace()
+  const other = await workspace()
+  const lead = await enroll(cookie, 'Lead', 'coordinator')
+  const { workspaceId } = (await send('GET','/state',{cookie})).data
+  const headers = { 'x-cohort-id': workspaceId, 'x-dispatch-version': '1' }
+  const body = { workspaceId, mode: 'Executor Pool', generation: 0, requestId: fresh() }
+  assert.equal((await send('PATCH','/workspace',{ cookie, headers, body })).status, 200)
+  const create = async (title, patch = {}, auth = cookie) => {
+    const r = await send('POST','/cards',{cookie: auth, body: { title, ...patch }})
+    assert.equal(r.status, 201)
+    return r.data
+  }
+  const update = (card, patch) => send('PATCH','/cards/'+card.id,{ cookie, body: { revision: card.revision, ...patch } })
+  const tasks = () => host.poolTasks(workspaceId)
+  const outside = await create('Other',{},other)
+  const first = await create('First'), second = await create('Second')
+  assert.equal(tasks().length, 2)
+  for (const [id,status] of [[outside.id,400],['unknown',400],[first.id,409]]) {
+    const failed = await update(first, { dependsOn: [id] })
+    assert.equal(failed.status, status)
+    assert.ok(failed.data.error.includes(first.id) && failed.data.error.includes(id))
+  }
+  const race = await Promise.all([update(first,{dependsOn:[second.id]}),update(second,{dependsOn:[first.id]})])
+  assert.deepEqual(race.map(r=>r.status).sort(), [200,409])
+  const cycle = race.find(r=>r.status===409).data.error
+  assert.ok(cycle.includes(first.id) && cycle.includes(second.id))
+  const child = race.find(r=>r.status===200).data
+  const parent = first.id===child.id ? second : first
+  const [parentTask] = tasks()
+  assert.equal(parentTask.cardId, parent.id)
+  const active = (await update(parent,{ status:'working',assignee:lead.id })).data
+  for (const input of [{ description:'different' }, { title:'different' }, { reviewRequired:true }]) {
+    assert.equal((await update(active,input)).status,409)
+  }
+  assert.equal((await send('DELETE','/cards/'+active.id+'?revision='+active.revision,{cookie})).status,409)
+  assert.deepEqual(tasks(),[])
+  const done = (await update(active,{status:'done',evidence:'Verified'})).data
+  const [next] = tasks()
+  assert.equal(next.cardId,child.id)
+  assert.deepEqual(tasks(),[next])
+  reopen()
+  assert.deepEqual(tasks(),[next])
+  const activeChild = (await update(child,{assignee:lead.id,status:'working'})).data
+  assert.equal((await update(activeChild,{dependsOn:[]})).status,409)
+  assert.equal((await update(done,{status:'ready'})).status,409)
+  assert.equal((await update(done,{evidence:'Replacement'})).status,409)
+  const waiting = (await update(activeChild,{status:'ready'})).data
+  assert.equal(waiting.status,'ready')
+  assert.deepEqual(tasks(),[next])
+  const reopened = (await update(done,{status:'ready'})).data
+  assert.deepEqual(tasks(),[parentTask])
+  assert.equal((await update(waiting,{status:'working'})).status,409)
+  assert.equal((await update(reopened,{status:'blocked'})).status,200)
+  assert.deepEqual(tasks(),[])
+})
+
+test('pool graph consumes stored sources, holds, review events and verified results in the current transaction', async t => {
+  let host
+  const { workspace, send, enroll } = await setup(t, {
+    executorPool: { available: () => true },
+    cloudFactory(ctx) {
+      host = ctx
+      ctx.db.exec('CREATE TABLE card_sources(card TEXT PRIMARY KEY, repository TEXT); CREATE TABLE card_branches(card TEXT PRIMARY KEY, branch TEXT)')
+      return { state() {}, selectProject(workspace, card, source) {
+        ctx.db.prepare('INSERT OR REPLACE INTO card_sources VALUES(?,?)').run(card.id,source)
+      } }
+    }
+  })
+  const cookie = await workspace()
+  const lead = await enroll(cookie, 'Lead', 'coordinator')
+  const { workspaceId } = (await send('GET','/state',{cookie})).data
+  const headers = { 'x-cohort-id': workspaceId, 'x-dispatch-version': '1' }
+  const body = { workspaceId, mode: 'Executor Pool', generation: 0, requestId: fresh() }
+  assert.equal((await send('PATCH','/workspace',{ cookie, headers, body })).status,200)
+  const tasks = () => host.poolTasks(workspaceId)
+  const source = (await send('POST','/cards',{...lead, body: {
+    title:'Source', project:'initial', assignee:lead.id, reviewRequired:true
+  }})).data
+  const [start] = tasks()
+  const path = '/cards/'+source.id
+  const change = (card, patch) => send('PATCH',path,{...lead,body:{revision:card.revision,...patch}})
+  const updated = (await change(source,{project:'second'})).data
+  const [selected] = tasks()
+  assert.notEqual(selected.inputKey,start.inputKey)
+  host.db.exec('BEGIN IMMEDIATE')
+  host.db.prepare('INSERT INTO card_branches VALUES(?,?)').run(source.id,'stable')
+  assert.notEqual(tasks()[0].inputKey,selected.inputKey)
+  host.db.prepare('INSERT INTO card_holds VALUES(?,?)').run(source.id,Date.now())
+  assert.deepEqual(tasks(),[])
+  host.db.exec('ROLLBACK')
+  assert.deepEqual(tasks(),[selected])
+  const active = (await change(updated,{status:'working'})).data
+  assert.equal((await change(active,{project:'other'})).status,409)
+  const submitted = (await change(active,{status:'review',commit:'1000000'})).data
+  const reviewer = await enroll(cookie,'Reviewer')
+  const review = verdict => send('POST',path+'/reviews',{...reviewer,body:{revision:submitted.revision,verdict}})
+  assert.equal(tasks()[0].phase,'review')
+  assert.equal((await review('changes_requested')).status,201)
+  assert.equal(tasks()[0].phase,'rework')
+  assert.equal((await review('approved')).status,201)
+  assert.equal(tasks()[0].phase,'delivery')
+  assert.equal((await change(submitted,{title:'Different task'})).status,409)
+  assert.equal((await change(submitted,{status:'done'})).status,200)
+  const next = (await send('POST','/cards',{cookie,body:{title:'Next',dependsOn:[source.id],assignee:lead.id}})).data
+  assert.equal(tasks()[0].cardId,next.id)
+  host.db.prepare("UPDATE cards SET description='New criteria',finishedAt=NULL WHERE id=?").run(source.id)
+  assert.deepEqual(tasks(),[])
+  assert.equal((await send('PATCH','/cards/'+next.id,{cookie,body:{revision:next.revision,status:'working'}})).status,409)
+  host.db.prepare("UPDATE cards SET description='' WHERE id=?").run(source.id)
+  assert.equal(tasks()[0].cardId,next.id)
+})
+
+test('pool graph leaves Ad Hoc authorizations, transitions and side effects unchanged across upgrade', async t => {
+  let host
+  const { workspace, send, enroll, reopen, dbPath } = await setup(t, {
+    cloudFactory(ctx) { host = ctx }, executorPool: { available: () => true }
+  })
+  const cookie = await workspace()
+  const lead = await enroll(cookie, 'Planner', 'coordinator')
+  const member = await enroll(cookie, 'Maker')
+  const { workspaceId } = (await send('GET','/state',{cookie})).data
+  const replay = async title => {
+    const parent = (await send('POST','/cards',{ ...lead, body: {title, status:'done'} })).data
+    const child = (await send('POST','/cards',{ ...lead, body: {title:title+' child',dependsOn:[parent.id],assignee:member.id} })).data
+    const edit = (revision, patch, actor = lead) => send('PATCH','/cards/'+child.id,{...actor,body:{revision,...patch}})
+    const denied = await edit(1,{description:'denied'},member)
+    const start = await edit(1,{status:'working'},member)
+    const allowed = await edit(2,{description:'allowed',dependsOn:[]})
+    const done = await edit(3,{status:'done'},member)
+    const changes = host.db.prepare('SELECT revision,status,assignee FROM card_changes WHERE card=? ORDER BY id').all(child.id)
+    return [denied.status,start.status,allowed.status,done.status,changes]
+  }
+  const before = await replay('Original')
+  assert.deepEqual(before.slice(0,4), [400,200,200,200])
+  reopen(() => {
+    const db = new DatabaseSync(dbPath)
+    db.exec('DROP TABLE workspace_dispatch')
+    db.close()
+  })
+  assert.deepEqual(await replay('Later'), before)
+  assert.deepEqual(host.poolTasks(workspaceId), [])
 })
 
 test('agent identity is required on new connections and visible to the owner and agent after approval', async t => {

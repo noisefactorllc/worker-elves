@@ -2015,6 +2015,104 @@ function cardSourceLookup(db) {
   return cardId => (cardId ? (stmt.get(cardId)?.repository ?? '') : '')
 }
 
+function currentDispatch(db, workspace) {
+  return db.prepare(`SELECT mode,generation,requestId FROM workspace_dispatch
+    WHERE workspace=? ORDER BY generation DESC LIMIT 1`).get(workspace) ?? { mode: 'Ad Hoc', generation: 0 }
+}
+
+// The card revision guards a write. Only the work itself and the results it consumes identify a task.
+const poolKey = fields => hash(JSON.stringify(fields))
+function poolNode(workspace, card) {
+  const target = reviewTarget(card)
+  const result = card.commit || card.evidence ? poolKey([target.commit, target.evidenceHash]) : null
+  const state = card.review?.state
+  const parents = [...card.dependsOn].sort()
+  const objective = poolKey([workspace, card.id, card.title, target.criteriaHash, Boolean(card.reviewRequired),
+    card.program, card.repository, card.branch])
+  const complete = !card.held && card.status === 'done' && result && card.finishedAt &&
+    (!card.reviewRequired || state === 'approved') && state !== 'changes_requested'
+  let phase = null
+  if (!card.held && card.status === 'ready') phase = 'execute'
+  if (!card.held && card.status === 'review' && result) {
+    phase = state === 'approved' ? 'delivery' : state === 'changes_requested' ? 'rework' : 'review'
+  }
+  return { parents, objective, phase, result, completion: complete ? card.finishedAt : null }
+}
+
+export function projectPoolGraph(workspace, cards, previous) {
+  const nodes = new Map()
+  for (const card of cards) {
+    if (card.workspace === undefined || card.workspace === workspace) nodes.set(card.id, poolNode(workspace, card))
+  }
+  // Reuse topology across reporting and completion. A changed edge or a withdrawn or replaced
+  // output invalidates the counts, including those of transitive successors.
+  const reuse = previous?.workspace === workspace && previous.nodes.size === nodes.size && [...nodes].every(([id, node]) => {
+    const old = previous.nodes.get(id)
+    return old && old.parents.length === node.parents.length && old.parents.every((p,i) => p === node.parents[i]) &&
+      (!previous.outputs.has(id) || (old.completion === node.completion &&
+        old.objective === node.objective && old.result === node.result))
+  })
+  const successors = reuse ? previous.successors : new Map()
+  const remaining = new Map(reuse ? previous.remaining : [])
+  const outputs = new Map(reuse ? previous.outputs : [])
+  const ready = []
+  for (const [id, node] of nodes) {
+    if (!reuse) {
+      remaining.set(id, node.parents.length)
+      for (const parent of node.parents) {
+        if (!successors.has(parent)) successors.set(parent, [])
+        successors.get(parent).push(id)
+      }
+    }
+    if (!remaining.get(id) && !outputs.has(id)) ready.push(id)
+  }
+  const tasks = []
+  for (let index = 0; index < ready.length; index++) {
+    const cardId = ready[index]
+    const { parents, objective, phase, result, completion } = nodes.get(cardId)
+    const inputKey = poolKey([objective, parents.map(id => [id, outputs.get(id)])])
+    if (completion) {
+      outputs.set(cardId, poolKey([inputKey, result, completion]))
+      for (const child of successors.get(cardId) ?? []) {
+        const left = remaining.get(child) - 1
+        remaining.set(child, left)
+        if (!left) ready.push(child)
+      }
+    } else if (phase) {
+      const taskKey = poolKey([inputKey, phase, phase === 'execute' ? null : result])
+      tasks.push({ cardId, phase, inputKey, taskKey })
+    }
+  }
+  return { workspace, nodes, successors, remaining, outputs, tasks }
+}
+
+export function orderedPoolTasks(graph) {
+  return graph.tasks.toSorted((a,b) => a.cardId < b.cardId ? -1 : a.cardId > b.cardId ? 1 : 0)
+}
+
+function readPoolGraph(db, workspace, previous, roots = null) {
+  // Follow the active board into completed history, including prerequisites beyond its first page.
+  const rows = db.prepare(`WITH RECURSIVE needed(id) AS (
+    SELECT id FROM cards WHERE workspace=? AND status<>'done' AND ? IS NULL
+    UNION SELECT value FROM json_each(?)
+    UNION SELECT d.value FROM needed n JOIN cards p ON p.id=n.id, json_each(p.dependsOn) d WHERE p.workspace=?
+  ) SELECT c.*, h.card IS NOT NULL AS held FROM (
+    ${cardSelect} WHERE c.workspace=? AND c.id IN (SELECT id FROM needed)
+  ) c LEFT JOIN card_holds h ON h.card=c.id`).all(workspace, roots === null ? null : 1, JSON.stringify(roots ?? []), workspace, workspace)
+  const source = cardSourceLookup(db)
+  const branch = db.prepare("SELECT 1 FROM sqlite_master WHERE type='table' AND name='card_branches'").get()
+    ? db.prepare('SELECT branch FROM card_branches WHERE card=?') : null
+  const done = db.prepare("SELECT at FROM card_changes WHERE card=? AND status='done' ORDER BY id DESC LIMIT 1")
+  const cards = rows.map(row => {
+    const card = readCard(row)
+    if (source) card.repository = source(card.id)
+    if (branch) card.branch = branch.get(card.id)?.branch
+    if (card.status === 'done' && !card.finishedAt) card.finishedAt = done.get(card.id)?.at
+    return card
+  })
+  return projectPoolGraph(workspace, attachReviews(db, workspace, cards), previous)
+}
+
 function sameReviewScope(rowProg, rowRepo, targetProg, targetRepo) {
   if ((rowProg || targetProg) && rowProg !== targetProg) return false
   if ((rowRepo || targetRepo) && rowRepo !== targetRepo) return false
@@ -2124,8 +2222,11 @@ function changeCard(db, workspace, actor, method, id, input, url, now = Date.now
   if (actor.role === 'service') {
     check(!Object.hasOwn(input, 'evidence') && !Object.hasOwn(input, 'commit'), 403, 'Only agents or the owner can edit commit or reported results')
   }
+  const pool = currentDispatch(db, workspace).mode === 'Executor Pool'
+  if (pool) check(db.isTransaction, 500, 'A transaction is required')
   if (method === 'DELETE') {
     check(actor.role !== 'service', 403, 'Only the owner or coordinator can delete cards')
+    if (pool) check(existing.status !== 'working', 409, 'Reconcile the active assignment before deleting this card')
     check(url.searchParams.get('revision') === String(existing.revision), 409, 'Reload this card before deleting')
     check(!dependents().length, 409, 'Another card depends on this one')
     db.prepare('DELETE FROM cards WHERE workspace=? AND id=?').run(workspace, id)
@@ -2311,21 +2412,53 @@ function changeCard(db, workspace, actor, method, id, input, url, now = Date.now
     new Set(card.dependsOn).size === card.dependsOn.length && card.dependsOn.every(key => typeof key === 'string'),
     400, 'Invalid dependencies')
 
+  if (pool && existing) {
+    const inputChanged = existing.title !== card.title || existing.description !== card.description ||
+      Boolean(existing.reviewRequired) !== reviewRequired ||
+      JSON.stringify(existing.dependsOn.toSorted()) !== JSON.stringify(card.dependsOn.toSorted())
+    if (existing.status === 'working') {
+      check(!inputChanged && (card.status !== 'working' || card.assignee === existing.assignee),
+        409, 'Reconcile the active assignment before changing its inputs or worker')
+    }
+    if (existing.status === 'review' && needsDependencies(card.status)) {
+      check(!inputChanged, 409, 'Reconcile the review before changing its inputs')
+    }
+    if (existing.status === 'done' && card.status === 'done') {
+      check(!inputChanged && existing.commit === card.commit && (card.commit || existing.evidence === card.evidence),
+        409, 'Reopen this card before changing its inputs or completed result')
+    }
+  }
   const dependency = db.prepare('SELECT status,dependsOn FROM cards WHERE workspace=? AND id=?')
   const pending = [...card.dependsOn]
   const seen = new Map()
   const checkCycle = patch && Object.hasOwn(input, 'dependsOn')
+  const via = pool ? new Map(pending.map(key => [key, card.id])) : null
   while (pending.length) {
     const key = pending.pop()
+    if (pool && key === card.id) {
+      const path = [key]
+      do { path.push(via.get(path.at(-1))) } while (path.at(-1) !== card.id)
+      throw new Problem(409, 'Dependency cycle: ' + path.reverse().join(' → '))
+    }
     check(key !== id, 409, 'A card cannot depend on itself')
     if (seen.has(key)) continue
     const parent = dependency.get(workspace, key)
+    if (pool && !parent) throw new Problem(400, 'Unknown dependency: ' + via.get(key) + ' → ' + key.slice(0,64))
     check(parent, 400, 'Invalid dependencies')
     seen.set(key, parent.status)
-    if (checkCycle) pending.push(...JSON.parse(parent.dependsOn))
+    if (checkCycle) {
+      for (const next of JSON.parse(parent.dependsOn)) {
+        if (pool && !via.has(next)) via.set(next, key)
+        pending.push(next)
+      }
+    }
   }
   if (needsDependencies(card.status)) {
     check(card.dependsOn.every(key => seen.get(key) === 'done'), 409, 'Finish dependencies first')
+    if (pool && card.dependsOn.length) {
+      const { outputs } = readPoolGraph(db, workspace, null, card.dependsOn)
+      check(card.dependsOn.every(key => outputs.has(key)), 409, 'Verify dependency results first')
+    }
   }
   if (existing?.status === 'done' && card.status !== 'done') {
     check(!dependents().some(c => needsDependencies(c.status)), 409, 'Reopen dependent cards first')
@@ -3712,7 +3845,7 @@ export function createApi({ dbPath, origin, basePath, trustProxy = false, client
         }
       }
       db.exec('COMMIT')
-      for (const id of expiredIds) { wakeWorkspace(id); watchEpochs.delete(id); adviceCache.delete(id); autoAssignCache.delete(id) }
+      for (const id of expiredIds) { wakeWorkspace(id); poolGraphs.delete(id); watchEpochs.delete(id); adviceCache.delete(id); autoAssignCache.delete(id) }
       nextFlush = now + minute
     } catch (error) {
       if (db.isTransaction) db.exec('ROLLBACK')
@@ -4855,8 +4988,25 @@ export function createApi({ dbPath, origin, basePath, trustProxy = false, client
     check(!result?.error && (reply.status ?? 200) < 400,409,'Coordinator action unavailable')
     return result
   }
+  const poolGraphs = new Map()
+  function poolTasks(workspace) {
+    // Host calls from outside a write transaction still need one snapshot for cards and reviews.
+    const standalone = !db.isTransaction
+    if (standalone) db.exec('BEGIN')
+    try {
+      if (currentDispatch(db, workspace).mode !== 'Executor Pool') {
+        poolGraphs.delete(workspace)
+        return []
+      }
+      const graph = readPoolGraph(db, workspace, poolGraphs.get(workspace))
+      poolGraphs.set(workspace, graph)
+      return orderedPoolTasks(graph)
+    } finally {
+      if (standalone) db.exec('ROLLBACK')
+    }
+  }
   const cloud = cloudFactory?.({
-    pendingWork, alertPendingWork, idleMonitorDeadline,
+    pendingWork, poolTasks, alertPendingWork, idleMonitorDeadline,
     workshopSkills, handoff, coordinatorAction, openWork:(workspace,id)=>openPullCards(db,workspace,id,64),
     db, root: origin + basePath, maintain, changeCard: cloudChangeCard, setRotation, notify, postServiceMessage,
     workspaceLimits: { active: maxWorkspaces, pending: maxPending },
@@ -5281,10 +5431,8 @@ export function createApi({ dbPath, origin, basePath, trustProxy = false, client
     const ownerActor = { id: 'owner', role: 'owner' }
     // A client can negotiate the protocol, but only the host can supply a pool.
     const supportsDispatch = id => req.headers['x-dispatch-version'] === '1' && executorPool?.available(id) === true
-    const currentDispatch = id => query(`SELECT mode,generation,requestId FROM workspace_dispatch
-      WHERE workspace=? ORDER BY generation DESC LIMIT 1`, id) ?? { mode: 'Ad Hoc', generation: 0 }
     function dispatchState(id, actor) {
-      const { mode, generation } = currentDispatch(id)
+      const { mode, generation } = currentDispatch(db, id)
       if (!supportsDispatch(id)) return { mode, generation, version: null }
       const attempt = mode === 'Executor Pool' && actor.role !== 'owner'
         ? dispatchAttempt(executorPool.attempt?.(id, actor.id, generation), actor.id, generation)
@@ -6173,7 +6321,7 @@ export function createApi({ dbPath, origin, basePath, trustProxy = false, client
         check(Number.isSafeInteger(generation) && generation >= 0 && generation < Number.MAX_SAFE_INTEGER, 400, 'Invalid generation')
         check(typeof requestId === 'string' && /^[A-Za-z0-9_-]{8,64}$/.test(requestId), 400, 'Supply a valid requestId')
         check(supportsDispatch(workspace), 409, 'Dispatch changes unavailable')
-        const current = currentDispatch(workspace)
+        const current = currentDispatch(db, workspace)
         if (requestId === current.requestId && generation + 1 === current.generation && mode === current.mode) {
           return { mode, generation: current.generation }
         }
@@ -6571,6 +6719,9 @@ export function createApi({ dbPath, origin, basePath, trustProxy = false, client
         }
       }
       const attach = leader && method !== 'DELETE' && cloud?.selectProject && Object.hasOwn(cardInput, 'project')
+      if (attach && needsDependencies(prior?.status) && currentDispatch(db, workspace).mode === 'Executor Pool') {
+        throw new Problem(409, 'Reconcile the assignment or reopen the card before changing its source')
+      }
       const { project, ...rest } = cardInput
       const delegated = post && actor.role === 'member' && cloud?.coordinator?.consumeRequest?.(workspace,actor.id)
       if (actor.role === 'member' && method === 'PATCH' && cardInput?.status === 'working' && prior && prior.assignee !== actor.id) {
@@ -7152,6 +7303,7 @@ export function createApi({ dbPath, origin, basePath, trustProxy = false, client
       for (const ws of wakes) wakeWorkspace(ws)
       if (reply.deletedWorkspace) {
         watchEpochs.delete(reply.deletedWorkspace)
+        poolGraphs.delete(reply.deletedWorkspace)
         adviceCache.delete(reply.deletedWorkspace)
         autoAssignCache.delete(reply.deletedWorkspace)
       }
@@ -7214,6 +7366,8 @@ export function createApi({ dbPath, origin, basePath, trustProxy = false, client
         LEFT JOIN watch_change_cursors c ON c.workspace=ch.workspace
         WHERE w.expires>? AND ch.status IS NOT NULL AND ch.id>coalesce(c.lastChangeId,0)`).all(bootNow)
       for (const { workspace } of pendingWorkspaces) reconcileDependencyWatchEvents(workspace, bootNow)
+      for (const { workspace } of db.prepare(`SELECT DISTINCT workspace FROM workspace_dispatch
+          WHERE mode='Executor Pool'`).all()) poolTasks(workspace)
       db.exec('COMMIT')
     } catch (error) {
       if (db.isTransaction) db.exec('ROLLBACK')
