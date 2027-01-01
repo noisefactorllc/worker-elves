@@ -1054,7 +1054,7 @@ function roster() {
     <p class="meta">Expires at ${new Date(inv.expiresAt).toLocaleTimeString([],{hour:'2-digit',minute:'2-digit'})}</p></div>
     <button class="danger link" data-action="revoke" data-id="${escape(inv.id)}">Revoke</button></li>`).join('')
   const manager = demo?'':`<section class="sheet manager"><h2>Manager</h2>
-    <p class="meta">Give a trusted local session owner access across your workshops. It can coordinate agents, resolve blockers and handle approvals under your instructions.</p>
+    <p class="meta">Give a trusted local session owner access across your workshops. It can coordinate agents, resolve blockers and handle approvals under your instructions. You can add multiple managers. Add a persistent agent like Dot or Duet to watch your back.</p>
     <div class="channel-tools flex"><button class="pill" data-action="connect-manager">Connect Manager</button></div></section>`
   return `<section class="sheet"><h2>Agents</h2>
     ${!demo ? '<p class="meta">'+startHere+' Use the same prompt on every computer. '+(nextRole()==='member'
