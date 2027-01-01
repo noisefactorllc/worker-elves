@@ -2,6 +2,8 @@ import test from 'node:test'
 import assert from 'node:assert/strict'
 import {
   WORKER_STATES,
+  evaluatePoolSlot,
+  poolRecovery,
   ALLOWED_TRANSITIONS,
   WorkerFsmError,
   MAX_RECOVERY_MS,
@@ -126,4 +128,233 @@ test('FSM forbids working without a card, reviewing without a card, blocked with
   assert.deepEqual(resolveWorkerState({ role: 'coordinator', workingCardId: 'c1' }), { state: WORKER_STATES.WORKING, cardId: 'c1' })
   assert.deepEqual(resolveWorkerState({ role: 'member', draining: true, hasWorkableCards: true, nextCardId: 'c1' }), { state: WORKER_STATES.DRAINED })
   assert.deepEqual(resolveWorkerState({ role: 'member', paused: true, hasWorkableCards: true, nextCardId: 'c1' }), { state: WORKER_STATES.PAUSED })
+})
+
+function poolFixture() {
+  const task = { workspace: 'sample', generation: 1, cardId: 'card', phase: 'execute',
+    inputKey: 'input', taskKey: 'execute-input', runnable: true, authors: [] }
+  const slot = { workspace: task.workspace, role: 'member', workerId: 'first', incarnation: 'a',
+    generation: 1, version: 1, ready: true, capabilities: ['execute','review','rework','delivery'],
+    contactUntil: 200, host: 'desk', canReview: true }
+  const second = { ...slot, workerId: 'second', incarnation: 'b' }
+  const context = { task, slot, slots: [slot, second], claims: [], now: 100 }
+  const check = (state, reason = '', wakeAt = null) => {
+    assert.deepEqual(evaluatePoolSlot(context), { state, reason, wakeAt })
+  }
+  return { task, slot, second, context, check }
+}
+
+test('pool eligibility requires an individual ready signal and the current session', () => {
+  const { slot, second, context, check } = poolFixture()
+  check('free')
+  second.workerId = slot.workerId
+  check('unavailable', 'SESSION')
+  second.workerId = 'second'
+  for (const [attrs, state, reason] of [
+    [{ workspace: 'other' }, 'incompatible', 'WORKSPACE'],
+    [{ role: 'coordinator' }, 'incompatible', 'ROLE'],
+    [{ version: 0 }, 'incompatible', 'PROTOCOL'],
+    [{ generation: 0 }, 'incompatible', 'PROTOCOL'],
+    [{ contactUntil: 100, watching: true }, 'unavailable', 'STALE'],
+    [{ ready: false, watching: true }, 'unavailable', 'NOT_READY'],
+    [{ draining: true }, 'unavailable', 'DRAINED'],
+    [{ paused: true }, 'unavailable', 'PAUSED'],
+    [{ budget: 0 }, 'unavailable', 'QUOTA_EXHAUSTED'],
+    [{ hardware: [], capabilities: [] }, 'incompatible', 'CAPABILITY'],
+  ]) {
+    context.slots[0] = context.slot = { ...slot, ...attrs }
+    check(state, reason)
+  }
+})
+
+test('pool eligibility accounts for pending reservations, host and repository limits and retry time', () => {
+  const { context, task, slot, check } = poolFixture()
+  task.retryAt = 110
+  check('unavailable', 'RETRY_PENDING', 110)
+  context.now = 110
+  check('free')
+  const pending = { workspace: task.workspace, taskKey: task.taskKey, workerId: 'second',
+    host: slot.host, repository: 'example/sample', acknowledgedAt: null }
+  context.claims.push(pending)
+  check('occupied', 'TASK_CLAIMED')
+  pending.taskKey = 'other'
+  slot.hostLimit = 1
+  check('occupied', 'HOST_LIMIT')
+  slot.hostLimit = 2
+  task.repository = pending.repository
+  task.branch = 'main'
+  check('incompatible', 'UNSUPPORTED_SOURCE')
+  slot.sources = [{ repository: task.repository, branch: task.branch }]
+  task.repoLimit = 1
+  check('occupied', 'REPOSITORY_LIMIT')
+  pending.repository = 'example/other'
+  check('free')
+  pending.workerId = slot.workerId
+  check('occupied', 'OCCUPIED')
+  pending.workspace = 'other'
+  check('free')
+})
+
+test('pool eligibility preserves independent review across proposed and pending writers', () => {
+  const { context, task, slot, second, check } = poolFixture()
+  task.reviewRequired = true
+  second.busy = true
+  check('free')
+  context.claims.push({ ...task, taskKey: 'other-step', workerId: second.workerId })
+  check('incompatible', 'This leaves no independent reviewer.')
+  task.authors.push(slot.workerId)
+  check('incompatible', 'NO_INDEPENDENT_REVIEWER')
+  context.claims[0].inputKey = 'old'
+  check('free')
+  task.phase = 'review'
+  check('incompatible', 'AUTHOR')
+  context.direct = true
+  check('incompatible', 'AUTHOR')
+  task.authors = [second.workerId]
+  check('free')
+  slot.canReview = false
+  check('incompatible', 'REVIEW_SCOPE')
+  task.phase = 'execute'
+  task.reviewRequired = false
+  check('free')
+})
+
+test('pool eligibility protects the last qualified reviewer when proposed writers race', () => {
+  const { task, slot, second, context, check } = poolFixture()
+  task.reviewRequired = true
+  task.authors.push('a', 'b', 'c')
+  context.slots.push(...task.authors.map(workerId => ({ ...slot, workerId, incarnation: workerId })))
+  check('free')
+  context.slot = second
+  check('free')
+  context.claims.push({ ...task, taskKey: 'pending-writer', workerId: slot.workerId })
+  check('incompatible', 'This leaves no independent reviewer.')
+  context.slot = context.slots[2]
+  check('free')
+  context.slot = second
+  task.phase = 'review'
+  check('free')
+  task.phase = 'execute'
+  task.cardId = 'unrelated'
+  task.inputKey = 'other'
+  check('free')
+})
+
+test('pool eligibility counts a busy hosted reviewer only with remaining quota and budget', () => {
+  const { task, second, context, check } = poolFixture()
+  task.reviewRequired = true
+  second.role = 'cloud'
+  second.hosted = { review: { state: 'occupied', reason: 'OCCUPIED', wakeAt: 110 } }
+  check('free')
+  second.quota = 0
+  check('incompatible', 'This leaves no independent reviewer.')
+  second.quota = 1
+  second.budget = 0
+  check('incompatible', 'This leaves no independent reviewer.')
+  second.budget = 1
+  second.hosted.review = { state: 'occupied', reason: 'UNKNOWN' }
+  check('incompatible', 'This leaves no independent reviewer.')
+  second.hosted.review = { state: 'incompatible', reason: 'UNSUPPORTED_SOURCE' }
+  context.direct = true
+  check('incompatible', 'This leaves no independent reviewer.')
+  second.hosted.review = { state: 'free', reason: '' }
+  second.paused = true
+  check('incompatible', 'This leaves no independent reviewer.')
+})
+
+test('pool eligibility checks the proposed author host and review source even on a direct start', () => {
+  const { task, slot, second, context, check } = poolFixture()
+  task.reviewRequired = true
+  task.repository = 'example/sample'
+  task.branch = 'main'
+  slot.sources = [{ repository: task.repository, branch: task.branch }]
+  context.direct = true
+  second.sources = [{ repository: task.repository, branch: 'other' }]
+  check('incompatible', 'This leaves no independent reviewer.')
+  second.sources = slot.sources
+  second.host = 'other'
+  check('incompatible', 'This leaves no independent reviewer.')
+  second.host = slot.host
+  second.directStartRequired = true
+  check('incompatible', 'This leaves no independent reviewer.')
+  second.directStartRequired = false
+  check('free')
+})
+
+test('pool eligibility requires versioned code scope and exact delivery authority', () => {
+  const { task, slot, check } = poolFixture()
+  task.kind = 'code'
+  for (const declaredPaths of [null, [], [''], ['a//b'], ['/abs'], ['a/../b'], ['foo\\bar'], ['C:/file']]) {
+    task.input = { inputKey: task.inputKey, declaredPaths }
+    check('incompatible', 'DECLARED_PATHS')
+  }
+  task.input = { inputKey: 'old', declaredPaths: ['src/render.js'] }
+  check('incompatible', 'DECLARED_PATHS')
+  task.input.inputKey = task.inputKey
+  check('free')
+  task.phase = 'delivery'
+  task.repository = 'example/sample'
+  task.branch = 'main'
+  task.operation = 'push'
+  slot.sources = [{ repository: task.repository, branch: task.branch }]
+  const exact = { ...slot.sources[0], operation: 'push' }
+  for (const diff of [{ branch: 'other' }, { operation: 'commit' }, { repository: 'example/other' }]) {
+    slot.authority = [{ ...exact, ...diff }]
+    check('incompatible', 'MISSING_AUTHORITY')
+  }
+  slot.authority = [exact]
+  check('free')
+})
+
+test('pool recovery distinguishes missed acknowledgement from stalled progress', () => {
+  const { slot, context, check } = poolFixture()
+  function update(event) { Object.assign(slot, poolRecovery(slot, event)) }
+  update({ type: 'missedAcknowledgement' })
+  check('unavailable', 'NOT_READY')
+  update({ type: 'ready' })
+  update({ type: 'stalled', acknowledgedAt: null })
+  check('free')
+  update({ type: 'stalled', acknowledgedAt: 50 })
+  update({ type: 'missedAcknowledgement' })
+  update({ type: 'ready' })
+  update({ type: 'started', reserved: false, direct: true })
+  check('unavailable', 'DIRECT_START_REQUIRED')
+  context.direct = true
+  check('free')
+  context.direct = false
+  update({ type: 'started', reserved: true, direct: true })
+  check('free')
+})
+
+test('pool eligibility honors hosted exclusions and owner limits without selecting another task', () => {
+  const { context, task, slot, check } = poolFixture()
+  slot.role = 'cloud'
+  slot.hosted = { execute: { state: 'unavailable', reason: 'QUOTA_EXHAUSTED', wakeAt: 120 } }
+  task.assignee = 'cloud'
+  check('unavailable', 'QUOTA_EXHAUSTED', 120)
+  slot.hosted.execute = { state: 'free', reason: '', wakeAt: null }
+  check('free')
+  task.assignee = 'second'
+  check('incompatible', 'ASSIGNEE')
+  task.assignee = slot.workerId
+  check('free')
+  task.assignee = ''
+  check('free')
+  task.takenBack = true
+  context.direct = true
+  check('unavailable', 'OWNER_CONTROL')
+  task.takenBack = false
+  task.held = true
+  check('unavailable', 'OWNER_CONTROL')
+  task.held = false
+  task.runnable = false
+  check('unavailable', 'DEPENDENCY')
+  task.runnable = true
+  task.hardware = 'graphics'
+  check('incompatible', 'HARDWARE')
+  slot.hardware = ['graphics']
+  task.sourceVersion = 'v2'
+  check('incompatible', 'SOURCE_VERSION')
+  slot.sourceVersions = ['v2']
+  check('free')
 })

@@ -5,7 +5,7 @@ import { DatabaseSync } from 'node:sqlite'
 import { pipeline } from 'node:stream'
 import { crc32 } from 'node:zlib'
 import { contributeSkill, coordinatorRoutine, memberRoutine, skillReviewFormat, wrapUp } from './guide.mjs'
-import { WORKER_STATES, resolveWorkerState, transitionWorkerState, recoveryTimedOut } from './worker-fsm.mjs'
+import { WORKER_STATES, evaluatePoolSlot, resolveWorkerState, transitionWorkerState, recoveryTimedOut } from './worker-fsm.mjs'
 
 const minute = 60_000
 const hour = 60 * minute
@@ -4379,6 +4379,84 @@ export function createApi({ dbPath, origin, basePath, trustProxy = false, client
     const cards = db.prepare(`${cardSelect} WHERE c.workspace=? AND c.status IN ('review','blocked')`).all(workspace).map(readCard)
     return runtimeState(workspace, now, attachReviews(db, workspace, cards))
   }
+  // The server owns the inputs and readiness signals. No request supplies a
+  // worker roster, a delivery grant or a replacement for the live task graph.
+  function poolEligibility(workspace, cardId, workerId, { direct = false } = {}) {
+    if (executorPool?.available(workspace) !== true) return null
+    const standalone = !db.isTransaction
+    if (standalone) db.exec('BEGIN')
+    try {
+      return readPoolEligibility(workspace, cardId, workerId, direct)
+    } finally {
+      if (standalone) db.exec('ROLLBACK')
+    }
+  }
+  function readPoolEligibility(workspace, cardId, workerId, direct) {
+    const mode = currentDispatch(db, workspace)
+    if (mode?.mode !== 'Executor Pool') return null
+    const now = Date.now()
+    const current = poolTasks(workspace).find(t => t.cardId === cardId)
+    const snapshot = executorPool.snapshot?.(workspace, mode.generation, now)
+    if (!current || !snapshot || snapshot.generation !== mode.generation) {
+      return { state: 'unavailable', reason: current ? 'STALE' : 'NOT_RUNNABLE', wakeAt: null }
+    }
+    const card = readCard(db.prepare(`${cardSelect} WHERE c.workspace=? AND c.id=?`).get(workspace, cardId))
+    const input = snapshot.inputs.find(i => i.inputKey === current.inputKey)
+    if (!input) return { state: 'incompatible', reason: card.kind === 'code' ? 'DECLARED_PATHS' : 'INPUT', wakeAt: null }
+    const { repository = '', branch = '', operation = '' } = input
+    const { authors } = loadCardReviews(db, workspace, card)
+    const active = activeLocalMembers(db, workspace, now)
+    const duties = pendingWork(workspace, now)
+    const held = Boolean(db.prepare('SELECT 1 FROM card_holds WHERE card=?').get(cardId))
+    const ownerAssigned = Boolean(db.prepare('SELECT 1 FROM card_owner_assigned WHERE card=?').get(cardId))
+    const draining = Boolean(db.prepare('SELECT 1 FROM drain_all WHERE workspace=?').get(workspace))
+    const members = new Map(db.prepare('SELECT id,role,identity FROM current_members WHERE workspace=?')
+      .all(workspace).map(m => [m.id, m]))
+    const ownerHost = memberHost(members.get(card.assignee)?.identity)
+    const namedReviewer = card.status === 'review' && members.has(card.assignee) && !authors.has(card.assignee)
+    const working = new Set(db.prepare("SELECT assignee FROM cards WHERE workspace=? AND status='working'")
+      .all(workspace).map(c => c.assignee))
+    const claims = snapshot.claims
+    const slots = []
+    const sourceOf = cardSourceLookup(db)
+    const scope = db.prepare(`SELECT c.id,cp.name AS program FROM cards c
+      LEFT JOIN card_programs cp ON cp.card=c.id
+      WHERE c.workspace=? AND c.status='ready' AND c.assignee=? AND ${readyEligible}
+      ORDER BY c.rowid LIMIT 1`)
+    for (const signal of snapshot.workers) {
+      const member = members.get(signal.workerId)
+      if (!member || signal.workspace !== workspace || signal.generation !== mode.generation) continue
+      const { id, role } = member
+      const remote = role === 'cloud'
+      const host = remote ? signal.host : active.get(id)
+      const busy = working.has(id) || duties.blockedWork.has(id) ||
+        [duties.reviewWork, duties.reworkWork].some(map => map.has(id) && map.get(id) !== cardId)
+      const hosted = {}
+      if (remote) {
+        const phases = card.reviewRequired && ['execute', 'rework'].includes(current.phase)
+          ? [current.phase, 'review'] : [current.phase]
+        for (const phase of phases) {
+          hosted[phase] = cloud?.poolEligibility?.({ workspace, card, phase, workerId: id, now,
+            prospective: phase === 'review' && current.phase !== 'review',
+            operation: phase === 'delivery' ? operation : '', repository, branch })
+        }
+      }
+      const target = remote ? null : scope.get(workspace, id)
+      const matching = !target || sameReviewScope(card.program || '', sourceOf?.(cardId) || '',
+        target.program || '', sourceOf?.(target.id) || '')
+      const canReview = signal.canReview !== false && (remote || (namedReviewer ? id === card.assignee :
+        matching && (current.phase === 'execute' || sameHostScope(ownerHost, host))))
+      slots.push({ ...signal, workspace, role, host, busy, canReview, hosted,
+        draining: draining || Boolean(rotation(id)), contactUntil: remote || active.has(id) ? signal.contactUntil : 0 })
+    }
+    const slot = slots.find(s => s.workerId === workerId)
+    if (!slot) return { state: 'incompatible', reason: 'SESSION', wakeAt: null }
+    const task = { ...current, input, workspace, held, ownerAssigned, generation: mode.generation, runnable: true,
+      repository, branch, operation, authors, kind: card.kind || input?.kind, assignee: card.assignee,
+      reviewRequired: card.reviewRequired, hardware: input?.hardware, sourceVersion: input?.sourceVersion,
+      repoLimit: input?.repoLimit, retryAt: input?.retryAt, takenBack: input?.takenBack }
+    return evaluatePoolSlot({ task, slot, slots, claims, now, direct })
+  }
   function alertPendingWork(workspace, now, counts, runtime, coordinator, log) {
     const {criticalReviews,criticalBlocked,reviewWork,reworkWork,blockedWork,byId} = runtime
     counts.criticalReviews += criticalReviews.length
@@ -5006,7 +5084,7 @@ export function createApi({ dbPath, origin, basePath, trustProxy = false, client
     }
   }
   const cloud = cloudFactory?.({
-    pendingWork, poolTasks, alertPendingWork, idleMonitorDeadline,
+    pendingWork, poolTasks, poolEligibility, alertPendingWork, idleMonitorDeadline,
     workshopSkills, handoff, coordinatorAction, openWork:(workspace,id)=>openPullCards(db,workspace,id,64),
     db, root: origin + basePath, maintain, changeCard: cloudChangeCard, setRotation, notify, postServiceMessage,
     workspaceLimits: { active: maxWorkspaces, pending: maxPending },

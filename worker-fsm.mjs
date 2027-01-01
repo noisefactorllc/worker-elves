@@ -252,3 +252,109 @@ export function transitionWorkerState(fromState, ctx = {}, { requestedState = nu
   }
   return next
 }
+
+// The dispatcher supplies one server snapshot to selection and claim validation.
+// A lost acknowledgement invalidates the readiness signal, not the recovery history.
+export function poolRecovery(previous, event) {
+  if (event.type === 'missedAcknowledgement') return { ...previous, ready: false }
+  if (event.type === 'ready') return { ...previous, ready: true }
+  if (event.type === 'stalled' && event.acknowledgedAt > 0) return { ...previous, directStartRequired: true }
+  if (event.type === 'started' && event.reserved === true && event.direct === true) {
+    return { ...previous, directStartRequired: false }
+  }
+  return previous
+}
+
+function poolResult(state, reason, wakeAt = null) {
+  return { state, reason, wakeAt }
+}
+
+function validPoolPaths(scope, inputKey) {
+  return scope?.inputKey === inputKey && Array.isArray(scope.declaredPaths) && scope.declaredPaths.length > 0 &&
+    scope.declaredPaths.every(path => typeof path === 'string' && path.trim() === path &&
+      !/[\\:\x00-\x1f]/.test(path) && path.split('/').every(part => part && part !== '.' && part !== '..'))
+}
+
+const incompatible = reason => poolResult('incompatible', reason)
+const unavailable = (reason, at) => poolResult('unavailable', reason, at)
+const occupied = (reason, at) => poolResult('occupied', reason, at)
+
+// Count pending reservations until the server releases them. Passing a deadline
+// alone cannot prove that a previous writer has stopped.
+function slotAvailability(task, slot, slots, claims, now, direct) {
+  if (task.workspace !== slot.workspace) return incompatible('WORKSPACE')
+  if (!['member', 'cloud'].includes(slot.role)) return incompatible('ROLE')
+  if (slot.version !== 1 || slot.generation !== task.generation) return incompatible('PROTOCOL')
+  if (!slot.incarnation || !slot.workerId || slots.filter(other => other.workspace === task.workspace &&
+      other.workerId === slot.workerId).length !== 1) return unavailable('SESSION')
+  if (slot.draining || slot.paused) return unavailable(slot.draining ? 'DRAINED' : 'PAUSED')
+  if (!Number.isSafeInteger(slot.contactUntil) || slot.contactUntil <= now) return unavailable('STALE')
+  if (slot.busy || claims.some(c => c.workerId === slot.workerId)) return occupied('OCCUPIED')
+  if (slot.ready !== true) return unavailable('NOT_READY')
+  if (slot.directStartRequired && !direct) return unavailable('DIRECT_START_REQUIRED')
+  if (!slot.capabilities?.includes(task.phase)) return incompatible('CAPABILITY')
+  if (task.hardware && !slot.hardware?.includes(task.hardware)) return incompatible('HARDWARE')
+  if (task.sourceVersion && !slot.sourceVersions?.includes(task.sourceVersion)) return incompatible('SOURCE_VERSION')
+  if (task.repository && !slot.sources?.some(s => s.repository === task.repository &&
+      s.branch === task.branch)) return incompatible('UNSUPPORTED_SOURCE')
+  if (task.phase === 'delivery' && (!task.repository || !task.branch || !task.operation ||
+      !slot.authority?.some(a => a.repository === task.repository && a.branch === task.branch &&
+        a.operation === task.operation))) return incompatible('MISSING_AUTHORITY')
+  if (slot.budget <= 0 || slot.quota <= 0) return unavailable('QUOTA_EXHAUSTED', slot.refillAt > now ? slot.refillAt : null)
+  if (slot.role === 'cloud') {
+    const result = slot.hosted?.[task.phase]
+    if (!result || !['free', 'occupied', 'incompatible', 'unavailable'].includes(result.state)) return unavailable('UNAVAILABLE')
+    if (result.state !== 'free') return result
+  }
+  if (slot.hostLimit != null && (!slot.host || claims.filter(c => c.host === slot.host).length >= slot.hostLimit)) {
+    return occupied('HOST_LIMIT')
+  }
+  if (task.repoLimit != null && claims.filter(c => c.repository === task.repository).length >= task.repoLimit) {
+    return occupied('REPOSITORY_LIMIT')
+  }
+  return poolResult('free', '')
+}
+
+// Pending writers count even before they acknowledge their assignments. A busy
+// independent reviewer can finish unrelated work before this result is ready.
+export function evaluatePoolSlot({ task, slot, slots, claims, now, direct = false }) {
+  if (!task || !slot || !Number.isSafeInteger(now) || !task.inputKey || !task.taskKey ||
+      !task.workspace || !Array.isArray(slots) || !slots.includes(slot)) return incompatible('INVALID_SNAPSHOT')
+  if (!['execute', 'review', 'rework', 'delivery'].includes(task.phase)) return incompatible('PHASE')
+  const active = claims.filter(c => c.workspace === task.workspace)
+  if (!task.runnable) return unavailable('DEPENDENCY')
+  if (task.held || task.takenBack || (task.ownerAssigned && !task.assignee)) return unavailable('OWNER_CONTROL')
+  if (task.kind === 'code' && !validPoolPaths(task.input, task.inputKey)) return incompatible('DECLARED_PATHS')
+  if (task.retryAt > now) return unavailable('RETRY_PENDING', task.retryAt)
+  if (task.phase === 'execute' || task.phase === 'rework') {
+    if (task.assignee === 'cloud' ? slot.role !== 'cloud' : task.assignee && task.assignee !== slot.workerId) {
+      return incompatible('ASSIGNEE')
+    }
+  }
+  if (active.some(c => c.taskKey === task.taskKey)) return occupied('TASK_CLAIMED')
+  const result = slotAvailability(task, slot, slots, active, now, direct)
+  if (result.state !== 'free') return result
+  const authors = new Set(task.authors)
+  for (const c of active) {
+    if (c.cardId === task.cardId && c.inputKey === task.inputKey &&
+        (c.phase === 'execute' || c.phase === 'rework')) authors.add(c.workerId)
+  }
+  if (task.phase === 'review') {
+    if (authors.has(slot.workerId)) return incompatible('AUTHOR')
+    if (!slot.canReview) return incompatible('REVIEW_SCOPE')
+  } else if (task.reviewRequired && ['execute', 'rework'].includes(task.phase)) {
+    const review = { ...task, phase: 'review' }
+    const qualified = slots.filter(other => {
+      if (!other.canReview || authors.has(other.workerId)) return false
+      if (slot.role === 'member' && other.role === 'member' && (!slot.host || slot.host !== other.host)) return false
+      const future = slotAvailability(review, { ...other, busy: false }, slots, [], now, false)
+      return future.state === 'free' || (future.state === 'occupied' &&
+        other.role === 'cloud' && ['OCCUPIED', 'PACK_FULL'].includes(future.reason))
+    })
+    if (!qualified.length) return incompatible('NO_INDEPENDENT_REVIEWER')
+    if (!qualified.some(other => other.workerId !== slot.workerId)) {
+      return incompatible('This leaves no independent reviewer.')
+    }
+  }
+  return result
+}

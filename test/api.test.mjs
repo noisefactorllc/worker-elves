@@ -11996,3 +11996,43 @@ test('Worker FSM makes idle unreachable while workable cards remain and auto-gra
   assert.equal(finished.status, 200)
   assert.deepEqual(await fsmOf(worker.id), { id: worker.id, state: 'idle' })
 })
+
+test('pool snapshot shares the live assignment checks without enabling dispatch', async t => {
+  let host, snapshot
+  const { workspace, send, enroll } = await setup(t, {
+    cloudFactory: api => { host = api },
+    executorPool: { available: () => true, snapshot: () => snapshot },
+  })
+  const cookie = await workspace()
+  const lead = await enroll(cookie, 'Lead', 'coordinator')
+  const worker = await enroll(cookie, 'Writer')
+  const card = (await send('POST', '/cards', { ...lead, body: { title: 'Task', assignee: worker.id } })).data
+  const { workspaceId } = (await send('GET', '/state', { cookie })).data
+  const eligibility = () => host.poolEligibility(workspaceId, card.id, worker.id)
+  assert.equal(eligibility(), null)
+  const headers = { 'x-dispatch-version': '1', 'x-cohort-id': workspaceId }
+  const body = { workspaceId, mode: 'Executor Pool', generation: 0, requestId: fresh() }
+  assert.equal((await send('PATCH', '/workspace', { cookie, headers, body })).status, 200)
+  const now = Date.now()
+  const signal = { workspace: workspaceId, workerId: worker.id, incarnation: 'session', version: 1, generation: 1,
+    ready: true, contactUntil: now + 60000, capabilities: ['execute'] }
+  snapshot = { generation: 1, workers: [signal], claims: [], inputs: [] }
+  const task = host.poolTasks(workspaceId).find(t => t.cardId === card.id)
+  assert.equal(task.phase, 'execute')
+  snapshot.inputs.push({ inputKey: task.inputKey })
+  const expected = { state: 'free', reason: '', wakeAt: null }
+  assert.deepEqual(eligibility(), expected)
+  assert.deepEqual(host.poolEligibility(workspaceId, card.id, worker.id, { direct: true }), expected)
+  snapshot.claims.push({ ...task, workspace: workspaceId, workerId: worker.id })
+  assert.equal(eligibility().state, 'occupied')
+  snapshot.claims.length = 0
+  signal.paused = true
+  assert.equal(eligibility().reason, 'PAUSED')
+  signal.paused = false
+  signal.ready = false
+  await send('GET', '/state', worker)
+  assert.equal(eligibility().reason, 'NOT_READY')
+  assert.equal(host.poolEligibility(workspaceId, card.id, fresh()).state, 'incompatible')
+  assert.equal(host.poolEligibility(fresh(), card.id, worker.id), null)
+  assert.equal((await send('GET', '/cards/' + card.id, lead)).data.status, 'ready')
+})
