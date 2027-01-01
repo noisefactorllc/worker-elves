@@ -2446,13 +2446,21 @@ function changeCard(db, workspace, actor, method, id, input, url, now = Date.now
       db.prepare('DELETE FROM idle_card_blocks WHERE card=?').run(card.id)
     }
   }
+  const workChanged = !continuingWork ||
+    card.evidence !== existing.evidence ||
+    card.commit !== existing.commit ||
+    card.title !== existing.title ||
+    (stage?.id ?? null) !== (existing.stage ?? null) ||
+    JSON.stringify(card.dependsOn) !== JSON.stringify(existing.dependsOn)
+  // Clarifying a description on the holder's behalf neither starts work nor advances its clock.
+  const ownerDescriptionOnly = actor.role === 'owner' && !workChanged && Object.hasOwn(input, 'description')
   let confirmedAutoClaim = false
   if (card.status === 'done') {
     db.prepare('DELETE FROM idle_card_blocks WHERE card=?').run(card.id)
     db.prepare('DELETE FROM fsm_auto_claims WHERE card=?').run(card.id)
   } else if (card.status !== 'working' || (existing && card.assignee !== existing.assignee)) {
     db.prepare('DELETE FROM fsm_auto_claims WHERE card=?').run(card.id)
-  } else if (card.status === 'working' && (actor.role === 'member' || actor.role === 'cloud' || actor.role === 'owner')) {
+  } else if (actor.role === 'member' || actor.role === 'cloud' || (actor.role === 'owner' && !ownerDescriptionOnly)) {
     confirmedAutoClaim = db.prepare('DELETE FROM fsm_auto_claims WHERE card=?').run(card.id).changes > 0
     if (actor.role === 'member' || actor.role === 'cloud') {
       db.prepare('DELETE FROM idle_card_blocks WHERE card=?').run(card.id)
@@ -2481,13 +2489,8 @@ function changeCard(db, workspace, actor, method, id, input, url, now = Date.now
       ? (db.prepare('SELECT lastActivity FROM card_progress WHERE card=? AND member=?').get(card.id, card.assignee)?.lastActivity ?? '')
       : ''
     const activityCredited = Boolean(card.activity) && card.activity !== existing?.activity && card.activity !== prevCredited
-    const otherMeaningful = !continuingWork || confirmedAutoClaim ||
-      card.evidence !== existing.evidence ||
-      card.commit !== existing.commit ||
-      card.description !== existing.description ||
-      card.title !== existing.title ||
-      (stage?.id ?? null) !== (existing.stage ?? null) ||
-      JSON.stringify(card.dependsOn) !== JSON.stringify(existing.dependsOn)
+    const otherMeaningful = workChanged || confirmedAutoClaim ||
+      (!ownerDescriptionOnly && card.description !== existing.description)
     if (otherMeaningful || activityCredited) {
       const nextLastActivity = card.activity || (continuingWork ? prevCredited : '')
       db.prepare(`INSERT INTO card_progress(card,member,at,nudgedAt,lastActivity) VALUES(?,?,?,NULL,?)

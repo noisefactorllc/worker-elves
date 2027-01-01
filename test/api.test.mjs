@@ -11413,6 +11413,70 @@ test('idle recovery blocks fresh automatic claims until a direct pull restores w
   assert.deepEqual((await state()).fsm.workers.find(w => w.id === worker.id), { id: worker.id, state: 'working', cardId: queued[2].id })
 })
 
+test('owner and Manager description edits preserve automatic recovery and the holder progress clock', async t => {
+  t.mock.timers.enable({ apis: ['Date', 'setTimeout'], now: Date.now() })
+  const { send, workspace, enroll, dbPath } = await setup(t)
+  const cookie = await workspace()
+  const lead = await enroll(cookie, 'Lead', 'coordinator')
+  const idle = await enroll(cookie, 'Idle')
+  const active = await enroll(cookie, 'Active')
+  const state = async () => (await send('GET', '/state', lead)).data
+  const headers = { 'x-cohort-id': (await state()).workspaceId }
+  const owner = { cookie, headers }
+  const { code } = (await send('POST', '/managers/code', { ...owner, body: {} })).data
+  const token = fresh()
+  const { id, verification } = (await send('POST', '/managers/requests', { token, body: { code, name: 'Oak', ...connection } })).data
+  assert.equal((await send('POST', '/managers/requests/' + id, { ...owner, body: { verification } })).status, 200)
+  const manager = { token, headers }
+  const add = async (title, worker) => (await send('POST', '/cards', { ...owner, body: { title, assignee: worker.id } })).data
+  const latest = async card => (await state()).cards.find(c => c.id === card.id)
+  const patch = (actor, card, body) => send('PATCH', '/cards/' + card.id, { ...actor, body: { revision: card.revision, ...body } })
+  const tick = async () => {
+    for (const actor of [lead, idle, active]) await send('GET', '/messages', actor)
+    t.mock.timers.tick(60_000)
+  }
+  const first = await add('Reserved', idle)
+  const second = await add('In progress', active)
+  await tick()
+  const db = new DatabaseSync(dbPath)
+  t.after(() => db.close())
+  const claim = card => db.prepare('SELECT * FROM fsm_auto_claims WHERE card=?').get(card.id)
+  const progress = card => db.prepare('SELECT * FROM card_progress WHERE card=?').get(card.id)
+  const original = claim(first)
+  assert.equal(original.member, idle.id)
+  assert.equal(claim(second).member, active.id)
+  await tick()
+  assert.equal((await patch(manager, await latest(first), { description: 'Clarified scope' })).status, 200)
+  assert.deepEqual(claim(first), original)
+  assert.equal(progress(first), undefined)
+  const edit = await patch(owner, await latest(second), { description: 'Clarified steps', status: 'working', assignee: active.id })
+  assert.equal(edit.status, 200)
+  assert.equal(claim(second).member, active.id)
+  assert.equal(progress(second), undefined)
+  assert.equal((await patch(active, second, { status: 'working' })).status, 409)
+  const start = await patch(active, edit.data, { status: 'working' })
+  assert.equal(start.status, 200)
+  assert.equal(claim(second), undefined)
+  assert.equal(progress(second).at, Date.now())
+  await tick()
+  const note = await patch(active, start.data, { activity: 'Checking the result' })
+  assert.equal(note.status, 200)
+  const credited = progress(second)
+  assert.equal(credited.at, Date.now())
+  await tick()
+  const amended = await patch(owner, note.data, { description: 'Updated steps' })
+  assert.equal(amended.status, 200)
+  assert.deepEqual(progress(second), credited)
+  assert.equal((await patch(active, amended.data, { evidence: 'Checks passed' })).status, 200)
+  assert.equal(progress(second).at, Date.now())
+  while (Date.now() < original.at + 16 * 60_000) await tick()
+  const recovered = await latest(first)
+  assert.equal(recovered.status, 'ready')
+  assert.equal(recovered.assignee, idle.id)
+  assert.equal(recovered.description, 'Clarified scope')
+  assert.equal((await latest(second)).status, 'working')
+})
+
 test('untouched owner-pinned automatic work returns to assigned Ready, alerts, and needs a direct start', async t => {
   t.mock.timers.enable({ apis: ['Date', 'setTimeout'], now: Date.now() })
   const { send, workspace, enroll, dbPath, reopen } = await setup(t)
