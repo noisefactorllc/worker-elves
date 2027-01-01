@@ -4535,8 +4535,10 @@ export function createApi({ dbPath, origin, basePath, trustProxy = false, client
     }
   }
   function releaseOtherAutoClaims(workspace, memberId, selected, now) {
-    const claims = db.prepare(`SELECT c.id,c.status,c.revision,c.assignee,c.evidence,ac.priorAssignee
+    const claims = db.prepare(`SELECT c.id,c.status,c.revision,c.assignee,c.evidence,ac.priorAssignee,
+        oa.card IS NOT NULL AS pinned
       FROM fsm_auto_claims ac JOIN cards c ON c.id=ac.card AND c.assignee=ac.member
+      LEFT JOIN card_owner_assigned oa ON oa.card=c.id
       WHERE c.workspace=? AND ac.member=? AND c.id<>? AND c.status='working'
         AND NOT EXISTS (SELECT 1 FROM fsm_auto_claims WHERE card=?)
         AND NOT EXISTS (SELECT 1 FROM card_holds h WHERE h.card=c.id)`).all(workspace, memberId, selected, selected)
@@ -4544,7 +4546,7 @@ export function createApi({ dbPath, origin, basePath, trustProxy = false, client
     const actor = { role: 'monitor', name: 'Worker FSM' }
     for (const prior of claims) {
       const updated = changeCard(db, workspace, actor, 'PATCH', prior.id, {
-        revision: prior.revision, status: 'ready', assignee: prior.priorAssignee,
+        revision: prior.revision, status: 'ready', assignee: prior.pinned ? prior.assignee : prior.priorAssignee,
         evidence: appendEvidenceLine(prior.evidence, 'Returned to Ready because the member started another card.')
       }, null, now)
       syncCardWatchEvents(workspace, actor, 'PATCH', prior, updated, now)

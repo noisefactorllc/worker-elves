@@ -11538,6 +11538,42 @@ test('draining releases an untouched owner-pinned automatic claim without unassi
   assert.equal((await latest()).assignee, worker.id)
 })
 
+test('explicit start retains an owner pin added while editing an open automatic claim', async t => {
+  t.mock.timers.enable({ apis: ['Date', 'setTimeout'], now: Date.now() })
+  const { send, workspace, enroll, dbPath } = await setup(t)
+  const cookie = await workspace()
+  const lead = await enroll(cookie, 'Lead', 'coordinator')
+  const worker = await enroll(cookie, 'Worker')
+  const state = async () => (await send('GET', '/state', lead)).data
+  const owner = { cookie, headers: { 'x-cohort-id': (await state()).workspaceId } }
+  const first = (await send('POST', '/cards', { ...lead, body: { title: 'Open' } })).data
+  const latest = async () => (await state()).cards.find(c => c.id === first.id)
+  t.mock.timers.tick(60_000)
+  const claimed = await latest()
+  assert.equal(claimed.status, 'working')
+  assert.equal(claimed.assignee, worker.id)
+  const db = new DatabaseSync(dbPath)
+  t.after(() => db.close())
+  const claim = () => db.prepare('SELECT at,priorAssignee FROM fsm_auto_claims WHERE card=?').get(first.id)
+  const original = claim()
+  assert.equal(original.priorAssignee, '')
+  t.mock.timers.tick(60_000)
+  const edit = await send('PATCH', '/cards/' + first.id, {
+    ...owner, body: { revision: claimed.revision, assignee: worker.id, description: 'Clarified scope' }
+  })
+  assert.equal(edit.status, 200)
+  assert.equal(claim().at, original.at)
+  assert.equal(db.prepare('SELECT 1 FROM card_progress WHERE card=?').get(first.id), undefined)
+  const second = (await send('POST', '/cards', { ...lead, body: { title: 'Selected', assignee: worker.id } })).data
+  const start = await send('PATCH', '/cards/' + second.id, { ...worker, body: { revision: second.revision, status: 'working' } })
+  assert.equal(start.status, 200)
+  const released = await latest()
+  assert.equal(released.status, 'ready')
+  assert.equal(released.assignee, worker.id)
+  assert.ok(db.prepare('SELECT 1 FROM card_owner_assigned WHERE card=?').get(first.id))
+  assert.equal(claim(), undefined)
+})
+
 for (const assigned of [false, true]) {
   test(`explicit start releases untouched ${assigned ? 'assigned' : 'open'} automatic work across a schema upgrade`, async t => {
     t.mock.timers.enable({ apis: ['Date', 'setTimeout'], now: Date.now() })
