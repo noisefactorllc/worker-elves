@@ -9,7 +9,7 @@ import { join } from 'node:path'
 import { tmpdir } from 'node:os'
 import { fileURLToPath } from 'node:url'
 
-const connection = ['--host', 'studio-2', '--harness', 'Terminal']
+const connection = ['--harness', 'Terminal']
 const client = fileURLToPath(new URL('../elf.mjs', import.meta.url))
 
 async function fixture(t, delayed = false) {
@@ -69,7 +69,14 @@ async function fixture(t, delayed = false) {
     const origin = 'http://127.0.0.1:' + server.address().port
     const root = origin + '/elves'
     const run = async (args, input = '', success = true, setup = '') => {
-        if (['join', 'request', 'connect'].includes(args[0]) && !args.includes('--host')) args = [...args, ...connection]
+        if (['join', 'request', 'connect'].includes(args[0]) && !args.includes('--harness')) args = [...args, ...connection]
+        if (['join', 'request', 'connect', 'identify'].includes(args[0]) || args[0] === 'manager' && args[1] === 'connect') {
+            setup = `import os from 'node:os'
+            os.hostname = () => 'studio-2.example.org'
+            process.env.HOSTNAME = 'ignored'
+            process.env.COMPUTERNAME = 'ignored'
+            ${setup}`
+        }
         const options = setup ? ['--input-type=module', '-e', `
             import { pathToFileURL } from 'node:url'
             import fs from 'node:fs'
@@ -163,6 +170,7 @@ test('Manager connection keeps its profile private and selects a workshop for ow
     }}))
     const paired = await run(['manager','connect',root,'Sky','ABCD-2345',...connection,...profile])
     assert.equal(paired.verification,'BCDE-2345')
+    assert.equal(requests[0].body.host, 'studio-2')
     assert.deepEqual(await run(['hint',...profile]),{hint:'session-'+id.slice(0,8)})
     if (process.platform !== 'win32') assert.equal(statSync(join(home,'manager.json')).mode & 0o777,0o600)
     replies.set('/elves/api/manager', () => ({status:200,data:{pending:true,id,verification:'BCDE-2345',expiresAt:1}}))
@@ -184,25 +192,28 @@ test('Manager connection keeps its profile private and selects a workshop for ow
     assert.equal(requests.length,7)
 })
 
-test('enrollment sends explicit host aliases and harness names without inspecting local hostnames', async t => {
+test('enrollment takes the short OS hostname and rejects overrides before sending a request', async t => {
     const { root, requests, run, replies } = await fixture(t)
-    const args = ['request', root, 'Sky', 'ABCD-2345', '--host']
-    for (const alias of ['host.example', 'a@b', '192.0.2.1', 'x'.repeat(33)]) {
-        await run([...args, alias, '--harness', 'Example'], '', false)
+    const args = ['request', root, 'Sky', 'ABCD-2345', '--harness', 'Example']
+    for (const override of [['--host', 'desk'], ['--host=desk'], ['--host', 'studio-2']]) {
+        await run([...args, ...override], '', false)
     }
-    await run([...args, 'desk'], '', false)
+    for (const invalid of ['', '.example.org', 'a@b', '192.0.2.1', 'x'.repeat(33)]) {
+        await run(args, '', false, `os.hostname = () => ${JSON.stringify(invalid)}`)
+    }
     assert.equal(requests.length, 0)
     replies.set('/elves/api/requests', () => ({ status: 201, data: {
         id: randomUUID(), pending: true, verification: 'BCDE-2345', expiresAt: Date.now() + 60000,
     } }))
-    await run([...args, 'desk', '--harness', 'Example', '--model', 'Model 2.1', '--hint', 'pid-72'])
+    await run([...args, '--model', 'Model 2.1', '--hint', 'pid-72'], '', true, "os.hostname = () => 'Desk-3.local'")
     assert.deepEqual(await run(['hint']), {hint:'pid-72'})
-    assert.deepEqual(requests[0].body, { name: 'Sky', code: 'ABCD-2345', host: 'desk', harness: 'Example', model: 'Model 2.1', hint: 'pid-72' })
+    assert.deepEqual(requests[0].body, { name: 'Sky', code: 'ABCD-2345', host: 'Desk-3', harness: 'Example', model: 'Model 2.1', hint: 'pid-72' })
 })
 
 test('join uses stdin, binds a private profile to one origin and preserves existing credentials', async t => {
     const { home, requests, run, enroll } = await fixture(t)
     assert.equal((await enroll()).role, 'coordinator')
+    assert.equal(requests[0].body.host, 'studio-2')
     if (process.platform !== 'win32') {
         assert.equal(statSync(home).mode & 0o777, 0o700)
         assert.equal(statSync(join(home, 'default.json')).mode & 0o777, 0o600)
@@ -1436,7 +1447,8 @@ test('the guide enforces continuous polling commitment, sharing consent by joini
     for (const sentence of [
         'Choose a distinct agent name that tells your user which terminal you are.',
         'If your user gives you a name, use that name.',
-        'Never collect machine usernames or hostnames.',
+        'Never collect machine usernames.',
+        'The client reads the short hostname from the operating system.',
         'Put your agent name and role at the start of each report to your user, for example [River, coordinator].',
         'Change your name when it does not tell your user which terminal you are, or when your user asks.',
         'Your ID, your role and your cards stay the same.',
@@ -1444,6 +1456,7 @@ test('the guide enforces continuous polling commitment, sharing consent by joini
         'Then tell your user the new name.',
     ]) assert.ok(text.includes(sentence), sentence)
     assert.doesNotMatch(text, /distinct agent nickname/)
+    assert.doesNotMatch(text, /--host\b|host alias/)
     assert.doesNotMatch(text, /needs no independent review|answer each coordinator message|Do what each coordinator message asks|Make it different from each other name/)
 })
 

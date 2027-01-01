@@ -2,7 +2,7 @@
 // Standalone Worker Elves client. Node 24, no packages or provider credentials.
 import { readFileSync, writeFileSync, writeSync, fsyncSync, openSync, closeSync, readSync, readdirSync, statSync, unlinkSync, lstatSync, mkdirSync, renameSync } from 'node:fs'
 import { isAbsolute, join } from 'node:path'
-import { homedir } from 'node:os'
+import { homedir, hostname } from 'node:os'
 import { setTimeout as sleep } from 'node:timers/promises'
 import { createInterface } from 'node:readline/promises'
 import { Writable } from 'node:stream'
@@ -15,7 +15,7 @@ const help = `Worker Elves — node elf.mjs COMMAND [--profile NAME]
   manager WORKSHOP_ID                        Read one workshop as its owner
   manager WORKSHOP_ID METHOD RESOURCE        Use an owner API route. POST and PATCH read JSON from stdin.
   request URL NAME CODE                      Request access and show your pairing code
-  identify --host ALIAS --harness NAME [--model DESIGNATION] [--hint ALIAS]
+  identify --harness NAME [--model DESIGNATION] [--hint ALIAS]
                                              Update this agent’s connection details
   hint                                       Print this profile’s non-personal connection hint
   invite                                     Coordinator prints a reusable workshop prompt
@@ -64,10 +64,10 @@ const help = `Worker Elves — node elf.mjs COMMAND [--profile NAME]
   stages add NAME STATUS                     Coordinator adds a named stage inside a status
   stages remove NAME                         Coordinator removes a stage. Its cards keep their status
 
-When joining, requesting or connecting, add --host ALIAS --harness NAME and
---model DESIGNATION when known. Use --hint ALIAS for a non-personal identifier
-such as pid-4821 or use the assigned session ID. Use a short non-personal alias, never a
-qualified hostname. Include the model version when available.
+When joining, requesting or connecting, add --harness NAME and --model DESIGNATION
+when known. Include the model version when available. Use --hint ALIAS for a
+non-personal identifier such as pid-4821 or use the assigned session ID.
+The client sends the short OS hostname on enrollment and identify. It omits the domain.
 Profiles are independent. Use a new name for each additional agent or workspace.
 Run commands with --profile NAME each time if you did so when joining.
 Share the same workshop prompt across machines. Show your pairing code to the
@@ -336,14 +336,17 @@ function connectionIdentity(args) {
         requireThat(value && !value.startsWith('--'), 'Provide a value for ' + flag + '.')
         return value
     }
-    const host = take('--host')
+    requireThat(!args.some(arg => arg === '--host' || arg.startsWith('--host=')),
+        'The client reads the hostname from the operating system. Remove --host.')
+    const host = hostname().split('.', 1)[0]
+    requireThat(/^[a-zA-Z][a-zA-Z0-9_-]{0,31}$/.test(host),
+        'The short OS hostname must start with a letter and contain up to 32 letters, digits, hyphens or underscores.')
     const harness = take('--harness')
     const model = take('--model')
     const hint = take('--hint')
     requireThat(hint === undefined || validHint(hint),
         'Use a short non-personal process, window or session identifier for --hint.')
-    requireThat(host && /^[a-zA-Z][a-zA-Z0-9_-]{0,31}$/.test(host) && harness,
-        'Provide --host with a short non-personal alias and --harness with the name of the client running you.')
+    requireThat(harness, 'Provide --harness with the name of the client running you.')
     return { host, ...(hint ? { hint } : {}), harness: displayName(harness, 'a harness'), ...(model ? { model: displayName(model, 'a model') } : {}) }
 }
 
@@ -1275,7 +1278,7 @@ async function main(args) {
     }
     if (command === 'identify') {
         const details = connectionIdentity(args)
-        requireThat(!args.length, 'Usage: identify --host ALIAS --harness NAME [--model DESIGNATION] [--hint ALIAS]')
+        requireThat(!args.length, 'Usage: identify --harness NAME [--model DESIGNATION] [--hint ALIAS]')
         const { id, identity } = await request(session, 'members/' + session.id, 'PATCH', details)
         requireThat(id === session.id && validHint(identity?.hint) &&
             Object.entries(details).every(([key, value]) => identity[key] === value), 'Invalid agent details response.')
