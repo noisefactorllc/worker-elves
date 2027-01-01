@@ -12037,13 +12037,19 @@ test('pool snapshot shares the live assignment checks without enabling dispatch'
   assert.equal((await send('GET', '/cards/' + card.id, lead)).data.status, 'ready')
 })
 
-test('pool snapshot checks the same registered author host before and after a cloud submission', async t => {
-  let host, snapshot
+test('pool snapshot uses the service offer for local review of cloud work', async t => {
+  let host, snapshot, offer
+  const calls = []
+  const free = { state: 'free', reason: '', wakeAt: null }
   const { workspace, send, enroll } = await setup(t, {
     cloudFactory: api => {
       host = api
       return { state: () => ({}), close() {}, selectProject() {},
-        poolEligibility: () => ({ state: 'free', reason: '', wakeAt: null }) }
+        poolEligibility(input) {
+          if (!input.memberReview) return free
+          calls.push(input)
+          return offer
+        } }
     },
     executorPool: { available: () => true, snapshot: () => snapshot },
   })
@@ -12062,7 +12068,7 @@ test('pool snapshot checks the same registered author host before and after a cl
   host.db.prepare("UPDATE cards SET assignee='cloud' WHERE id=?").run(card.id)
   const signal = { workspace: workspaceId, version: 1, generation: 1, ready: true, contactUntil: now + 60000 }
   snapshot = { generation: 1, claims: [], inputs: [], workers: [
-    { ...signal, workerId: writer, incarnation: 'a', capabilities: ['execute'], host: connection.host },
+    { ...signal, workerId: writer, incarnation: 'a', capabilities: ['execute'] },
     { ...signal, workerId: reviewer.id, incarnation: 'b', capabilities: ['review'] },
   ] }
   const check = (phase, id, reason, state = reason ? 'incompatible' : 'free') => {
@@ -12072,18 +12078,28 @@ test('pool snapshot checks the same registered author host before and after a cl
     assert.deepEqual(host.poolEligibility(workspaceId, card.id, id),
       { state, reason, wakeAt: null })
   }
-  const identify = host.db.prepare('UPDATE members SET identity=? WHERE id=?')
+  offer = { state: 'incompatible', reason: 'MODEL' }
   check('execute', writer, 'NO_INDEPENDENT_REVIEWER')
-  identify.run(JSON.stringify({ ...connection, host: 'other' }), writer)
-  check('execute', writer, 'NO_INDEPENDENT_REVIEWER')
-  identify.run(JSON.stringify(connection), writer)
+  offer = free
+  check('execute', writer, '')
+  const proposed = calls.at(-1)
+  assert.equal(proposed.workerId, reviewer.id)
+  assert.equal(proposed.card.id, card.id)
+  assert.equal(proposed.workspace, workspaceId)
+  assert.equal(proposed.phase, 'review')
+  assert.equal(proposed.prospective, true)
   host.db.prepare('INSERT INTO drains(member) VALUES(?)').run(reviewer.id)
   check('execute', writer, 'REVIEWER_UNAVAILABLE', 'unavailable')
   host.db.prepare('DELETE FROM drains WHERE member=?').run(reviewer.id)
   check('execute', writer, '')
   host.db.prepare("UPDATE cards SET assignee=?,status='review',evidence='Submitted' WHERE id=?").run(writer, card.id)
   host.db.prepare('INSERT INTO card_authors(card,actor) VALUES(?,?)').run(card.id, writer)
+  offer = { state: 'incompatible', reason: 'REVIEW_UNAVAILABLE', wakeAt: null }
+  check('review', reviewer.id, 'REVIEW_UNAVAILABLE')
+  offer = free
   check('review', reviewer.id, '')
-  identify.run(null, writer)
+  assert.equal(calls.at(-1).prospective, false)
+  assert.equal(calls.at(-1).workerId, reviewer.id)
+  snapshot.workers[1].canReview = false
   check('review', reviewer.id, 'REVIEW_SCOPE')
 })

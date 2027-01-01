@@ -4409,6 +4409,10 @@ export function createApi({ dbPath, origin, basePath, trustProxy = false, client
     const members = new Map(db.prepare('SELECT id,role,identity FROM current_members WHERE workspace=?')
       .all(workspace).map(m => [m.id, m]))
     const ownerHost = memberHost(members.get(card.assignee)?.identity)
+    const prospective = card.reviewRequired && ['execute', 'rework'].includes(current.phase)
+    // Cloud patches travel through the service. Only local authors need a shared host.
+    const cloudAuthor = prospective ? members.get(workerId)?.role === 'cloud' :
+      current.phase === 'review' && (card.assignee === 'cloud' || members.get(card.assignee)?.role === 'cloud')
     const namedReviewer = card.status === 'review' && members.has(card.assignee) && !authors.has(card.assignee)
     const working = new Set(db.prepare("SELECT assignee FROM cards WHERE workspace=? AND status='working'")
       .all(workspace).map(c => c.assignee))
@@ -4428,21 +4432,21 @@ export function createApi({ dbPath, origin, basePath, trustProxy = false, client
       const busy = working.has(id) || duties.blockedWork.has(id) ||
         [duties.reviewWork, duties.reworkWork].some(map => map.has(id) && map.get(id) !== cardId)
       const hosted = {}
-      if (remote) {
-        const phases = card.reviewRequired && ['execute', 'rework'].includes(current.phase)
-          ? [current.phase, 'review'] : [current.phase]
+      const memberReview = role === 'member' && cloudAuthor
+      if (remote || memberReview) {
+        const phases = memberReview ? ['review'] : prospective ? [current.phase, 'review'] : [current.phase]
         for (const phase of phases) {
           hosted[phase] = cloud?.poolEligibility?.({ workspace, card, phase, workerId: id, now,
-            prospective: phase === 'review' && current.phase !== 'review',
+            memberReview, prospective: phase === 'review' && prospective,
             operation: phase === 'delivery' ? operation : '', repository, branch })
         }
       }
       const target = remote ? null : scope.get(workspace, id)
       const matching = !target || sameReviewScope(card.program || '', sourceOf?.(cardId) || '',
         target.program || '', sourceOf?.(target.id) || '')
-      const canReview = signal.canReview !== false && (remote || (namedReviewer ? id === card.assignee :
+      const canReview = signal.canReview !== false && (remote || memberReview || (namedReviewer ? id === card.assignee :
         matching && (current.phase !== 'review' || sameHostScope(ownerHost, host))))
-      slots.push({ ...signal, workspace, role, host, busy, canReview, hosted, reviewHost: memberHost(member.identity),
+      slots.push({ ...signal, workspace, role, host, busy, canReview, hosted, memberReview, reviewHost: memberHost(member.identity),
         draining: draining || Boolean(rotation(id)), contactUntil: remote || active.has(id) ? signal.contactUntil : 0 })
     }
     const slot = slots.find(s => s.workerId === workerId)

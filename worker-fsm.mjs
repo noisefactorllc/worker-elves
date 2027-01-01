@@ -311,7 +311,7 @@ function slotAvailability(task, slot, slots, claims, now, direct) {
     return occupied('REPOSITORY_LIMIT')
   }
   if (slot.budget <= 0 || slot.quota <= 0) return unavailable('QUOTA_EXHAUSTED', slot.refillAt > now ? slot.refillAt : null)
-  if (slot.role === 'cloud') {
+  if (slot.role === 'cloud' || (slot.memberReview && task.phase === 'review')) {
     const result = slot.hosted?.[task.phase]
     if (!result || !['free', 'occupied', 'incompatible', 'unavailable'].includes(result.state)) return unavailable('UNAVAILABLE')
     if (result.state !== 'free') return result
@@ -353,7 +353,8 @@ export function evaluatePoolSlot({ task, slot, slots, claims, now, direct = fals
     let wakeAt = null
     for (const other of slots) {
       if (!other.canReview || authors.has(other.workerId)) continue
-      if (other.role === 'member' && !sameHostScope(slot.reviewHost ?? slot.host, other.reviewHost ?? other.host)) continue
+      if (slot.role === 'member' && other.role === 'member' &&
+          !sameHostScope(slot.reviewHost ?? slot.host, other.reviewHost ?? other.host)) continue
       const future = slotAvailability(review, { ...other, busy: false }, slots, [], now, false)
       const busy = future.state === 'occupied' && other.role === 'cloud' &&
         ['OCCUPIED', 'PACK_FULL'].includes(future.reason)
