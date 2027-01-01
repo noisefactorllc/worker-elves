@@ -1438,6 +1438,8 @@ test('dashboard views, focus restoration and small-screen dialog error visibilit
     await press(owner, `[data-action="approve"][data-id="${lead.id}"]`)
     await owner.waitFor('!document.querySelector(".requests")')
 
+    const codeRequests = () => owner.eval('performance.getEntriesByType("resource").filter(r => r.name.endsWith("/api/browsers/code")).length')
+    const before = await codeRequests()
     await press(owner, '.browsers [data-action="add-browser"]')
     await owner.waitFor('!document.querySelector("#shade").hidden && document.querySelector("#contents input")')
     assert.equal(await title(owner), 'Add a browser')
@@ -1445,6 +1447,16 @@ test('dashboard views, focus restoration and small-screen dialog error visibilit
     assert.match(signInCode, /^[A-Z2-9]{4}-[A-Z2-9]{4}$/)
     assert.notEqual(signInCode, code)
     assert.match(await owner.eval('document.querySelector("#contents").textContent'), /“Sign in with a code”/)
+    const qr = '#contents .switch-qr-code svg'
+    assert.ok(await owner.eval(`document.querySelector('${qr}')?.getBoundingClientRect().width > 100`), 'Add a browser must show a scannable QR code')
+    const label = 'Sign-in QR code for My workshop'
+    assert.equal(await owner.eval(`document.querySelector('${qr}').getAttribute("aria-label")`), label)
+    const expected = qrSvg(root + '#sign-in=' + signInCode, label)
+    assert.equal(await owner.eval(`document.querySelector('${qr} path').getAttribute("d")`), expected.match(/d="([^"]+)"/)[1])
+    await owner.eval('window.savedNow = Date.now; Date.now = () => window.savedNow() + 3600000')
+    await owner.waitFor(`!document.querySelector('${qr}')`, 8000)
+    await owner.eval('Date.now = window.savedNow; delete window.savedNow')
+    assert.equal(await codeRequests(), before + 1)
     await owner.press('Escape')
     assert.equal((await owner.active()).action, 'add-browser')
     await press(owner, '#desk [data-action="cohorts"]')
@@ -1631,6 +1643,7 @@ test('dashboard views, focus restoration and small-screen dialog error visibilit
     await owner.waitFor('document.querySelector(".browsers [data-action=add-browser]")')
     await press(owner, '.browsers [data-action="add-browser"]')
     await owner.waitFor('document.querySelector("#sign-in-code")')
+    assert.equal(await owner.eval('document.querySelector("#contents .switch-qr-code svg")'), null)
     const signInCode = await owner.eval('document.querySelector("#sign-in-code").value')
     assert.match(signInCode, /^[A-Z2-9]{4}-[A-Z2-9]{4}$/)
     const dialogText = await owner.eval('document.querySelector("#contents").textContent')

@@ -2102,6 +2102,19 @@ function delegate(id) {
       notice(target.name+' is now the coordinator.')
     },'<button type="button" class="link" data-action="cancel">Cancel</button>')
 }
+function browserQr(cohortName) {
+  return `<div id="switch-qr" class="switch-qr" hidden>
+    <p class="meta">Scan with a phone to sign in to <bdi><strong>${escape(cohortName)}</strong></bdi>.</p>
+    <div class="switch-qr-code"></div>
+  </div>`
+}
+function desktopQrBox() {
+  return window.matchMedia?.('(max-width: 640px)').matches ? null : $('#switch-qr')
+}
+function renderBrowserQr(box, cohortName, code) {
+  box.querySelector('.switch-qr-code').innerHTML = qrSvg(root + '#sign-in=' + code, 'Sign-in QR code for ' + cohortName)
+  box.hidden = false
+}
 function cohorts(list=workspace.cohorts) {
   const choices=list.map(c=>`
     <li><button data-action="switch" data-id="${escape(c.id)}" aria-current="${c.id===selected}">
@@ -2122,20 +2135,15 @@ function cohorts(list=workspace.cohorts) {
         <button class="link" data-action="sign-in">Sign in with a code</button>
       </div>
     </div>
-    <div id="switch-qr" class="switch-qr" hidden>
-      <p class="meta">Scan with a phone to sign in to <bdi><strong>${escape(cohortName)}</strong></bdi>.</p>
-      <div class="switch-qr-code"></div>
-    </div>
+    ${browserQr(cohortName)}
     <div id="dialog-requests" class="requests dialog-requests" hidden></div>`)
   renderDialogRequests(workspace.browserRequests)
-  if (window.matchMedia?.('(max-width: 640px)').matches) return
-  const qrBox = $('#switch-qr')
-  const qrSlot = qrBox?.querySelector('.switch-qr-code')
+  const qrBox = desktopQrBox()
+  if (!qrBox) return
   const loadQr = async () => {
     const {code,expiresAt} = await api('browsers/code','POST',{},cohortId)
     if (version !== generation || selected !== cohortId || shade.hidden || !qrBox?.isConnected) return null
-    qrSlot.innerHTML = qrSvg(root + '#sign-in=' + code, 'Sign-in QR code for ' + cohortName)
-    qrBox.hidden = false
+    renderBrowserQr(qrBox, cohortName, code)
     return expiresAt
   }
   loadQr().then(expiresAt => {
@@ -2903,12 +2911,15 @@ async function action(button) {
           </span>
         </div>
         <p>On the other browser, choose “Sign in with a code” from Dashboard, <strong>Workshop → Browsers</strong>, or <strong>Switch workshop</strong>.</p>
+        ${browserQr(workspace.name)}
         <p>The other browser shows a pairing code. Match it under <strong>Browser requests</strong> before approving.</p>
         <div id="dialog-requests" class="requests dialog-requests" hidden></div>
         <button data-action="cancel" class="primary">Done</button>`)
       const input = $('#sign-in-code')
       input.value = code
-      watchBrowserRequests(cohortId, version, { expiresAt })
+      const qrBox = desktopQrBox()
+      watchBrowserRequests(cohortId, version, { expiresAt, onExpire: qrBox ? () => qrBox.remove() : null })
+      if (qrBox) renderBrowserQr(qrBox, workspace.name, code)
       break
     }
     case 'sign-in': {
