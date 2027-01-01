@@ -201,7 +201,7 @@ test('pool eligibility preserves independent review across proposed and pending 
   second.busy = true
   check('free')
   context.claims.push({ ...task, taskKey: 'other-step', workerId: second.workerId })
-  check('incompatible', 'This leaves no independent reviewer.')
+  check('incompatible', 'LAST_INDEPENDENT_REVIEWER')
   task.authors.push(slot.workerId)
   check('incompatible', 'NO_INDEPENDENT_REVIEWER')
   context.claims[0].inputKey = 'old'
@@ -228,7 +228,7 @@ test('pool eligibility protects the last qualified reviewer when proposed writer
   context.slot = second
   check('free')
   context.claims.push({ ...task, taskKey: 'pending-writer', workerId: slot.workerId })
-  check('incompatible', 'This leaves no independent reviewer.')
+  check('incompatible', 'LAST_INDEPENDENT_REVIEWER')
   context.slot = context.slots[2]
   check('free')
   context.slot = second
@@ -247,19 +247,55 @@ test('pool eligibility counts a busy hosted reviewer only with remaining quota a
   second.hosted = { review: { state: 'occupied', reason: 'OCCUPIED', wakeAt: 110 } }
   check('free')
   second.quota = 0
-  check('incompatible', 'This leaves no independent reviewer.')
+  check('unavailable', 'REVIEWER_UNAVAILABLE')
   second.quota = 1
   second.budget = 0
-  check('incompatible', 'This leaves no independent reviewer.')
+  check('unavailable', 'REVIEWER_UNAVAILABLE')
   second.budget = 1
   second.hosted.review = { state: 'occupied', reason: 'UNKNOWN' }
-  check('incompatible', 'This leaves no independent reviewer.')
+  check('incompatible', 'LAST_INDEPENDENT_REVIEWER')
   second.hosted.review = { state: 'incompatible', reason: 'UNSUPPORTED_SOURCE' }
   context.direct = true
-  check('incompatible', 'This leaves no independent reviewer.')
+  check('incompatible', 'LAST_INDEPENDENT_REVIEWER')
   second.hosted.review = { state: 'free', reason: '' }
   second.paused = true
-  check('incompatible', 'This leaves no independent reviewer.')
+  check('unavailable', 'REVIEWER_UNAVAILABLE')
+})
+
+test('pool eligibility returns the earliest known independent reviewer wake time', () => {
+  const { task, slot, second, context, check } = poolFixture()
+  task.reviewRequired = true
+  second.quota = 0
+  second.refillAt = 5000
+  check('unavailable', 'REVIEWER_UNAVAILABLE', 5000)
+  const third = { ...second, workerId: 'third', incarnation: 'c', refillAt: 3000 }
+  context.slots.push(third)
+  check('unavailable', 'REVIEWER_UNAVAILABLE', 3000)
+  context.slots.reverse()
+  check('unavailable', 'REVIEWER_UNAVAILABLE', 3000)
+  third.draining = true
+  check('unavailable', 'REVIEWER_UNAVAILABLE', 5000)
+  second.quota = 1
+  check('free')
+  task.authors.push(second.workerId)
+  check('unavailable', 'REVIEWER_UNAVAILABLE')
+  third.capabilities = ['execute']
+  check('incompatible', 'LAST_INDEPENDENT_REVIEWER')
+  slot.canReview = false
+  check('incompatible', 'NO_INDEPENDENT_REVIEWER')
+})
+
+test('pool eligibility applies host limits to a busy hosted reviewer', () => {
+  const { task, second, check } = poolFixture()
+  task.reviewRequired = true
+  second.role = 'cloud'
+  second.hosted = { review: { state: 'occupied', reason: 'PACK_FULL', wakeAt: 110 } }
+  second.hostLimit = 0
+  check('incompatible', 'LAST_INDEPENDENT_REVIEWER')
+  second.hostLimit = 1
+  check('free')
+  second.host = ''
+  check('incompatible', 'LAST_INDEPENDENT_REVIEWER')
 })
 
 test('pool eligibility checks the proposed author host and review source even on a direct start', () => {
@@ -270,13 +306,13 @@ test('pool eligibility checks the proposed author host and review source even on
   slot.sources = [{ repository: task.repository, branch: task.branch }]
   context.direct = true
   second.sources = [{ repository: task.repository, branch: 'other' }]
-  check('incompatible', 'This leaves no independent reviewer.')
+  check('incompatible', 'LAST_INDEPENDENT_REVIEWER')
   second.sources = slot.sources
   second.host = 'other'
-  check('incompatible', 'This leaves no independent reviewer.')
+  check('incompatible', 'LAST_INDEPENDENT_REVIEWER')
   second.host = slot.host
   second.directStartRequired = true
-  check('incompatible', 'This leaves no independent reviewer.')
+  check('unavailable', 'REVIEWER_UNAVAILABLE')
   second.directStartRequired = false
   check('free')
 })

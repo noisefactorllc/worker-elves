@@ -5,7 +5,7 @@ import { DatabaseSync } from 'node:sqlite'
 import { pipeline } from 'node:stream'
 import { crc32 } from 'node:zlib'
 import { contributeSkill, coordinatorRoutine, memberRoutine, skillReviewFormat, wrapUp } from './guide.mjs'
-import { WORKER_STATES, evaluatePoolSlot, resolveWorkerState, transitionWorkerState, recoveryTimedOut } from './worker-fsm.mjs'
+import { WORKER_STATES, evaluatePoolSlot, sameHostScope, resolveWorkerState, transitionWorkerState, recoveryTimedOut } from './worker-fsm.mjs'
 
 const minute = 60_000
 const hour = 60 * minute
@@ -1939,10 +1939,6 @@ function webLink(value) {
 function memberHost(identity) {
   if (!identity) return ''
   try { return String(JSON.parse(identity)?.host || '').trim().toLowerCase() } catch { return '' }
-}
-
-function sameHostScope(authorHost, reviewerHost) {
-  return Boolean(authorHost && reviewerHost && authorHost === reviewerHost)
 }
 
 function activeLocalMembers(db, workspace, now) {
@@ -4445,8 +4441,8 @@ export function createApi({ dbPath, origin, basePath, trustProxy = false, client
       const matching = !target || sameReviewScope(card.program || '', sourceOf?.(cardId) || '',
         target.program || '', sourceOf?.(target.id) || '')
       const canReview = signal.canReview !== false && (remote || (namedReviewer ? id === card.assignee :
-        matching && (current.phase === 'execute' || sameHostScope(ownerHost, host))))
-      slots.push({ ...signal, workspace, role, host, busy, canReview, hosted,
+        matching && (current.phase !== 'review' || sameHostScope(ownerHost, host))))
+      slots.push({ ...signal, workspace, role, host, busy, canReview, hosted, reviewHost: memberHost(member.identity),
         draining: draining || Boolean(rotation(id)), contactUntil: remote || active.has(id) ? signal.contactUntil : 0 })
     }
     const slot = slots.find(s => s.workerId === workerId)

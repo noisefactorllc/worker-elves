@@ -265,6 +265,10 @@ export function poolRecovery(previous, event) {
   return previous
 }
 
+export function sameHostScope(authorHost, reviewerHost) {
+  return Boolean(authorHost && reviewerHost && authorHost === reviewerHost)
+}
+
 function poolResult(state, reason, wakeAt = null) {
   return { state, reason, wakeAt }
 }
@@ -287,11 +291,6 @@ function slotAvailability(task, slot, slots, claims, now, direct) {
   if (slot.version !== 1 || slot.generation !== task.generation) return incompatible('PROTOCOL')
   if (!slot.incarnation || !slot.workerId || slots.filter(other => other.workspace === task.workspace &&
       other.workerId === slot.workerId).length !== 1) return unavailable('SESSION')
-  if (slot.draining || slot.paused) return unavailable(slot.draining ? 'DRAINED' : 'PAUSED')
-  if (!Number.isSafeInteger(slot.contactUntil) || slot.contactUntil <= now) return unavailable('STALE')
-  if (slot.busy || claims.some(c => c.workerId === slot.workerId)) return occupied('OCCUPIED')
-  if (slot.ready !== true) return unavailable('NOT_READY')
-  if (slot.directStartRequired && !direct) return unavailable('DIRECT_START_REQUIRED')
   if (!slot.capabilities?.includes(task.phase)) return incompatible('CAPABILITY')
   if (task.hardware && !slot.hardware?.includes(task.hardware)) return incompatible('HARDWARE')
   if (task.sourceVersion && !slot.sourceVersions?.includes(task.sourceVersion)) return incompatible('SOURCE_VERSION')
@@ -300,17 +299,22 @@ function slotAvailability(task, slot, slots, claims, now, direct) {
   if (task.phase === 'delivery' && (!task.repository || !task.branch || !task.operation ||
       !slot.authority?.some(a => a.repository === task.repository && a.branch === task.branch &&
         a.operation === task.operation))) return incompatible('MISSING_AUTHORITY')
-  if (slot.budget <= 0 || slot.quota <= 0) return unavailable('QUOTA_EXHAUSTED', slot.refillAt > now ? slot.refillAt : null)
-  if (slot.role === 'cloud') {
-    const result = slot.hosted?.[task.phase]
-    if (!result || !['free', 'occupied', 'incompatible', 'unavailable'].includes(result.state)) return unavailable('UNAVAILABLE')
-    if (result.state !== 'free') return result
-  }
+  if (slot.draining || slot.paused) return unavailable(slot.draining ? 'DRAINED' : 'PAUSED')
+  if (!Number.isSafeInteger(slot.contactUntil) || slot.contactUntil <= now) return unavailable('STALE')
+  if (slot.busy || claims.some(c => c.workerId === slot.workerId)) return occupied('OCCUPIED')
+  if (slot.ready !== true) return unavailable('NOT_READY')
+  if (slot.directStartRequired && !direct) return unavailable('DIRECT_START_REQUIRED')
   if (slot.hostLimit != null && (!slot.host || claims.filter(c => c.host === slot.host).length >= slot.hostLimit)) {
     return occupied('HOST_LIMIT')
   }
   if (task.repoLimit != null && claims.filter(c => c.repository === task.repository).length >= task.repoLimit) {
     return occupied('REPOSITORY_LIMIT')
+  }
+  if (slot.budget <= 0 || slot.quota <= 0) return unavailable('QUOTA_EXHAUSTED', slot.refillAt > now ? slot.refillAt : null)
+  if (slot.role === 'cloud') {
+    const result = slot.hosted?.[task.phase]
+    if (!result || !['free', 'occupied', 'incompatible', 'unavailable'].includes(result.state)) return unavailable('UNAVAILABLE')
+    if (result.state !== 'free') return result
   }
   return poolResult('free', '')
 }
@@ -344,17 +348,25 @@ export function evaluatePoolSlot({ task, slot, slots, claims, now, direct = fals
     if (!slot.canReview) return incompatible('REVIEW_SCOPE')
   } else if (task.reviewRequired && ['execute', 'rework'].includes(task.phase)) {
     const review = { ...task, phase: 'review' }
-    const qualified = slots.filter(other => {
-      if (!other.canReview || authors.has(other.workerId)) return false
-      if (slot.role === 'member' && other.role === 'member' && (!slot.host || slot.host !== other.host)) return false
+    let lastReviewer = false
+    let delayed = false
+    let wakeAt = null
+    for (const other of slots) {
+      if (!other.canReview || authors.has(other.workerId)) continue
+      if (other.role === 'member' && !sameHostScope(slot.reviewHost ?? slot.host, other.reviewHost ?? other.host)) continue
       const future = slotAvailability(review, { ...other, busy: false }, slots, [], now, false)
-      return future.state === 'free' || (future.state === 'occupied' &&
-        other.role === 'cloud' && ['OCCUPIED', 'PACK_FULL'].includes(future.reason))
-    })
-    if (!qualified.length) return incompatible('NO_INDEPENDENT_REVIEWER')
-    if (!qualified.some(other => other.workerId !== slot.workerId)) {
-      return incompatible('This leaves no independent reviewer.')
+      const busy = future.state === 'occupied' && other.role === 'cloud' &&
+        ['OCCUPIED', 'PACK_FULL'].includes(future.reason)
+      if (future.state === 'free' || busy) {
+        if (other.workerId !== slot.workerId) return result
+        lastReviewer = true
+      } else if (future.state === 'unavailable' && other.workerId !== slot.workerId) {
+        delayed = true
+        if (future.wakeAt > now && (wakeAt === null || future.wakeAt < wakeAt)) wakeAt = future.wakeAt
+      }
     }
+    if (delayed) return unavailable('REVIEWER_UNAVAILABLE', wakeAt)
+    return incompatible(lastReviewer ? 'LAST_INDEPENDENT_REVIEWER' : 'NO_INDEPENDENT_REVIEWER')
   }
   return result
 }

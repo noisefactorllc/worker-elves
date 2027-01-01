@@ -12036,3 +12036,54 @@ test('pool snapshot shares the live assignment checks without enabling dispatch'
   assert.equal(host.poolEligibility(fresh(), card.id, worker.id), null)
   assert.equal((await send('GET', '/cards/' + card.id, lead)).data.status, 'ready')
 })
+
+test('pool snapshot checks the same registered author host before and after a cloud submission', async t => {
+  let host, snapshot
+  const { workspace, send, enroll } = await setup(t, {
+    cloudFactory: api => {
+      host = api
+      return { state: () => ({}), close() {}, selectProject() {},
+        poolEligibility: () => ({ state: 'free', reason: '', wakeAt: null }) }
+    },
+    executorPool: { available: () => true, snapshot: () => snapshot },
+  })
+  const cookie = await workspace()
+  const lead = await enroll(cookie, 'Lead', 'coordinator')
+  const reviewer = await enroll(cookie, 'Reviewer')
+  const card = (await send('POST', '/cards', { ...lead, body: { title: 'Task', reviewRequired: true } })).data
+  const { workspaceId } = (await send('GET', '/state', { cookie })).data
+  const headers = { 'x-dispatch-version': '1', 'x-cohort-id': workspaceId }
+  const body = { workspaceId, mode: 'Executor Pool', generation: 0, requestId: fresh() }
+  assert.equal((await send('PATCH', '/workspace', { cookie, headers, body })).status, 200)
+  const writer = fresh()
+  const now = Date.now()
+  host.db.prepare("INSERT INTO members(id,workspace,name,role,lastSeen,digest) VALUES(?,?,'Writer','cloud',?,?)")
+    .run(writer, workspaceId, now, fresh())
+  host.db.prepare("UPDATE cards SET assignee='cloud' WHERE id=?").run(card.id)
+  const signal = { workspace: workspaceId, version: 1, generation: 1, ready: true, contactUntil: now + 60000 }
+  snapshot = { generation: 1, claims: [], inputs: [], workers: [
+    { ...signal, workerId: writer, incarnation: 'a', capabilities: ['execute'], host: connection.host },
+    { ...signal, workerId: reviewer.id, incarnation: 'b', capabilities: ['review'] },
+  ] }
+  const check = (phase, id, reason, state = reason ? 'incompatible' : 'free') => {
+    const task = host.poolTasks(workspaceId).find(t => t.cardId === card.id)
+    assert.equal(task.phase, phase)
+    snapshot.inputs = [{ inputKey: task.inputKey }]
+    assert.deepEqual(host.poolEligibility(workspaceId, card.id, id),
+      { state, reason, wakeAt: null })
+  }
+  const identify = host.db.prepare('UPDATE members SET identity=? WHERE id=?')
+  check('execute', writer, 'NO_INDEPENDENT_REVIEWER')
+  identify.run(JSON.stringify({ ...connection, host: 'other' }), writer)
+  check('execute', writer, 'NO_INDEPENDENT_REVIEWER')
+  identify.run(JSON.stringify(connection), writer)
+  host.db.prepare('INSERT INTO drains(member) VALUES(?)').run(reviewer.id)
+  check('execute', writer, 'REVIEWER_UNAVAILABLE', 'unavailable')
+  host.db.prepare('DELETE FROM drains WHERE member=?').run(reviewer.id)
+  check('execute', writer, '')
+  host.db.prepare("UPDATE cards SET assignee=?,status='review',evidence='Submitted' WHERE id=?").run(writer, card.id)
+  host.db.prepare('INSERT INTO card_authors(card,actor) VALUES(?,?)').run(card.id, writer)
+  check('review', reviewer.id, '')
+  identify.run(null, writer)
+  check('review', reviewer.id, 'REVIEW_SCOPE')
+})
