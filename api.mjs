@@ -193,6 +193,12 @@ const schema = `
     pending INTEGER NOT NULL DEFAULT 0, recoveryBrowser TEXT
   );
   CREATE INDEX IF NOT EXISTS workspaces_by_expiry ON workspaces(expires);
+  CREATE TABLE IF NOT EXISTS workspace_dispatch (
+    workspace TEXT NOT NULL REFERENCES workspaces(id) ON DELETE CASCADE,
+    generation INTEGER NOT NULL CHECK (generation > 0),
+    mode TEXT NOT NULL CHECK (mode IN ('Ad Hoc','Executor Pool')), requestId TEXT NOT NULL,
+    PRIMARY KEY(workspace,generation), UNIQUE(workspace,requestId)
+  );
   CREATE TABLE IF NOT EXISTS admission_key (
     id INTEGER PRIMARY KEY CHECK (id=1), salt BLOB NOT NULL
   );
@@ -3401,7 +3407,18 @@ const searchSchema = `
   INSERT INTO skills_fts(skills_fts) VALUES('rebuild');
 `
 
-export function createApi({ dbPath, origin, basePath, trustProxy = false, clientHash, cloudFactory, maxWatchWaiters = 256, maxMemberWatchWaiters = 2, idleMonitorInterval = minute }) {
+function dispatchAttempt(snapshot, workerId, generation) {
+  if (!snapshot || snapshot.workerId !== workerId || snapshot.generation !== generation) return null
+  const { incarnation, taskKey, attempt, acknowledgedAt, progressAt, outcome } = snapshot
+  const key = value => typeof value === 'string' && /^[A-Za-z0-9_-]{1,128}$/.test(value)
+  if (!key(incarnation) || !key(taskKey) || !Number.isSafeInteger(attempt) || attempt <= 0 ||
+      !(acknowledgedAt === null || (Number.isSafeInteger(acknowledgedAt) && acknowledgedAt > 0)) ||
+      !(progressAt === null || (acknowledgedAt !== null && Number.isSafeInteger(progressAt) && progressAt >= acknowledgedAt)) ||
+      !(outcome === null || (acknowledgedAt !== null && ['submitted', 'blocked', 'failed'].includes(outcome)))) return null
+  return { workerId, incarnation, taskKey, attempt, generation, acknowledgedAt, progressAt, outcome }
+}
+
+export function createApi({ dbPath, origin, basePath, trustProxy = false, clientHash, cloudFactory, executorPool, maxWatchWaiters = 256, maxMemberWatchWaiters = 2, idleMonitorInterval = minute }) {
   const secure = new URL(origin).protocol === 'https:'
   const root = basePath || '/'
   const cookieName = (secure ? (root === '/' ? '__Host-' : '__Secure-') : '') + 'channel_owner'
@@ -3468,6 +3485,9 @@ export function createApi({ dbPath, origin, basePath, trustProxy = false, client
       COMMIT;`)
   }
   db.exec('CREATE UNIQUE INDEX IF NOT EXISTS watch_events_vacancy_card ON watch_events(workspace, card) WHERE recipient IS NULL')
+  // Preserve the last visible event when an older workshop acknowledges its remaining rows.
+  db.exec(`INSERT INTO watch_event_cursors(workspace,last) SELECT workspace,max(id) FROM watch_events GROUP BY workspace
+    ON CONFLICT(workspace) DO UPDATE SET last=excluded.last WHERE excluded.last>watch_event_cursors.last`)
   db.exec(recordSchema)
   if (createdWatchChangeCursors) {
     db.exec(`INSERT OR IGNORE INTO watch_change_cursors(workspace, lastChangeId)
@@ -3710,12 +3730,15 @@ export function createApi({ dbPath, origin, basePath, trustProxy = false, client
     do { id = Math.max(Date.now() * 1000, last + 1) + randomInt(1000) } while (taken.get(id))
     return id
   }
-  // Number watch events per workshop by time with a random offset, always after that workshop's
-  // last issued ID (persisted separately because acknowledged rows are deleted).
-  function watchEventId(workspace) {
+  // Acknowledged rows are deleted. Older workshops may still have rows without a saved cursor.
+  function watchCursor(workspace) {
     const persisted = db.prepare('SELECT last FROM watch_event_cursors WHERE workspace=?').get(workspace)?.last ?? 0
     const active = db.prepare('SELECT coalesce(max(id),0) AS last FROM watch_events WHERE workspace=?').get(workspace).last
-    const last = Math.max(persisted, active)
+    return Math.max(persisted, active)
+  }
+  // Number watch events per workshop by time with a random offset, always after its last issued ID.
+  function watchEventId(workspace) {
+    const last = watchCursor(workspace)
     const taken = db.prepare('SELECT 1 FROM watch_events WHERE workspace=? AND id=?')
     let id
     do { id = Math.max(Date.now() * 1000, last + 1) + randomInt(1000) } while (taken.get(workspace, id))
@@ -5256,6 +5279,18 @@ export function createApi({ dbPath, origin, basePath, trustProxy = false, client
     }
     if (manager && path !== '/manager') check(ownerRecord && selected,403,'Select a workshop')
     const ownerActor = { id: 'owner', role: 'owner' }
+    // A client can negotiate the protocol, but only the host can supply a pool.
+    const supportsDispatch = id => req.headers['x-dispatch-version'] === '1' && executorPool?.available(id) === true
+    const currentDispatch = id => query(`SELECT mode,generation,requestId FROM workspace_dispatch
+      WHERE workspace=? ORDER BY generation DESC LIMIT 1`, id) ?? { mode: 'Ad Hoc', generation: 0 }
+    function dispatchState(id, actor) {
+      const { mode, generation } = currentDispatch(id)
+      if (!supportsDispatch(id)) return { mode, generation, version: null }
+      const attempt = mode === 'Executor Pool' && actor.role !== 'owner'
+        ? dispatchAttempt(executorPool.attempt?.(id, actor.id, generation), actor.id, generation)
+        : null
+      return { mode, generation, version: 1, cursor: watchCursor(id), attempt }
+    }
     const roomFor = id => query('SELECT room FROM channel_hosts WHERE workspace=?',id)?.room
     function ensureRoom(id) {
       // For pre-upgrade dashboards only, assign previously unbound grants
@@ -5301,7 +5336,7 @@ export function createApi({ dbPath, origin, basePath, trustProxy = false, client
         WHERE issuer=? AND expiresAt>? AND verification IS NOT NULL`).all(available.find(g=>g.id===id)?.browser ?? null,now)
         .map(({scope,...row})=>({ ...withIdentity(row), workshops:JSON.parse(scope).map(g=>
           available.find(w=>w.id===g.id && w.browser===g.browser)?.name ?? null) }))
-      return { ...result, cohorts, browsers, browserRequests, feeds, managerRequests,
+      return { ...result, dispatch: dispatchState(id, ownerActor), cohorts, browsers, browserRequests, feeds, managerRequests,
         channel:{ peers, invitation, visiting, shared }, cloud:cloud?.state(id) }
     }
 
@@ -5744,6 +5779,7 @@ export function createApi({ dbPath, origin, basePath, trustProxy = false, client
       check(/^[1-9]\d{0,5}$/.test(page), 400, 'Invalid history page')
       if (!isOwner) recoverOrphanWorkingCards(workspace, now, idleLog)
       const state = isOwner ? dashboard(workspace, Number(page)) : inspect(workspace, actor, now, Number(page), reply)
+      if (!isOwner) state.dispatch = dispatchState(workspace, actor)
       if (url.searchParams.get('brief') === '1') {
         state.cards = state.cards.map(brief)
         state.decisions = state.decisions.map(briefDecision)
@@ -6129,6 +6165,24 @@ export function createApi({ dbPath, origin, basePath, trustProxy = false, client
     }
     if (method === 'PATCH' && path === '/workspace') {
       check(isOwner, 403, 'Owner only')
+      if (Object.hasOwn(input, 'mode')) {
+        fields(input, ['workspaceId', 'mode', 'generation', 'requestId'])
+        check(selected === workspace && input.workspaceId === workspace, 403, 'Select the matching workshop')
+        const { mode, generation, requestId } = input
+        check(['Ad Hoc', 'Executor Pool'].includes(mode), 400, 'Invalid dispatch mode')
+        check(Number.isSafeInteger(generation) && generation >= 0 && generation < Number.MAX_SAFE_INTEGER, 400, 'Invalid generation')
+        check(typeof requestId === 'string' && /^[A-Za-z0-9_-]{8,64}$/.test(requestId), 400, 'Supply a valid requestId')
+        check(supportsDispatch(workspace), 409, 'Dispatch changes unavailable')
+        const current = currentDispatch(workspace)
+        if (requestId === current.requestId && generation + 1 === current.generation && mode === current.mode) {
+          return { mode, generation: current.generation }
+        }
+        check(generation === current.generation && mode !== current.mode, 409, 'Reload before changing dispatch mode')
+        const inserted = run(`INSERT INTO workspace_dispatch(workspace,generation,mode,requestId) VALUES(?,?,?,?)
+          ON CONFLICT(workspace,requestId) DO NOTHING`, workspace, generation + 1, mode, requestId)
+        check(inserted.changes, 409, 'Request ID already used')
+        return { mode, generation: generation + 1 }
+      }
       fields(input, ['name', 'previousName'])
       if (Object.hasOwn(input, 'previousName')) {
         check(query('SELECT name FROM workspaces WHERE id=?', workspace).name === input.previousName, 409, 'Reload before renaming')

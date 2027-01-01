@@ -16,7 +16,7 @@ const fresh = () => randomBytes(32).toString('base64url')
 const connection = { host: 'studio-2', harness: 'Terminal', hint: 'pid-72' }
 const shortCode = /^[A-HJ-NP-Z2-9]{4}-[A-HJ-NP-Z2-9]{4}$/
 
-async function setup(t, { secure = false, trustProxy = false, cloudFactory, maxWatchWaiters, maxMemberWatchWaiters } = {}) {
+async function setup(t, { secure = false, trustProxy = false, cloudFactory, executorPool, maxWatchWaiters, maxMemberWatchWaiters } = {}) {
   const dir = mkdtempSync(join(tmpdir(), 'channel-api-'))
   const dbPath = join(dir, 'store.db')
   const basePath = '/elves'
@@ -36,7 +36,7 @@ async function setup(t, { secure = false, trustProxy = false, cloudFactory, maxW
     api?.close()
     beforeOpen?.()
     api = createApi({
-      dbPath, origin, basePath, trustProxy, clientHash, cloudFactory,
+      dbPath, origin, basePath, trustProxy, clientHash, cloudFactory, executorPool,
       ...(maxWatchWaiters !== undefined ? { maxWatchWaiters } : {}),
       ...(maxMemberWatchWaiters !== undefined ? { maxMemberWatchWaiters } : {})
     })
@@ -136,6 +136,109 @@ async function setup(t, { secure = false, trustProxy = false, cloudFactory, maxW
   return { send, workspace, invite, enroll, reopen, dbPath, pairing, request, approve, browserCode, signIn, admit, addBrowser,
     handle: (...args) => api.handle(...args), drain: () => api.drain(), local, prefix }
 }
+test('dispatch contract defaults to Ad Hoc and cannot be enabled by a client', async t => {
+  const { workspace, send } = await setup(t)
+  const cookie = await workspace()
+  const expected = { mode: 'Ad Hoc', generation: 0, version: null }
+  const { workspaceId, dispatch } = (await send('GET', '/state', { cookie })).data
+  assert.deepEqual(dispatch, expected)
+  const headers = { 'x-cohort-id': workspaceId, 'x-dispatch-version': '1' }
+  assert.deepEqual((await send('GET', '/state', { cookie, headers })).data.dispatch, expected)
+  const change = body => send('PATCH', '/workspace', { cookie, headers, body })
+  const body = { workspaceId, mode: 'Executor Pool', generation: 0, requestId: fresh() }
+  assert.equal((await change(body)).status, 409)
+  assert.equal((await change({ ...body, available: true })).status, 400)
+  assert.deepEqual((await send('GET', '/state', { cookie })).data.dispatch, expected)
+})
+
+test('dispatch contract upgrades a populated workshop and preserves legacy reads, writes and watch events', async t => {
+  let snapshot
+  const { workspace, enroll, send, reopen, dbPath } = await setup(t, { executorPool: {
+    available: () => true,
+    attempt: (scope, id, generation) => scope === workspaceId && id === worker.id && generation === 1 ? snapshot : null
+  } })
+  const cookie = await workspace()
+  const lead = await enroll(cookie, 'Lead', 'coordinator')
+  const worker = await enroll(cookie, 'Worker')
+  const card = (await send('POST', '/cards', { ...lead, body: { title: 'Task', assignee: worker.id } })).data
+  const state = async auth => (await send('GET', '/state', auth)).data
+  const { workspaceId, autoAssign, leadership } = await state({ cookie })
+  reopen(() => {
+    const db = new DatabaseSync(dbPath)
+    db.exec('DROP TABLE IF EXISTS workspace_dispatch; DROP TABLE IF EXISTS watch_event_cursors')
+    db.close()
+  })
+  const old = await state({ cookie })
+  assert.deepEqual(old.dispatch, { mode: 'Ad Hoc', generation: 0, version: null })
+  assert.deepEqual(old.autoAssign, autoAssign)
+  assert.equal(old.leadership.coordinatorId, leadership.coordinatorId)
+  assert.equal(old.cards[0].assignee, worker.id)
+  const headers = { 'x-dispatch-version': '1' }
+  const { cursor } = (await state({ ...worker, headers })).dispatch
+  const watch = after => send('GET', '/messages?watch=1&afterEvent=' + after, worker)
+  assert.equal((await watch(0)).data.events[0].id, cursor)
+  assert.equal((await watch(cursor)).data.events, undefined)
+  const body = { workspaceId, mode: 'Executor Pool', generation: 0, requestId: fresh() }
+  const change = () => send('PATCH', '/workspace', { cookie, headers: { ...headers, 'x-cohort-id': workspaceId }, body })
+  const expected = { mode: body.mode, generation: 1 }
+  assert.deepEqual((await change()).data, expected)
+  assert.equal((await send('PATCH', '/workspace', { cookie, body: { name: 'Studio' } })).status, 200)
+  reopen()
+  assert.deepEqual((await change()).data, expected)
+  const legacy = await state(worker)
+  assert.equal(legacy.name, 'Studio')
+  assert.equal(legacy.cards[0].id, card.id)
+  assert.deepEqual(legacy.dispatch, { ...expected, version: null })
+  assert.deepEqual((await state({ ...worker, headers: { 'x-dispatch-version': '99' } })).dispatch, legacy.dispatch)
+  snapshot = { workerId: worker.id, incarnation: fresh(), taskKey: card.id, attempt: 1, generation: 1,
+    acknowledgedAt: 10, progressAt: 12, outcome: 'submitted' }
+  assert.deepEqual((await state({ ...worker, headers })).dispatch, { ...expected, version: 1, cursor, attempt: snapshot })
+  assert.equal((await state({ cookie, headers })).dispatch.attempt, null)
+  assert.equal((await state({ ...lead, headers })).dispatch.attempt, null)
+  for (const bad of [{ workerId: lead.id }, { generation: 2 }, { progressAt: 9 }, { outcome: 'unknown' }]) {
+    const valid = snapshot
+    snapshot = { ...valid, ...bad }
+    assert.equal((await state({ ...worker, headers })).dispatch.attempt, null)
+    snapshot = valid
+  }
+  assert.equal((await state({ cookie: await workspace(), headers })).dispatch.cursor, 0)
+})
+
+test('dispatch contract scopes changes to the selected owner or Manager and rejects conflicts', async t => {
+  const { workspace, enroll, send } = await setup(t, { executorPool: { available: () => true } })
+  const cookie = await workspace()
+  const other = await workspace()
+  const lead = await enroll(cookie, 'Lead', 'coordinator')
+  const state = async cookie => (await send('GET', '/state', { cookie })).data
+  const { workspaceId } = await state(cookie)
+  const outside = (await state(other)).workspaceId
+  const headers = { 'x-cohort-id': workspaceId, 'x-dispatch-version': '1' }
+  const { code } = (await send('POST', '/managers/code', { cookie, headers, body: {} })).data
+  const token = fresh()
+  const { id, verification } = (await send('POST', '/managers/requests', { token, body: { code, name: 'Oak', ...connection } })).data
+  assert.equal((await send('POST', '/managers/requests/' + id, { cookie, headers, body: { verification } })).status, 200)
+  const body = { workspaceId, mode: 'Executor Pool', generation: 0, requestId: fresh() }
+  const change = (patch, auth = { cookie, headers }) => send('PATCH', '/workspace', { ...auth, body: { ...body, ...patch } })
+  for (const invalid of [{ mode: 'pool' }, { generation: -1 }, { generation: '0' }, { requestId: '' }, { name: 'Mixed' }]) {
+    assert.equal((await change(invalid)).status, 400)
+  }
+  assert.equal((await change({}, { cookie, headers: { 'x-cohort-id': workspaceId } })).status, 409)
+  assert.equal((await change({}, { ...lead, headers: { 'x-dispatch-version': '1' } })).status, 403)
+  assert.equal((await change({ workspaceId: outside })).status, 403)
+  assert.equal((await change({}, { token })).status, 403)
+  assert.equal((await change({ workspaceId: outside }, { token, headers: { ...headers, 'x-cohort-id': outside } })).status, 401)
+  assert.deepEqual((await change({}, { token, headers })).data, { mode: body.mode, generation: 1 })
+  assert.equal((await change({ requestId: fresh() })).status, 409)
+  assert.equal((await change({ generation: 1, mode: 'Ad Hoc' })).status, 409)
+  assert.deepEqual((await change({ generation: 1, mode: 'Ad Hoc', requestId: fresh() })).data, { mode: 'Ad Hoc', generation: 2 })
+  assert.equal((await change({})).status, 409)
+  assert.equal((await change({ generation: 2 })).status, 409)
+  assert.deepEqual((await state(other)).dispatch, { mode: 'Ad Hoc', generation: 0, version: null })
+  assert.deepEqual((await change({ workspaceId: outside }, { cookie: other, headers: { ...headers, 'x-cohort-id': outside } })).data,
+    { mode: body.mode, generation: 1 })
+  assert.equal((await state(cookie)).dispatch.generation, 2)
+})
+
 test('agent identity is required on new connections and visible to the owner and agent after approval', async t => {
   const { workspace, pairing, send, approve, invite, reopen } = await setup(t)
   const cookie = await workspace()

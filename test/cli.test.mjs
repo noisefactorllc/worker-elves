@@ -96,6 +96,64 @@ async function fixture(t, delayed = false) {
     return { home, requests, root, origin, run, enroll, replies }
 }
 
+test('dispatch contract negotiates state and checks typed attempts before acting', async t => {
+    const { run, enroll, replies, requests } = await fixture(t)
+    await enroll()
+    const member = { id: 'agent-a', role: 'member' }
+    const state = { ...member, members: [member], cards: [] }
+    const attempt = { workerId: member.id, incarnation: 'session-1', taskKey: 'task-1', attempt: 2,
+        generation: 1, acknowledgedAt: 10, progressAt: 11, outcome: 'submitted' }
+    const dispatch = { mode: 'Executor Pool', generation: 1, version: 1, cursor: 20, attempt }
+    let version
+    replies.set('/elves/api/state', (_, headers) => {
+        version = headers['x-dispatch-version']
+        return { status: 200, data: state }
+    })
+    assert.deepEqual(await run(['state']), state)
+    assert.equal(version, '1')
+    state.dispatch = { mode: 'Ad Hoc', generation: 0, version: null }
+    assert.deepEqual(await run(['state']), state)
+    state.leadership = { ballot: member.id, term: 2, election: { candidate: member.id } }
+    state.dispatch = { ...dispatch, attempt: { ...attempt, acknowledgedAt: null, progressAt: null, outcome: null } }
+    assert.deepEqual(await run(['state']), state)
+    state.dispatch = dispatch
+    assert.deepEqual(await run(['state']), state)
+    for (const bad of [{ workerId: 'other' }, { incarnation: '' }, { taskKey: 1 }, { attempt: 0 },
+        { generation: 2 }, { acknowledgedAt: null }, { progressAt: 9 }, { outcome: 'done' }]) {
+        state.dispatch = { ...dispatch, attempt: { ...attempt, ...bad } }
+        assert.match((await run(['state'], '', false)).error, /dispatch/)
+    }
+    for (const bad of [{ cursor: -1 }, { version: null }, { version: 3 }, { mode: 'Ad Hoc' }, { mode: 'unknown' }, { generation: -1 }]) {
+        state.dispatch = { ...dispatch, ...bad }
+        assert.match((await run(['state'], '', false)).error, /dispatch/)
+    }
+    assert.ok(requests.slice(1).every(r => r.method === 'GET'))
+})
+
+test('dispatch contract checks the selected workshop before a Manager mode change', async t => {
+    const { root, run, replies, requests } = await fixture(t)
+    replies.set('/elves/api/managers/requests', () => ({ status: 201, data: {
+        pending: true, id: randomUUID(), verification: 'BCDE-2345', expiresAt: Date.now() + 60000
+    } }))
+    await run(['manager', 'connect', root, 'Sky', 'ABCD-2345', ...connection])
+    const args = ['manager', 'work', 'PATCH', 'workspace']
+    const body = { workspaceId: 'work', mode: 'Executor Pool', generation: 0, requestId: randomUUID() }
+    const state = { workspaceId: 'work', role: 'owner' }
+    replies.set('/elves/api/state', (_, headers) => ({ status: headers['x-cohort-id'] === 'work' ? 200 : 403, data: state }))
+    await run(args, JSON.stringify(body), false)
+    state.dispatch = { mode: 'Ad Hoc', generation: 0, version: null }
+    await run(args, JSON.stringify(body), false)
+    state.dispatch = { ...state.dispatch, version: 1, cursor: 0, attempt: null }
+    await run(args, JSON.stringify({ ...body, workspaceId: 'other' }), false)
+    assert.ok(!requests.some(r => r.method === 'PATCH'))
+    replies.set('/elves/api/workspace', (_, headers) => ({
+        status: headers['x-cohort-id'] === 'work' && headers['x-dispatch-version'] === '1' ? 200 : 403,
+        data: { mode: body.mode, generation: 1 }
+    }))
+    assert.deepEqual(await run(args, JSON.stringify(body)), { mode: body.mode, generation: 1 })
+    assert.deepEqual(requests.at(-1).body, body)
+})
+
 test('Manager connection keeps its profile private and selects a workshop for owner actions', async t => {
     const { home, run, root, replies, requests } = await fixture(t)
     const profile = ['--profile','manager']

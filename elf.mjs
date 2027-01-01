@@ -141,8 +141,31 @@ const credential = value => typeof value === 'string' && /^[A-Za-z0-9_.-]{20,256
 const identifier = value => typeof value === 'string' && /^[A-Za-z0-9_-]{1,128}$/.test(value)
 const positive = value => Number.isSafeInteger(value) && value > 0
 
+const dispatchVersion = 1
+function validateDispatch(state) {
+    if (!Object.hasOwn(state, 'dispatch')) return
+    const { mode, generation, version, cursor, attempt } = state.dispatch ?? {}
+    requireThat(['Ad Hoc', 'Executor Pool'].includes(mode) && (positive(generation) || (generation === 0 && mode === 'Ad Hoc')),
+        'Invalid dispatch mode or generation.')
+    if (version === null) {
+        requireThat(cursor === undefined && attempt === undefined, 'Unexpected dispatch data.')
+        return
+    }
+    requireThat(version === dispatchVersion && (cursor === 0 || positive(cursor)), 'Invalid dispatch version or cursor.')
+    if (attempt === null) return
+    const { workerId, incarnation, taskKey, acknowledgedAt, progressAt, outcome } = attempt ?? {}
+    requireThat(mode === 'Executor Pool' && identifier(workerId) && workerId === state.id &&
+        identifier(incarnation) && identifier(taskKey) && positive(attempt.attempt) && attempt.generation === generation &&
+        (acknowledgedAt === null || positive(acknowledgedAt)) &&
+        (progressAt === null || (acknowledgedAt !== null && positive(progressAt) && progressAt >= acknowledgedAt)) &&
+        (outcome === null || (acknowledgedAt !== null && ['submitted', 'blocked', 'failed'].includes(outcome))),
+        'Invalid dispatch attempt.')
+}
+
 async function request({ root, token }, path, method = 'GET', data, expectedStatus, remaining = Infinity, extraHeaders) {
     const headers = { Accept: 'application/json', Authorization: 'Bearer ' + token, ...extraHeaders }
+    const stateRequest = method === 'GET' && path.split('?')[0] === 'state'
+    if (stateRequest) headers['X-Dispatch-Version'] = String(dispatchVersion)
     if (data) headers['Content-Type'] = 'application/json'
     const body = JSON.stringify(data)
     requireThat(!body?.includes(token), 'Remove credentials before sending.')
@@ -228,6 +251,7 @@ async function request({ root, token }, path, method = 'GET', data, expectedStat
     let result
     try { result = await response.json() } catch (error) { throw Object.assign(connectionError(error, 'Expected a JSON response.'), { indeterminate: true }) }
     requireThat(result && typeof result === 'object' && !JSON.stringify(result).includes(token), 'Invalid server response.')
+    if (stateRequest) validateDispatch(result)
     if (path === 'pairing' || path === 'managers/requests' || path === 'requests' || path === 'channel/connect' || path === 'channel/join' ||
         (['state','channel','manager'].includes(path.split('?')[0]) && result.pending)) {
         // Compare times from the same clock even if a teammate's laptop is behind.
@@ -451,6 +475,7 @@ async function poll(session, path, watch) {
     // Concurrent proposals can race. Refresh the term and candidate before
     // trying again, and always report the server's resulting role.
     for (let attempt = 0; attempt < 2 && result.leadership?.ballot; attempt++) {
+        if (result.dispatch?.mode === 'Executor Pool') break
         const { term, ballot, election } = result.leadership
         requireThat(result.role === 'member' && (path.split('?')[0] !== 'state' || result.id === session.id) &&
             positive(term) && identifier(ballot) && election && ballot === (election.candidate ?? session.id),
@@ -1051,7 +1076,15 @@ async function manage(session, args, cursorFile) {
     requireThat(/^[a-zA-Z0-9_-]+(?:\.[a-z]+)?(?:\/[a-zA-Z0-9_-]+(?:\.[a-z]+)?)*(?:\?[^#\s]*)?$/.test(route),
         'Give a relative API resource, such as cards/CARD_ID.')
     const data = ['POST','PATCH'].includes(method) ? await readObject(49152) : undefined
-    const result = await request(session,route,method,data,undefined,Infinity,{'X-Cohort-Id':workspace})
+    const headers = { 'X-Cohort-Id': workspace }
+    if (method === 'PATCH' && route.split('?')[0] === 'workspace' && Object.hasOwn(data, 'mode')) {
+        requireThat(data.workspaceId === workspace, 'Select the matching workshop for dispatch.')
+        const state = await request(session, 'state', 'GET', undefined, undefined, Infinity, headers)
+        requireThat(state.workspaceId === workspace && state.role === 'owner' && state.dispatch?.version === dispatchVersion,
+            'This workshop does not support dispatch changes.')
+        headers['X-Dispatch-Version'] = String(dispatchVersion)
+    }
+    const result = await request(session,route,method,data,undefined,Infinity,headers)
     if (Buffer.isBuffer(result)) {
         requireThat(!process.stdout.isTTY, 'Redirect the archive to a private file.')
         return process.stdout.write(result)
