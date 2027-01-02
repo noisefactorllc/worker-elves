@@ -12372,15 +12372,19 @@ test('pool reservations join the slot lease and result to their caller transacti
   assert.equal(result.outcome, 'submitted')
   assert.equal(pool.current(workspaceId, worker.workerId), null)
   assert.throws(() => finish(assert.fail), /current attempt/i)
-  f.cloud('Peer')
   assert.equal(transaction(() => pool.retire(workspaceId, worker.workerId)), true)
+  db.prepare('DELETE FROM members WHERE id=?').run(worker.workerId)
   const final = db.prepare('SELECT * FROM cards WHERE id=?').get(card.id)
   assert.equal(final.status, 'review')
   assert.equal(final.evidence, 'Result')
-  assert.equal(final.assignee, 'cloud')
+  assert.equal(final.assignee, '')
   roster.reserved = undefined
   roster.workers.push({ ...f.signal, capabilities: ['review'] })
-  assert.equal(f.grant().reservations[0].phase, 'review')
+  roster.hosted = undefined
+  roster.offer = { state: 'incompatible', reason: 'REVIEW_UNAVAILABLE', wakeAt: null }
+  assert.deepEqual(f.grant().reservations, [])
+  roster.offer = { state: 'free', reason: '', wakeAt: null }
+  assert.equal(f.grant().reservations[0]?.phase, 'review')
   assert.ok(db.prepare('SELECT 1 FROM card_authors WHERE card=? AND actor=?').get(card.id, worker.workerId))
 })
 
