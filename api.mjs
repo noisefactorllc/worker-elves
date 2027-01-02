@@ -405,6 +405,7 @@ const schema = `
   CREATE INDEX IF NOT EXISTS completed_cards ON cards(workspace) WHERE status='done';
   CREATE INDEX IF NOT EXISTS ready_cards_by_assignee ON cards(workspace, assignee) WHERE status='ready';
   CREATE INDEX IF NOT EXISTS working_cards_by_assignee ON cards(workspace, assignee) WHERE status='working';
+  CREATE INDEX IF NOT EXISTS cards_by_status ON cards(status, workspace, assignee);
   CREATE TABLE IF NOT EXISTS fsm_recovery_pending (
     workspace TEXT NOT NULL REFERENCES workspaces(id) ON DELETE CASCADE,
     member TEXT NOT NULL, card TEXT NOT NULL REFERENCES cards(id) ON DELETE CASCADE ON UPDATE CASCADE,
@@ -458,7 +459,8 @@ const schema = `
     createdAt INTEGER NOT NULL
   );
   CREATE INDEX IF NOT EXISTS reviews_by_card ON card_reviews(card, createdAt);
-  CREATE INDEX IF NOT EXISTS reviews_by_team ON card_reviews(workspace);
+  DROP INDEX IF EXISTS reviews_by_team;
+  CREATE INDEX IF NOT EXISTS reviews_by_workspace ON card_reviews(workspace, card);
   -- A card that changes status leaves a stage of its earlier status, whatever changed it.
   -- Each change of a card with its date. Triggers write it, so no writer can leave it out.
   -- An empty actor is a change that the service made itself.
@@ -4383,7 +4385,8 @@ export function createApi({ dbPath, origin, basePath, trustProxy = false, client
     const byId = new Map(cards.map(c=>[c.id,c]))
     const roster = activeReviewers(workspace, now)
     const workingByMember = new Map()
-    for (const row of db.prepare("SELECT id, assignee FROM cards WHERE workspace=? AND status='working' AND assignee<>'' ORDER BY rowid").all(workspace)) {
+    // The plus sign keeps the order without walking every card of the workshop by rowid.
+    for (const row of db.prepare("SELECT id, assignee FROM cards WHERE workspace=? AND status='working' AND assignee<>'' ORDER BY +rowid").all(workspace)) {
       if (!workingByMember.has(row.assignee)) workingByMember.set(row.assignee, row.id)
     }
     const working = new Set(workingByMember.keys())
@@ -4394,7 +4397,7 @@ export function createApi({ dbPath, origin, basePath, trustProxy = false, client
     for (const r of db.prepare(`SELECT c.id, c.assignee, cp.name AS program
       FROM cards c LEFT JOIN card_programs cp ON cp.card=c.id
       WHERE c.workspace=? AND c.status='ready' AND c.assignee<>'' AND ${readyEligible}
-      ORDER BY c.rowid`).all(workspace)) {
+      ORDER BY +c.rowid`).all(workspace)) {
       if (!readyScopeByMember.has(r.assignee)) {
         readyScopeByMember.set(r.assignee, { prog: r.program || '', repo: sourceOf ? sourceOf(r.id) : '' })
       }
@@ -4494,7 +4497,7 @@ export function createApi({ dbPath, origin, basePath, trustProxy = false, client
       }
       sharedOpenCardId = openPullCards(db, workspace, coordinatorId, 1, now)[0]?.id ?? null
       blockedPullMembers = new Set(db.prepare(`SELECT DISTINCT b.member FROM idle_card_blocks b
-        JOIN cards c ON c.id=b.card WHERE c.workspace=?`).all(workspace).map(r => r.member))
+        CROSS JOIN cards c ON c.id=b.card WHERE c.workspace=?`).all(workspace).map(r => r.member))
     }
     for (const {id,role,draining} of workers) {
       const workingCardId = workingByMember.get(id) ?? null
@@ -5273,7 +5276,7 @@ export function createApi({ dbPath, origin, basePath, trustProxy = false, client
     for (const r of db.prepare(`SELECT c.id, c.assignee, cp.name AS program
       FROM cards c LEFT JOIN card_programs cp ON cp.card=c.id
       WHERE c.workspace=? AND c.status='ready' AND c.assignee<>'' AND ${readyEligible}
-      ORDER BY c.rowid`).all(workspace)) {
+      ORDER BY +c.rowid`).all(workspace)) {
       if (!readyScopeByMember.has(r.assignee)) {
         readyScopeByMember.set(r.assignee, { prog: r.program || '', repo: sourceOf ? sourceOf(r.id) : '' })
       }
@@ -6182,7 +6185,7 @@ export function createApi({ dbPath, origin, basePath, trustProxy = false, client
       memberIds:[...(dispatch?.memberIds ?? []), ...members], ...(members.length ? { members } : {}) }
     const epoch = readAdviceEpoch.get(workspace)?.epoch ?? 0
     const blockSig = db.prepare(`SELECT coalesce(group_concat(b.card || ':' || b.member, ','), '') AS sig
-      FROM (SELECT b.card, b.member FROM idle_card_blocks b JOIN cards c ON c.id=b.card WHERE c.workspace=? ORDER BY b.card, b.member) b`).get(workspace).sig
+      FROM (SELECT b.card, b.member FROM idle_card_blocks b CROSS JOIN cards c ON c.id=b.card WHERE c.workspace=? ORDER BY b.card, b.member) b`).get(workspace).sig
     let entry = adviceCache.get(workspace)
     let computedFresh = false
     if (!entry || entry.blockSig !== blockSig || (entry.epoch !== epoch && now - entry.computedAt >= adviceCooldownMs)) {

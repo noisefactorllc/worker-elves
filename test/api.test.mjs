@@ -12287,6 +12287,19 @@ async function localDelivery(t, providerReady = false) {
   return { f, card, signal, call, ready }
 }
 
+test('an upgrade adds the card status index and replaces the workshop-wide review index', async t => {
+  const f = await reservationFixture(t)
+  f.host.db.exec(`DROP INDEX cards_by_status; DROP INDEX reviews_by_workspace;
+    CREATE INDEX reviews_by_team ON card_reviews(workspace)`)
+  f.reopen()
+  const { db } = f.host
+  const plan = sql => db.prepare('EXPLAIN QUERY PLAN ' + sql).all().map(row => row.detail).join()
+  assert.match(plan("SELECT id FROM cards WHERE workspace=? AND status='blocked'"), /cards_by_status \(status=\? AND workspace=\?\)/)
+  assert.match(plan('SELECT id FROM card_reviews WHERE workspace=? AND card=? AND cardRevision=?'),
+    /reviews_by_workspace \(workspace=\? AND card=\?\)/)
+  assert.equal(db.prepare("SELECT 1 FROM sqlite_master WHERE name='reviews_by_team'").get(), undefined)
+})
+
 test('pool delivery stops offering a pending start during drain or pause and requires fresh readiness after expiry', async t => {
   const { f, card, signal, call, ready } = await localDelivery(t)
   const owner = { cookie: f.cookie, headers: { 'x-cohort-id': f.workspaceId } }
