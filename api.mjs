@@ -216,6 +216,8 @@ const schema = `
   CREATE UNIQUE INDEX IF NOT EXISTS pool_live_card ON pool_attempts(workspace,cardId) WHERE releasedAt IS NULL;
   CREATE UNIQUE INDEX IF NOT EXISTS pool_live_slot ON pool_attempts(workspace,workerId) WHERE releasedAt IS NULL;
   CREATE INDEX IF NOT EXISTS pool_worker_history ON pool_attempts(workspace,workerId,attempt);
+  CREATE INDEX IF NOT EXISTS pool_task_results ON pool_attempts(workspace,taskKey,attempt)
+    WHERE outcome IN ('blocked','submitted');
   CREATE TABLE IF NOT EXISTS pool_progress (
     attempt INTEGER NOT NULL REFERENCES pool_attempts(attempt) ON DELETE CASCADE,
     digest TEXT NOT NULL, PRIMARY KEY(attempt,digest)
@@ -6083,12 +6085,13 @@ export function createApi({ dbPath, origin, basePath, trustProxy = false, client
     const graph = readPoolGraph(db, workspace, poolGraphs.get(workspace), null, facts)
     poolGraphs.set(workspace, graph)
     // A decision gates only the work that was returned for it. Recheck it on every pass.
-    const keys = new Set(db.prepare(`SELECT a.taskKey FROM decisions d
+    const keys = new Map(db.prepare(`SELECT a.taskKey,a.attempt FROM decisions d
       JOIN pool_blocker_reports r ON r.decision=d.id JOIN pool_attempts a ON a.attempt=r.attempt
       WHERE d.workspace=? AND d.card=a.cardId AND a.workspace=d.workspace AND d.status='open'
-        AND d.expiresAt>? AND a.outcome='blocked' AND a.releasedAt IS NOT NULL`)
-      .all(workspace, Date.now()).map(row => row.taskKey))
-    const waiting = new Set(graph.tasks.filter(task => keys.has(task.taskKey)).map(task => task.cardId))
+        AND d.expiresAt>? AND a.outcome='blocked' AND a.releasedAt IS NOT NULL ORDER BY a.attempt`)
+      .all(workspace, Date.now()).map(row => [row.taskKey, row.attempt]))
+    const waiting = new Map(graph.tasks.filter(task => keys.has(task.taskKey))
+      .map(task => [task.cardId, keys.get(task.taskKey)]))
     const tasks = orderedPoolTasks(graph).filter(task => !waiting.has(task.cardId))
     return { ...facts, nodes: graph.nodes, tasks, waiting }
   }
@@ -6368,7 +6371,7 @@ export function createApi({ dbPath, origin, basePath, trustProxy = false, client
     }
     return members
   }
-  function inspect(workspace, actor, now, historyPage = 1, reply = null) {
+  function inspect(workspace, actor, now, historyPage = 1, reply = null, waiting) {
     const { name } = db.prepare('SELECT name FROM workspaces WHERE id=?').get(workspace)
     const members = workshopMembers(workspace, actor, now)
     const changes = skillChanges(db,workspace,actor.role==='owner')
@@ -6381,7 +6384,7 @@ export function createApi({ dbPath, origin, basePath, trustProxy = false, client
     const own = members.find(m=>m.id===actor.id)?.rotation
     const reserved = reservationActive(workspace)
     const board = boardPage(db, workspace, historyPage, actor.role === 'owner')
-    const runtime = runtimeState(workspace, now, board.cards, reserved ? poolBoard(workspace).waiting : null)
+    const runtime = runtimeState(workspace, now, board.cards, reserved ? waiting ?? poolBoard(workspace).waiting : null)
     if (actor.role === 'member') syncReadyIdle(db, workspace, now, runtime)
     const {fsm,criticalReviews,criticalBlocked} = runtime
     const idle = fsm.workers.filter(m => m.state === WORKER_STATES.CLAIMING || m.state === WORKER_STATES.IDLE).map(m=>m.id)
@@ -6543,7 +6546,14 @@ export function createApi({ dbPath, origin, basePath, trustProxy = false, client
       catch { return false }
     }
     const deliveryClient = req.headers['x-dispatch-version'] === '1' && req.headers['x-dispatch-delivery'] === '1'
-    function dispatchState(id, actor) {
+    function decisionReports(id, attempts) {
+      return db.prepare(`SELECT a.attempt,a.cardId,r.decision,r.evidence,r."commit"
+        FROM pool_attempts a JOIN pool_blocker_reports r ON r.attempt=a.attempt
+        WHERE a.workspace=? AND a.attempt IN (SELECT value FROM json_each(?))
+          AND a.outcome='blocked' AND r.decision IS NOT NULL ORDER BY a.attempt`)
+        .all(id, JSON.stringify(attempts)).map(row => ({ ...row, verified: false }))
+    }
+    function dispatchState(id, actor, waiting) {
       const { mode, generation } = currentDispatch(db, id)
       const local = actor.role !== 'owner' && reservationActive(id) && path === '/state'
       const recovery = {}
@@ -6553,6 +6563,7 @@ export function createApi({ dbPath, origin, basePath, trustProxy = false, client
         recovery.blockerReports = recovery.stalled.length ? db.prepare(`SELECT attempt,evidence,"commit",createdAt
           FROM pool_blocker_reports WHERE attempt IN (SELECT value FROM json_each(?)) ORDER BY attempt`)
           .all(JSON.stringify(recovery.stalled.map(row => row.attempt))) : []
+        if (waiting?.size) recovery.decisionReports = decisionReports(id, [...waiting.values()])
       }
       if (!supportsDispatch(id) || (local && !deliveryClient)) return { mode, generation, version: null, ...recovery, ...(local ? {
         next: deliveryClient ? { action: 'watch', reason: 'PROVIDER_UNAVAILABLE' }
@@ -6566,6 +6577,16 @@ export function createApi({ dbPath, origin, basePath, trustProxy = false, client
       if (local) {
         try { result.next = localNext(id, actor, generation, attempt, now) }
         catch { result.next = { action: 'watch', reason: 'PROVIDER_UNAVAILABLE' } }
+        if (result.next.action === 'resume' && ['execute','rework'].includes(attempt.phase)) {
+          // Keep prior work separate from the receipt and stop carrying it after a submission.
+          const prior = query(`SELECT attempt,outcome FROM pool_attempts
+            WHERE workspace=? AND taskKey=? AND attempt<? AND outcome IN ('blocked','submitted')
+            ORDER BY attempt DESC LIMIT 1`, id, attempt.taskKey, attempt.attempt)
+          if (prior?.outcome === 'blocked') {
+            const reports = decisionReports(id, [prior.attempt])
+            if (reports.length) result.decisionReports = reports
+          }
+        }
       }
       return result
     }
@@ -6586,7 +6607,8 @@ export function createApi({ dbPath, origin, basePath, trustProxy = false, client
       return room
     }
     function dashboard(id, historyPage) {
-      const result = inspect(id, ownerActor, now, historyPage)
+      const waiting = reservationActive(id) ? poolBoard(id).waiting : null
+      const result = inspect(id, ownerActor, now, historyPage, null, waiting)
       const pendingDecision = db.prepare(`SELECT 1 FROM decisions WHERE workspace=? AND status='open' AND expiresAt>?
         UNION ALL SELECT 1 FROM requests WHERE workspace=? AND expiresAt>?
         UNION ALL SELECT 1 FROM manager_pairings WHERE issuer=? AND verification IS NOT NULL AND expiresAt>? LIMIT 1`)
@@ -6614,7 +6636,7 @@ export function createApi({ dbPath, origin, basePath, trustProxy = false, client
         WHERE issuer=? AND expiresAt>? AND verification IS NOT NULL`).all(available.find(g=>g.id===id)?.browser ?? null,now)
         .map(({scope,...row})=>({ ...withIdentity(row), workshops:JSON.parse(scope).map(g=>
           available.find(w=>w.id===g.id && w.browser===g.browser)?.name ?? null) }))
-      return { ...result, dispatch: dispatchState(id, ownerActor), cohorts, browsers, browserRequests, feeds, managerRequests,
+      return { ...result, dispatch: dispatchState(id, ownerActor, waiting), cohorts, browsers, browserRequests, feeds, managerRequests,
         channel:{ peers, invitation, visiting, shared }, cloud:cloud?.state(id) }
     }
 

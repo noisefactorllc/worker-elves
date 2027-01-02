@@ -12503,6 +12503,55 @@ test('pool blocker decision releases the writer for independent work until the m
   assert.equal(f.current().cardId, other.id)
 })
 
+test('pool blocker decision shares unverified work only with the owner and the next started writer', async t => {
+  const { f, call, ready, card, signal } = await localDelivery(t)
+  await call('ready', ready)
+  const receipt = f.current()
+  await call('start', receipt)
+  const { id } = (await f.send('POST', '/decisions', { ...f.member,
+    body: { title: 'Choose a source', card: card.id } })).data
+  const work = { evidence: 'Partially implemented', commit: 'abcdef1' }
+  const report = { receipt, status: 'blocked', ...work, cause: { type: 'decision', id } }
+  assert.equal((await call('result', report)).status, 200)
+  f.reopen()
+  const expected = [{ attempt: receipt.attempt, cardId: card.id, decision: id, ...work, verified: false }]
+  const owner = recoveryOwner(f)
+  assert.deepEqual((await owner.state()).decisionReports, expected)
+  assert.equal((await f.state()).dispatch.decisionReports, undefined)
+  const next = await f.enroll(f.cookie, 'Next writer')
+  signal.paused = true
+  f.roster.workers.push(f.ready({ ...f.signal, workerId: next.id, incarnation: fresh() }))
+  const state = async () => (await f.send('GET', '/state', { ...next,
+    headers: { 'x-dispatch-version': '1', 'x-dispatch-delivery': '1' } })).data.dispatch
+  assert.equal((await f.send('POST', '/decisions/' + id + '/answer', { cookie: f.cookie,
+    body: { revision: 1, note: 'Use original', requestId: fresh() } })).status, 200)
+  f.grant()
+  assert.equal((await owner.state()).decisionReports, undefined)
+  const assigned = await state()
+  assert.equal(assigned.attempt.cardId, card.id)
+  assert.equal(assigned.decisionReports, undefined)
+  assert.equal((await call('start', assigned.attempt, next)).status, 200)
+  f.reopen()
+  const started = await state()
+  assert.deepEqual(started.decisionReports, expected)
+  assert.equal(started.attempt.evidence, undefined)
+  assert.equal((await f.state()).dispatch.decisionReports, undefined)
+  const choice = (await f.send('POST', '/decisions', { ...next,
+    body: { title: 'Confirm output', card: card.id } })).data
+  const updated = { evidence: 'Ready to check', commit: 'abcdef2' }
+  assert.equal((await call('result', { ...report, receipt: started.attempt, ...updated,
+    cause: { type: 'decision', id: choice.id } }, next)).status, 200)
+  const latest = [{ attempt: started.attempt.attempt, cardId: card.id, decision: choice.id, ...updated, verified: false }]
+  assert.deepEqual((await owner.state()).decisionReports, latest)
+  assert.equal((await f.send('POST', '/decisions/' + choice.id + '/cancel', { ...next, body: { revision: 1 } })).status, 200)
+  const current = (await state()).attempt
+  assert.equal((await call('start', current, next)).status, 200)
+  const resumed = await state()
+  assert.deepEqual(resumed.decisionReports, latest)
+  assert.equal((await call('result', { receipt: resumed.attempt, status: 'review', evidence: 'Finished' }, next)).status, 200)
+  assert.equal((await state()).decisionReports, undefined)
+})
+
 test('pool blocker decision respects expiry across restart and cannot be reused', async t => {
   const { f, call, ready, card } = await localDelivery(t)
   await call('ready', ready)
@@ -12565,6 +12614,8 @@ test('pool blocker decision frees a writer while retaining requested changes and
     body: { receipt: f.current(), status: 'blocked', evidence: 'Waiting', cause: { type: 'decision', id } } })
   assert.equal(result.status, 200)
   f.reopen()
+  assert.equal((await recoveryOwner(f).state()).decisionReports[0].evidence, 'Waiting')
+  assert.equal((await f.state()).dispatch.decisionReports, undefined)
   const saved = (await f.state()).cards.find(c => c.id === original.id)
   assert.equal(saved.status, 'review')
   assert.equal(saved.review.state, 'changes_requested')
