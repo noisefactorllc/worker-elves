@@ -5067,6 +5067,23 @@ export function createApi({ dbPath, origin, basePath, trustProxy = false, client
     return { attempt, card, current, worker, pass, before }
   }
 
+  function decisionReports(id, attempts) {
+    return db.prepare(`SELECT a.attempt,a.cardId,r.decision,r.evidence,r."commit"
+      FROM pool_attempts a JOIN pool_blocker_reports r ON r.attempt=a.attempt
+      WHERE a.workspace=? AND a.attempt IN (SELECT value FROM json_each(?))
+        AND a.outcome='blocked' AND r.decision IS NOT NULL ORDER BY a.attempt`)
+      .all(id, JSON.stringify(attempts)).map(row => ({ ...row, verified: false }))
+  }
+
+  function priorDecisionReports(workspace, attempt) {
+    if (!['execute','rework'].includes(attempt.phase)) return []
+    // Retries retain prior work, but a submission ends the handoff.
+    const prior = db.prepare(`SELECT attempt,outcome FROM pool_attempts
+      WHERE workspace=? AND cardId=? AND attempt<? AND outcome IN ('blocked','submitted')
+      ORDER BY attempt DESC LIMIT 1`).get(workspace, attempt.cardId, attempt.attempt)
+    return prior?.outcome === 'blocked' ? decisionReports(workspace, [prior.attempt]) : []
+  }
+
   function startReservation(workspace, workerId, receipt, onStarted, direct = false) {
     const now = Date.now()
     const { attempt, card, current, worker, pass, before } = checkedReservation(workspace, workerId, receipt, now)
@@ -5087,7 +5104,22 @@ export function createApi({ dbPath, origin, basePath, trustProxy = false, client
       if (onStarted) {
         const started = attemptFor.get(workspace, workerId)
         const updated = poolBoard(workspace).cards.get(card.id)
-        const result = onStarted({ attempt: started, card: updated })
+        const context = { attempt: started, card: updated }
+        const reports = priorDecisionReports(workspace, started)
+        if (reports.length) {
+          const row = db.prepare('SELECT * FROM decisions WHERE workspace=? AND card=? AND id=?')
+            .get(workspace, started.cardId, reports[0].decision)
+          if (row) {
+            const { title, status, choiceLabel, note } = readDecision(row, now)
+            context.decisionReports = reports
+            context.decision = { title, status }
+            if (status === 'answered' || status === 'seen') {
+              if (choiceLabel !== undefined) context.decision.choiceLabel = choiceLabel
+              if (note) context.decision.note = note
+            }
+          }
+        }
+        const result = onStarted(context)
         check(result !== false && !result?.then, 409, 'Could not claim the assignment')
       }
     }
@@ -6548,13 +6580,6 @@ export function createApi({ dbPath, origin, basePath, trustProxy = false, client
       catch { return false }
     }
     const deliveryClient = req.headers['x-dispatch-version'] === '1' && req.headers['x-dispatch-delivery'] === '1'
-    function decisionReports(id, attempts) {
-      return db.prepare(`SELECT a.attempt,a.cardId,r.decision,r.evidence,r."commit"
-        FROM pool_attempts a JOIN pool_blocker_reports r ON r.attempt=a.attempt
-        WHERE a.workspace=? AND a.attempt IN (SELECT value FROM json_each(?))
-          AND a.outcome='blocked' AND r.decision IS NOT NULL ORDER BY a.attempt`)
-        .all(id, JSON.stringify(attempts)).map(row => ({ ...row, verified: false }))
-    }
     function dispatchState(id, actor, waiting) {
       const { mode, generation } = currentDispatch(db, id)
       const local = actor.role !== 'owner' && reservationActive(id) && path === '/state'
@@ -6579,15 +6604,9 @@ export function createApi({ dbPath, origin, basePath, trustProxy = false, client
       if (local) {
         try { result.next = localNext(id, actor, generation, attempt, now) }
         catch { result.next = { action: 'watch', reason: 'PROVIDER_UNAVAILABLE' } }
-        if (result.next.action === 'resume' && ['execute','rework'].includes(attempt.phase)) {
-          // Keep prior work separate from the receipt and stop carrying it after a submission.
-          const prior = query(`SELECT attempt,outcome FROM pool_attempts
-            WHERE workspace=? AND cardId=? AND attempt<? AND outcome IN ('blocked','submitted')
-            ORDER BY attempt DESC LIMIT 1`, id, attempt.cardId, attempt.attempt)
-          if (prior?.outcome === 'blocked') {
-            const reports = decisionReports(id, [prior.attempt])
-            if (reports.length) result.decisionReports = reports
-          }
+        if (result.next.action === 'resume') {
+          const reports = priorDecisionReports(id, attempt)
+          if (reports.length) result.decisionReports = reports
         }
       }
       return result

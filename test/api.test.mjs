@@ -12578,6 +12578,56 @@ test('pool blocker decision shares unverified work only with the owner and the n
   assert.equal(f.host.poolTasks(f.workspaceId).find(task => task.cardId === card.id)?.phase, 'review')
 })
 
+test('pool blocker decision delivers only the linked response and unverified report at hosted start and retry', async t => {
+  const { f, card, signal, call, ready } = await localDelivery(t)
+  await call('ready', ready)
+  const receipt = f.current()
+  assert.equal((await call('start', receipt)).status, 200)
+  const title = 'Choose a source'
+  const { id } = (await f.send('POST', '/decisions', { ...f.member,
+    body: { title, card: card.id, options: ['First', 'Second'] } })).data
+  const work = { evidence: 'Partially implemented', commit: 'abcdef1' }
+  assert.equal((await call('result', { receipt, status: 'blocked', ...work, cause: { type: 'decision', id } })).status, 200)
+  signal.paused = true
+  const worker = f.cloud()
+  f.roster.workers.push(worker)
+  const current = () => f.host.poolReservations.current(f.workspaceId, worker.workerId)
+  const note = 'Use the first source'
+  assert.equal((await f.send('POST', '/decisions/' + id + '/answer', { cookie: f.cookie,
+    body: { revision: 1, choice: 0, note, requestId: fresh() } })).status, 200)
+  assert.equal((await f.send('POST', '/decisions/' + id + '/ack', { ...f.lead, body: { revision: 2 } })).status, 200)
+  const start = () => {
+    f.reopen()
+    f.grant()
+    const { db, poolReservations: pool } = f.host
+    const next = current()
+    assert.equal(next.cardId, card.id)
+    let context
+    db.exec('BEGIN IMMEDIATE')
+    try {
+      pool.start(f.workspaceId, worker.workerId, next, data => { context = data })
+      db.exec('COMMIT')
+    } finally {
+      if (db.isTransaction) db.exec('ROLLBACK')
+    }
+    assert.deepEqual(context.decision, { title, status: 'seen', choiceLabel: 'First', note })
+    assert.deepEqual(context.decisionReports, [{ attempt: receipt.attempt, cardId: card.id, decision: id, ...work, verified: false }])
+    assert.equal(context.card.evidence, '')
+    assert.equal(context.attempt.decisionReports, undefined)
+    assert.equal(current().decision, undefined)
+    return next
+  }
+  const first = start()
+  const { db, poolReservations: pool } = f.host
+  db.exec('BEGIN IMMEDIATE')
+  pool.finish(f.workspaceId, worker.workerId, first, ({ transition }) => {
+    transition({ status: 'ready', assignee: 'cloud' })
+    return { outcome: 'failed' }
+  })
+  db.exec('COMMIT')
+  assert.ok(start().attempt > first.attempt)
+})
+
 test('pool blocker decision respects expiry across restart and cannot be reused', async t => {
   const { f, call, ready, card } = await localDelivery(t)
   await call('ready', ready)
