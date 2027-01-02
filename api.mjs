@@ -4557,6 +4557,21 @@ export function createApi({ dbPath, origin, basePath, trustProxy = false, client
     return attempt?.acknowledgedAt === null && attempt.reservedAt + minute <= now
   }
 
+  function localStallDue(attempt, now) {
+    return attempt?.role === 'member' && attempt.acknowledgedAt !== null &&
+      (attempt.progressAt ?? attempt.acknowledgedAt) + workingProgressTimeout <= now
+  }
+
+  function fenceLocalStalls(workspace, generation, now) {
+    // A stale receipt loses write access. Keep the resource claims until the writer is isolated.
+    const fenced = db.prepare(`UPDATE pool_attempts SET outcome='stalled'
+      WHERE workspace=? AND generation=? AND releasedAt IS NULL AND outcome IS NULL
+        AND acknowledgedAt IS NOT NULL AND coalesce(progressAt,acknowledgedAt)<=?
+        AND workerId IN (SELECT id FROM members WHERE workspace=? AND role='member')`)
+      .run(workspace, generation, now - workingProgressTimeout, workspace)
+    if (fenced.changes) markWake(workspace)
+  }
+
   function expirePoolStarts(workspace, generation, now) {
     const expired = db.prepare(`SELECT a.*,m.role FROM pool_attempts a LEFT JOIN members m
       ON m.workspace=a.workspace AND m.id=a.workerId
@@ -4720,7 +4735,9 @@ export function createApi({ dbPath, origin, basePath, trustProxy = false, client
   const taskTurn = t => JSON.stringify([t.cardId, t.phase])
   const liveAttempts = db.prepare('SELECT * FROM pool_attempts WHERE workspace=? AND releasedAt IS NULL ORDER BY attempt')
   const changeCounter = db.prepare('SELECT total_changes() AS value')
-  const attemptFor = db.prepare('SELECT * FROM pool_attempts WHERE workspace=? AND workerId=? AND releasedAt IS NULL')
+  const attemptFor = db.prepare(`SELECT a.*,m.role FROM pool_attempts a LEFT JOIN members m
+    ON m.workspace=a.workspace AND m.id=a.workerId
+    WHERE a.workspace=? AND a.workerId=? AND a.releasedAt IS NULL`)
   function reservationActive(workspace) {
     return currentDispatch(db, workspace).reservations === 1
   }
@@ -4728,6 +4745,7 @@ export function createApi({ dbPath, origin, basePath, trustProxy = false, client
     const mode = currentDispatch(db, workspace)
     if (!mode.reservations) return null
     const row = attemptFor.get(workspace, workerId)
+    if (row?.outcome === 'stalled' || localStallDue(row, Date.now())) return null
     const receipt = dispatchAttempt(row, workerId, mode.generation)
     return receipt && { ...receipt, cardId: row.cardId, phase: row.phase, inputKey: row.inputKey }
   }
@@ -4790,6 +4808,7 @@ export function createApi({ dbPath, origin, basePath, trustProxy = false, client
       return attempt.acknowledgedAt === null ? { action: 'start', reason: 'RESERVED' }
         : { action: 'resume', reason: 'STARTED' }
     }
+    if (attemptFor.get(workspace, actor.id)) return waiting('UNAVAILABLE')
     const slot = localSlot(workspace, generation, actor.id, now)
     if (!slot) return waiting('NO_SLOT')
     const { worker } = slot
@@ -4903,6 +4922,7 @@ export function createApi({ dbPath, origin, basePath, trustProxy = false, client
     const attempt = attemptFor.get(workspace, workerId)
     const mode = currentDispatch(db, workspace)
     const valid = attempt && mode.reservations && attempt.generation === mode.generation &&
+      attempt.outcome === null && !localStallDue(attempt, now) &&
       ['workerId','generation','attempt','incarnation','taskKey','cardId','phase','inputKey']
         .every(key => receipt?.[key] === attempt[key])
     check(valid && executorPool?.reservations === true && executorPool.available(workspace) === true,
@@ -5057,10 +5077,11 @@ export function createApi({ dbPath, origin, basePath, trustProxy = false, client
     try {
       // Undo only the failed pass. Keep the board edit, other workshops and
       // the monitor tick. Provider exceptions can contain private content.
+      const mode = currentDispatch(db, workspace)
+      if (mode.reservations) fenceLocalStalls(workspace, mode.generation, now)
       db.exec('SAVEPOINT pool_pass')
       let result = null
       try {
-        const mode = currentDispatch(db, workspace)
         if (mode.reservations && expirePoolStarts(workspace, mode.generation, now)) {
           // A failed provider read must not undo the expiry.
           db.exec('RELEASE pool_pass; SAVEPOINT pool_pass')
@@ -6867,7 +6888,9 @@ export function createApi({ dbPath, origin, basePath, trustProxy = false, client
       if (!isOwner) {
         const pending = actor.role === 'member' && attemptFor.get(workspace, actor.id)
         if (recoverOrphanWorkingCards(workspace, now, idleLog) ||
-            poolStartDue(pending, now)) reconcilePool(workspace, now)
+            poolStartDue(pending, now) || (pending?.outcome === null && localStallDue(pending, now))) {
+          reconcilePool(workspace, now)
+        }
       }
       const state = isOwner ? dashboard(workspace, Number(page)) : inspect(workspace, actor, now, Number(page), reply)
       if (!isOwner) {

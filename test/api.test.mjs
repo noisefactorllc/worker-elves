@@ -12537,6 +12537,112 @@ for (const failure of ['unavailable', 'throwing']) {
   })
 }
 
+for (const action of ['result', 'progress', 'start']) {
+  test('pool stall rejects late ' + action + ' before another pass and keeps uncertain resources occupied', async t => {
+    const { f, call, ready, signal, card } = await localDelivery(t)
+    signal.contactUntil = Date.now() + 3600000
+    assert.equal((await call('ready', ready)).status, 200)
+    const receipt = f.current()
+    assert.equal((await call('start', receipt)).status, 200)
+    t.mock.timers.tick(899999)
+    assert.equal((await f.state()).dispatch.next.action, 'resume')
+    if (action === 'progress') {
+      assert.equal((await call('progress', { receipt, activity: 'Checked inputs' })).status, 200)
+      t.mock.timers.tick(899999)
+      assert.equal((await f.state()).dispatch.next.action, 'resume')
+    }
+    t.mock.timers.tick(1)
+    const body = { start: receipt, progress: { receipt, activity: 'Too late' },
+      result: { receipt, status: 'review', evidence: 'Late submission' } }
+    assert.equal((await call(action, body[action])).status, 409)
+    const state = await f.state()
+    assert.equal(state.dispatch.attempt, null)
+    assert.equal(state.dispatch.next.action, 'watch')
+    const held = state.cards.find(c => c.id === card.id)
+    assert.equal(held.assignee, f.member.id)
+    assert.equal(held.status, 'working')
+    assert.equal(held.evidence, '')
+    assert.equal(held.activity, action === 'progress' ? 'Checked inputs' : '')
+    assert.equal((await call('ready', ready)).status, 409)
+    assert.equal((await call('start', receipt)).status, 409)
+    assert.equal(f.current(), null)
+  })
+}
+
+test('pool stall persists across provider failure at startup and assigns unrelated work', async t => {
+  const { f, signal, card, call, ready } = await localDelivery(t)
+  signal.contactUntil = Date.now() + 1800000
+  await call('ready', ready)
+  const receipt = f.current()
+  assert.equal((await call('start', receipt)).status, 200)
+  const other = await f.create('Unrelated')
+  const second = await f.enroll(f.cookie, 'Second')
+  f.roster.workers.push(f.ready({ ...signal, workerId: second.id, incarnation: fresh() }))
+  t.mock.timers.tick(900000)
+  f.roster.onSnapshot = () => { throw new Error('No provider') }
+  f.reopen()
+  const persisted = f.host.db.prepare('SELECT * FROM pool_attempts WHERE attempt=?').get(receipt.attempt)
+  assert.equal(persisted.outcome, 'stalled')
+  assert.equal(persisted.releasedAt, null)
+  assert.equal(persisted.cardId, card.id)
+  assert.equal(f.current(), null)
+  f.roster.onSnapshot = undefined
+  signal.incarnation = fresh()
+  f.reopen()
+  const next = f.host.poolReservations.current(f.workspaceId, second.id)
+  assert.equal(next.cardId, other.id)
+  assert.equal((await f.state()).dispatch.next.action, 'watch')
+  assert.equal((await call('result', { receipt, status: 'review', evidence: 'Obsolete' })).status, 409)
+})
+
+test('pool stall keeps the original host limit across a replacement and leaves hosted leases alone', async t => {
+  const { f, signal, call, ready } = await localDelivery(t)
+  signal.contactUntil = Date.now() + 1800000
+  signal.hostLimit = 1
+  await call('ready', ready)
+  const first = f.current()
+  assert.equal((await call('start', first)).status, 200)
+  const worker = f.cloud()
+  worker.contactUntil = signal.contactUntil
+  f.roster.workers.push(worker)
+  const remote = await f.create('Remote')
+  const current = () => f.host.poolReservations.current(f.workspaceId, worker.workerId)
+  assert.equal(current().cardId, remote.id)
+  const started = f.host.poolReservations.acknowledge(f.workspaceId, worker.workerId, current())
+  const second = await f.enroll(f.cookie, 'Second')
+  f.roster.workers.push(f.ready({ ...signal, workerId: second.id, incarnation: fresh(), hostLimit: 2 }))
+  await f.create('Other')
+  signal.incarnation = fresh()
+  signal.hostLimit = 2
+  t.mock.timers.tick(900000)
+  f.reopen()
+  assert.equal(f.current(), null)
+  assert.deepEqual(current(), started)
+  assert.equal(f.host.poolReservations.current(f.workspaceId, second.id), null)
+  assert.deepEqual(f.grant().reservations, [])
+})
+
+test('pool stall leaves a timely wrap-up intact after restart', async t => {
+  const { f, signal, call, ready, card } = await localDelivery(t)
+  signal.contactUntil = Date.now() + 1800000
+  await call('ready', ready)
+  const receipt = f.current()
+  assert.equal((await call('start', receipt)).status, 200)
+  const drain = await f.send('POST', '/rotation', { cookie: f.cookie, headers: { 'x-cohort-id': f.workspaceId },
+    body: { memberId: f.member.id, draining: true } })
+  assert.equal(drain.status, 200)
+  t.mock.timers.tick(899999)
+  const body = { receipt, status: 'review', evidence: 'Completed' }
+  assert.equal((await call('result', body)).status, 200)
+  t.mock.timers.tick(1)
+  f.reopen()
+  assert.equal((await call('result', body)).status, 409)
+  const saved = (await f.state()).cards.find(c => c.id === card.id)
+  assert.equal(saved.status, 'review')
+  assert.equal(saved.evidence, 'Completed')
+  assert.equal(f.host.db.prepare('SELECT outcome FROM pool_attempts WHERE attempt=?').get(receipt.attempt).outcome, 'submitted')
+})
+
 test('pool recovery releases an expired offer on startup without a provider', async t => {
   const { f, call, ready } = await localDelivery(t)
   assert.equal((await call('ready', ready)).status, 200)
