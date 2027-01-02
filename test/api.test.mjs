@@ -14002,6 +14002,137 @@ test('pool reservations record each hosted upload once in the lease transaction'
   assert.deepEqual(current(), { ...start, progressAt: Date.now() })
 })
 
+async function hostedReview(t) {
+  t.mock.timers.enable({ apis: ['Date'], now: Date.now() })
+  const f = await reservationFixture(t)
+  const reviewer = { ...f.cloud(), capabilities: ['review'], contactUntil: Date.now() + 1800000 }
+  const card = await f.create('Review this', { reviewRequired: true })
+  f.host.db.prepare("UPDATE cards SET status='review',assignee='cloud',evidence='Ready' WHERE id=?").run(card.id)
+  await f.mode('Executor Pool', 0)
+  const workers = [reviewer]
+  f.roster.hosted = () => ({ generation: 1, workers, claims: [], inputs: [] })
+  const [claim] = f.grant().reservations
+  assert.equal(claim.phase, 'review')
+  const receipt = f.host.poolReservations.acknowledge(f.workspaceId, reviewer.workerId, claim)
+  const row = () => f.host.db.prepare('SELECT * FROM pool_attempts WHERE attempt=?').get(receipt.attempt)
+  return { f, card, workers, reviewer, receipt, row }
+}
+
+test('hosted review progress extends the original deadline only for a new current result', async t => {
+  const { f, card, reviewer, receipt, row } = await hostedReview(t)
+  const { workspaceId } = f
+  const start = receipt.acknowledgedAt
+  assert.equal(row().verdictDueAt, start + 300000)
+  assert.equal(row().verdictCap, start + 900000)
+  t.mock.timers.tick(240000)
+  const upload = () => f.host.poolReservations.upload(workspaceId, reviewer.workerId, receipt, 'log')
+  const db = f.host.db
+  db.exec('BEGIN IMMEDIATE')
+  db.prepare('UPDATE cards SET description=? WHERE id=?').run('Changed', card.id)
+  assert.throws(upload, /current attempt/)
+  db.exec('ROLLBACK')
+  db.exec('BEGIN IMMEDIATE')
+  upload()
+  db.exec('ROLLBACK')
+  assert.equal(row().progressAt, null)
+  assert.equal(row().verdictDueAt, start + 300000)
+  db.exec('BEGIN IMMEDIATE')
+  upload()
+  db.exec('COMMIT')
+  assert.equal(row().verdictDueAt, start + 540000)
+  db.prepare('UPDATE pool_attempts SET verdictCap=NULL WHERE attempt=?').run(receipt.attempt)
+  f.reopen()
+  t.mock.timers.tick(240000)
+  f.host.db.exec('BEGIN IMMEDIATE')
+  upload()
+  f.host.db.exec('COMMIT')
+  assert.equal(row().progressAt, start + 240000)
+  assert.equal(row().verdictDueAt, start + 540000)
+  assert.equal(row().verdictCap, start + 900000)
+  assert.equal(f.host.poolReservations.due(workspaceId, reviewer.workerId), false)
+  t.mock.timers.tick(60000)
+  assert.equal(f.host.poolReservations.due(workspaceId, reviewer.workerId), true)
+})
+
+test('hosted review backfill preserves an earlier cap across restart and progress', async t => {
+  const { f, reviewer, receipt, row } = await hostedReview(t)
+  const start = receipt.acknowledgedAt
+  f.host.db.prepare('UPDATE pool_attempts SET verdictDueAt=NULL,verdictCap=? WHERE attempt=?')
+    .run(start + 360000, receipt.attempt)
+  f.reopen()
+  assert.equal(row().verdictDueAt, start + 300000)
+  assert.equal(row().verdictCap, start + 360000)
+  t.mock.timers.tick(240000)
+  const { db, poolReservations } = f.host
+  db.exec('BEGIN IMMEDIATE')
+  poolReservations.upload(f.workspaceId, reviewer.workerId, receipt, 'log')
+  db.exec('COMMIT')
+  assert.equal(row().verdictDueAt, start + 360000)
+  f.reopen()
+  t.mock.timers.tick(120000)
+  assert.equal(f.host.poolReservations.due(f.workspaceId, reviewer.workerId), true)
+})
+
+for (const replace of [false, true]) test('hosted review requires proof before ' +
+  (replace ? 'another reviewer starts' : 'notifying the owner and Manager'), async t => {
+  const { f, card, workers, reviewer, receipt, row } = await hostedReview(t)
+  const { workspaceId, cookie, send, roster } = f
+  const headers = { 'x-cohort-id': workspaceId }
+  const { code } = (await send('POST', '/managers/code', { cookie, headers, body: {} })).data
+  const token = fresh()
+  const { id, verification } = (await send('POST', '/managers/requests', { token, body: { code, name: 'Oak', ...connection } })).data
+  assert.equal((await send('POST', '/managers/requests/' + id, { cookie, headers, body: { verification } })).status, 200)
+  const other = { ...f.cloud('Replacement'), capabilities: ['review'] }
+  if (replace) workers.push(other)
+  t.mock.timers.tick(300000)
+  f.reopen()
+  assert.deepEqual(f.grant().reservations, [])
+  const { db, poolReservations: pool } = f.host
+  const worker = reviewer.workerId
+  const expire = (claim = receipt) => pool.expireReview(workspaceId, worker, claim)
+  assert.deepEqual(pool.current(workspaceId, worker), receipt)
+  assert.equal(row().releasedAt, null)
+  let checked = 0
+  roster.isolated = () => { checked++; return false }
+  db.exec('BEGIN IMMEDIATE')
+  for (const patch of [{ incarnation: fresh() }, { taskKey: fresh() }, { attempt: receipt.attempt + 1 },
+    { workerId: other.workerId }, { inputKey: fresh() }]) {
+    assert.throws(() => expire({ ...receipt, ...patch }), /current attempt/)
+  }
+  assert.throws(() => pool.expireReview(fresh(), worker, receipt), /current attempt/)
+  assert.equal(checked, 0)
+  assert.throws(() => expire(), /current attempt/)
+  assert.equal(checked, 1)
+  roster.isolated = () => true
+  assert.throws(() => pool.upload(workspaceId, worker, receipt, 'log'), /current attempt/)
+  assert.throws(() => pool.finish(workspaceId, worker, receipt, () => assert.fail('late verdict')), /current attempt/)
+  roster.reviewExpired = () => false
+  assert.throws(() => expire(), /return the review/)
+  assert.equal(row().writing, 0)
+  assert.equal(row().releasedAt, null)
+  roster.reviewExpired = ({ current }) => current
+  assert.equal(expire(), true)
+  assert.throws(() => expire(), /current attempt/)
+  db.exec('COMMIT')
+  assert.equal(row().outcome, 'expired')
+  assert.equal(pool.current(workspaceId, worker), null)
+  const [next] = f.grant().reservations
+  if (replace) {
+    assert.equal(next.workerId, other.workerId)
+    assert.equal(next.taskKey, receipt.taskKey)
+    assert.ok(pool.acknowledge(workspaceId, other.workerId, next).acknowledgedAt)
+  } else assert.equal(next, undefined)
+  f.reopen()
+  assert.deepEqual(f.grant().reservations, [])
+  const state = (await send('GET', '/state', { cookie, headers })).data
+  assert.equal(state.cards.find(c => c.id === card.id).status, 'review')
+  const { messages } = (await send('GET', '/messages', { token, headers })).data
+  const notices = messages.filter(m => m.from === 'system' && m.body.includes(card.id))
+  assert.equal(notices.length, replace ? 0 : 1)
+  assert.deepEqual(state.notices ?? [], notices.map(m => m.body))
+  if (!replace) assert.match(notices[0].body, /connect another independent reviewer/i)
+})
+
 test('pool reservations release only a proven isolated review without a verdict', async t => {
   const f = await reservationFixture(t)
   const { workspaceId, roster, host } = f
