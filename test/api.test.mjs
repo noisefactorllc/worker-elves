@@ -12674,7 +12674,7 @@ test('pool blocker decision respects expiry across restart and cannot be reused'
   assert.equal(f.current().attempt, next.attempt)
 })
 
-async function startLocalRework(f, commit = '123abcd') {
+async function startLocalRework(f, commit = '123abcd', priorApproval = false) {
   const { cookie, workspaceId, member, send } = f
   const headers = { 'x-cohort-id': workspaceId, 'x-dispatch-version': '1' }
   const reviewer = await f.enroll(cookie, 'Reviewer')
@@ -12683,6 +12683,13 @@ async function startLocalRework(f, commit = '123abcd') {
   const submitted = await send('PATCH', path, { cookie, headers, body: { revision: original.revision, status: 'review',
     assignee: member.id, commit, evidence: 'Prior work', reviewRequired: true } })
   assert.equal(submitted.status, 200)
+  if (priorApproval) {
+    const other = await f.enroll(cookie, 'Other reviewer')
+    const approved = await send('POST', path + '/reviews', { ...other, body: {
+      revision: submitted.data.revision, verdict: 'approved', checks: 'Checked original work'
+    } })
+    assert.equal(approved.status, 201)
+  }
   const requested = await send('POST', path + '/reviews', { ...reviewer, body: {
     revision: submitted.data.revision, verdict: 'changes_requested', checks: 'Check again'
   } })
@@ -12728,6 +12735,34 @@ test('pool rework accepts a revised report without a source revision', async t =
   assert.equal(revised.commit, '')
   assert.equal(revised.evidence, 'Revised report')
   assert.equal(revised.review.state, 'stale')
+})
+
+test('pool rework sends corrected evidence back to review even on the same commit', async t => {
+  for (const commit of ['123abcd', '']) {
+    const f = await reservationFixture(t)
+    const { original, claim } = await startLocalRework(f, commit, true)
+    const submit = evidence => f.send('POST', '/dispatch/result', { ...f.member,
+      headers: { 'x-dispatch-version': '1', 'x-dispatch-delivery': '1' },
+      body: { receipt: claim, status: 'review', evidence, commit } })
+    assert.equal((await submit(' Prior work ')).status, 409)
+    assert.equal(f.current().attempt, claim.attempt)
+    const corrected = await submit('Included test output')
+    assert.equal(corrected.status, 200)
+    assert.equal(corrected.data.card.review.state, 'stale')
+    f.reopen()
+    const path = '/cards/' + original.id + '/reviews'
+    const { data } = await f.send('GET', path, f.member)
+    assert.equal(data.state, 'stale')
+    assert.deepEqual(data.reviews.map(r => [r.checks, r.current]), [['Check again', false], ['Checked original work', false]])
+    f.grant()
+    const reviewer = f.roster.workers[1].workerId
+    const pool = f.host.poolReservations
+    const next = pool.current(f.workspaceId, reviewer)
+    assert.equal(next.phase, 'review')
+    assert.equal(next.cardId, original.id)
+    assert.ok(pool.acknowledge(f.workspaceId, reviewer, next).acknowledgedAt)
+    assert.equal(f.current(), null)
+  }
 })
 
 test('pool blocker decision frees a writer while retaining requested changes and owner assignment', async t => {

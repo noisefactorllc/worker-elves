@@ -475,6 +475,11 @@ const schema = `
   DROP INDEX IF EXISTS reviews_by_team;
   CREATE INDEX IF NOT EXISTS reviews_by_workspace ON card_reviews(workspace, card);
   CREATE INDEX IF NOT EXISTS reviews_by_reviewer ON card_reviews(reviewerId);
+  -- A submitted correction starts a fresh review even if only the supporting evidence changed.
+  CREATE TABLE IF NOT EXISTS pool_corrections (
+    card TEXT PRIMARY KEY REFERENCES cards(id) ON DELETE CASCADE ON UPDATE CASCADE,
+    revision INTEGER NOT NULL
+  );
   -- A card that changes status leaves a stage of its earlier status, whatever changed it.
   -- Each change of a card with its date. Triggers write it, so no writer can leave it out.
   -- An empty actor is a change that the service made itself.
@@ -946,30 +951,30 @@ function reviewMembers(db, workspace) {
   return new Map(members.map(m => [m.id, { role: m.role, family: modelFamily(m.model) }]))
 }
 
+const supersededReview = `EXISTS (SELECT 1 FROM pool_corrections p
+  WHERE p.card=card_reviews.card AND p.revision>=card_reviews.cardRevision) AS superseded`
+
 function evaluateReviews(card, authors, rows, members) {
   const target = reviewTarget(card)
   const writers = [...authors].map(id => members?.get(id))
   const families = new Set(writers.map(m => m?.family).filter(Boolean))
   const cloudOnly = writers.every(m => m?.role === 'cloud')
+  const latestMatchingByReviewer = new Map()
   const items = rows.map(row => {
-    const matchesTarget = row.commit === target.commit && row.criteriaHash === target.criteriaHash &&
+    const { fallback, superseded, ...record } = row
+    const matchesTarget = !superseded && row.commit === target.commit && row.criteriaHash === target.criteriaHash &&
       row.evidenceHash === target.evidenceHash
     const independent = !authors.has(row.reviewerId)
-    const { fallback, ...record } = row
     const current = matchesTarget && (row.verdict === 'changes_requested' || ((independent || fallback) && authors.size > 0))
     const reviewer = members.get(row.reviewerId)
     const sameModelFamily = families.size === 1 && families.has(reviewer?.family) &&
       !(cloudOnly && reviewer.role === 'cloud')
-    return { ...record, ...(fallback ? {fallback:true} : {}), independent, current, ...(sameModelFamily ? { sameModelFamily: true } : {}) }
-  })
-  const latestMatchingByReviewer = new Map()
-  for (const item of items) {
-    const matchesTarget = item.commit === target.commit && item.criteriaHash === target.criteriaHash &&
-      item.evidenceHash === target.evidenceHash
+    const item = { ...record, ...(fallback ? {fallback:true} : {}), independent, current, ...(sameModelFamily ? { sameModelFamily: true } : {}) }
     if (matchesTarget && !latestMatchingByReviewer.has(item.reviewerId)) {
       latestMatchingByReviewer.set(item.reviewerId, item)
     }
-  }
+    return item
+  })
   const active = [...latestMatchingByReviewer.values()]
   const blocking = active.some(r => r.verdict === 'changes_requested')
   const approving = authors.size > 0 && active.some(r => r.verdict === 'approved' && (r.independent || r.fallback))
@@ -992,7 +997,7 @@ function evaluateReviews(card, authors, rows, members) {
 function loadCardReviews(db, workspace, card, extraAuthors) {
   const authors = new Set(db.prepare('SELECT actor FROM card_authors WHERE card=?').all(card.id).map(r => r.actor))
   if (extraAuthors) for (const id of extraAuthors) authors.add(id)
-  const rows = db.prepare(`SELECT id, reviewerId, reviewer, verdict, model, checks, "commit", criteriaHash, evidenceHash, cardRevision, createdAt, fallback
+  const rows = db.prepare(`SELECT id, reviewerId, reviewer, verdict, model, checks, "commit", criteriaHash, evidenceHash, cardRevision, createdAt, fallback, ${supersededReview}
     FROM card_reviews WHERE card=? ORDER BY rowid DESC`).all(card.id)
   const members = rows.length ? reviewMembers(db, workspace) : null
   return { authors, ...evaluateReviews(card, authors, rows, members) }
@@ -1012,7 +1017,7 @@ function attachReviews(db, workspace, cards, authorsByCard) {
   }
   const reviewsByCard = new Map()
   if (hasReviews) {
-    for (const row of db.prepare(`SELECT id, card, reviewerId, reviewer, verdict, model, "commit", criteriaHash, evidenceHash, cardRevision, createdAt, fallback
+    for (const row of db.prepare(`SELECT id, card, reviewerId, reviewer, verdict, model, "commit", criteriaHash, evidenceHash, cardRevision, createdAt, fallback, ${supersededReview}
       FROM card_reviews WHERE workspace=? AND card IN (SELECT value FROM json_each(?)) ORDER BY rowid DESC`).all(workspace, ids)) {
       let list = reviewsByCard.get(row.card)
       if (!list) reviewsByCard.set(row.card, list = [])
@@ -2077,7 +2082,8 @@ function currentDispatch(db, workspace) {
 const poolKey = fields => hash(JSON.stringify(fields))
 function poolNode(workspace, card) {
   const target = reviewTarget(card)
-  const result = card.commit || card.evidence ? poolKey([target.commit, target.evidenceHash]) : null
+  const result = card.commit || card.evidence
+    ? poolKey([target.commit, target.evidenceHash, ...(card.correctedThrough ? [card.correctedThrough] : [])]) : null
   const state = card.review?.state
   const parents = [...card.dependsOn].sort()
   const objective = poolKey([workspace, card.id, card.title, target.criteriaHash, Boolean(card.reviewRequired),
@@ -2150,9 +2156,10 @@ function readPoolGraph(db, workspace, previous, roots = null, facts) {
     SELECT id FROM cards WHERE workspace=? AND status<>'done' AND ? IS NULL
     UNION SELECT value FROM json_each(?)
     UNION SELECT d.value FROM needed n JOIN cards p ON p.id=n.id, json_each(p.dependsOn) d WHERE p.workspace=?
-  ) SELECT c.*, h.card IS NOT NULL AS held, oa.card IS NOT NULL AS ownerAssigned FROM (
+  ) SELECT c.*, h.card IS NOT NULL AS held, oa.card IS NOT NULL AS ownerAssigned, pc.revision AS correctedThrough FROM (
     ${cardSelect} WHERE c.workspace=? AND c.id IN (SELECT id FROM needed)
   ) c LEFT JOIN card_holds h ON h.card=c.id
+    LEFT JOIN pool_corrections pc ON pc.card=c.id
     LEFT JOIN card_owner_assigned oa ON oa.card=c.id`).all(workspace, roots === null ? null : 1, JSON.stringify(roots ?? []), workspace, workspace)
   const source = cardSourceLookup(db)
   const branch = db.prepare("SELECT 1 FROM sqlite_master WHERE type='table' AND name='card_branches'").get()
@@ -7955,8 +7962,12 @@ export function createApi({ dbPath, origin, basePath, trustProxy = false, client
           check(['execute','rework'].includes(attempt.phase) && status === 'review',
             409, 'Use the current assignment phase')
           check(typeof evidence === 'string' && evidence.trim(), 400, 'Supply result evidence')
-          check(attempt.phase !== 'rework' || !current.commit || commit !== '',
-            409, 'Supply the commit for the revised work')
+          if (attempt.phase === 'rework') {
+            check(!current.commit || commit !== '', 409, 'Supply the commit for the revised work')
+            check(commit !== current.commit || evidence.trim() !== current.evidence,
+              409, 'Revise the commit or the evidence before submitting again')
+            run('INSERT OR REPLACE INTO pool_corrections(card,revision) VALUES(?,?)', current.id, current.revision)
+          }
           const card = transition({ status, evidence, commit })
           return { outcome: 'submitted', card }
         })
