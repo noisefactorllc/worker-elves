@@ -199,6 +199,12 @@ const schema = `
     mode TEXT NOT NULL CHECK (mode IN ('Ad Hoc','Executor Pool')), requestId TEXT NOT NULL,
     PRIMARY KEY(workspace,generation), UNIQUE(workspace,requestId)
   );
+  CREATE TABLE IF NOT EXISTS pool_plans (
+    workspace TEXT NOT NULL REFERENCES workspaces(id) ON DELETE CASCADE,
+    requestId TEXT NOT NULL, author TEXT NOT NULL, generation INTEGER NOT NULL,
+    intent TEXT NOT NULL, decision TEXT UNIQUE, proposal TEXT, cards TEXT,
+    PRIMARY KEY(workspace,requestId)
+  );
   CREATE TABLE IF NOT EXISTS admission_key (
     id INTEGER PRIMARY KEY CHECK (id=1), salt BLOB NOT NULL
   );
@@ -2163,6 +2169,48 @@ function clearPendingAssignedWatchEvents(db, workspace, cardId) {
   db.prepare("DELETE FROM watch_events WHERE workspace=? AND card=? AND kind='assigned'").run(workspace, cardId)
 }
 
+const planSubmission = Symbol('plan')
+function planIntent(input) {
+  fields(input, ['workspaceId', 'generation', 'requestId', 'skills', 'cards'])
+  const { requestId, skills = [], cards } = input
+  check(typeof requestId === 'string' && /^[A-Za-z0-9_-]{8,64}$/.test(requestId), 400, 'Invalid plan request ID')
+  const record = value => value && typeof value === 'object' && !Array.isArray(value)
+  check(Array.isArray(skills) && skills.every(record), 400, 'Supply the planning skill revisions')
+  const versions = new Map()
+  for (const skill of skills) {
+    fields(skill, ['id', 'revision'])
+    check(typeof skill.id === 'string' && !versions.has(skill.id) && Number.isSafeInteger(skill.revision) &&
+      skill.revision > 0, 400, 'Invalid planning skill')
+    versions.set(skill.id, skill.revision)
+  }
+  check(Array.isArray(cards) && cards.length && cards.every(record), 400, 'Supply cards for this plan')
+  const byKey = new Map()
+  for (const item of cards) {
+    fields(item, ['key', 'title', 'description', 'kind', 'dependsOn'])
+    const { key, dependsOn = [], kind = '' } = item
+    check(typeof key === 'string' && /^[A-Za-z0-9_-]{1,64}$/.test(key) && !byKey.has(key), 400, 'Invalid or duplicate plan key')
+    check(kind === '' || cardKinds.has(kind), 400, 'Invalid kind')
+    check(Array.isArray(dependsOn) && dependsOn.length <= 32 && new Set(dependsOn).size === dependsOn.length &&
+      dependsOn.every(ref => typeof ref === 'string'), 400, 'Invalid dependencies')
+    byKey.set(key, { key, title: text(item.title, 'title', 180, true),
+      description: text(item.description ?? '', 'description', 4000), kind, dependsOn: [...dependsOn].sort() })
+  }
+  const ordered = new Map()
+  const path = new Set()
+  function visit(key) {
+    if (ordered.has(key)) return
+    check(byKey.has(key), 400, 'Unknown plan predecessor')
+    if (path.has(key)) throw new Problem(409, 'Plan cycle: ' + [...path, key].join(' → '))
+    path.add(key)
+    const card = byKey.get(key)
+    for (const ref of card.dependsOn) if (ref.startsWith('@')) visit(ref.slice(1))
+    path.delete(key)
+    ordered.set(key, card)
+  }
+  for (const key of byKey.keys()) visit(key)
+  return { skills: [...versions].map(([id, revision]) => ({ id, revision })), cards: [...ordered.values()] }
+}
+
 function changeCard(db, workspace, actor, method, id, input, url, now = Date.now(), delegated = false) {
   const row = id && db.prepare(`${cardSelect} WHERE c.workspace=? AND c.id=?`).get(workspace, id)
   if (id) check(row, 404, 'Card not found')
@@ -2188,7 +2236,11 @@ function changeCard(db, workspace, actor, method, id, input, url, now = Date.now
   }
   let taken = false
   let memberTaken = false
-  if (delegated) {
+  const planned = delegated === planSubmission
+  if (planned) {
+    check(method === 'POST' && !id, 403, 'Plan creation only')
+    fields(input, ['title', 'description', 'kind', 'dependsOn'])
+  } else if (delegated) {
     check(actor.role === 'member' && method === 'POST' && !id, 403, 'Only a delegated author can submit this card')
     fields(input,['title','description','dependsOn'])
   } else if (actor.role === 'member' || actor.role === 'cloud') {
@@ -2230,6 +2282,7 @@ function changeCard(db, workspace, actor, method, id, input, url, now = Date.now
   }
   const allowed = ['title', 'description', 'assignee', 'dependsOn', 'status', 'commit', 'evidence', 'stage', 'reviewRequired']
   if (actor.role === 'owner' || actor.role === 'coordinator') allowed.push('kind', 'difficulty')
+  else if (planned) allowed.push('kind')
   const ownCoordinatorCard = actor.role === 'coordinator' && (patch
     ? existing.assignee === actor.id && (!Object.hasOwn(input, 'assignee') || input.assignee === actor.id)
     : input.assignee === actor.id)
@@ -2323,7 +2376,7 @@ function changeCard(db, workspace, actor, method, id, input, url, now = Date.now
     if (summary) updated.review = summary
     return updated
   }
-  const reviewRequired = Object.hasOwn(input, 'reviewRequired') ? input.reviewRequired : Boolean(existing?.reviewRequired)
+  const reviewRequired = planned || (Object.hasOwn(input, 'reviewRequired') ? input.reviewRequired : Boolean(existing?.reviewRequired))
   check(typeof reviewRequired === 'boolean', 400, 'Invalid review policy')
   if (existing?.reviewRequired && !reviewRequired) {
     check(actor.role === 'owner', 403, 'Only the owner can remove a card review requirement')
@@ -5066,6 +5119,170 @@ export function createApi({ dbPath, origin, basePath, trustProxy = false, client
     check(!result?.error && (reply.status ?? 200) < 400,409,'Coordinator action unavailable')
     return result
   }
+  function fileDecision(workspace, actor, input, now, bearer) {
+    const query = (sql, ...values) => db.prepare(sql).get(...values)
+    const run = (sql, ...values) => db.prepare(sql).run(...values)
+    fields(input, ['title', 'rationale', 'options', 'links', 'card', 'desktopFallback', 'expiresInSeconds'])
+    const singleLine = (value, field, limit) => {
+      check(typeof value === 'string' && !/[\p{C}\p{Zl}\p{Zp}\p{Default_Ignorable_Code_Point}]/u.test(value),
+        400, 'Invalid ' + field)
+      return text(value.normalize('NFKC'), field, limit, true)
+    }
+    const title = singleLine(input.title, 'title', 120)
+    const rationale = text(input.rationale ?? '', 'rationale', 2000)
+    const desktopFallback = text(input.desktopFallback ?? '', 'desktopFallback', 300)
+    const rawOptions = input.options === undefined ? [] : input.options
+    check(Array.isArray(rawOptions) && (rawOptions.length === 0 || (rawOptions.length >= 2 && rawOptions.length <= 6)),
+      400, 'Provide 0 or 2 to 6 decision options')
+    const options = rawOptions.map(opt => singleLine(opt, 'option', 80))
+    const seenOptions = new Set(options.map(opt => opt.toLowerCase()))
+    check(seenOptions.size === options.length, 400, 'Decision options must be distinct')
+    const rawLinks = input.links === undefined ? [] : input.links
+    check(Array.isArray(rawLinks) && rawLinks.length <= 6, 400, 'Provide up to 6 decision links')
+    const links = [...new Set(rawLinks.map(value => {
+      const url = webLink(text(value, 'link', 2048, true))
+      check(url, 400, 'Use an HTTP or HTTPS link without credentials')
+      return url
+    }))]
+    let card = null
+    if (input.card !== undefined && input.card !== null && input.card !== '') {
+      check(typeof input.card === 'string' && query('SELECT 1 FROM cards WHERE workspace=? AND id=?', workspace, input.card),
+        400, 'Unknown card')
+      card = input.card
+    }
+    let ttl = defaultDecisionExpiry
+    if (input.expiresInSeconds !== undefined) {
+      check(Number.isInteger(input.expiresInSeconds) &&
+        input.expiresInSeconds * 1000 >= minDecisionExpiry && input.expiresInSeconds * 1000 <= maxDecisionExpiry,
+        400, 'Invalid decision expiry')
+      ttl = input.expiresInSeconds * 1000
+    }
+    const texts = [title, rationale, desktopFallback, ...options, ...links]
+    check(!bearer || !texts.some(v => v.includes(bearer)), 400, 'Remove credentials before filing a decision')
+    const openCount = query("SELECT count(*) AS n FROM decisions WHERE workspace=? AND status='open' AND expiresAt>?", workspace, now).n
+    check(openCount < maxOpenDecisions, 409, 'Too many open decisions. Resolve or cancel one first.')
+    const optionsJson = JSON.stringify(options)
+    const linksJson = JSON.stringify(links)
+    const expiresAt = Math.min(now + ttl, query('SELECT expires FROM workspaces WHERE id=?', workspace).expires)
+    const id = randomUUID()
+    run(`INSERT INTO decisions(id,workspace,card,title,rationale,options,links,desktopFallback,status,revision,authorId,author,createdAt,expiresAt)
+      VALUES(?,?,?,?,?,?,?,?,'open',1,?,?,?,?)`,
+      id, workspace, card, title, rationale, optionsJson, linksJson, desktopFallback, actor.id, actor.name, now, expiresAt)
+    return readDecision(query('SELECT * FROM decisions WHERE workspace=? AND id=?', workspace, id), now)
+  }
+
+  function checkPlanner(workspace, actor, generation) {
+    const mode = currentDispatch(db, workspace)
+    check(executorPool?.available(workspace) === true && mode.mode === 'Executor Pool' &&
+      generation === mode.generation, 409, 'Reload the current dispatch mode and generation')
+    check(actor && ['member', 'coordinator', 'cloud'].includes(actor.role) &&
+      !cloud?.coordinator?.owns?.(workspace, actor.id) && !rotation(actor.id) &&
+      !db.prepare('SELECT 1 FROM drain_all WHERE workspace=?').get(workspace), 403, 'A joined planner in rotation is required')
+  }
+
+  function checkPlan(workspace, actor, plan) {
+    for (const skill of plan.skills) {
+      check(findSkill(db, workspace, skill.id).revision === skill.revision, 409, 'Read the current planning skills')
+    }
+    const parent = db.prepare('SELECT 1 FROM cards WHERE workspace=? AND id=?')
+    for (const { key, ...item } of plan.cards) {
+      for (const ref of item.dependsOn) {
+        if (!ref.startsWith('@')) check(parent.get(workspace, ref), 400, 'Unknown plan predecessor')
+      }
+      const hook = cloud?.beforeCardChange?.(workspace, actor, 'POST', null, item, { plan: true })
+      check(!hook?.error && !hook?.input, hook?.status || 409, hook?.error || 'Invalid plan content')
+    }
+  }
+
+  function createPlannedCards(workspace, actor, plan, now) {
+    const ids = new Map()
+    for (const { key, dependsOn, ...item } of plan.cards) {
+      const input = { ...item, dependsOn: dependsOn.map(ref => ref.startsWith('@') ? ids.get(ref.slice(1)) : ref) }
+      const card = changeCard(db, workspace, actor, 'POST', null, input, null, now, planSubmission)
+      ids.set(key, card.id)
+      cloud?.noteCardChange?.(workspace, actor, card, null)
+      syncCardWatchEvents(workspace, actor, 'POST', null, card, now)
+    }
+    syncReadyIdle(db, workspace, now, pendingWork(workspace, now))
+    syncFreeMembers(db, workspace, now)
+    markWake(workspace)
+    return [...ids].map(([key, id]) => ({ key, id }))
+  }
+
+  function submitPlan(workspace, actor, input, now) {
+    check(db.isTransaction, 500, 'A transaction is required')
+    const { workspaceId, generation, requestId } = input
+    check(workspaceId === workspace, 403, 'Check the workshop')
+    checkPlanner(workspace, actor, generation)
+    const plan = planIntent(input)
+    const intent = JSON.stringify(plan)
+    const previous = db.prepare('SELECT * FROM pool_plans WHERE workspace=? AND requestId=?').get(workspace, requestId)
+    if (previous) {
+      check(previous.author === actor.id && previous.generation === generation && previous.intent === hash(intent),
+        409, 'Request ID already used for a different plan')
+      return previous.cards ? { requestId, cards: JSON.parse(previous.cards) } :
+        { requestId, decisionId: previous.decision, cards: [] }
+    }
+    checkPlan(workspace, actor, plan)
+    let cards, decisionId
+    if (executorPool.allowsPlan?.(workspace, actor.id, { generation, ...plan }) === true) {
+      cards = createPlannedCards(workspace, actor, plan, now)
+    } else {
+      const rationale = plan.cards.map(({ key, title, description, kind, dependsOn }) =>
+        [key + ' · ' + title, kind, description, dependsOn.length ? 'After ' + dependsOn.join(', ') : '']
+          .filter(Boolean).join('\n')).join('\n\n')
+      check(rationale.length <= 2000, 400, 'Split this plan so the owner can read the entire proposal')
+      const decision = fileDecision(workspace, actor, { title: 'Add these cards to the workshop?', rationale,
+        options: ['Add cards', 'Decline'] }, now)
+      decisionId = decision.id
+      markWake(workspace)
+    }
+    db.prepare('INSERT INTO pool_plans(workspace,requestId,author,generation,intent,decision,proposal,cards) VALUES(?,?,?,?,?,?,?,?)')
+      .run(workspace, requestId, actor.id, generation, hash(intent), decisionId ?? null,
+        decisionId ? intent : null, cards ? JSON.stringify(cards) : null)
+    return cards ? { requestId, cards } : { requestId, decisionId, cards: [] }
+  }
+
+  function acceptPlan(row, now) {
+    const receipt = db.prepare('SELECT * FROM pool_plans WHERE workspace=? AND decision=?').get(row.workspace, row.id)
+    if (!receipt) return
+    const author = db.prepare('SELECT id,role,name FROM current_members WHERE workspace=? AND id=?')
+      .get(row.workspace, receipt.author)
+    check(receipt.proposal && receipt.intent === hash(receipt.proposal) && !receipt.cards, 409, 'The plan has changed')
+    const plan = JSON.parse(receipt.proposal)
+    checkPlanner(row.workspace, author, receipt.generation)
+    checkPlan(row.workspace, author, plan)
+    const cards = createPlannedCards(row.workspace, author, plan, now)
+    db.prepare('UPDATE pool_plans SET cards=?,proposal=NULL WHERE decision=?').run(JSON.stringify(cards), row.id)
+  }
+
+  const poolPlans = {
+    context(workspace, workerId, card) {
+      if (!card || executorPool?.available(workspace) !== true || rotation(workerId)) return null
+      const { mode, generation } = currentDispatch(db, workspace)
+      if (mode !== 'Executor Pool' || db.prepare('SELECT 1 FROM drain_all WHERE workspace=?').get(workspace)) return null
+      const source = db.prepare(`SELECT c.id,c.title,c.description FROM cards c
+        JOIN card_traits t ON t.card=c.id AND t.kind='plan'
+        JOIN members m ON m.workspace=c.workspace AND m.id=c.assignee AND m.role='cloud'
+        WHERE c.workspace=? AND c.id=? AND c.assignee=? AND c.revision=? AND c.status='working'
+          AND NOT EXISTS (SELECT 1 FROM card_holds h WHERE h.card=c.id)`)
+        .get(workspace, card.id, workerId, card.revision)
+      if (!source) return null
+      const { catalog, missing } = cardSkills(db, workspace, source)
+      return missing.length ? null : { generation, skills: catalog.map(({ id, revision }) => ({ id, revision })) }
+    },
+    submit(workspace, workerId, card, input) {
+      fields(input, ['generation', 'skills', 'cards'])
+      const context = poolPlans.context(workspace, workerId, card)
+      check(context && context.generation === input.generation &&
+        JSON.stringify(context.skills) === JSON.stringify(input.skills), 409, 'Reload the current planning assignment')
+      const actor = db.prepare('SELECT id,name,role FROM members WHERE workspace=? AND id=?').get(workspace, workerId)
+      actorWrites(workerId)
+      workspaceWrites(workspace)
+      const requestId = poolKey([workspace, workerId, card.id, card.revision])
+      return submitPlan(workspace, actor, { ...input, workspaceId: workspace, requestId }, Date.now())
+    },
+  }
   const poolGraphs = new Map()
   function poolTasks(workspace) {
     // Host calls from outside a write transaction still need one snapshot for cards and reviews.
@@ -5084,7 +5301,7 @@ export function createApi({ dbPath, origin, basePath, trustProxy = false, client
     }
   }
   const cloud = cloudFactory?.({
-    pendingWork, poolTasks, poolEligibility, alertPendingWork, idleMonitorDeadline,
+    pendingWork, poolTasks, poolEligibility, poolPlans: executorPool ? poolPlans : undefined, alertPendingWork, idleMonitorDeadline,
     workshopSkills, handoff, coordinatorAction, openWork:(workspace,id)=>openPullCards(db,workspace,id,64),
     db, root: origin + basePath, maintain, changeCard: cloudChangeCard, setRotation, notify, postServiceMessage,
     workspaceLimits: { active: maxWorkspaces, pending: maxPending },
@@ -6193,54 +6410,9 @@ export function createApi({ dbPath, origin, basePath, trustProxy = false, client
       }
       if (path === '/decisions' && post) {
         check(['member', 'coordinator'].includes(actor.role), 403, 'Only agents can file decision cards')
-        fields(input, ['title', 'rationale', 'options', 'links', 'card', 'desktopFallback', 'expiresInSeconds'])
-        const singleLine = (value, field, limit) => {
-          check(typeof value === 'string' && !/[\p{C}\p{Zl}\p{Zp}\p{Default_Ignorable_Code_Point}]/u.test(value),
-            400, 'Invalid ' + field)
-          return text(value.normalize('NFKC'), field, limit, true)
-        }
-        const title = singleLine(input.title, 'title', 120)
-        const rationale = text(input.rationale ?? '', 'rationale', 2000)
-        const desktopFallback = text(input.desktopFallback ?? '', 'desktopFallback', 300)
-        const rawOptions = input.options === undefined ? [] : input.options
-        check(Array.isArray(rawOptions) && (rawOptions.length === 0 || (rawOptions.length >= 2 && rawOptions.length <= 6)),
-          400, 'Provide 0 or 2 to 6 decision options')
-        const options = rawOptions.map(opt => singleLine(opt, 'option', 80))
-        const seenOptions = new Set(options.map(opt => opt.toLowerCase()))
-        check(seenOptions.size === options.length, 400, 'Decision options must be distinct')
-        const rawLinks = input.links === undefined ? [] : input.links
-        check(Array.isArray(rawLinks) && rawLinks.length <= 6, 400, 'Provide up to 6 decision links')
-        const links = [...new Set(rawLinks.map(value => {
-          const url = webLink(text(value, 'link', 2048, true))
-          check(url, 400, 'Use an HTTP or HTTPS link without credentials')
-          return url
-        }))]
-        let card = null
-        if (input.card !== undefined && input.card !== null && input.card !== '') {
-          check(typeof input.card === 'string' && query('SELECT 1 FROM cards WHERE workspace=? AND id=?', workspace, input.card),
-            400, 'Unknown card')
-          card = input.card
-        }
-        let ttl = defaultDecisionExpiry
-        if (input.expiresInSeconds !== undefined) {
-          check(Number.isInteger(input.expiresInSeconds) &&
-            input.expiresInSeconds * 1000 >= minDecisionExpiry && input.expiresInSeconds * 1000 <= maxDecisionExpiry,
-            400, 'Invalid decision expiry')
-          ttl = input.expiresInSeconds * 1000
-        }
-        const texts = [title, rationale, desktopFallback, ...options, ...links]
-        check(!bearer || !texts.some(v => v.includes(bearer)), 400, 'Remove credentials before filing a decision')
-        const openCount = query("SELECT count(*) AS n FROM decisions WHERE workspace=? AND status='open' AND expiresAt>?", workspace, now).n
-        check(openCount < maxOpenDecisions, 409, 'Too many open decisions. Resolve or cancel one first.')
-        const optionsJson = JSON.stringify(options)
-        const linksJson = JSON.stringify(links)
-        const expiresAt = Math.min(now + ttl, query('SELECT expires FROM workspaces WHERE id=?', workspace).expires)
-        const id = randomUUID()
-        run(`INSERT INTO decisions(id,workspace,card,title,rationale,options,links,desktopFallback,status,revision,authorId,author,createdAt,expiresAt)
-          VALUES(?,?,?,?,?,?,?,?,'open',1,?,?,?,?)`,
-          id, workspace, card, title, rationale, optionsJson, linksJson, desktopFallback, actor.id, actor.name, now, expiresAt)
+        const decision = fileDecision(workspace, actor, input, now, bearer)
         reply.status = 201
-        return readDecision(query('SELECT * FROM decisions WHERE workspace=? AND id=?', workspace, id), now)
+        return decision
       }
       if (decisionAction) {
         const [, decisionId, sub] = decisionAction
@@ -6275,6 +6447,7 @@ export function createApi({ dbPath, origin, basePath, trustProxy = false, client
             WHERE workspace=? AND id=? AND revision=?`,
             choice, choiceLabel, note, input.requestId, now, workspace, decisionId, row.revision)
           check(changed.changes === 1, 409, 'This decision changed. Reload before answering.')
+          if (choice === 0) acceptPlan(row, now)
           const lead = query("SELECT id FROM members WHERE workspace=? AND role='coordinator'", workspace)
           const authorMember = query("SELECT id FROM members WHERE workspace=? AND id=? AND role IN ('member','coordinator')", workspace, row.authorId)
           // Send only fixed system text with the decision ID under the owner identity, never agent-written text.
@@ -6773,6 +6946,12 @@ export function createApi({ dbPath, origin, basePath, trustProxy = false, client
       run('INSERT INTO stages(id,workspace,name,status) VALUES(?,?,?,?)', stage.id, workspace, name, stage.status)
       reply.status = 201
       return stage
+    }
+    if (post && path === '/cards/plan') {
+      check(bearer && (actor.role === 'member' || leader), 403, 'Only joined agents submit plans')
+      check(supportsDispatch(workspace), 409, 'Use a compatible client and workshop')
+      check(!JSON.stringify(input).includes(bearer), 400, 'Remove credentials before submitting a plan')
+      return submitPlan(workspace, actor, input, now)
     }
     const cardId = path.match(/^\/cards\/([a-f0-9-]+)$/)?.[1]
     if ((post && path === '/cards') || (cardId && ['PATCH', 'DELETE'].includes(method))) {

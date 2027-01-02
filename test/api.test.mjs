@@ -136,6 +136,186 @@ async function setup(t, { secure = false, trustProxy = false, cloudFactory, exec
   return { send, workspace, invite, enroll, reopen, dbPath, pairing, request, approve, browserCode, signIn, admit, addBrowser,
     handle: (...args) => api.handle(...args), drain: () => api.drain(), local, prefix }
 }
+test('pool planning accepts linked work once from a member without a coordinator', async t => {
+  let tasks, grants = 0
+  const { workspace, enroll, send, reopen } = await setup(t, {
+    executorPool: { available: () => true, allowsPlan: (scope, id, plan) => {
+      assert.equal(scope, workspaceId)
+      assert.equal(id, author.id)
+      assert.equal(plan.generation, 1)
+      grants++
+      return true
+    } },
+    cloudFactory: ({ poolTasks }) => { tasks = poolTasks }
+  })
+  const cookie = await workspace()
+  const author = await enroll(cookie, 'Planner')
+  const { workspaceId } = (await send('GET', '/state', { cookie })).data
+  const headers = { 'x-cohort-id': workspaceId, 'x-dispatch-version': '1' }
+  const body = { workspaceId, generation: 1, requestId: fresh(), cards: [
+    { key: 'finish', title: 'Compare results', dependsOn: ['@first'] },
+    { key: 'first', title: 'Collect data', kind: 'research' }
+  ] }
+  const submit = (patch = {}, auth = author) => send('POST', '/cards/plan', {
+    ...auth, headers: auth.cookie ? headers : { 'x-dispatch-version': '1' }, body: { ...body, ...patch }
+  })
+  assert.equal((await submit()).status, 409)
+  assert.equal((await send('PATCH', '/workspace', { cookie, headers, body: {
+    workspaceId, mode: 'Executor Pool', generation: 0, requestId: fresh()
+  } })).status, 200)
+  assert.equal((await submit({ workspaceId: fresh() })).status, 403)
+  assert.equal((await submit({ generation: 2 })).status, 409)
+  assert.equal((await submit({}, { cookie })).status, 403)
+  assert.equal((await send('POST', '/cards', { ...author, body: { title: 'Bypass' } })).status, 403)
+  for (const field of ['status', 'assignee', 'commit', 'priority', 'budget', 'reviewRequired', 'locked', 'grant']) {
+    assert.equal((await submit({ cards: [{ ...body.cards[1], [field]: 'override' }] })).status, 400)
+  }
+  const link = dependsOn => submit({ cards: [body.cards[0], { ...body.cards[1], dependsOn }] })
+  assert.equal((await link(['@finish'])).status, 409)
+  assert.equal((await link(['@missing'])).status, 400)
+  assert.equal((await link([fresh()])).status, 400)
+  assert.deepEqual(tasks(workspaceId), [])
+  const [a, b] = await Promise.all([submit(), submit()])
+  assert.equal(a.status, 200, JSON.stringify(a.data))
+  assert.deepEqual(b.data, a.data)
+  assert.equal(grants, 1)
+  const ids = Object.fromEntries(a.data.cards.map(({ key, id }) => [key, id]))
+  assert.deepEqual(tasks(workspaceId).map(task => task.cardId), [ids.first])
+  const state = (await send('GET', '/state', { cookie })).data
+  assert.equal(state.cards.length, 2)
+  assert.ok(state.cards.every(card => !card.assignee && card.status === 'ready' && card.reviewRequired))
+  assert.deepEqual(state.cards.find(c => c.id === ids.finish).dependsOn, [ids.first])
+  assert.equal((await submit({ cards: [body.cards[1]] })).status, 409)
+  reopen()
+  assert.deepEqual((await submit()).data, a.data)
+  assert.equal(grants, 1)
+  const held = await send('PATCH', '/cards/' + ids.first, { cookie, headers, body: { revision: 1, status: 'blocked' } })
+  assert.equal(held.status, 200)
+  const requestId = fresh()
+  const concurrent = title => submit({ requestId, cards: [{ key: 'after', title, dependsOn: [ids.first] }] })
+  const results = await Promise.all([concurrent('Check input'), concurrent('Check output')])
+  assert.deepEqual(results.map(r => r.status).sort(), [200, 409])
+  assert.deepEqual(tasks(workspaceId), [])
+  assert.equal((await send('GET', '/cards/' + ids.first, author)).data.status, 'blocked')
+  assert.equal((await submit()).status, 200)
+  assert.deepEqual(tasks(workspaceId), [])
+})
+
+test('pool planning rechecks skills and authority at the owner decision and keeps receipts immutable', async t => {
+  const { workspace, enroll, send, reopen } = await setup(t, { executorPool: { available: () => true } })
+  const cookie = await workspace()
+  const author = await enroll(cookie, 'Planner')
+  const peer = await enroll(cookie, 'Reader')
+  const { workspaceId } = (await send('GET', '/state', { cookie })).data
+  const headers = { 'x-dispatch-version': '1' }
+  const owner = { cookie, headers: { ...headers, 'x-cohort-id': workspaceId } }
+  const mode = (mode, generation) => send('PATCH', '/workspace', { ...owner, body: { workspaceId, mode, generation, requestId: fresh() } })
+  assert.equal((await mode('Executor Pool', 0)).status, 200)
+  const skill = (await send('POST', '/skills', { ...owner, body: {
+    name: 'plan-work', description: 'Split a task', body: 'Identify prerequisites.'
+  } })).data
+  assert.equal(skill.revision, 1)
+  const body = { workspaceId, generation: 1, requestId: fresh(), skills: [{ id: skill.id, revision: 1 }],
+    cards: [{ key: 'draft', title: 'Draft outline', kind: 'text' }] }
+  const submit = (patch = {}, auth = author) => send('POST', '/cards/plan', { ...auth, headers, body: { ...body, ...patch } })
+  const pending = (await submit()).data
+  assert.ok(pending.decisionId, JSON.stringify(pending))
+  assert.deepEqual(pending.cards, [])
+  assert.deepEqual((await submit()).data, pending)
+  assert.equal((await submit({}, peer)).status, 409)
+  const state = async () => (await send('GET', '/state', owner)).data
+  assert.equal((await state()).cards.length, 0)
+  assert.equal((await state()).decisions.length, 1)
+  assert.equal((await state()).decisions[0].rationale, 'draft · Draft outline\ntext')
+  const answer = (id, choice, who = owner) => send('POST', '/decisions/' + id + '/answer', {
+    ...who, body: { revision: 1, requestId: fresh(), choice }
+  })
+  assert.equal((await answer(pending.decisionId, 0, author)).status, 403)
+  const denied = (await submit({ requestId: fresh() })).data
+  assert.equal((await answer(denied.decisionId, 1)).status, 200)
+  assert.deepEqual((await submit({ requestId: denied.requestId })).data, denied)
+  const stale = (await submit({ requestId: fresh() })).data
+  reopen()
+  assert.equal((await answer(pending.decisionId, 0)).status, 200)
+  const receipt = (await submit()).data
+  assert.equal(receipt.cards.length, 1)
+  const card = (await state()).cards[0]
+  assert.deepEqual(receipt.cards, [{ key: 'draft', id: card.id }])
+  assert.equal((await send('PATCH', '/skills/' + skill.id, { ...owner, body: {
+    revision: 1, body: 'Identify prerequisites and deliverables.'
+  } })).status, 200)
+  assert.equal((await answer(stale.decisionId, 0)).status, 409)
+  assert.equal((await submit({ requestId: fresh() })).status, 409)
+  assert.deepEqual((await submit()).data, receipt)
+  assert.equal((await state()).cards.length, 1)
+  assert.equal((await send('DELETE', '/cards/' + card.id + '?revision=' + card.revision, owner)).status, 200)
+  assert.deepEqual((await submit()).data, receipt)
+  assert.equal((await state()).cards.length, 0)
+  assert.equal((await mode('Ad Hoc', 1)).status, 200)
+  assert.equal((await submit({ requestId: fresh() })).status, 409)
+})
+
+test('pool planning fences cloud proposals to the live assignment and rolls back partial batches', async t => {
+  let host, failSecond = true
+  const { workspace, send } = await setup(t, {
+    executorPool: { available: () => true, allowsPlan: () => true },
+    cloudFactory(ctx) {
+      host = ctx
+      return {
+        state() {}, close() {},
+        beforeCardChange(scope, actor, method, prior, input, options) {
+          if (actor.role === 'cloud') assert.equal(options.plan, true)
+        },
+        noteCardChange(scope, actor, card) {
+          if (failSecond && card.title === 'Second') throw new Error('Interrupted write')
+        }
+      }
+    }
+  })
+  const cookie = await workspace()
+  const { workspaceId } = (await send('GET', '/state', { cookie })).data
+  const headers = { 'x-cohort-id': workspaceId, 'x-dispatch-version': '1' }
+  const source = (await send('POST', '/cards', { cookie, headers, body: { title: 'Plan work', kind: 'plan' } })).data
+  const { db, poolPlans } = host
+  const worker = 'ceda1'
+  db.prepare("INSERT INTO members(id,workspace,name,role,lastSeen,digest) VALUES(?,?,'Fern','cloud',?,?)")
+    .run(worker, workspaceId, Date.now(), fresh())
+  db.prepare("UPDATE cards SET assignee=?,status='working' WHERE id=?").run(worker, source.id)
+  const context = () => poolPlans.context(workspaceId, worker, source)
+  assert.equal(context(), null)
+  assert.equal((await send('PATCH', '/workspace', { cookie, headers, body: {
+    workspaceId, mode: 'Executor Pool', generation: 0, requestId: fresh()
+  } })).status, 200)
+  const input = { ...context(), cards: [{ key: 'a', title: 'First' }, { key: 'b', title: 'Second', dependsOn: ['@a'] }] }
+  assert.equal(input.generation, 1)
+  assert.equal(poolPlans.context(fresh(), worker, source), null)
+  assert.equal(poolPlans.context(workspaceId, worker, { ...source, revision: source.revision + 1 }), null)
+  function finish(patch = {}) {
+    db.exec('BEGIN IMMEDIATE')
+    try {
+      const result = poolPlans.submit(workspaceId, worker, source, { ...input, ...patch })
+      db.exec('COMMIT')
+      return result
+    } catch (error) {
+      db.exec('ROLLBACK')
+      throw error
+    }
+  }
+  assert.throws(() => finish({ generation: 2 }), /current planning assignment/)
+  assert.throws(() => finish({ skills: [{ id: fresh(), revision: 1 }] }), /current planning assignment/)
+  assert.throws(() => finish({ assignee: worker }), /Unexpected field/)
+  assert.throws(() => finish(), /Interrupted write/)
+  assert.equal(db.prepare('SELECT count(*) n FROM cards').get().n, 1)
+  assert.equal(db.prepare('SELECT count(*) n FROM pool_plans').get().n, 0)
+  failSecond = false
+  const result = finish()
+  assert.equal(result.cards.length, 2)
+  assert.deepEqual(finish(), result)
+  assert.equal(db.prepare('SELECT count(*) n FROM cards').get().n, 3)
+  db.prepare("UPDATE cards SET status='review' WHERE id=?").run(source.id)
+  assert.throws(() => finish(), /current planning assignment/)
+})
+
 test('dispatch contract defaults to Ad Hoc and cannot be enabled by a client', async t => {
   const { workspace, send } = await setup(t)
   const cookie = await workspace()
