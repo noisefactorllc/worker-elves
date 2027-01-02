@@ -265,6 +265,37 @@ test('pool matching revisits a displacement after a stricter host placement fail
   assert.deepEqual(match(tasks.toReversed(), workers.toReversed(), fixed), remaining)
 })
 
+test('pool matching can free a specialist by placing the new task on a different host', () => {
+  const { work, member, match } = matchingFixture()
+  const workers = [
+    member('W0', 0, { host: 'A', hostLimit: 2, hardware: ['h0', 'h1', 'h2'] }),
+    member('W1', 1, { host: 'B', hostLimit: 2, hardware: ['h2'] }),
+    member('W2', 2, { host: 'B', hostLimit: 1, hardware: ['h1'] }),
+    member('W3', 3, { host: 'B', hostLimit: 2, hardware: ['h0'] }),
+  ]
+  const tasks = ['h0', 'h1', 'h2'].map((hardware, i) => work('T' + i, i, { hardware }))
+  const result = match(tasks, workers)
+  assert.deepEqual(result.pairs.map(p => p.workerId), ['W3', 'W0', 'W1'])
+  assert.deepEqual(match(tasks.toReversed(), workers.toReversed()), result)
+})
+
+test('pool matching bounds a saturated host search and continues on an independent host', () => {
+  const { work, member } = matchingFixture()
+  const tasks = Array.from({ length: 9 }, (_, i) => work('T' + i, i, { hardware: 'a' }))
+  tasks.push(work('other', tasks.length, { hardware: 'b' }))
+  const workers = Array.from({ length: 9 }, (_, i) =>
+    member('W' + i, i, { host: 'A', hostLimit: 8, hardware: ['a'] }))
+  workers.push(member('other', workers.length, { host: 'B', hostLimit: 1, hardware: ['b'] }))
+  let checks = 0
+  const result = matchPoolTasks({ tasks, workers, claims: [], now: 100, evaluate(task, slot, claims, now) {
+    checks++
+    return evaluatePoolSlot({ task, slot, slots: workers, claims, now })
+  } })
+  assert.deepEqual(result.skipped.map(p => p.cardId), ['T8'])
+  assert.equal(result.pairs.at(-1).workerId, 'other')
+  assert.ok(checks <= 2 * workers.length ** 2)
+})
+
 test('pool matching keeps an independent reviewer eligible for unrelated work and checks delivery authority', () => {
   const { work, member, match } = matchingFixture()
   const source = { repository: 'example/sample', branch: 'main' }
