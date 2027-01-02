@@ -3,6 +3,7 @@ import assert from 'node:assert/strict'
 import {
   WORKER_STATES,
   evaluatePoolSlot,
+  matchPoolTasks,
   poolRecovery,
   ALLOWED_TRANSITIONS,
   WorkerFsmError,
@@ -143,6 +144,124 @@ function poolFixture() {
   }
   return { task, slot, second, context, check }
 }
+
+function matchingFixture() {
+  const { task, slot, context } = poolFixture()
+  const work = (id, readySequence, fields = {}) => ({
+    ...task, cardId: id, taskKey: 'task-' + id, inputKey: 'input-' + id, readySequence, ...fields,
+  })
+  const member = (id, freeSequence, fields = {}) => ({
+    ...slot, workerId: id, incarnation: 'session-' + id, freeSequence, ...fields,
+  })
+  function match(tasks, workers, claims = []) {
+    const snapshot = { tasks, workers, claims, now: context.now }
+    const before = structuredClone(snapshot)
+    const evaluate = (task, worker, claims, now) => {
+      const slots = workers.map(w => ({ ...w, canReview: w.canReview && task.excluded !== w.workerId }))
+      return evaluatePoolSlot({ task, slot: slots[workers.indexOf(worker)], slots, claims, now })
+    }
+    const result = matchPoolTasks({ ...snapshot, evaluate })
+    assert.deepEqual(snapshot, before)
+    const { pairs, skipped } = result
+    assert.equal(pairs.length + skipped.length, tasks.length)
+    const attempts = pairs.map(pair => {
+      const task = tasks.find(t => t.taskKey === pair.taskKey)
+      const worker = workers.find(w => w.workerId === pair.workerId)
+      return { ...pair, workspace: task.workspace, repository: task.repository, host: worker.host }
+    })
+    for (const attempt of attempts) {
+      const others = claims.concat(attempts.filter(c => c !== attempt))
+      assert.equal(evaluate(tasks.find(t => t.taskKey === attempt.taskKey),
+        workers.find(w => w.workerId === attempt.workerId), others, context.now).state, 'free')
+    }
+    for (const { taskKey } of skipped) {
+      const task = tasks.find(t => t.taskKey === taskKey)
+      for (const worker of workers) {
+        assert.notEqual(evaluate(task, worker, claims.concat(attempts), context.now).state, 'free')
+      }
+    }
+    return result
+  }
+  return { work, member, match }
+}
+
+test('pool matching orders urgent phases and free turns, skips held work and replays shuffled input', () => {
+  const { work, member, match } = matchingFixture()
+  const tasks = [work('old', 1), work('review', 5, { phase: 'review' }),
+    work('fix', 6, { phase: 'rework' }), work('held', 0, { held: true }), work('new', 2)]
+  const workers = [member('a', 2), member('b', 2), member('c', 1)]
+  const result = match(tasks, workers)
+  assert.deepEqual(result.pairs, [['fix', 'rework', 'c'], ['review', 'review', 'a'], ['old', 'execute', 'b']]
+    .map(([cardId, phase, workerId]) => ({ cardId, phase, workerId, taskKey: 'task-' + cardId,
+      inputKey: 'input-' + cardId, incarnation: 'session-' + workerId })))
+  assert.deepEqual(result.skipped, [
+    { cardId: 'held', phase: 'execute', taskKey: 'task-held', reason: 'OWNER_CONTROL' },
+    { cardId: 'new', phase: 'execute', taskKey: 'task-new', reason: 'OCCUPIED' },
+  ])
+  assert.deepEqual(match(tasks.toReversed(), workers.toReversed()), result)
+})
+
+test('pool matching moves provisional work along a specialist chain without losing earlier tasks', () => {
+  const { work, member, match } = matchingFixture()
+  const workers = [member('a', 1, { hardware: ['render'] }), member('b', 2, { hardware: ['audio'] }),
+    member('c', 3, { hardware: ['audio'], capabilities: ['rework'] })]
+  const tasks = [work('general', 1), work('audio', 2, { phase: 'rework', hardware: 'audio' }),
+    work('render', 3, { hardware: 'render' })]
+  const result = match(tasks, workers)
+  assert.deepEqual(result.pairs.map(p => [p.cardId, p.workerId]), [['audio', 'c'], ['general', 'b'], ['render', 'a']])
+  assert.deepEqual(match(tasks.toReversed(), workers.toReversed()), result)
+})
+
+test('pool matching moves a host neighbor when needed and honors repository and active claim limits', () => {
+  const { work, member, match } = matchingFixture()
+  const project = { repository: 'example/sample', branch: 'main' }
+  const tasks = [work('first', 1, { ...project, repoLimit: 2 }), work('second', 2, { assignee: 'b' }),
+    work('full', 3, { ...project, repoLimit: 2 }), work('last', 4)]
+  const workers = [member('a', 1, { hostLimit: 1, sources: [project] }), member('b', 2, { hostLimit: 1 }),
+    member('c', 3, { host: 'other', sources: [project] }), member('d', 4, { host: 'third', sources: [project] }),
+    member('e', 5, { host: 'fourth' })]
+  const claims = [{ ...project, workspace: 'sample', workerId: 'e', taskKey: 'reserved' },
+    { ...project, workspace: 'other', workerId: 'a', taskKey: 'foreign' }]
+  const result = match(tasks, workers, claims)
+  assert.deepEqual(result.pairs.map(p => p.workerId), ['c', 'b', 'd'])
+  assert.equal(result.skipped[0].reason, 'REPOSITORY_LIMIT')
+  assert.deepEqual(match(tasks.toReversed(), workers.toReversed(), claims.toReversed()), result)
+})
+
+test('pool matching keeps an independent reviewer eligible for unrelated work and checks delivery authority', () => {
+  const { work, member, match } = matchingFixture()
+  const source = { repository: 'example/sample', branch: 'main' }
+  const delivery = { ...source, operation: 'push', phase: 'delivery' }
+  const workers = [member('reviewer', 1), member('writer', 2), member('publisher', 3, {
+    sources: [source], authority: [{ ...source, operation: 'push' }], capabilities: ['delivery'],
+  })]
+  const tasks = [work('write', 1, { reviewRequired: true, excluded: 'writer' }), work('other', 2),
+    work('wrong', 3, { ...delivery, operation: 'commit' }), work('ship', 4, delivery)]
+  const result = match(tasks, workers)
+  assert.deepEqual(result.pairs.map(p => p.workerId), ['writer', 'reviewer', 'publisher'])
+  assert.equal(result.skipped[0].reason, 'MISSING_AUTHORITY')
+})
+
+test('pool matching keeps existing attempts fixed and bounds work after filling the roster', () => {
+  const { work, member, match } = matchingFixture()
+  const first = work('a', 2)
+  const next = work('b', 2)
+  const workers = [member('a', 1), member('b', 2)]
+  const claims = [{ ...first, workerId: 'b', acknowledgedAt: null }]
+  const result = match([next, first], workers, claims)
+  assert.equal(result.skipped[0].reason, 'TASK_CLAIMED')
+  assert.equal(result.pairs[0].workerId, 'a')
+  assert.equal(match([first], []).skipped[0].reason, 'NO_WORKERS')
+  const tasks = Array.from({ length: 1024 }, (_, i) => work(String(i), i))
+  let checks = 0
+  const batch = matchPoolTasks({ tasks, workers, claims: [], now: 100, evaluate(task, slot, claims, now) {
+    checks++
+    return evaluatePoolSlot({ task, slot, slots: workers, claims, now })
+  } })
+  assert.equal(batch.pairs.length, workers.length)
+  assert.equal(batch.skipped.length, tasks.length - workers.length)
+  assert.ok(checks <= 2 * workers.length ** 2)
+})
 
 test('pool eligibility requires an individual ready signal and the current session', () => {
   const { slot, second, context, check } = poolFixture()

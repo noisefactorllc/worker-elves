@@ -371,3 +371,92 @@ export function evaluatePoolSlot({ task, slot, slots, claims, now, direct = fals
   }
   return result
 }
+
+// Select proposals from one generation. Only provisional pairs can move.
+export function matchPoolTasks({ tasks, workers, claims, now, evaluate }) {
+  const rank = phase => phase === 'rework' ? 0 : phase === 'review' ? 1 : 2
+  const compare = (a, b) => a < b ? -1 : a > b ? 1 : 0
+  const queue = tasks.toSorted((a, b) => rank(a.phase) - rank(b.phase) || a.readySequence - b.readySequence ||
+    compare(a.cardId, b.cardId) || compare(a.phase, b.phase) || compare(a.taskKey, b.taskKey))
+  const roster = workers.toSorted((a, b) => a.freeSequence - b.freeSequence ||
+    compare(a.workerId, b.workerId) || compare(a.incarnation, b.incarnation))
+  const pair = ({ cardId, taskKey, inputKey, phase }, { workerId, incarnation }) =>
+    ({ cardId, taskKey, inputKey, phase, workerId, incarnation })
+  const choices = new Map()
+  const selectedKeys = new Set()
+  const skipped = []
+  let selected = new Map()
+
+  // Check every participant against the other proposed starts. A later
+  // candidate can share a host or repository with a stricter earlier one.
+  function conflict(proposal) {
+    const starts = [...proposal].map(([task, worker]) => ({
+      ...pair(task, worker), workspace: task.workspace, host: worker.host, repository: task.repository,
+    }))
+    for (const [task, worker] of proposal) {
+      const others = claims.concat(starts.filter(c => c.taskKey !== task.taskKey))
+      const result = evaluate(task, worker, others, now)
+      if (result.state !== 'free') return result.reason
+    }
+  }
+
+  function assign(task) {
+    if (selectedKeys.has(task.taskKey)) return 'TASK_CLAIMED'
+    if (selected.size && selected.size === roster.length) return 'OCCUPIED'
+    const eligible = []
+    let exclusion
+    for (const worker of roster) {
+      const result = evaluate(task, worker, claims, now)
+      if (result.state === 'free') eligible.push(worker)
+      else if (!exclusion || result.reason === 'MISSING_AUTHORITY' ||
+          (exclusion.state === 'incompatible' && result.state !== 'incompatible')) exclusion = result
+    }
+    if (!eligible.length) return exclusion?.reason ?? 'NO_WORKERS'
+    choices.set(task, eligible)
+    const owners = new Map([...selected].map(([item, worker]) => [worker.workerId, item]))
+    // Breadth first, so a free slot wins over moving an earlier pair. Each
+    // selected task enters the search at most once, even on a dense board.
+    const paths = new Map([[task, null]])
+    const full = new Set()
+    let reason = 'OCCUPIED'
+    for (const item of paths.keys()) {
+      for (const worker of choices.get(item)) {
+        const owner = owners.get(worker.workerId)
+        if (owner) {
+          if (!paths.has(owner)) paths.set(owner, { item, worker })
+          continue
+        }
+        if (full.has(worker)) continue
+        const proposal = new Map(selected)
+        for (let edge = { item, worker }; edge; edge = paths.get(edge.item)) {
+          proposal.set(edge.item, edge.worker)
+        }
+        const blocked = conflict(proposal)
+        if (!blocked) {
+          selected = proposal
+          selectedKeys.add(task.taskKey)
+          return
+        }
+        // Moving a task between workers cannot change its repository.
+        if (blocked === 'REPOSITORY_LIMIT') return blocked
+        if (blocked === 'HOST_LIMIT') {
+          full.add(worker)
+          for (const [other, slot] of selected) {
+            if (slot.host === worker.host && !paths.has(other)) paths.set(other, { item, worker })
+          }
+        }
+        reason = blocked
+      }
+    }
+    return reason
+  }
+
+  for (const task of queue) {
+    const reason = assign(task)
+    if (reason) {
+      choices.delete(task)
+      skipped.push({ cardId: task.cardId, taskKey: task.taskKey, phase: task.phase, reason })
+    }
+  }
+  return { pairs: [...selected].map(([task, worker]) => pair(task, worker)), skipped }
+}
