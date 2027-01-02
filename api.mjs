@@ -4882,11 +4882,11 @@ export function createApi({ dbPath, origin, basePath, trustProxy = false, client
       if (task.hostedRework && worker.role !== 'cloud') return { state: 'incompatible', reason: 'ASSIGNEE', wakeAt: null }
       // Cloud patches travel through the service. Only local authors need a shared host.
       const prospective = task.reviewRequired && ['execute', 'rework'].includes(task.phase)
-      // After the last cloud worker leaves, the service must still confirm
-      // the exact patch before offering an unassigned result for review.
+      // A remaining coauthor cannot establish where a departed writer's patch
+      // lives. The service must confirm the exact unassigned patch.
       const cloudAuthor = prospective ? worker.role === 'cloud' : task.phase === 'review' &&
         (task.assignee === 'cloud' || members.get(task.assignee)?.role === 'cloud' ||
-          (!task.assignee && task.authors.size > 0 && ![...task.authors].some(id => members.has(id))))
+          (!task.assignee && [...task.authors].some(id => !members.has(id))))
       const slots = task.views.get(cloudAuthor) ?? view(task, prospective, cloudAuthor)
       const slot = slots[workers.indexOf(worker)]
       const result = evaluatePoolSlot({ task, slot, slots, claims: attempts, now: time, direct })

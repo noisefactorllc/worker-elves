@@ -13956,6 +13956,35 @@ test('pool reservations return group and named work when the last cloud worker l
   assert.throws(() => db.prepare("UPDATE cards SET assignee='cloud' WHERE id=?").run(queued.id), /reservation/i)
 })
 
+test('pool review requires a verified patch after one of its authors leaves', async t => {
+  const f = await reservationFixture(t)
+  const writer = f.cloud()
+  const reviewer = await f.enroll(f.cookie, 'Reviewer')
+  const card = await f.create('Submitted', { assignee: writer.workerId, status: 'review', evidence: 'Checked', reviewRequired: true })
+  const { db, poolReservations: pool } = f.host
+  for (const actor of [writer.workerId, f.member.id]) {
+    db.prepare('INSERT OR IGNORE INTO card_authors(card,actor) VALUES(?,?)').run(card.id, actor)
+  }
+  await f.mode('Executor Pool', 0)
+  db.exec('BEGIN IMMEDIATE')
+  assert.equal(pool.retire(f.workspaceId, writer.workerId), true)
+  db.prepare('DELETE FROM members WHERE workspace=? AND id=?').run(f.workspaceId, writer.workerId)
+  db.exec('COMMIT')
+  const signal = { ...f.signal, capabilities: ['review'] }
+  f.roster.workers.push(f.ready(signal), f.ready({ ...signal, workerId: reviewer.id, incarnation: fresh() }))
+  f.roster.offer = { state: 'incompatible', reason: 'REVIEW_UNAVAILABLE', wakeAt: null }
+  assert.equal(f.host.poolEligibility(f.workspaceId, card.id, reviewer.id).reason, 'REVIEW_UNAVAILABLE')
+  assert.deepEqual(f.grant().reservations, [])
+  f.roster.offer = { state: 'free', reason: '', wakeAt: null }
+  assert.equal(f.host.poolEligibility(f.workspaceId, card.id, f.member.id).reason, 'AUTHOR')
+  const { reservations } = f.grant()
+  assert.deepEqual(reservations.map(r => r.workerId), [reviewer.id])
+  assert.ok(pool.acknowledge(f.workspaceId, reviewer.id, reservations[0]).acknowledgedAt)
+  f.roster.offer = { state: 'incompatible', reason: 'UNSUPPORTED_SOURCE', wakeAt: null }
+  assert.equal((await poolVote(f, card, reservations[0], {}, reviewer)).status, 409)
+  assert.equal(db.prepare('SELECT count(*) n FROM card_reviews WHERE card=?').get(card.id).n, 0)
+})
+
 test('pool reservations leave the last cloud worker in place during an independent group review', async t => {
   const f = await reservationFixture(t)
   const worker = f.cloud()
