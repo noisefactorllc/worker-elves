@@ -12678,6 +12678,187 @@ test('pool stall leaves a timely wrap-up intact after restart', async t => {
   assert.equal(f.host.db.prepare('SELECT outcome FROM pool_attempts WHERE attempt=?').get(receipt.attempt).outcome, 'submitted')
 })
 
+function recoveryOwner(f) {
+  const auth = { cookie: f.cookie, headers: { 'x-cohort-id': f.workspaceId, 'x-dispatch-version': '1' } }
+  const state = async () => (await f.send('GET', '/state', auth)).data.dispatch
+  const recover = body => f.send('POST', '/dispatch/recover', { ...auth, body })
+  return { state, recover }
+}
+
+test('pool reclaim requires an isolated local writer and a safe retry of the exact attempt', async t => {
+  const { f, call, ready, signal, card } = await localDelivery(t)
+  signal.contactUntil = Date.now() + 3600000
+  await call('ready', ready)
+  const receipt = f.current()
+  await call('start', receipt)
+  const { state, recover } = recoveryOwner(f)
+  const current = (await f.state()).cards.find(c => c.id === card.id)
+  const proof = { workspaceId: f.workspaceId, workerId: f.member.id, cardId: card.id, generation: 1,
+    attempt: receipt.attempt, incarnation: receipt.incarnation, revision: current.revision,
+    isolation: 'stopped', safeToRetry: true }
+  t.mock.timers.tick(899999)
+  assert.equal((await recover(proof)).status, 409)
+  t.mock.timers.tick(1)
+  f.roster.available = false
+  f.reopen()
+  assert.equal((await call('recover', proof)).status, 403)
+  assert.equal((await recover({ ...proof, workspaceId: fresh() })).status, 403)
+  for (const patch of [{ isolation: 'unknown' }, { safeToRetry: false }, { isolation: undefined }]) {
+    assert.equal((await recover({ ...proof, ...patch })).status, 400)
+  }
+  for (const patch of [{ generation: 2 }, { attempt: receipt.attempt + 1 }, { incarnation: fresh() },
+    { workerId: f.lead.id }, { cardId: fresh() }, { revision: current.revision - 1 }]) {
+    assert.equal((await recover({ ...proof, ...patch })).status, 409)
+  }
+  const [stalled] = (await state()).stalled
+  assert.deepEqual({ ...stalled, isolation: 'stopped', safeToRetry: true }, proof)
+  Object.defineProperty(f.roster, 'available', { configurable: true, get() { throw new Error('Offline') } })
+  assert.deepEqual((await state()).stalled, [stalled])
+  assert.equal((await f.state()).dispatch.stalled, undefined)
+  assert.equal((await recover(proof)).status, 200)
+  assert.equal((await recover(proof)).status, 409)
+  delete f.roster.available
+  f.roster.available = true
+  f.reopen()
+  assert.equal((await call('progress', { receipt, activity: 'Late' })).status, 409)
+  assert.equal((await call('result', { receipt, status: 'review', evidence: 'Late' })).status, 409)
+  const recovered = (await f.state()).cards.find(c => c.id === card.id)
+  assert.equal(recovered.status, 'ready')
+  assert.equal(recovered.assignee, '')
+  assert.equal(recovered.evidence, '')
+  assert.deepEqual(f.grant().reservations, [])
+})
+
+test('pool reclaim requires a successful direct start across replacement and restart', async t => {
+  const { f, signal, call, ready, card } = await localDelivery(t)
+  signal.contactUntil = Date.now() + 3600000
+  await call('ready', ready)
+  const receipt = f.current()
+  await call('start', receipt)
+  const second = await f.enroll(f.cookie, 'Second')
+  const peer = { ...signal, workerId: second.id, incarnation: fresh() }
+  const other = await f.create('Independent')
+  t.mock.timers.tick(900000)
+  f.reopen()
+  const { state, recover } = recoveryOwner(f)
+  const [stalled] = (await state()).stalled
+  f.roster.workers.push(f.ready(peer))
+  const result = await recover({ ...stalled, isolation: 'isolated', safeToRetry: true })
+  assert.equal(result.status, 200)
+  assert.equal(f.host.poolReservations.current(f.workspaceId, second.id).cardId, other.id)
+  assert.equal(f.current(), null)
+  signal.incarnation = fresh()
+  f.reopen()
+  const next = (await f.state()).dispatch.next
+  assert.equal(next.action, 'ready')
+  assert.equal((await call('ready', { ...ready, incarnation: signal.incarnation, afterAttempt: next.afterAttempt })).status, 200)
+  assert.deepEqual(f.grant().reservations, [])
+  const offer = async () => {
+    const { action, reason, ...direct } = (await f.state()).dispatch.next
+    assert.equal(action, 'direct')
+    assert.equal(reason, 'DIRECT_START_REQUIRED')
+    assert.equal(direct.cardId, card.id)
+    return { ...direct, generation: 1 }
+  }
+  const stale = await offer()
+  const edit = await f.send('PATCH', '/cards/' + card.id, { ...f.lead, body: { revision: stale.revision, title: 'Edited' } })
+  assert.equal(edit.status, 200)
+  assert.equal((await call('direct', stale)).status, 409)
+  f.reopen()
+  const direct = await offer()
+  f.roster.reserved = () => false
+  assert.equal((await call('direct', direct)).status, 409)
+  f.roster.reserved = undefined
+  assert.equal(f.current(), null)
+  assert.deepEqual(f.grant().reservations, [])
+  const accepted = await call('direct', await offer())
+  assert.equal(accepted.status, 200)
+  assert.equal((await call('result', { receipt: accepted.data, status: 'review', evidence: 'Checked' })).status, 200)
+  const last = await f.create('Next')
+  assert.equal(f.current().cardId, last.id)
+})
+
+test('pool reclaim by a selected Manager preserves requested changes and an owner assignment', async t => {
+  t.mock.timers.enable({ apis: ['Date'], now: Date.now() })
+  const f = await reservationFixture(t)
+  const { cookie, workspaceId, member, send } = f
+  const headers = { 'x-cohort-id': workspaceId, 'x-dispatch-version': '1' }
+  const { code } = (await send('POST', '/managers/code', { cookie, headers, body: {} })).data
+  const token = fresh()
+  const { id, verification } = (await send('POST', '/managers/requests', { token, body: { code, name: 'Oak', ...connection } })).data
+  assert.equal((await send('POST', '/managers/requests/' + id, { cookie, headers, body: { verification } })).status, 200)
+  const reviewer = await f.enroll(cookie, 'Reviewer')
+  const original = await f.create('Revise')
+  const path = '/cards/' + original.id
+  const submitted = await send('PATCH', path, { cookie, headers, body: { revision: original.revision, status: 'review',
+    assignee: member.id, commit: '123abcd', evidence: 'Prior work', reviewRequired: true } })
+  assert.equal(submitted.status, 200)
+  const requested = await send('POST', path + '/reviews', { ...reviewer, body: {
+    revision: submitted.data.revision, verdict: 'changes_requested', checks: 'Check again'
+  } })
+  assert.equal(requested.status, 201)
+  await f.mode('Executor Pool', 0)
+  const worker = { ...f.signal, contactUntil: Date.now() + 1800000, capabilities: ['rework'] }
+  f.roster.workers.push(f.ready(worker), f.ready({ ...worker, workerId: reviewer.id, incarnation: fresh(), capabilities: ['review'] }))
+  const [claim] = f.grant().reservations
+  assert.equal(claim.phase, 'rework')
+  f.host.poolReservations.acknowledge(workspaceId, member.id, claim)
+  t.mock.timers.tick(900000)
+  f.reopen()
+  const [held] = (await send('GET', '/state', { token, headers })).data.dispatch.stalled
+  const body = { ...held, isolation: 'stopped', safeToRetry: true }
+  assert.equal((await send('POST', '/dispatch/recover', { token, body })).status, 403)
+  assert.equal((await send('POST', '/dispatch/recover', { token, headers, body })).status, 200)
+  const saved = (await f.state()).cards.find(c => c.id === original.id)
+  assert.equal(saved.status, 'review')
+  assert.equal(saved.review.state, 'changes_requested')
+  assert.equal(saved.assignee, member.id)
+  assert.equal(saved.commit, '123abcd')
+  assert.equal(saved.evidence, 'Prior work')
+  assert.ok(f.host.db.prepare('SELECT 1 FROM card_owner_assigned WHERE card=?').get(saved.id))
+  assert.equal(f.current(), null)
+})
+
+test('pool reclaim survives a readiness schema upgrade and changing modes', async t => {
+  const { f, signal, call, ready } = await localDelivery(t)
+  signal.contactUntil = Date.now() + 1800000
+  await call('ready', ready)
+  const receipt = f.current()
+  assert.equal((await call('start', receipt)).status, 200)
+  f.host.db.exec('ALTER TABLE pool_readiness DROP COLUMN directStartRequired')
+  t.mock.timers.tick(900000)
+  f.reopen()
+  const { state, recover } = recoveryOwner(f)
+  const [held] = (await state()).stalled
+  assert.equal((await recover({ ...held, isolation: 'stopped', safeToRetry: true })).status, 200)
+  assert.equal((await f.mode('Ad Hoc', 1)).status, 200)
+  signal.generation = 3
+  assert.equal((await f.mode('Executor Pool', 2)).status, 200)
+  assert.equal((await call('ready', { ...ready, generation: 3 })).status, 200)
+  assert.equal(f.current(), null)
+  assert.equal((await f.state()).dispatch.next.reason, 'DIRECT_START_REQUIRED')
+})
+
+test('pool reclaim cannot lose the worker to a leadership change before or after fencing', async t => {
+  const { f, call, ready } = await localDelivery(t)
+  const { cookie, workspaceId } = f
+  const headers = { 'x-cohort-id': workspaceId }
+  const { leadership } = (await f.send('GET', '/state', { cookie, headers })).data
+  const promote = () => f.send('POST', '/coordinator', { cookie, headers, body: { term: leadership.term, memberId: f.member.id } })
+  await call('ready', ready)
+  const receipt = f.current()
+  assert.equal((await promote()).status, 409)
+  assert.equal((await call('start', receipt)).status, 200)
+  assert.equal((await promote()).status, 409)
+  t.mock.timers.tick(900000)
+  f.reopen()
+  assert.equal((await promote()).status, 409)
+  const { state, recover } = recoveryOwner(f)
+  const [held] = (await state()).stalled
+  assert.equal((await recover({ ...held, isolation: 'isolated', safeToRetry: true })).status, 200)
+  assert.equal((await promote()).status, 200)
+})
+
 test('pool recovery releases an expired offer on startup without a provider', async t => {
   const { f, call, ready } = await localDelivery(t)
   assert.equal((await call('ready', ready)).status, 200)
