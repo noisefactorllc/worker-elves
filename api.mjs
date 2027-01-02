@@ -4701,10 +4701,10 @@ export function createApi({ dbPath, origin, basePath, trustProxy = false, client
     setReadiness(workspace, mode.generation, workerId, incarnation, previous.afterAttempt, { type: 'ready' })
   }
 
-  const missedReviews = db.prepare(`SELECT workerId FROM pool_attempts
-    WHERE workspace=? AND taskKey=? AND phase='review' AND outcome='expired'`)
+  const missedReviews = db.prepare(`SELECT workerId,max(attempt) AS lastMiss FROM pool_attempts
+    WHERE workspace=? AND taskKey=? AND phase='review' AND outcome='expired' GROUP BY workerId`)
   const reviewClaim = db.prepare('SELECT 1 FROM pool_attempts WHERE workspace=? AND taskKey=? AND releasedAt IS NULL')
-  const reviewNotice = id => `Review start missed for card ${id}. If still pending, connect another independent reviewer.`
+  const reviewNotice = id => `Review start missed for card ${id}. If still pending, reconnect the reviewer or connect another independent reviewer.`
   function poolPass(workspace, generation, board, now, hostedResult = false) {
     let snapshot
     try {
@@ -4780,7 +4780,7 @@ export function createApi({ dbPath, origin, basePath, trustProxy = false, client
       const ownerHost = memberHost(members.get(card.assignee)?.identity)
       const namedReviewer = card.status === 'review' && members.has(card.assignee) && !authors.has(card.assignee)
       const missed = phase === 'review' && reservations
-        ? new Set(missedReviews.all(workspace, task.taskKey).map(row => row.workerId)) : null
+        ? new Map(missedReviews.all(workspace, task.taskKey).map(row => [row.workerId, row.lastMiss])) : null
       const slots = workers.map(worker => {
         const { workerId: id, role, host, target } = worker
         const remote = role === 'cloud'
@@ -4798,9 +4798,9 @@ export function createApi({ dbPath, origin, basePath, trustProxy = false, client
         }
         const matching = !target || sameReviewScope(card.program || '', card.repository || '',
           target.prog, target.repo)
-        const canReview = worker.canReview !== false && !missed?.has(id) && (remote || memberReview || (namedReviewer ? id === card.assignee :
+        const canReview = worker.canReview !== false && (remote || memberReview || (namedReviewer ? id === card.assignee :
           matching && (phase !== 'review' || sameHostScope(ownerHost, host))))
-        return { ...worker, busy, canReview, hosted, memberReview }
+        return { ...worker, busy, canReview, hosted, memberReview, lastMiss: missed?.get(id) ?? 0 }
       })
       task.views.set(cloudAuthor, slots)
       return slots
@@ -4818,7 +4818,14 @@ export function createApi({ dbPath, origin, basePath, trustProxy = false, client
           (!task.assignee && task.authors.size > 0 && ![...task.authors].some(id => members.has(id))))
       const slots = task.views.get(cloudAuthor) ?? view(task, prospective, cloudAuthor)
       const slot = slots[workers.indexOf(worker)]
-      return evaluatePoolSlot({ task, slot, slots, claims: attempts, now: time, direct })
+      const result = evaluatePoolSlot({ task, slot, slots, claims: attempts, now: time, direct })
+      // A missed start consumed readiness. On a fresh signal, prefer a qualified
+      // replacement without stranding the only independent reviewer.
+      if (slot.lastMiss && result.state === 'free' && slots.some(other => other.lastMiss < slot.lastMiss &&
+          evaluatePoolSlot({ task, slot: other, slots, claims: attempts, now: time }).state === 'free')) {
+        return { state: 'incompatible', reason: 'REVIEW_SCOPE', wakeAt: null }
+      }
+      return result
     }
     return { workers, claims, prepare, evaluate }
   }

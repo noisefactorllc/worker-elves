@@ -13982,7 +13982,7 @@ test('pool reservations honor older capacity limits and bind hosted acknowledgem
   assert.equal(claim.cardId, first.id)
 })
 
-test('pool reservations exclude a missed reviewer on reconnect until the review criteria change', async t => {
+test('pool reservations prefer another eligible reviewer on reconnect for the same target only', async t => {
   t.mock.timers.enable({ apis: ['Date'], now: Date.now() })
   const { f, card, claim } = await pendingPoolReview(t)
   t.mock.timers.tick(60000)
@@ -13991,15 +13991,36 @@ test('pool reservations exclude a missed reviewer on reconnect until the review 
   const worker = f.roster.workers[0]
   worker.incarnation = fresh()
   f.ready(worker)
+  const other = { ...f.cloud('Replacement'), capabilities: ['review'] }
+  f.roster.workers.push(other)
   const eligibility = () => f.host.poolEligibility(f.workspaceId, card.id, worker.workerId, { direct: true })
   assert.equal(eligibility().reason, 'REVIEW_SCOPE')
-  assert.deepEqual(f.grant().reservations, [])
   assert.throws(() => f.host.poolReservations.acknowledge(f.workspaceId, worker.workerId, claim), /current attempt/)
   f.host.db.prepare("UPDATE cards SET revision=revision+1,description='Check updated criteria' WHERE id=?").run(card.id)
   assert.equal(eligibility().state, 'free')
+  other.paused = true
   const [replacement] = f.grant().reservations
   assert.notEqual(replacement.taskKey, claim.taskKey)
   assert.equal(replacement.workerId, worker.workerId)
+})
+
+test('pool reservations require fresh readiness to retry a missed start with no eligible alternative', async t => {
+  t.mock.timers.enable({ apis: ['Date'], now: Date.now() })
+  const { f, cloud, claim } = await pendingPoolReview(t)
+  f.roster.workers.push({ ...cloud, capabilities: ['review'] },
+    { ...f.cloud('Unavailable'), capabilities: ['review'], quota: 0 })
+  t.mock.timers.tick(60000)
+  f.reopen()
+  assert.deepEqual(f.grant().reservations, [])
+  assert.deepEqual(f.grant().reservations, [])
+  f.ready(f.roster.workers[0])
+  const [retry] = f.grant().reservations
+  assert.equal(retry?.workerId, f.member.id)
+  assert.equal(retry.taskKey, claim.taskKey)
+  assert.notEqual(retry.attempt, claim.attempt)
+  const start = receipt => f.host.poolReservations.acknowledge(f.workspaceId, f.member.id, receipt)
+  assert.throws(() => start(claim), /current attempt/)
+  assert.ok(start(retry).acknowledgedAt)
 })
 
 test('pool reservations notify the owner and Manager once when the only reviewer misses the start', async t => {
@@ -14018,7 +14039,6 @@ test('pool reservations notify the owner and Manager once when the only reviewer
   t.mock.timers.tick(1)
   f.grant()
   f.reopen()
-  f.ready(f.roster.workers[0])
   assert.deepEqual(f.grant().reservations, [])
   const owner = await alerts()
   assert.equal(owner.length, 1)
@@ -14065,10 +14085,11 @@ test('pool reservations replace a hosted reviewer who missed the start without e
   assert.equal(claim.phase, 'review')
   t.mock.timers.tick(60000)
   f.grant()
-  f.ready(reviewer)
   assert.deepEqual(f.grant().reservations, [])
+  f.ready(reviewer)
   const next = { ...f.cloud('Replacement'), capabilities: ['review'] }
   workers.push(next)
+  assert.equal(f.host.poolEligibility(f.workspaceId, card.id, reviewer.workerId).reason, 'REVIEW_SCOPE')
   const [replacement] = f.grant().reservations
   assert.equal(replacement.taskKey, claim.taskKey)
   assert.equal(replacement.workerId, next.workerId)
