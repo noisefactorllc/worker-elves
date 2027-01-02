@@ -3684,18 +3684,28 @@ export function createApi({ dbPath, origin, basePath, trustProxy = false, client
       (SELECT reservations FROM workspace_dispatch WHERE workspace=NEW.workspace ORDER BY generation DESC LIMIT 1)=1 BEGIN
     SELECT RAISE(ABORT,'Reserve the assignment first');
   END;
-  CREATE TRIGGER IF NOT EXISTS pool_card_write BEFORE UPDATE OF status,assignee,evidence,"commit" ON cards
+  CREATE TABLE IF NOT EXISTS pool_returns (
+    workspace TEXT NOT NULL, workerId TEXT NOT NULL, PRIMARY KEY(workspace,workerId)
+  );
+  BEGIN IMMEDIATE;
+  DROP TRIGGER IF EXISTS pool_card_write;
+  CREATE TRIGGER pool_card_write BEFORE UPDATE OF status,assignee,evidence,"commit" ON cards
   WHEN (NEW.assignee<>OLD.assignee OR NEW."commit"<>OLD."commit" OR NEW.evidence<>OLD.evidence OR
       OLD.status<>NEW.status AND (NEW.status IN ('working','review','done') OR OLD.status IN ('working','review') OR EXISTS (
         SELECT 1 FROM pool_attempts WHERE workspace=OLD.workspace AND cardId=OLD.id AND releasedAt IS NULL
       )))
     AND (SELECT reservations FROM workspace_dispatch WHERE workspace=OLD.workspace ORDER BY generation DESC LIMIT 1)=1
     AND NOT EXISTS (SELECT 1 FROM pool_attempts a WHERE a.workspace=OLD.workspace AND a.cardId=OLD.id
-      AND a.workerId=NEW.assignee AND a.releasedAt IS NULL AND a.writing=1 AND a.generation=(
+      AND NEW.assignee IN (a.workerId,a.priorAssignee,'','cloud') AND a.releasedAt IS NULL AND a.writing=1 AND a.generation=(
         SELECT generation FROM workspace_dispatch WHERE workspace=OLD.workspace ORDER BY generation DESC LIMIT 1
+      ))
+    AND NOT (NEW.assignee IN ('','cloud') AND OLD.status=NEW.status AND NEW."commit"=OLD."commit"
+      AND NEW.evidence=OLD.evidence AND EXISTS (
+        SELECT 1 FROM pool_returns WHERE workspace=OLD.workspace AND workerId=OLD.assignee
       )) BEGIN
     SELECT RAISE(ABORT,'Current reservation required');
   END;
+  COMMIT;
   `)
   for (const column of ['criticalReviews','criticalBlocked']) {
     if (lacks('idle_monitor_ticks', column)) db.exec(`ALTER TABLE idle_monitor_ticks ADD COLUMN ${column} INTEGER NOT NULL DEFAULT 0`)
@@ -4521,9 +4531,17 @@ export function createApi({ dbPath, origin, basePath, trustProxy = false, client
   function poolPass(workspace, generation, board, now) {
     const snapshot = executorPool.snapshot?.(workspace, generation, now, board.tasks)
     if (!snapshot || snapshot.generation !== generation) return null
+    const hosted = reservationActive(workspace) && cloud?.poolSnapshot?.(workspace, generation, now, board.tasks)
+    if (hosted && hosted.generation !== generation) return null
     const inputs = new Map(snapshot.inputs.map(input => [input.inputKey, input]))
+    for (const input of hosted?.inputs ?? []) {
+      const original = inputs.get(input.inputKey)
+      if (original && ['repository', 'branch', 'sourceVersion', 'hardware'].some(field =>
+        original[field] && input[field] && original[field] !== input[field])) return null
+      inputs.set(input.inputKey, { ...input, ...original })
+    }
     const claims = liveAttempts.all(workspace)
-    for (const claim of snapshot.claims) {
+    for (const claim of snapshot.claims.concat(hosted?.claims ?? [])) {
       if (claim.workspace === workspace && !claims.some(c =>
         c.workerId === claim.workerId && c.taskKey === claim.taskKey)) claims.push(claim)
     }
@@ -4539,7 +4557,7 @@ export function createApi({ dbPath, origin, basePath, trustProxy = false, client
       WHERE c.workspace=? AND c.status='ready' AND c.assignee=? AND ${readyEligible}
       ORDER BY c.rowid LIMIT 1`)
     const workers = []
-    for (const signal of snapshot.workers) {
+    for (const signal of snapshot.workers.concat(hosted?.workers ?? [])) {
       const member = members.get(signal.workerId)
       if (!member || signal.workspace !== workspace || signal.generation !== generation) continue
       const { id, role } = member
@@ -4694,9 +4712,15 @@ export function createApi({ dbPath, origin, basePath, trustProxy = false, client
       const { lastInsertRowid: attempt } = insert.run(workspace, generation, cardId, phase, taskKey, inputKey,
         workerId, incarnation, host, repository, task.card.revision, task.card.assignee,
         start.worker.hostLimit ?? null, task.repoLimit ?? null, reservationScope(task, start.worker), Date.now())
-      const updated = writeReservedCard(workspace, attempt, task.card, { assignee: workerId }, now)
-      // A preassigned card still needs an audit entry for the reservation.
-      if (task.card.assignee === workerId) {
+      // A review and its result stay bound to their exact revision and author.
+      const assign = task.card.status === 'ready' && task.card.assignee !== workerId
+      const updated = assign ? writeReservedCard(workspace, attempt, task.card, { assignee: workerId }, now) : task.card
+      if (cloud?.onPoolReserved) {
+        const result = cloud.onPoolReserved({ workspace, task, attempt: attemptFor.get(workspace, workerId),
+          card: task.card, updated })
+        check(result !== false && !result?.then, 409, 'Reload the current assignment')
+      }
+      if (!assign) {
         db.prepare(`INSERT INTO card_changes(workspace,card,at,actor,revision,assignee)
           SELECT ?,?,?,?,?,name FROM members WHERE workspace=? AND id=?`)
           .run(workspace, cardId, now, reservationActor.name, updated.revision, workspace, workerId)
@@ -4711,47 +4735,64 @@ export function createApi({ dbPath, origin, basePath, trustProxy = false, client
     return reservations
   }
 
+  function checkedReservation(workspace, workerId, receipt, now) {
+    check(db.isTransaction, 409, 'A reservation transaction is required')
+    const before = changeCounter.get().value
+    const attempt = attemptFor.get(workspace, workerId)
+    const mode = currentDispatch(db, workspace)
+    const valid = attempt && mode.reservations && attempt.generation === mode.generation &&
+      ['workerId','generation','attempt','incarnation','taskKey','cardId','phase','inputKey']
+        .every(key => receipt?.[key] === attempt[key])
+    check(valid && executorPool?.reservations === true && executorPool.available(workspace) === true,
+      409, 'Reload the current attempt')
+    const board = poolBoard(workspace)
+    const card = board.cards.get(attempt.cardId)
+    const node = board.nodes.get(attempt.cardId)
+    const started = attempt.acknowledgedAt !== null && ['execute', 'rework'].includes(attempt.phase)
+    const owner = started || attempt.phase === 'execute' ? workerId : attempt.priorAssignee
+    const current = board.tasks.find(t => t.taskKey === attempt.taskKey && t.inputKey === attempt.inputKey)
+    check(card?.assignee === owner && !card.held && node?.inputKey === attempt.inputKey &&
+      (started ? card.status === 'working' : current), 409, 'Reload the current attempt')
+    const pass = poolPass(workspace, mode.generation, board, now)
+    const worker = pass?.workers.find(w => w.workerId === workerId && w.incarnation === attempt.incarnation)
+    check(worker?.version === 1 && ['member','cloud'].includes(worker.role) &&
+      pass.workers.filter(w => w.workerId === workerId).length === 1 &&
+      changeCounter.get().value === before, 409, 'Reload the current attempt')
+    return { attempt, card, current, worker, pass, before }
+  }
+
+  function startReservation(workspace, workerId, receipt, onStarted) {
+    const now = Date.now()
+    const { attempt, card, current, worker, pass, before } = checkedReservation(workspace, workerId, receipt, now)
+    if (attempt.acknowledgedAt === null) {
+      check(attempt.reservedAt + minute > now, 409, 'Reload the current attempt')
+      const task = pass.prepare(current)
+      const others = pass.claims.filter(c => c.attempt !== attempt.attempt || c.workerId !== workerId)
+      // Recheck the original author and scope, not our own assignment.
+      const offer = { ...task, assignee: attempt.priorAssignee, card: { ...task.card, assignee: attempt.priorAssignee } }
+      check(attempt.scope === reservationScope(task, worker) &&
+        pass.evaluate(offer, worker, others, now).state === 'free' && changeCounter.get().value === before,
+        409, 'Reload the current attempt')
+      if (attempt.phase === 'execute' || attempt.phase === 'rework') {
+        const updated = writeReservedCard(workspace, attempt.attempt, task.card, { status: 'working', assignee: workerId }, now)
+        check(updated.status === 'working' && updated.assignee === workerId, 409, 'Reload the current attempt')
+      }
+      db.prepare('UPDATE pool_attempts SET acknowledgedAt=? WHERE attempt=?').run(now, attempt.attempt)
+      if (onStarted) {
+        const started = attemptFor.get(workspace, workerId)
+        const updated = poolBoard(workspace).cards.get(card.id)
+        const result = onStarted({ attempt: started, card: updated })
+        check(result !== false && !result?.then, 409, 'Could not claim the assignment')
+      }
+    }
+    return currentAttempt(workspace, workerId)
+  }
+
   function acknowledgeReservation(workspace, workerId, receipt) {
     check(!db.isTransaction, 409, 'Acknowledge after commit')
     beginPoolWrite()
     try {
-      const now = Date.now()
-      const before = changeCounter.get().value
-      const attempt = attemptFor.get(workspace, workerId)
-      const mode = currentDispatch(db, workspace)
-      const valid = attempt && mode.reservations && attempt.generation === mode.generation &&
-        ['workerId','generation','attempt','incarnation','taskKey','cardId','phase','inputKey']
-          .every(key => receipt?.[key] === attempt[key])
-      check(valid && executorPool?.reservations === true && executorPool.available(workspace) === true,
-        409, 'Reload the current attempt')
-      const board = poolBoard(workspace)
-      const card = board.cards.get(attempt.cardId)
-      const node = board.nodes.get(attempt.cardId)
-      const started = attempt.acknowledgedAt !== null && ['execute', 'rework'].includes(attempt.phase)
-      const current = board.tasks.find(t => t.taskKey === attempt.taskKey && t.inputKey === attempt.inputKey)
-      check(card?.assignee === workerId && !card.held && node?.inputKey === attempt.inputKey &&
-        (started ? card.status === 'working' : current), 409, 'Reload the current attempt')
-      const pass = poolPass(workspace, mode.generation, board, now)
-      const worker = pass?.workers.find(w => w.workerId === workerId && w.incarnation === attempt.incarnation)
-      check(worker?.version === 1 && ['member','cloud'].includes(worker.role) &&
-        pass.workers.filter(w => w.workerId === workerId).length === 1 &&
-        changeCounter.get().value === before, 409, 'Reload the current attempt')
-      if (attempt.acknowledgedAt === null) {
-        check(attempt.reservedAt + minute > now, 409, 'Reload the current attempt')
-        const task = pass.prepare(current)
-        const others = pass.claims.filter(c => c.attempt !== attempt.attempt || c.workerId !== workerId)
-        // Recheck the original author and scope, not our own assignment.
-        const offer = { ...task, assignee: attempt.priorAssignee, card: { ...task.card, assignee: attempt.priorAssignee } }
-        check(attempt.scope === reservationScope(task, worker) &&
-          pass.evaluate(offer, worker, others, now).state === 'free' && changeCounter.get().value === before,
-          409, 'Reload the current attempt')
-        if (attempt.phase === 'execute' || attempt.phase === 'rework') {
-          const updated = writeReservedCard(workspace, attempt.attempt, task.card, { status: 'working' }, now)
-          check(updated.status === 'working' && updated.assignee === workerId, 409, 'Reload the current attempt')
-        }
-        db.prepare('UPDATE pool_attempts SET acknowledgedAt=? WHERE attempt=?').run(now, attempt.attempt)
-      }
-      const result = currentAttempt(workspace, workerId)
+      const result = startReservation(workspace, workerId, receipt)
       db.exec('COMMIT')
       return result
     } catch (error) {
@@ -4759,10 +4800,81 @@ export function createApi({ dbPath, origin, basePath, trustProxy = false, client
       throw error
     }
   }
+
+  function finishReservation(workspace, workerId, receipt, writeResult) {
+    const now = Date.now()
+    const { attempt, card } = checkedReservation(workspace, workerId, receipt, now)
+    check(attempt.acknowledgedAt !== null && attempt.outcome === null, 409, 'Reload the current attempt')
+    const writable = db.prepare('UPDATE pool_attempts SET writing=1 WHERE attempt=? AND writing=0 AND releasedAt IS NULL')
+    check(writable.run(attempt.attempt).changes === 1, 409, 'Reload the current attempt')
+    try {
+      const transition = patch => {
+        fields(patch, ['status', 'assignee', 'evidence', 'commit'])
+        return changeCard(db, workspace, reservationActor, 'PATCH', card.id, { revision: card.revision, ...patch }, null, now)
+      }
+      const result = writeResult({ attempt, card, transition })
+      const final = db.prepare('SELECT * FROM cards WHERE workspace=? AND id=?').get(workspace, card.id)
+      check(['submitted','blocked','failed'].includes(result?.outcome) && !result.then &&
+        final && ['review','ready','done','blocked'].includes(final.status) &&
+        (final.assignee === card.assignee || final.assignee === attempt.priorAssignee ||
+          final.assignee === '' || (final.status === 'ready' && final.assignee === cloudGroup)),
+        409, 'Invalid assignment result')
+      if (final.status === 'done' && final.reviewRequired) {
+        check(loadCardReviews(db, workspace, final).state === 'approved', 409, 'Independent review approval required')
+      }
+      const released = db.prepare(`UPDATE pool_attempts SET outcome=?,releasedAt=?
+        WHERE attempt=? AND releasedAt IS NULL AND writing=1`).run(result.outcome, now, attempt.attempt)
+      check(released.changes === 1, 409, 'Reload the current attempt')
+      return result
+    } finally {
+      db.prepare('UPDATE pool_attempts SET writing=0 WHERE attempt=?').run(attempt.attempt)
+    }
+  }
+
+  function returnReservations(workspace, workerId) {
+    check(db.isTransaction && reservationActive(workspace), 409, 'A reservation transaction is required')
+    check(db.prepare("SELECT 1 FROM members WHERE workspace=? AND id=? AND role='cloud'").get(workspace, workerId),
+      409, 'Unknown worker')
+    if (attemptFor.get(workspace, workerId) || db.prepare(`SELECT 1 FROM cards c WHERE c.workspace=? AND c.assignee=?
+      AND (c.status='working' OR EXISTS (SELECT 1 FROM pool_attempts a WHERE a.workspace=c.workspace
+        AND a.cardId=c.id AND a.releasedAt IS NULL))`).get(workspace, workerId)) return false
+    db.prepare('INSERT INTO pool_returns(workspace,workerId) VALUES(?,?)').run(workspace, workerId)
+    try {
+      // Keep the reviewed revision and authors, including cards outside the active board.
+      const rows = db.prepare(`UPDATE cards SET assignee=CASE WHEN status='ready' THEN 'cloud' ELSE '' END
+        WHERE workspace=? AND assignee=? RETURNING id,revision,assignee`).all(workspace, workerId)
+      const log = db.prepare('INSERT INTO card_changes(workspace,card,at,actor,revision,assignee) VALUES(?,?,?,?,?,?)')
+      for (const row of rows) log.run(workspace, row.id, Date.now(), reservationActor.name, row.revision, row.assignee)
+      return true
+    } finally {
+      db.prepare('DELETE FROM pool_returns WHERE workspace=? AND workerId=?').run(workspace, workerId)
+    }
+  }
+
+  // A caller can reject a lease and keep processing other slots in its transaction.
+  function reservationChange(change) {
+    return (...args) => {
+      check(db.isTransaction, 409, 'A reservation transaction is required')
+      db.exec('SAVEPOINT reservation_change')
+      try {
+        return change(...args)
+      } catch (error) {
+        db.exec('ROLLBACK TO reservation_change')
+        poolGraphs.delete(args[0])
+        throw error
+      } finally {
+        db.exec('RELEASE reservation_change')
+      }
+    }
+  }
+
   const poolReservations = {
     active: reservationActive,
     current: currentAttempt,
     acknowledge: acknowledgeReservation,
+    start: reservationChange(startReservation),
+    finish: reservationChange(finishReservation),
+    retire: reservationChange(returnReservations),
   }
 
   function reconcilePool(workspace, now = Date.now()) {
@@ -7697,7 +7809,7 @@ export function createApi({ dbPath, origin, basePath, trustProxy = false, client
             const live = []
             for (const row of rows) {
               const valid = reserved && row.kind === 'assigned'
-                ? delivery?.cardId === row.card && row.assignee === currentActor.id
+                ? delivery?.cardId === row.card
                 : (row.kind === 'assigned' && (
                   (row.assignee === currentActor.id && (row.status === 'working' || (row.status === 'ready' && Boolean(row.readyActionable)))) ||
                   (selfPullReady && row.status === 'ready' && isOpenPullCard(db, currentActor.workspace, row.card, stamp))

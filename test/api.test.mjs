@@ -12225,7 +12225,9 @@ async function reservationFixture(t) {
   const app = await setup(t, {
     cloudFactory(ctx) {
       host = ctx
-      return { state() {}, close() {}, selectProject() {}, poolEligibility() { return roster.offer } }
+      return { state() {}, close() {}, selectProject() {}, poolEligibility() { return roster.offer },
+        poolSnapshot(...args) { return roster.hosted?.(...args) },
+        onPoolReserved(event) { return roster.reserved?.(event) } }
     },
     executorPool: { available: () => true, reservations: true, snapshot(workspace, generation, now, tasks) {
       roster.onSnapshot?.(host.db)
@@ -12263,6 +12265,115 @@ async function reservationFixture(t) {
   return { ...app, workspaceId, cookie, lead, member, signal, roster, mode, create, state, grant, current, cloud,
     get host() { return host } }
 }
+
+test('pool reservations join the slot lease and result to their caller transaction', async t => {
+  const f = await reservationFixture(t)
+  const { host, workspaceId, roster } = f
+  const { db, poolReservations: pool } = host
+  const worker = f.cloud()
+  const card = await f.create('Task', { assignee: 'cloud' })
+  await f.mode('Executor Pool', 0)
+  roster.hosted = (workspace, generation) => {
+    assert.equal(workspace, workspaceId)
+    return { generation, workers: [worker], claims: [], inputs: [] }
+  }
+  roster.reserved = ({ attempt, task, updated }) => {
+    assert.equal(db.isTransaction, true)
+    assert.equal(attempt.priorAssignee, 'cloud')
+    assert.equal(task.cardId, card.id)
+    assert.equal(updated.assignee, worker.workerId)
+  }
+  const [receipt] = f.grant().reservations
+  const transaction = fn => {
+    db.exec('BEGIN IMMEDIATE')
+    try {
+      const result = fn()
+      db.exec('COMMIT')
+      return result
+    } catch (error) {
+      db.exec('ROLLBACK')
+      throw error
+    }
+  }
+  const start = callback => pool.start(workspaceId, worker.workerId, receipt, callback)
+  const finish = (callback, claim = receipt) => transaction(() => pool.finish(workspaceId, worker.workerId, claim, callback))
+  assert.throws(() => start(assert.fail), /transaction/i)
+  transaction(() => {
+    assert.throws(() => start(() => { throw Error('lease lost') }), /lease lost/)
+    assert.equal(db.prepare('SELECT status FROM cards WHERE id=?').get(card.id).status, 'ready')
+    assert.throws(() => start(() => Promise.resolve()), /claim the assignment/)
+  })
+  assert.equal(pool.current(workspaceId, worker.workerId).acknowledgedAt, null)
+  assert.throws(() => finish(assert.fail), /current attempt/i)
+  const accepted = transaction(() => start(({ attempt, card }) => {
+    assert.equal(attempt.attempt, receipt.attempt)
+    assert.equal(card.status, 'working')
+  }))
+  assert.deepEqual(transaction(() => start(assert.fail)), accepted)
+  transaction(() => {
+    assert.throws(() => pool.finish(workspaceId, worker.workerId, receipt, ({ transition }) => {
+      transition({ status: 'ready', assignee: 'cloud' })
+      return { outcome: 'unknown' }
+    }), /assignment result/)
+    assert.equal(db.prepare('SELECT status FROM cards WHERE id=?').get(card.id).status, 'working')
+    assert.equal(db.prepare('SELECT writing FROM pool_attempts WHERE attempt=?').get(receipt.attempt).writing, 0)
+  })
+  assert.throws(() => finish(assert.fail, { ...receipt, generation: 2 }), /current attempt/i)
+  assert.throws(() => finish(({ transition }) => {
+    transition({ status: 'review', evidence: 'Result' })
+    throw Error('upload failed')
+  }), /upload failed/)
+  assert.deepEqual(pool.current(workspaceId, worker.workerId), accepted)
+  assert.equal(transaction(() => pool.retire(workspaceId, worker.workerId)), false)
+  const result = finish(({ transition }) => {
+    transition({ status: 'review', evidence: 'Result' })
+    return { outcome: 'submitted' }
+  })
+  assert.equal(result.outcome, 'submitted')
+  assert.equal(pool.current(workspaceId, worker.workerId), null)
+  assert.throws(() => finish(assert.fail), /current attempt/i)
+  assert.equal(transaction(() => pool.retire(workspaceId, worker.workerId)), true)
+  const final = db.prepare('SELECT * FROM cards WHERE id=?').get(card.id)
+  assert.equal(final.status, 'review')
+  assert.equal(final.evidence, 'Result')
+  assert.equal(final.assignee, '')
+  assert.ok(db.prepare('SELECT 1 FROM card_authors WHERE card=? AND actor=?').get(card.id, worker.workerId))
+})
+
+test('pool reservations refuse stale host snapshots and undo rejected assignments', async t => {
+  const f = await reservationFixture(t)
+  const worker = f.cloud()
+  const card = await f.create('Scoped', { assignee: 'cloud' })
+  await f.mode('Executor Pool', 0)
+  const scope = { generation: 2, workers: [worker], inputs: [], claims: [] }
+  f.roster.hosted = () => scope
+  assert.equal(f.grant(), null)
+  scope.generation = 1
+  const [task] = f.host.poolTasks(f.workspaceId)
+  f.roster.requirements = { repository: 'example/source', branch: 'main' }
+  scope.inputs = [{ inputKey: task.inputKey, repository: 'example/other', branch: 'main' }]
+  assert.equal(f.grant(), null)
+  scope.inputs = []
+  worker.sources = [f.roster.requirements]
+  f.roster.reserved = () => false
+  assert.equal(f.grant(), null)
+  assert.equal(f.host.db.prepare('SELECT assignee FROM cards WHERE id=?').get(card.id).assignee, 'cloud')
+  assert.equal(f.host.poolReservations.current(f.workspaceId, worker.workerId), null)
+  f.roster.reserved = undefined
+  const [attempt] = f.grant().reservations
+  const pool = f.host.poolReservations
+  const db = f.host.db
+  db.exec('BEGIN IMMEDIATE')
+  pool.start(f.workspaceId, worker.workerId, attempt)
+  pool.finish(f.workspaceId, worker.workerId, attempt, ({ transition }) => {
+    transition({ status: 'ready', assignee: 'cloud' })
+    return { outcome: 'failed' }
+  })
+  db.exec('COMMIT')
+  assert.equal(pool.current(f.workspaceId, worker.workerId), null)
+  assert.equal(db.prepare('SELECT assignee FROM cards WHERE id=?').get(card.id).assignee, 'cloud')
+  assert.throws(() => db.prepare("UPDATE cards SET assignee='' WHERE id=?").run(card.id), /reservation/i)
+})
 
 test('pool reservations atomically persist the assignment, receipt, history and pending wake', async t => {
   const f = await reservationFixture(t)
@@ -12379,11 +12490,24 @@ test('pool reservations preserve the original review scope, wake the reviewer an
   roster.workers.push({ ...f.signal, capabilities: ['review'] })
   const [claim] = f.grant().reservations
   assert.equal(claim.phase, 'review')
+  const target = host.db.prepare('SELECT assignee,revision FROM cards WHERE id=?').get(card.id)
+  assert.equal(target.revision, card.revision)
+  assert.equal(target.assignee, cloud.workerId)
   const wake = await f.send('GET', '/messages?watch=1&afterEvent=0', member)
   assert.ok(wake.data.events.some(e => e.cardId === card.id && e.kind === 'assigned'))
   roster.offer = { state: 'incompatible', reason: 'MODEL', wakeAt: null }
   assert.throws(() => host.poolReservations.acknowledge(workspaceId, member.id, claim), /current attempt/i)
   assert.equal(f.current().acknowledgedAt, null)
+  roster.offer = { state: 'free', reason: '', wakeAt: null }
+  const accepted = host.poolReservations.acknowledge(workspaceId, member.id, claim)
+  assert.deepEqual(host.poolReservations.acknowledge(workspaceId, member.id, claim), accepted)
+  host.db.exec('BEGIN IMMEDIATE')
+  host.poolReservations.finish(workspaceId, member.id, claim, ({ transition }) => {
+    transition({ status: 'blocked' })
+    return { outcome: 'blocked' }
+  })
+  host.db.exec('COMMIT')
+  assert.throws(() => host.poolReservations.acknowledge(workspaceId, member.id, claim), /current attempt/)
 })
 
 test('pool reservations reject a changed dependency, a stale pair and a late acknowledgement', async t => {
