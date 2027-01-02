@@ -6531,8 +6531,14 @@ export function createApi({ dbPath, origin, basePath, trustProxy = false, client
     function dispatchState(id, actor) {
       const { mode, generation } = currentDispatch(db, id)
       const local = actor.role !== 'owner' && reservationActive(id) && path === '/state'
-      const recovery = actor.role === 'owner' && mode === 'Executor Pool' && req.headers['x-dispatch-version'] === '1'
-        ? { stalled: stalledAssignments(id, generation) } : {}
+      const recovery = {}
+      if (actor.role === 'owner' && mode === 'Executor Pool' && req.headers['x-dispatch-version'] === '1') {
+        recovery.stalled = stalledAssignments(id, generation)
+        // Advisory text is never part of the receipt used to authorize recovery.
+        recovery.blockerReports = recovery.stalled.length ? db.prepare(`SELECT attempt,evidence,"commit",createdAt
+          FROM pool_blocker_reports WHERE attempt IN (SELECT value FROM json_each(?)) ORDER BY attempt`)
+          .all(JSON.stringify(recovery.stalled.map(row => row.attempt))) : []
+      }
       if (!supportsDispatch(id) || (local && !deliveryClient)) return { mode, generation, version: null, ...recovery, ...(local ? {
         next: deliveryClient ? { action: 'watch', reason: 'PROVIDER_UNAVAILABLE' }
           : { action: 'upgrade', reason: 'PROTOCOL' }

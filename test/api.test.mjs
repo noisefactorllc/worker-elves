@@ -12835,6 +12835,10 @@ test('pool reclaim requires an isolated local writer and a safe retry of the exa
   const receipt = f.current()
   await call('start', receipt)
   const { state, recover } = recoveryOwner(f)
+  const reported = { evidence: 'Waiting for access', commit: '123abcd' }
+  assert.equal((await call('result', { receipt, status: 'blocked', ...reported })).status, 409)
+  const report = { attempt: receipt.attempt, ...reported, createdAt: Date.now() }
+  assert.deepEqual((await state()).blockerReports, [])
   const current = (await f.state()).cards.find(c => c.id === card.id)
   const proof = { workspaceId: f.workspaceId, workerId: f.member.id, cardId: card.id, generation: 1,
     attempt: receipt.attempt, incarnation: receipt.incarnation, revision: current.revision,
@@ -12857,8 +12861,12 @@ test('pool reclaim requires an isolated local writer and a safe retry of the exa
   assert.deepEqual({ ...stalled, isolation: 'stopped', safeToRetry: true }, proof)
   Object.defineProperty(f.roster, 'available', { configurable: true, get() { throw new Error('Offline') } })
   assert.deepEqual((await state()).stalled, [stalled])
+  assert.deepEqual((await state()).blockerReports, [report])
   assert.equal((await f.state()).dispatch.stalled, undefined)
+  assert.equal((await f.state()).dispatch.blockerReports, undefined)
+  assert.equal((await recover({ ...proof, ...report })).status, 400)
   assert.equal((await recover(proof)).status, 200)
+  assert.deepEqual((await state()).blockerReports, [])
   assert.equal((await recover(proof)).status, 409)
   delete f.roster.available
   f.roster.available = true
@@ -12977,6 +12985,7 @@ test('pool reclaim by a selected Manager preserves requested changes and an owne
   assert.equal((await send('POST', '/managers/requests/' + id, { cookie: browser, headers, body: { verification } })).status, 200)
   async function pendingRecoveries() {
     const { workshops } = (await send('GET', '/manager', { token })).data
+    assert.ok(!JSON.stringify(workshops).includes('Missing input file'))
     assert.equal(workshops.length, 2)
     assert.equal(workshops.find(w => w.id === otherId).pendingRecoveries, undefined)
     return workshops.find(w => w.id === workspaceId).pendingRecoveries
@@ -12997,16 +13006,28 @@ test('pool reclaim by a selected Manager preserves requested changes and an owne
   const [claim] = f.grant().reservations
   assert.equal(claim.phase, 'rework')
   f.host.poolReservations.acknowledge(workspaceId, member.id, claim)
+  const evidence = 'Missing input file'
+  const result = await send('POST', '/dispatch/result', { ...member,
+    headers: { 'x-dispatch-version': '1', 'x-dispatch-delivery': '1' },
+    body: { receipt: f.current(), status: 'blocked', evidence } })
+  assert.equal(result.status, 409)
+  assert.match(result.data.error, /verified cause/)
+  const report = { attempt: claim.attempt, evidence, commit: '', createdAt: Date.now() }
   assert.deepEqual(await pendingRecoveries(), [])
   t.mock.timers.tick(900000)
   f.reopen()
-  const [held] = (await send('GET', '/state', { token, headers })).data.dispatch.stalled
+  const dispatch = (await send('GET', '/state', { token, headers })).data.dispatch
+  assert.deepEqual(dispatch.blockerReports, [report])
+  const [held] = dispatch.stalled
   assert.deepEqual(await pendingRecoveries(), [{
     workerId: member.id, cardId: original.id, revision: held.revision, attempt: claim.attempt
   }])
   const body = { ...held, isolation: 'stopped', safeToRetry: true }
   assert.equal((await send('POST', '/dispatch/recover', { token, body })).status, 409)
   const wrong = { ...headers, 'x-cohort-id': otherId }
+  const otherState = await send('GET', '/state', { token, headers: wrong })
+  assert.equal(otherState.status, 200)
+  assert.ok(!JSON.stringify(otherState.data).includes(evidence))
   assert.equal((await send('POST', '/dispatch/recover', { token, headers: wrong, body })).status, 403)
   assert.equal((await send('POST', '/dispatch/recover', { token, headers, body })).status, 200)
   assert.deepEqual(await pendingRecoveries(), [])
