@@ -13316,6 +13316,45 @@ for (const failure of ['unavailable', 'throwing']) {
   })
 }
 
+test('pool reservations record each hosted upload once in the lease transaction', async t => {
+  t.mock.timers.enable({ apis: ['Date'], now: Date.now() })
+  const f = await reservationFixture(t)
+  const { workspaceId, roster, host } = f
+  const worker = f.cloud()
+  const { db, poolReservations: pool } = host
+  await f.create('Work', { assignee: 'cloud' })
+  await f.mode('Executor Pool', 0)
+  roster.hosted = () => ({ generation: 1, workers: [worker], claims: [], inputs: [] })
+  const [receipt] = f.grant().reservations
+  const upload = (part, claim = receipt) => pool.upload(workspaceId, worker.workerId, claim, part)
+  const current = () => pool.current(workspaceId, worker.workerId)
+  assert.throws(() => upload('patch'), /transaction/)
+  db.exec('BEGIN IMMEDIATE')
+  assert.throws(() => upload('patch'), /current attempt/)
+  db.exec('COMMIT')
+  const start = pool.acknowledge(workspaceId, worker.workerId, receipt)
+  roster.available = false
+  roster.hosted = () => { throw Error('offline') }
+  t.mock.timers.tick(1000)
+  db.exec('BEGIN IMMEDIATE')
+  assert.throws(() => upload('patch', { ...receipt, incarnation: fresh() }), /current attempt/)
+  assert.throws(() => upload('patch', { ...receipt, attempt: receipt.attempt + 1 }), /current attempt/)
+  assert.throws(() => upload('heartbeat'), /current attempt/)
+  upload('patch')
+  assert.equal(current().progressAt, Date.now())
+  db.exec('ROLLBACK')
+  assert.deepEqual(current(), start)
+  db.exec('BEGIN IMMEDIATE')
+  upload('patch')
+  const first = Date.now()
+  t.mock.timers.tick(2000)
+  upload('patch')
+  assert.equal(current().progressAt, first)
+  upload('log')
+  db.exec('COMMIT')
+  assert.deepEqual(current(), { ...start, progressAt: Date.now() })
+})
+
 test('pool reservations refuse stale host snapshots and undo rejected assignments', async t => {
   const f = await reservationFixture(t)
   const worker = f.cloud()
