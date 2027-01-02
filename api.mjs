@@ -461,6 +461,7 @@ const schema = `
   CREATE INDEX IF NOT EXISTS reviews_by_card ON card_reviews(card, createdAt);
   DROP INDEX IF EXISTS reviews_by_team;
   CREATE INDEX IF NOT EXISTS reviews_by_workspace ON card_reviews(workspace, card);
+  CREATE INDEX IF NOT EXISTS reviews_by_reviewer ON card_reviews(reviewerId);
   -- A card that changes status leaves a stage of its earlier status, whatever changed it.
   -- Each change of a card with its date. Triggers write it, so no writer can leave it out.
   -- An empty actor is a change that the service made itself.

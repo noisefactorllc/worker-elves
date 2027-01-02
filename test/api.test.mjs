@@ -12289,7 +12289,7 @@ async function localDelivery(t, providerReady = false) {
 
 test('an upgrade adds the card status index and replaces the workshop-wide review index', async t => {
   const f = await reservationFixture(t)
-  f.host.db.exec(`DROP INDEX cards_by_status; DROP INDEX reviews_by_workspace;
+  f.host.db.exec(`DROP INDEX cards_by_status; DROP INDEX reviews_by_workspace; DROP INDEX reviews_by_reviewer;
     CREATE INDEX reviews_by_team ON card_reviews(workspace)`)
   f.reopen()
   const { db } = f.host
@@ -12297,6 +12297,9 @@ test('an upgrade adds the card status index and replaces the workshop-wide revie
   assert.match(plan("SELECT id FROM cards WHERE workspace=? AND status='blocked'"), /cards_by_status \(status=\? AND workspace=\?\)/)
   assert.match(plan('SELECT id FROM card_reviews WHERE workspace=? AND card=? AND cardRevision=?'),
     /reviews_by_workspace \(workspace=\? AND card=\?\)/)
+  const newest = plan('SELECT model FROM card_reviews WHERE workspace=? AND reviewerId=? ORDER BY rowid DESC LIMIT 1')
+  assert.match(newest, /reviews_by_reviewer \(reviewerId=\?\)/)
+  assert.doesNotMatch(newest, /TEMP B-TREE/)
   assert.equal(db.prepare("SELECT 1 FROM sqlite_master WHERE name='reviews_by_team'").get(), undefined)
 })
 
