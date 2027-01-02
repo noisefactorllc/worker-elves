@@ -14002,6 +14002,56 @@ test('pool reservations exclude a missed reviewer on reconnect until the review 
   assert.equal(replacement.workerId, worker.workerId)
 })
 
+test('pool reservations notify the owner and Manager once when the only reviewer misses the start', async t => {
+  t.mock.timers.enable({ apis: ['Date'], now: Date.now() })
+  const { f, card, claim } = await pendingPoolReview(t)
+  const { cookie, workspaceId, send } = f
+  const headers = { 'x-cohort-id': workspaceId }
+  const { code } = (await send('POST', '/managers/code', { cookie, headers, body: {} })).data
+  const token = fresh()
+  const { id, verification } = (await send('POST', '/managers/requests', { token, body: { code, name: 'Oak', ...connection } })).data
+  assert.equal((await send('POST', '/managers/requests/' + id, { cookie, headers, body: { verification } })).status, 200)
+  const alerts = async () => (await send('GET', '/state', { cookie, headers })).data.notices ?? []
+  t.mock.timers.tick(59999)
+  f.grant()
+  assert.deepEqual(await alerts(), [])
+  t.mock.timers.tick(1)
+  f.grant()
+  f.reopen()
+  f.ready(f.roster.workers[0])
+  assert.deepEqual(f.grant().reservations, [])
+  const owner = await alerts()
+  assert.equal(owner.length, 1)
+  assert.ok(owner[0].includes(card.id))
+  assert.match(owner[0], /connect another independent reviewer/i)
+  const { messages } = (await send('GET', '/messages', { token, headers })).data
+  const notices = messages.filter(m => m.from === 'system' && m.body.includes(card.id))
+  assert.equal(notices.length, 1)
+  assert.match(notices[0].body, /connect another independent reviewer/i)
+  const { workshops } = (await send('GET', '/manager', { token })).data
+  assert.equal(workshops.find(w => w.id === workspaceId).lastMessage, notices[0].id)
+  const other = await f.enroll(cookie, 'Replacement')
+  f.roster.workers.push(f.ready({ ...f.signal, workerId: other.id, incarnation: fresh(), capabilities: ['review'] }))
+  const [next] = f.grant().reservations
+  assert.equal(next.workerId, other.id)
+  assert.equal(next.taskKey, claim.taskKey)
+  assert.ok(f.host.poolReservations.acknowledge(workspaceId, other.id, next).acknowledgedAt)
+  assert.deepEqual(await alerts(), [])
+})
+
+test('pool reservations skip the capacity alert when another reviewer immediately takes the target', async t => {
+  t.mock.timers.enable({ apis: ['Date'], now: Date.now() })
+  const { f, card, claim } = await pendingPoolReview(t)
+  const other = { ...f.cloud('Replacement'), capabilities: ['review'] }
+  f.roster.hosted = () => ({ generation: 1, workers: [other], claims: [], inputs: [] })
+  t.mock.timers.tick(60000)
+  const [next] = f.grant().reservations
+  assert.equal(next.workerId, other.workerId)
+  assert.equal(next.taskKey, claim.taskKey)
+  assert.ok(f.host.poolReservations.acknowledge(f.workspaceId, other.workerId, next).acknowledgedAt)
+  assert.equal(f.host.db.prepare("SELECT count(*) n FROM messages WHERE sender='system' AND instr(body,?)").get(card.id).n, 0)
+})
+
 test('pool reservations replace a hosted reviewer who missed the start without excluding unrelated work', async t => {
   t.mock.timers.enable({ apis: ['Date'], now: Date.now() })
   const f = await reservationFixture(t)

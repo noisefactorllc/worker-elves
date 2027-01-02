@@ -4669,17 +4669,18 @@ export function createApi({ dbPath, origin, basePath, trustProxy = false, client
     return { ok: true }
   }
 
-  function expirePoolStarts(workspace, generation, now) {
+  function expirePoolStarts(workspace, generation, now, reviews) {
     const expired = db.prepare(`SELECT a.*,m.role FROM pool_attempts a LEFT JOIN members m
       ON m.workspace=a.workspace AND m.id=a.workerId
       WHERE a.workspace=? AND a.generation=? AND a.releasedAt IS NULL AND a.acknowledgedAt IS NULL
         AND a.reservedAt<=? ORDER BY a.attempt`).all(workspace, generation, now - minute)
     if (!expired.length) return false
-    const { cards } = poolBoard(workspace)
+    const { cards, tasks } = poolBoard(workspace)
     let released = false
     for (const row of expired) {
       try {
         expirePoolStart(workspace, row, cards.get(row.cardId), now)
+        if (row.phase === 'review' && tasks.some(task => task.taskKey === row.taskKey)) reviews.push(row)
         released = true
       } catch {
         idleLog.run(now, workspace, row.workerId, 'pool_reconcile_failed', row.cardId, 'Retry on next pass')
@@ -4702,6 +4703,8 @@ export function createApi({ dbPath, origin, basePath, trustProxy = false, client
 
   const missedReviews = db.prepare(`SELECT workerId FROM pool_attempts
     WHERE workspace=? AND taskKey=? AND phase='review' AND outcome='expired'`)
+  const reviewClaim = db.prepare('SELECT 1 FROM pool_attempts WHERE workspace=? AND taskKey=? AND releasedAt IS NULL')
+  const reviewNotice = id => `Review start missed for card ${id}. If still pending, connect another independent reviewer.`
   function poolPass(workspace, generation, board, now, hostedResult = false) {
     let snapshot
     try {
@@ -5288,8 +5291,9 @@ export function createApi({ dbPath, origin, basePath, trustProxy = false, client
       if (mode.reservations) fenceLocalStalls(workspace, mode.generation, now)
       db.exec('SAVEPOINT pool_pass')
       let result = null
+      const missed = []
       try {
-        if (mode.reservations && expirePoolStarts(workspace, mode.generation, now)) {
+        if (mode.reservations && expirePoolStarts(workspace, mode.generation, now, missed)) {
           // A failed provider read must not undo the expiry.
           db.exec('RELEASE pool_pass; SAVEPOINT pool_pass')
         }
@@ -5300,6 +5304,9 @@ export function createApi({ dbPath, origin, basePath, trustProxy = false, client
         idleLog.run(now, workspace, '', 'pool_reconcile_failed', null, 'Retry on next pass')
       }
       db.exec('RELEASE pool_pass')
+      for (const row of missed) {
+        if (!reviewClaim.get(workspace, row.taskKey)) notifySystem(workspace, 'all', reviewNotice(row.cardId), now)
+      }
       if (standalone) db.exec('COMMIT')
       if (result?.reservations?.length && (standalone || pendingWakes)) markWake(workspace)
       return result
@@ -6645,8 +6652,14 @@ export function createApi({ dbPath, origin, basePath, trustProxy = false, client
       return room
     }
     function dashboard(id, historyPage) {
-      const waiting = reservationActive(id) ? poolBoard(id).waiting : null
+      const pool = reservationActive(id) ? poolBoard(id) : null
+      const waiting = pool?.waiting ?? null
       const result = inspect(id, ownerActor, now, historyPage, null, waiting)
+      for (const task of pool?.tasks ?? []) {
+        if (task.phase === 'review' && missedReviews.get(id, task.taskKey) && !reviewClaim.get(id, task.taskKey)) {
+          (result.notices ??= []).push(reviewNotice(task.cardId))
+        }
+      }
       const pendingDecision = db.prepare(`SELECT 1 FROM decisions WHERE workspace=? AND status='open' AND expiresAt>?
         UNION ALL SELECT 1 FROM requests WHERE workspace=? AND expiresAt>?
         UNION ALL SELECT 1 FROM manager_pairings WHERE issuer=? AND verification IS NOT NULL AND expiresAt>? LIMIT 1`)
