@@ -272,7 +272,8 @@ export async function launchBrowser(t) {
 
 export async function createLiveWorkspace(page, root) {
   await page.goto(root)
-  await page.waitFor('document.querySelector("#copy")')
+  // The button is in the HTML before the module finishes loading its extension and binds clicks.
+  await page.eval(`import(document.querySelector('script[src$="/app.js"]').src).then(() => true)`)
   await page.focus('#copy')
   await page.press('Enter')
   await page.waitFor('!document.querySelector("#shade").hidden && document.querySelector("[data-action=finish]")')
