@@ -222,7 +222,8 @@ const schema = `
   ) WITHOUT ROWID;
   CREATE TABLE IF NOT EXISTS pool_blocker_reports (
     attempt INTEGER PRIMARY KEY REFERENCES pool_attempts(attempt) ON DELETE CASCADE,
-    evidence TEXT NOT NULL, "commit" TEXT NOT NULL, createdAt INTEGER NOT NULL
+    evidence TEXT NOT NULL, "commit" TEXT NOT NULL, createdAt INTEGER NOT NULL,
+    decision TEXT REFERENCES decisions(id) ON DELETE SET NULL
   );
   CREATE TRIGGER IF NOT EXISTS clear_pool_progress AFTER UPDATE OF releasedAt ON pool_attempts
     WHEN NEW.releasedAt IS NOT NULL BEGIN
@@ -3705,6 +3706,10 @@ export function createApi({ dbPath, origin, basePath, trustProxy = false, client
   if (lacks('pool_readiness', 'directStartRequired')) {
     db.exec('ALTER TABLE pool_readiness ADD COLUMN directStartRequired INTEGER NOT NULL DEFAULT 0')
   }
+  if (lacks('pool_blocker_reports', 'decision')) {
+    db.exec('ALTER TABLE pool_blocker_reports ADD COLUMN decision TEXT REFERENCES decisions(id) ON DELETE SET NULL')
+  }
+  db.exec('CREATE INDEX IF NOT EXISTS pool_reports_by_decision ON pool_blocker_reports(decision) WHERE decision IS NOT NULL')
   if (lacks('workspace_dispatch', 'reservations')) {
     db.exec('ALTER TABLE workspace_dispatch ADD COLUMN reservations INTEGER NOT NULL DEFAULT 0')
   }
@@ -4382,7 +4387,7 @@ export function createApi({ dbPath, origin, basePath, trustProxy = false, client
     const others = roster.filter(m => m.name !== editor && m.id !== card.assignee)
     return others.length ? {eligible:others} : {eligible:roster.filter(m => m.role === 'coordinator'), needsVerification:true}
   }
-  function runtimeState(workspace, now, cards) {
+  function runtimeState(workspace, now, cards, waiting) {
     const criticalReviews = [], criticalBlocked = [], reviewWork = new Map(), reworkWork = new Map(), blockedWork = new Map()
     const fsm = { workers:[], reviews:[], blocked:[] }
     const transitions = db.prepare(`SELECT c.id,
@@ -4406,7 +4411,7 @@ export function createApi({ dbPath, origin, basePath, trustProxy = false, client
       FROM cards c LEFT JOIN card_programs cp ON cp.card=c.id
       WHERE c.workspace=? AND c.status='ready' AND c.assignee<>'' AND ${readyEligible}
       ORDER BY +c.rowid`).all(workspace)) {
-      if (!readyScopeByMember.has(r.assignee)) {
+      if (!waiting?.has(r.id) && !readyScopeByMember.has(r.assignee)) {
         readyScopeByMember.set(r.assignee, { prog: r.program || '', repo: sourceOf ? sourceOf(r.id) : '' })
       }
     }
@@ -4414,6 +4419,7 @@ export function createApi({ dbPath, origin, basePath, trustProxy = false, client
     const pendingReviews = []
     const reworkCandidates = []
     for (const {id,since} of transitions) {
+      if (waiting?.has(id)) continue
       const card = byId.get(id)
       if (card.status === 'blocked') {
         criticalBlocked.push(id)
@@ -4501,9 +4507,10 @@ export function createApi({ dbPath, origin, basePath, trustProxy = false, client
       for (const r of db.prepare(`SELECT c.id, c.assignee FROM cards c
         WHERE c.workspace=? AND c.status='ready' AND c.assignee<>'' AND ${ownReadyEligible}
         ORDER BY EXISTS (SELECT 1 FROM card_owner_assigned oa WHERE oa.card=c.id), c.rowid`).all(workspace)) {
-        if (!ownReadyByMember.has(r.assignee)) ownReadyByMember.set(r.assignee, r.id)
+        if (!waiting?.has(r.id) && !ownReadyByMember.has(r.assignee)) ownReadyByMember.set(r.assignee, r.id)
       }
-      sharedOpenCardId = openPullCards(db, workspace, coordinatorId, 1, now)[0]?.id ?? null
+      sharedOpenCardId = openPullCards(db, workspace, coordinatorId, 1 + (waiting?.size ?? 0), now)
+        .find(c => !waiting?.has(c.id))?.id ?? null
       blockedPullMembers = new Set(db.prepare(`SELECT DISTINCT b.member FROM idle_card_blocks b
         CROSS JOIN cards c ON c.id=b.card WHERE c.workspace=?`).all(workspace).map(r => r.member))
     }
@@ -4529,11 +4536,11 @@ export function createApi({ dbPath, origin, basePath, trustProxy = false, client
       if (draining) blockedWork.delete(id)
       fsm.workers.push(resolved.cardId ? { id, state: resolved.state, cardId: resolved.cardId } : { id, state: resolved.state })
     }
-    return {fsm,criticalReviews,criticalBlocked,reviewWork,reworkWork,blockedWork,byId}
+    return {fsm,criticalReviews,criticalBlocked,reviewWork,reworkWork,blockedWork,byId,readyScopeByMember}
   }
-  function pendingWork(workspace, now) {
+  function pendingWork(workspace, now, waiting) {
     const cards = db.prepare(`${cardSelect} WHERE c.workspace=? AND c.status IN ('review','blocked')`).all(workspace).map(readCard)
-    return runtimeState(workspace, now, attachReviews(db, workspace, cards))
+    return runtimeState(workspace, now, attachReviews(db, workspace, cards), waiting)
   }
   // The server owns the inputs and readiness signals. No request supplies a
   // worker roster, a delivery grant or a replacement for the live task graph.
@@ -4720,16 +4727,12 @@ export function createApi({ dbPath, origin, basePath, trustProxy = false, client
         c.workerId === claim.workerId && c.taskKey === claim.taskKey)) claims.push(claim)
     }
     const active = activeLocalMembers(db, workspace, now)
-    const duties = pendingWork(workspace, now)
+    const duties = pendingWork(workspace, now, board.waiting)
     const draining = Boolean(db.prepare('SELECT 1 FROM drain_all WHERE workspace=?').get(workspace))
     const members = new Map(db.prepare('SELECT id,role,identity FROM current_members WHERE workspace=?')
       .all(workspace).map(m => [m.id, m]))
     const working = new Set(db.prepare("SELECT assignee FROM cards WHERE workspace=? AND status='working'")
       .all(workspace).map(c => c.assignee))
-    const scope = db.prepare(`SELECT c.id,cp.name AS program FROM cards c
-      LEFT JOIN card_programs cp ON cp.card=c.id
-      WHERE c.workspace=? AND c.status='ready' AND c.assignee=? AND ${readyEligible}
-      ORDER BY c.rowid LIMIT 1`)
     const workers = []
     for (const signal of snapshot.workers.concat(hosted?.workers ?? [])) {
       const member = members.get(signal.workerId)
@@ -4743,7 +4746,7 @@ export function createApi({ dbPath, origin, basePath, trustProxy = false, client
       workers.push({ ...signal, workspace, role, host, reviewHost: memberHost(member.identity),
         ready, afterAttempt: readiness?.afterAttempt ?? 0,
         directStartRequired: Boolean(prior?.directStartRequired || signal.directStartRequired),
-        busy: working.has(id) || duties.blockedWork.has(id), target: remote ? null : scope.get(workspace, id),
+        busy: working.has(id) || duties.blockedWork.has(id), target: remote ? null : duties.readyScopeByMember.get(id),
         draining: draining || Boolean(rotation(id)), contactUntil: remote || active.has(id) ? signal.contactUntil : 0 })
     }
     function prepare(current) {
@@ -4782,7 +4785,7 @@ export function createApi({ dbPath, origin, basePath, trustProxy = false, client
           }
         }
         const matching = !target || sameReviewScope(card.program || '', card.repository || '',
-          target.program || '', board.cards.get(target.id)?.repository || '')
+          target.prog, target.repo)
         const canReview = worker.canReview !== false && (remote || memberReview || (namedReviewer ? id === card.assignee :
           matching && (phase !== 'review' || sameHostScope(ownerHost, host))))
         return { ...worker, busy, canReview, hosted, memberReview }
@@ -5127,6 +5130,10 @@ export function createApi({ dbPath, origin, basePath, trustProxy = false, client
   function finishReservation(workspace, workerId, receipt, writeResult) {
     const now = Date.now()
     const { attempt, card } = checkedReservation(workspace, workerId, receipt, now, true)
+    return finishCheckedReservation(workspace, attempt, card, now, writeResult)
+  }
+
+  function finishCheckedReservation(workspace, attempt, card, now, writeResult) {
     check(attempt.acknowledgedAt !== null && attempt.outcome === null, 409, 'Reload the current attempt')
     const writable = db.prepare('UPDATE pool_attempts SET writing=1 WHERE attempt=? AND writing=0 AND releasedAt IS NULL')
     check(writable.run(attempt.attempt).changes === 1, 409, 'Reload the current attempt')
@@ -6075,7 +6082,15 @@ export function createApi({ dbPath, origin, basePath, trustProxy = false, client
     const facts = { cards: new Map(), authors: new Map() }
     const graph = readPoolGraph(db, workspace, poolGraphs.get(workspace), null, facts)
     poolGraphs.set(workspace, graph)
-    return { ...facts, nodes: graph.nodes, tasks: orderedPoolTasks(graph) }
+    // A decision gates only the work that was returned for it. Recheck it on every pass.
+    const keys = new Set(db.prepare(`SELECT a.taskKey FROM decisions d
+      JOIN pool_blocker_reports r ON r.decision=d.id JOIN pool_attempts a ON a.attempt=r.attempt
+      WHERE d.workspace=? AND d.card=a.cardId AND a.workspace=d.workspace AND d.status='open'
+        AND d.expiresAt>? AND a.outcome='blocked' AND a.releasedAt IS NOT NULL`)
+      .all(workspace, Date.now()).map(row => row.taskKey))
+    const waiting = new Set(graph.tasks.filter(task => keys.has(task.taskKey)).map(task => task.cardId))
+    const tasks = orderedPoolTasks(graph).filter(task => !waiting.has(task.cardId))
+    return { ...facts, nodes: graph.nodes, tasks, waiting }
   }
   function poolTasks(workspace) {
     // Host calls from outside a write transaction still need one snapshot for cards and reviews.
@@ -6366,7 +6381,7 @@ export function createApi({ dbPath, origin, basePath, trustProxy = false, client
     const own = members.find(m=>m.id===actor.id)?.rotation
     const reserved = reservationActive(workspace)
     const board = boardPage(db, workspace, historyPage, actor.role === 'owner')
-    const runtime = runtimeState(workspace, now, board.cards)
+    const runtime = runtimeState(workspace, now, board.cards, reserved ? poolBoard(workspace).waiting : null)
     if (actor.role === 'member') syncReadyIdle(db, workspace, now, runtime)
     const {fsm,criticalReviews,criticalBlocked} = runtime
     const idle = fsm.workers.filter(m => m.state === WORKER_STATES.CLAIMING || m.state === WORKER_STATES.IDLE).map(m=>m.id)
@@ -7823,18 +7838,31 @@ export function createApi({ dbPath, origin, basePath, trustProxy = false, client
         return currentAttempt(workspace, actor.id)
       }
       if (path === '/dispatch/result') {
-        fields(input, ['receipt','status','evidence','commit'])
-        const { status, evidence, commit = '' } = input
+        const { status, evidence, commit = '', cause } = input
+        fields(input, ['receipt','status','evidence','commit', ...(status === 'blocked' ? ['cause'] : [])])
         if (status === 'blocked') {
-          const { attempt } = checkedReservation(workspace, actor.id, input.receipt, now)
+          const { attempt, card } = checkedReservation(workspace, actor.id, input.receipt, now)
           check(attempt.acknowledgedAt !== null && ['execute','rework'].includes(attempt.phase),
             409, 'Use the current assignment phase')
           const report = text(evidence, 'evidence', 4000, true)
           checkCommit(commit)
-          // Keep the latest report without treating a claim as progress or relinquishing the work.
-          run(`INSERT INTO pool_blocker_reports(attempt,evidence,"commit",createdAt) VALUES(?,?,?,?)
-            ON CONFLICT(attempt) DO UPDATE SET evidence=excluded.evidence,"commit"=excluded."commit",createdAt=excluded.createdAt
-            WHERE evidence<>excluded.evidence OR "commit"<>excluded."commit"`, attempt.attempt, report, commit, now)
+          let decision = null
+          if (cause !== undefined) {
+            check(cause?.type === 'decision', 400, 'Supply a decision cause')
+            fields(cause, ['type','id'])
+            const id = text(cause.id, 'decision', 64, true)
+            decision = query(`SELECT id FROM decisions WHERE workspace=? AND card=? AND id=?
+              AND status='open' AND expiresAt>?`, workspace, card.id, id, now)?.id ?? null
+          }
+          run(`INSERT INTO pool_blocker_reports(attempt,evidence,"commit",createdAt,decision) VALUES(?,?,?,?,?)
+            ON CONFLICT(attempt) DO UPDATE SET evidence=excluded.evidence,"commit"=excluded."commit",
+              createdAt=excluded.createdAt,decision=excluded.decision
+            WHERE evidence<>excluded.evidence OR "commit"<>excluded."commit" OR decision IS NOT excluded.decision`,
+            attempt.attempt, report, commit, now, decision)
+          if (decision) return finishCheckedReservation(workspace, attempt, card, now, ({ transition }) => {
+            const status = attempt.phase === 'rework' ? 'review' : 'ready'
+            return { outcome: 'blocked', decision, card: transition({ status, assignee: attempt.priorAssignee }) }
+          })
           reply.status = 409
           return { error: 'A blocker needs a verified cause. Continue the current assignment or request help.' }
         }

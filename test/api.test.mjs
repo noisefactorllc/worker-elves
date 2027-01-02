@@ -12469,6 +12469,117 @@ test('pool blocker reports reject invalid inputs and leave the worker free to su
   assert.deepEqual(reports(), ['Other cause'])
 })
 
+test('pool blocker decision releases the writer for independent work until the matching answer', async t => {
+  const { f, call, ready, card } = await localDelivery(t)
+  await call('ready', ready)
+  const receipt = f.current()
+  await call('start', receipt)
+  const other = await f.create('Independent')
+  const ask = async card => {
+    const r = await f.send('POST', '/decisions', { ...f.member, body: { title: 'Choose a source', card } })
+    assert.equal(r.status, 201)
+    return r.data.id
+  }
+  const answer = id => f.send('POST', '/decisions/' + id + '/answer', { cookie: f.cookie,
+    body: { revision: 1, note: 'Use the original', requestId: fresh() } })
+  const result = id => call('result', { receipt, status: 'blocked', evidence: 'Waiting for source',
+    cause: { type: 'decision', id } })
+  const id = await ask(card.id)
+  const unrelated = await ask(other.id)
+  for (const invalid of [fresh(), unrelated]) {
+    assert.equal((await result(invalid)).status, 409)
+    assert.equal(f.current().attempt, receipt.attempt)
+  }
+  assert.equal((await result(id)).status, 200)
+  assert.equal(f.current().cardId, other.id)
+  const tasks = () => f.host.poolTasks(f.workspaceId).map(task => task.cardId)
+  assert.ok(!tasks().includes(card.id))
+  f.reopen()
+  assert.equal((await result(id)).status, 409)
+  assert.equal((await answer(unrelated)).status, 200)
+  assert.ok(!tasks().includes(card.id))
+  assert.equal((await answer(id)).status, 200)
+  assert.ok(tasks().includes(card.id))
+  assert.equal(f.current().cardId, other.id)
+})
+
+test('pool blocker decision respects expiry across restart and cannot be reused', async t => {
+  const { f, call, ready, card } = await localDelivery(t)
+  await call('ready', ready)
+  const receipt = f.current()
+  await call('start', receipt)
+  const { id } = (await f.send('POST', '/decisions', { ...f.member,
+    body: { title: 'Choose a source', card: card.id, expiresInSeconds: 300 } })).data
+  const report = { receipt, status: 'blocked', evidence: 'Waiting', cause: { type: 'decision', id } }
+  assert.equal((await call('result', { receipt, status: 'blocked', evidence: report.evidence })).status, 409)
+  f.host.db.exec('DROP INDEX pool_reports_by_decision; ALTER TABLE pool_blocker_reports DROP COLUMN decision')
+  f.reopen()
+  const saved = () => f.host.db.prepare('SELECT evidence,decision FROM pool_blocker_reports WHERE attempt=?').get(receipt.attempt)
+  assert.equal(saved().evidence, report.evidence)
+  assert.equal(saved().decision, null)
+  assert.equal((await call('result', report)).status, 200)
+  assert.equal(saved().decision, id)
+  t.mock.timers.tick(299999)
+  f.reopen()
+  assert.equal(f.current(), null)
+  t.mock.timers.tick(1)
+  f.grant()
+  const next = f.current()
+  assert.equal(next.cardId, card.id)
+  assert.ok(next.attempt > receipt.attempt)
+  assert.equal((await call('start', next)).status, 200)
+  assert.equal((await call('result', { ...report, receipt: next })).status, 409)
+  assert.equal(f.current().attempt, next.attempt)
+})
+
+async function startLocalRework(f) {
+  const { cookie, workspaceId, member, send } = f
+  const headers = { 'x-cohort-id': workspaceId, 'x-dispatch-version': '1' }
+  const reviewer = await f.enroll(cookie, 'Reviewer')
+  const original = await f.create('Revise')
+  const path = '/cards/' + original.id
+  const submitted = await send('PATCH', path, { cookie, headers, body: { revision: original.revision, status: 'review',
+    assignee: member.id, commit: '123abcd', evidence: 'Prior work', reviewRequired: true } })
+  assert.equal(submitted.status, 200)
+  const requested = await send('POST', path + '/reviews', { ...reviewer, body: {
+    revision: submitted.data.revision, verdict: 'changes_requested', checks: 'Check again'
+  } })
+  assert.equal(requested.status, 201)
+  await f.mode('Executor Pool', 0)
+  const worker = { ...f.signal, contactUntil: Date.now() + 1800000, capabilities: ['execute', 'rework'] }
+  f.roster.workers.push(f.ready(worker), f.ready({ ...worker, workerId: reviewer.id, incarnation: fresh(), capabilities: ['review'] }))
+  const [claim] = f.grant().reservations
+  assert.equal(claim.phase, 'rework')
+  f.host.poolReservations.acknowledge(workspaceId, member.id, claim)
+  return { original, claim }
+}
+
+test('pool blocker decision frees a writer while retaining requested changes and owner assignment', async t => {
+  const f = await reservationFixture(t)
+  const { original } = await startLocalRework(f)
+  const { member, send } = f
+  const other = await f.create('Independent')
+  const { id } = (await send('POST', '/decisions', { ...member, body: { title: 'Choose source', card: original.id } })).data
+  const result = await send('POST', '/dispatch/result', { ...member,
+    headers: { 'x-dispatch-version': '1', 'x-dispatch-delivery': '1' },
+    body: { receipt: f.current(), status: 'blocked', evidence: 'Waiting', cause: { type: 'decision', id } } })
+  assert.equal(result.status, 200)
+  f.reopen()
+  const saved = (await f.state()).cards.find(c => c.id === original.id)
+  assert.equal(saved.status, 'review')
+  assert.equal(saved.review.state, 'changes_requested')
+  assert.equal(saved.assignee, member.id)
+  assert.equal(saved.commit, '123abcd')
+  assert.equal(saved.evidence, 'Prior work')
+  assert.ok(f.host.db.prepare('SELECT 1 FROM card_owner_assigned WHERE card=?').get(saved.id))
+  assert.equal(f.current()?.cardId, other.id)
+  const rework = () => f.host.poolTasks(f.workspaceId).find(task => task.cardId === original.id)
+  assert.equal(rework(), undefined)
+  assert.equal((await send('POST', '/decisions/' + id + '/cancel', { ...member, body: { revision: 1 } })).status, 200)
+  assert.equal(rework().phase, 'rework')
+  assert.equal(f.current().cardId, other.id)
+})
+
 test('pool progress ignores replay across restart and expires the history with its attempt', async t => {
   const { f, signal, card, call, ready } = await localDelivery(t)
   signal.contactUntil = Date.now() + 1800000
@@ -12990,22 +13101,7 @@ test('pool reclaim by a selected Manager preserves requested changes and an owne
     assert.equal(workshops.find(w => w.id === otherId).pendingRecoveries, undefined)
     return workshops.find(w => w.id === workspaceId).pendingRecoveries
   }
-  const reviewer = await f.enroll(cookie, 'Reviewer')
-  const original = await f.create('Revise')
-  const path = '/cards/' + original.id
-  const submitted = await send('PATCH', path, { cookie, headers, body: { revision: original.revision, status: 'review',
-    assignee: member.id, commit: '123abcd', evidence: 'Prior work', reviewRequired: true } })
-  assert.equal(submitted.status, 200)
-  const requested = await send('POST', path + '/reviews', { ...reviewer, body: {
-    revision: submitted.data.revision, verdict: 'changes_requested', checks: 'Check again'
-  } })
-  assert.equal(requested.status, 201)
-  await f.mode('Executor Pool', 0)
-  const worker = { ...f.signal, contactUntil: Date.now() + 1800000, capabilities: ['rework'] }
-  f.roster.workers.push(f.ready(worker), f.ready({ ...worker, workerId: reviewer.id, incarnation: fresh(), capabilities: ['review'] }))
-  const [claim] = f.grant().reservations
-  assert.equal(claim.phase, 'rework')
-  f.host.poolReservations.acknowledge(workspaceId, member.id, claim)
+  const { original, claim } = await startLocalRework(f)
   const evidence = 'Missing input file'
   const result = await send('POST', '/dispatch/result', { ...member,
     headers: { 'x-dispatch-version': '1', 'x-dispatch-delivery': '1' },

@@ -32,6 +32,8 @@ const help = `Worker Elves — node elf.mjs COMMAND [--profile NAME]
   dispatch                                   Reconcile a reserved assignment and acknowledge it before execution
   dispatch progress                          Read receipt and activity as JSON from stdin
   dispatch result                            Read receipt, status, evidence and optional commit as JSON from stdin
+                                             For status "blocked" on an open decision linked to the card,
+                                             include "cause":{"type":"decision","id":"DECISION_ID"}
   join URL NAME --role coordinator|member     Read a legacy one-time invitation privately from stdin
   send MEMBER_ID|SERVICE_ID|all              Read message text from stdin
   send ID --reply-to MESSAGE_ID              Answer through the latest direct message after reading
@@ -255,7 +257,7 @@ async function request({ root, token }, path, method = 'GET', data, expectedStat
     }
     if (path === 'guard/defer') errors[409] = 'Check the dispatch reason and run guard again for the current assignments.'
     if (path === 'dispatch/result' && data?.status === 'blocked') {
-        errors[409] = 'Run state to check the current assignment. A blocker needs a verified cause. Continue active work or request help.'
+        errors[409] = 'Run state to check the current assignment. A blocker needs a verified cause. For an open decision linked to this card, include "cause":{"type":"decision","id":"DECISION_ID"}. Otherwise continue active work or request help.'
     }
     if (path === 'cards/plan') errors[409] = 'Check the requestId, current dispatch generation, skill revisions and dependencies before retrying.'
     if (method === 'POST' && path === 'step-down') {

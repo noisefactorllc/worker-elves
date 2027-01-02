@@ -111,6 +111,7 @@ test('pool blocker refusal gives guidance without disclosing the response or ret
     const input = { receipt: { attempt: 1 }, status: 'blocked', evidence: 'Missing dependency' }
     const { error } = await run(['dispatch', 'result'], JSON.stringify(input), false)
     assert.match(error, /verified cause/)
+    assert.ok(error.includes('"cause":{"type":"decision","id":"DECISION_ID"}'))
     assert.match(error, /Run state/)
     assert.doesNotMatch(error, /private text|invitation role/)
     assert.equal(requests.filter(r => r.url === route).length, 1)
