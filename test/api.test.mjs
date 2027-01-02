@@ -12229,6 +12229,7 @@ async function reservationFixture(t) {
         poolSnapshot(...args) { return roster.hosted?.(...args) },
         onPoolReserved(event) { return roster.reserved?.(event) },
         poolIsolated(event) { return roster.isolated?.(event) },
+        onPoolReviewExpired(event) { return roster.reviewExpired?.(event) },
         get poolRework() { return roster.rework },
         onPoolRecover(event) { return roster.recover?.(event) },
         onPoolExpired(event) { return roster.expired?.(event) } }
@@ -13353,6 +13354,52 @@ test('pool reservations record each hosted upload once in the lease transaction'
   upload('log')
   db.exec('COMMIT')
   assert.deepEqual(current(), { ...start, progressAt: Date.now() })
+})
+
+test('pool reservations release only a proven isolated review without a verdict', async t => {
+  const f = await reservationFixture(t)
+  const { workspaceId, roster, host } = f
+  const { db, poolReservations: pool } = host
+  const reviewer = { ...f.cloud(), capabilities: ['review'] }
+  const card = await f.create('Review this', { reviewRequired: true })
+  db.prepare("UPDATE cards SET status='review',assignee='cloud',evidence='Ready' WHERE id=?").run(card.id)
+  await f.mode('Executor Pool', 0)
+  roster.hosted = () => ({ generation: 1, workers: [reviewer], claims: [], inputs: [] })
+  const [receipt] = f.grant().reservations
+  assert.equal(receipt.phase, 'review')
+  const expire = (claim = receipt) => pool.expireReview(workspaceId, reviewer.workerId, claim)
+  const current = () => pool.current(workspaceId, reviewer.workerId)
+  assert.throws(() => expire(), /transaction/)
+  db.exec('BEGIN IMMEDIATE')
+  assert.throws(() => expire(), /current attempt/)
+  db.exec('COMMIT')
+  const accepted = pool.acknowledge(workspaceId, reviewer.workerId, receipt)
+  roster.hosted = () => { throw Error('offline') }
+  db.exec('BEGIN IMMEDIATE')
+  assert.throws(() => expire(), /current attempt/)
+  roster.isolated = () => true
+  assert.throws(() => expire({ ...receipt, incarnation: fresh() }), /current attempt/)
+  const result = db.prepare('SELECT status,revision,evidence FROM cards WHERE id=?')
+  const before = result.get(card.id)
+  roster.reviewExpired = ({ current }) => {
+    assert.equal(current, true)
+    db.prepare("UPDATE cards SET evidence='Interrupted' WHERE id=?").run(card.id)
+    return false
+  }
+  assert.throws(() => expire(), /return the review/)
+  assert.deepEqual(current(), accepted)
+  assert.deepEqual(result.get(card.id), before)
+  roster.reviewExpired = () => true
+  assert.equal(expire(), true)
+  assert.throws(() => expire(), /current attempt/)
+  db.exec('COMMIT')
+  assert.equal(current(), null)
+  assert.deepEqual(result.get(card.id), before)
+  assert.equal(db.prepare('SELECT count(*) n FROM card_reviews WHERE card=?').get(card.id).n, 0)
+  const row = db.prepare('SELECT * FROM pool_attempts WHERE attempt=?').get(receipt.attempt)
+  assert.equal(row.writing, 0)
+  assert.equal(row.outcome, 'failed')
+  assert.ok(row.releasedAt)
 })
 
 test('pool reservations refuse stale host snapshots and undo rejected assignments', async t => {

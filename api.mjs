@@ -5094,6 +5094,29 @@ export function createApi({ dbPath, origin, basePath, trustProxy = false, client
     }
   }
 
+  // The host can be gone from dispatch by the time it proves isolation.
+  // Only the controller can retire its review, without submitting a verdict.
+  function expireReview(workspace, workerId, receipt) {
+    const now = Date.now()
+    const attempt = matchingAttempt(workspace, workerId, receipt, now)
+    check(attempt.role === 'cloud' && attempt.phase === 'review' && attempt.acknowledgedAt !== null &&
+      cloud?.poolIsolated?.({ workspace, attempt, now }) === true, 409, 'Reload the current attempt')
+    const board = poolBoard(workspace)
+    const card = board.cards.get(attempt.cardId)
+    const current = card?.status === 'review' && card.assignee === attempt.priorAssignee &&
+      card.revision === attempt.revision && !card.held &&
+      board.tasks.some(t => t.taskKey === attempt.taskKey && t.inputKey === attempt.inputKey)
+    const writable = db.prepare('UPDATE pool_attempts SET writing=1 WHERE attempt=? AND writing=0 AND releasedAt IS NULL')
+    check(writable.run(attempt.attempt).changes === 1, 409, 'Reload the current attempt')
+    check(cloud.onPoolReviewExpired?.({ workspace, attempt, card, current, now }) === true,
+      409, 'Could not return the review')
+    const released = db.prepare(`UPDATE pool_attempts SET outcome='failed',releasedAt=?,writing=0
+      WHERE attempt=? AND releasedAt IS NULL AND writing=1 AND outcome IS NULL`).run(now, attempt.attempt)
+    check(released.changes === 1, 409, 'Reload the current attempt')
+    markWake(workspace)
+    return true
+  }
+
   function finishReservation(workspace, workerId, receipt, writeResult) {
     const now = Date.now()
     const { attempt, card } = checkedReservation(workspace, workerId, receipt, now, true)
@@ -5180,6 +5203,7 @@ export function createApi({ dbPath, origin, basePath, trustProxy = false, client
     acknowledge: acknowledgeReservation,
     start: reservationChange(startReservation),
     upload: reservationChange(recordUpload),
+    expireReview: reservationChange(expireReview),
     finish: reservationChange(finishReservation),
     retire: reservationChange(returnReservations),
   }
