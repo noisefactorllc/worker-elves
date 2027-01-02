@@ -12228,6 +12228,8 @@ async function reservationFixture(t) {
       return { state() {}, close() {}, selectProject() {}, poolEligibility() { return roster.offer },
         poolSnapshot(...args) { return roster.hosted?.(...args) },
         onPoolReserved(event) { return roster.reserved?.(event) },
+        poolIsolated(event) { return roster.isolated?.(event) },
+        onPoolRecover(event) { return roster.recover?.(event) },
         onPoolExpired(event) { return roster.expired?.(event) } }
     },
     executorPool: { available: () => roster.available !== false, reservations: true, snapshot(workspace, generation, now, tasks) {
@@ -12812,6 +12814,48 @@ test('pool reclaim requires an isolated local writer and a safe retry of the exa
   assert.equal(recovered.assignee, '')
   assert.equal(recovered.evidence, '')
   assert.deepEqual(f.grant().reservations, [])
+})
+
+test('pool reclaim keeps a hosted execution until the host confirms isolation and restores the output', async t => {
+  const f = await reservationFixture(t)
+  const worker = f.cloud()
+  const card = await f.create('Remote')
+  f.roster.workers.push(worker)
+  await f.mode('Executor Pool', 0)
+  const { workspaceId, roster } = f
+  const { workerId } = worker
+  const pool = f.host.poolReservations
+  const receipt = pool.acknowledge(workspaceId, workerId, pool.current(workspaceId, workerId))
+  const { state, recover } = recoveryOwner(f)
+  const current = (await f.state()).cards.find(c => c.id === card.id)
+  const claim = { workspaceId, workerId, cardId: card.id, generation: 1,
+    attempt: receipt.attempt, incarnation: receipt.incarnation, revision: current.revision }
+  const proof = { ...claim, isolation: 'isolated', safeToRetry: true }
+  assert.deepEqual((await state()).stalled, [])
+  assert.equal((await recover(proof)).status, 409)
+  roster.available = false
+  roster.isolated = event => event.workspace === workspaceId && event.attempt.attempt === receipt.attempt
+  f.reopen()
+  assert.deepEqual((await state()).stalled, [claim])
+  assert.equal((await recover({ ...proof, generation: 2 })).status, 409)
+  assert.equal((await recover({ ...claim, isolation: 'isolated' })).status, 400)
+  roster.recover = ({ transition }) => {
+    transition()
+    return false
+  }
+  assert.equal((await recover(proof)).status, 409)
+  assert.deepEqual((await state()).stalled, [claim])
+  roster.recover = ({ transition }) => {
+    const restored = transition()
+    assert.equal(restored.status, 'ready')
+    assert.equal(restored.assignee, '')
+    return true
+  }
+  assert.equal((await recover(proof)).status, 200)
+  assert.deepEqual((await state()).stalled, [])
+  assert.equal((await recover(proof)).status, 409)
+  assert.equal(f.host.poolReservations.current(workspaceId, workerId), null)
+  assert.equal(f.host.db.prepare('SELECT directStartRequired FROM pool_readiness WHERE workerId=?').get(workerId)?.directStartRequired ?? 0, 0)
 })
 
 test('pool reclaim requires a successful direct start across replacement and restart', async t => {

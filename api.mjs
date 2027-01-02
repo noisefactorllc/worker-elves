@@ -4598,13 +4598,22 @@ export function createApi({ dbPath, origin, basePath, trustProxy = false, client
   })
 
   function stalledAssignments(workspace, generation) {
-    return db.prepare(`SELECT a.workspace AS workspaceId,a.generation,a.workerId,a.cardId,a.attempt,a.incarnation,c.revision
+    const now = Date.now()
+    const rows = db.prepare(`SELECT a.workspace AS workspaceId,a.generation,a.workerId,a.cardId,a.attempt,a.incarnation,c.revision,
+      a.outcome
       FROM pool_attempts a JOIN cards c ON c.id=a.cardId AND c.workspace=a.workspace
-      WHERE a.workspace=? AND a.generation=? AND a.outcome='stalled' AND a.releasedAt IS NULL
+      WHERE a.workspace=? AND a.generation=? AND a.releasedAt IS NULL AND (a.outcome='stalled' OR
+        (a.outcome IS NULL AND a.phase='execute' AND a.acknowledgedAt IS NOT NULL AND
+         c.status='working' AND c.assignee=a.workerId AND
+         EXISTS (SELECT 1 FROM members m WHERE m.workspace=a.workspace AND m.id=a.workerId AND m.role='cloud') AND
+         NOT EXISTS (SELECT 1 FROM card_holds h WHERE h.card=c.id)))
       ORDER BY a.attempt`).all(workspace, generation)
+    // Keep the hosted receipt available for upload recovery until the owner confirms the handoff.
+    return rows.flatMap(({ outcome, ...attempt }) => outcome === 'stalled' ||
+      cloud?.poolIsolated?.({ workspace, attempt, now }) === true ? [attempt] : [])
   }
 
-  function recoverLocal(workspace, input, now) {
+  function recoverAssignment(workspace, input, now) {
     fields(input, ['workspaceId','generation','workerId','cardId','attempt','incarnation','revision','isolation','safeToRetry'])
     check(['stopped','isolated'].includes(input.isolation) && input.safeToRetry === true,
       400, 'Confirm the writer has stopped or is isolated and all output and external effects have been reconciled')
@@ -4615,12 +4624,25 @@ export function createApi({ dbPath, origin, basePath, trustProxy = false, client
     const { workerId, incarnation, generation, attempt } = input
     const row = attemptFor.get(workspace, workerId)
     const card = poolBoard(workspace).cards.get(row.cardId)
-    check(row.role === 'member' && row.acknowledgedAt !== null && ['execute','rework'].includes(row.phase) &&
+    check(row.acknowledgedAt !== null && ['execute','rework'].includes(row.phase) &&
       !card?.held && card?.status === 'working' && card.assignee === workerId, 409, 'Reload the stalled assignment')
-    writeReservedCard(workspace, attempt, card, {
-      status: row.phase === 'execute' ? 'ready' : 'review', assignee: row.priorAssignee
-    }, now)
-    setReadiness(workspace, generation, workerId, incarnation, attempt, { type: 'stalled', acknowledgedAt: row.acknowledgedAt })
+    let updated
+    function transition() {
+      updated = writeReservedCard(workspace, attempt, card, {
+        status: row.phase === 'execute' ? 'ready' : 'review', assignee: row.priorAssignee
+      }, now)
+      return updated
+    }
+    if (row.role === 'cloud') {
+      check(row.outcome === null && row.phase === 'execute', 409, 'Reload the stalled assignment')
+      const restored = cloud?.onPoolRecover?.({ workspace, attempt: row, card, transition })
+      check(restored === true && updated?.status === 'ready' && updated.assignee === row.priorAssignee,
+        409, 'Could not recover the assignment')
+    } else {
+      check(row.role === 'member' && row.outcome === 'stalled', 409, 'Reload the stalled assignment')
+      transition()
+      setReadiness(workspace, generation, workerId, incarnation, attempt, { type: 'stalled', acknowledgedAt: row.acknowledgedAt })
+    }
     db.prepare("UPDATE pool_attempts SET releasedAt=?,outcome='reclaimed' WHERE attempt=?").run(now, attempt)
     idleLog.run(now, workspace, workerId, 'idle_card_recovered', row.cardId, 'Owner confirmed ' + input.isolation)
     markWake(workspace)
@@ -7701,7 +7723,7 @@ export function createApi({ dbPath, origin, basePath, trustProxy = false, client
     if (post && path === '/dispatch/recover') {
       check(isOwner && selected === workspace && input.workspaceId === workspace, 403, 'Select the matching workshop as owner')
       check(req.headers['x-dispatch-version'] === '1', 409, 'Use a compatible client')
-      return recoverLocal(workspace, input, now)
+      return recoverAssignment(workspace, input, now)
     }
     if (post && path.startsWith('/dispatch/')) {
       check(bearer && actor.role === 'member', 403, 'Only a connected worker may start an assignment')
