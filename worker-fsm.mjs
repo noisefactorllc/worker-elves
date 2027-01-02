@@ -293,13 +293,19 @@ function sessionExclusion(task, slot, slots) {
       other.workerId === slot.workerId).length !== 1) return unavailable('SESSION')
 }
 
+function atCapacity(claims, resource, key, limit, requested) {
+  const same = claims.filter(c => c[resource] === key)
+  return (requested != null && same.length >= requested) ||
+    same.some(c => c[limit] != null && same.length >= c[limit])
+}
+
 function workerExclusion(slot, claims, now, direct) {
   if (slot.draining || slot.paused) return unavailable(slot.draining ? 'DRAINED' : 'PAUSED')
   if (!Number.isSafeInteger(slot.contactUntil) || slot.contactUntil <= now) return unavailable('STALE')
   if (slot.busy || claims.some(c => c.workerId === slot.workerId)) return occupied('OCCUPIED')
   if (slot.ready !== true) return unavailable('NOT_READY')
   if (slot.directStartRequired && !direct) return unavailable('DIRECT_START_REQUIRED')
-  if (slot.hostLimit != null && (!slot.host || claims.filter(c => c.host === slot.host).length >= slot.hostLimit)) {
+  if ((slot.hostLimit != null && !slot.host) || atCapacity(claims, 'host', slot.host, 'hostLimit', slot.hostLimit)) {
     return occupied('HOST_LIMIT')
   }
 }
@@ -326,7 +332,7 @@ function slotAvailability(task, slot, slots, claims, now, direct) {
         a.operation === task.operation))) return incompatible('MISSING_AUTHORITY')
   const worker = workerExclusion(slot, claims, now, direct)
   if (worker) return worker
-  if (task.repoLimit != null && claims.filter(c => c.repository === task.repository).length >= task.repoLimit) {
+  if (atCapacity(claims, 'repository', task.repository, 'repoLimit', task.repoLimit)) {
     return occupied('REPOSITORY_LIMIT')
   }
   const quota = quotaExclusion(slot, now)
@@ -355,7 +361,9 @@ export function evaluatePoolSlot({ task, slot, slots, claims, now, direct = fals
       return incompatible('ASSIGNEE')
     }
   }
-  if (active.some(c => c.taskKey === task.taskKey)) return occupied('TASK_CLAIMED')
+  if (active.some(c => c.taskKey === task.taskKey || (c.attempt != null && c.cardId === task.cardId))) {
+    return occupied('TASK_CLAIMED')
+  }
   const result = slotAvailability(task, slot, slots, active, now, direct)
   if (result.state !== 'free') return result
   const authors = new Set(task.authors)
