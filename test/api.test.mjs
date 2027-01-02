@@ -13982,6 +13982,52 @@ test('pool reservations honor older capacity limits and bind hosted acknowledgem
   assert.equal(claim.cardId, first.id)
 })
 
+test('pool reservations exclude a missed reviewer on reconnect until the review criteria change', async t => {
+  t.mock.timers.enable({ apis: ['Date'], now: Date.now() })
+  const { f, card, claim } = await pendingPoolReview(t)
+  t.mock.timers.tick(60000)
+  f.reopen()
+  f.grant()
+  const worker = f.roster.workers[0]
+  worker.incarnation = fresh()
+  f.ready(worker)
+  const eligibility = () => f.host.poolEligibility(f.workspaceId, card.id, worker.workerId, { direct: true })
+  assert.equal(eligibility().reason, 'REVIEW_SCOPE')
+  assert.deepEqual(f.grant().reservations, [])
+  assert.throws(() => f.host.poolReservations.acknowledge(f.workspaceId, worker.workerId, claim), /current attempt/)
+  f.host.db.prepare("UPDATE cards SET revision=revision+1,description='Check updated criteria' WHERE id=?").run(card.id)
+  assert.equal(eligibility().state, 'free')
+  const [replacement] = f.grant().reservations
+  assert.notEqual(replacement.taskKey, claim.taskKey)
+  assert.equal(replacement.workerId, worker.workerId)
+})
+
+test('pool reservations replace a hosted reviewer who missed the start without excluding unrelated work', async t => {
+  t.mock.timers.enable({ apis: ['Date'], now: Date.now() })
+  const f = await reservationFixture(t)
+  const reviewer = { ...f.cloud(), capabilities: ['review', 'execute'] }
+  const card = await f.create('Review this', { reviewRequired: true })
+  f.host.db.prepare("UPDATE cards SET status='review',assignee='cloud',evidence='Ready' WHERE id=?").run(card.id)
+  await f.mode('Executor Pool', 0)
+  const workers = [reviewer]
+  f.roster.hosted = () => ({ generation: 1, workers, claims: [], inputs: [] })
+  const [claim] = f.grant().reservations
+  assert.equal(claim.phase, 'review')
+  t.mock.timers.tick(60000)
+  f.grant()
+  f.ready(reviewer)
+  assert.deepEqual(f.grant().reservations, [])
+  const next = { ...f.cloud('Replacement'), capabilities: ['review'] }
+  workers.push(next)
+  const [replacement] = f.grant().reservations
+  assert.equal(replacement.taskKey, claim.taskKey)
+  assert.equal(replacement.workerId, next.workerId)
+  assert.ok(f.host.poolReservations.acknowledge(f.workspaceId, next.workerId, replacement).acknowledgedAt)
+  const other = await f.create('Unrelated work')
+  f.grant()
+  assert.equal(f.host.poolReservations.current(f.workspaceId, reviewer.workerId).cardId, other.id)
+})
+
 test('pool reservations preserve the original review scope, wake the reviewer and reject a withdrawn offer', async t => {
   const { f, cloud, card, claim } = await pendingPoolReview(t)
   const { host, workspaceId, roster, member } = f

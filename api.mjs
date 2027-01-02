@@ -216,6 +216,8 @@ const schema = `
   CREATE UNIQUE INDEX IF NOT EXISTS pool_live_card ON pool_attempts(workspace,cardId) WHERE releasedAt IS NULL;
   CREATE UNIQUE INDEX IF NOT EXISTS pool_live_slot ON pool_attempts(workspace,workerId) WHERE releasedAt IS NULL;
   CREATE INDEX IF NOT EXISTS pool_worker_history ON pool_attempts(workspace,workerId,attempt);
+  CREATE INDEX IF NOT EXISTS pool_missed_reviews ON pool_attempts(workspace,taskKey,workerId)
+    WHERE phase='review' AND outcome='expired';
   DROP INDEX IF EXISTS pool_task_results;
   CREATE INDEX IF NOT EXISTS pool_card_results ON pool_attempts(workspace,cardId,attempt)
     WHERE outcome IN ('blocked','submitted');
@@ -4698,6 +4700,8 @@ export function createApi({ dbPath, origin, basePath, trustProxy = false, client
     setReadiness(workspace, mode.generation, workerId, incarnation, previous.afterAttempt, { type: 'ready' })
   }
 
+  const missedReviews = db.prepare(`SELECT workerId FROM pool_attempts
+    WHERE workspace=? AND taskKey=? AND phase='review' AND outcome='expired'`)
   function poolPass(workspace, generation, board, now, hostedResult = false) {
     let snapshot
     try {
@@ -4772,6 +4776,8 @@ export function createApi({ dbPath, origin, basePath, trustProxy = false, client
       const { card, cardId, authors, phase, repository, branch, operation } = task
       const ownerHost = memberHost(members.get(card.assignee)?.identity)
       const namedReviewer = card.status === 'review' && members.has(card.assignee) && !authors.has(card.assignee)
+      const missed = phase === 'review' && reservations
+        ? new Set(missedReviews.all(workspace, task.taskKey).map(row => row.workerId)) : null
       const slots = workers.map(worker => {
         const { workerId: id, role, host, target } = worker
         const remote = role === 'cloud'
@@ -4789,7 +4795,7 @@ export function createApi({ dbPath, origin, basePath, trustProxy = false, client
         }
         const matching = !target || sameReviewScope(card.program || '', card.repository || '',
           target.prog, target.repo)
-        const canReview = worker.canReview !== false && (remote || memberReview || (namedReviewer ? id === card.assignee :
+        const canReview = worker.canReview !== false && !missed?.has(id) && (remote || memberReview || (namedReviewer ? id === card.assignee :
           matching && (phase !== 'review' || sameHostScope(ownerHost, host))))
         return { ...worker, busy, canReview, hosted, memberReview }
       })
