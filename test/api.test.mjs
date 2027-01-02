@@ -12568,7 +12568,11 @@ test('pool blocker decision shares unverified work only with the owner and the n
   const current = (await state()).attempt
   assert.equal((await call('start', current, next)).status, 200)
   const resumed = await state()
-  assert.deepEqual(resumed.decisionReports, latest)
+  assert.deepEqual(resumed.decisionReports, [...expected, ...latest])
+  assert.deepEqual(resumed.decisionHistory, {
+    [id]: { title: 'Choose a source', status: 'answered', note: 'Use original' },
+    [choice.id]: { title: 'Confirm output', status: 'cancelled' }
+  })
   assert.equal((await call('result', { receipt: resumed.attempt, status: 'review', evidence: 'Finished' }, next)).status, 200)
   assert.equal((await state()).decisionReports, undefined)
   // Older versions could submit the edited card while the previous choice was still open.
@@ -12588,14 +12592,20 @@ test('pool blocker decision delivers only the linked response and unverified rep
     body: { title, card: card.id, options: ['First', 'Second'] } })).data
   const work = { evidence: 'Partially implemented', commit: 'abcdef1' }
   assert.equal((await call('result', { receipt, status: 'blocked', ...work, cause: { type: 'decision', id } })).status, 200)
-  signal.paused = true
-  const worker = f.cloud()
-  f.roster.workers.push(worker)
-  const current = () => f.host.poolReservations.current(f.workspaceId, worker.workerId)
   const note = 'Use the first source'
   assert.equal((await f.send('POST', '/decisions/' + id + '/answer', { cookie: f.cookie,
     body: { revision: 1, choice: 0, note, requestId: fresh() } })).status, 200)
   assert.equal((await f.send('POST', '/decisions/' + id + '/ack', { ...f.lead, body: { revision: 2 } })).status, 200)
+  const resumed = f.current()
+  assert.equal((await call('start', resumed)).status, 200)
+  const second = (await f.send('POST', '/decisions', { ...f.member, body: { title: 'Confirm output', card: card.id } })).data
+  assert.equal((await call('result', { receipt: resumed, status: 'blocked', evidence: 'Updated',
+    cause: { type: 'decision', id: second.id } })).status, 200)
+  signal.paused = true
+  const worker = f.cloud()
+  f.roster.workers.push(worker)
+  const current = () => f.host.poolReservations.current(f.workspaceId, worker.workerId)
+  assert.equal((await f.send('POST', '/decisions/' + second.id + '/cancel', { ...f.member, body: { revision: 1 } })).status, 200)
   const start = () => {
     f.reopen()
     f.grant()
@@ -12610,8 +12620,15 @@ test('pool blocker decision delivers only the linked response and unverified rep
     } finally {
       if (db.isTransaction) db.exec('ROLLBACK')
     }
-    assert.deepEqual(context.decision, { title, status: 'seen', choiceLabel: 'First', note })
-    assert.deepEqual(context.decisionReports, [{ attempt: receipt.attempt, cardId: card.id, decision: id, ...work, verified: false }])
+    assert.deepEqual(context.decision, { title: 'Confirm output', status: 'cancelled' })
+    assert.deepEqual(context.decisionHistory, {
+      [id]: { title, status: 'seen', choiceLabel: 'First', note },
+      [second.id]: context.decision
+    })
+    assert.deepEqual(context.decisionReports, [
+      { attempt: receipt.attempt, cardId: card.id, decision: id, ...work, verified: false },
+      { attempt: resumed.attempt, cardId: card.id, decision: second.id, evidence: 'Updated', commit: '', verified: false }
+    ])
     assert.equal(context.card.evidence, '')
     assert.equal(context.attempt.decisionReports, undefined)
     assert.equal(current().decision, undefined)

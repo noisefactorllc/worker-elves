@@ -5075,13 +5075,38 @@ export function createApi({ dbPath, origin, basePath, trustProxy = false, client
       .all(id, JSON.stringify(attempts)).map(row => ({ ...row, verified: false }))
   }
 
-  function priorDecisionReports(workspace, attempt) {
-    if (!['execute','rework'].includes(attempt.phase)) return []
-    // Retries retain prior work, but a submission ends the handoff.
+  function attachDecisionHistory(context, workspace, attempt, now) {
+    if (!['execute','rework'].includes(attempt.phase)) return
+    // Keep one history page, newest work first for the cutoff, oldest first for delivery.
     const prior = db.prepare(`SELECT attempt,outcome FROM pool_attempts
       WHERE workspace=? AND cardId=? AND attempt<? AND outcome IN ('blocked','submitted')
-      ORDER BY attempt DESC LIMIT 1`).get(workspace, attempt.cardId, attempt.attempt)
-    return prior?.outcome === 'blocked' ? decisionReports(workspace, [prior.attempt]) : []
+      ORDER BY attempt DESC LIMIT ?`).iterate(workspace, attempt.cardId, attempt.attempt, historySize + 1)
+    const attempts = []
+    for (const row of prior) {
+      if (row.outcome === 'submitted') break
+      if (attempts.length === historySize) {
+        context.decisionHistoryTruncated = true
+        break
+      }
+      attempts.push(row.attempt)
+    }
+    if (!attempts.length) return
+    const reports = decisionReports(workspace, attempts)
+    if (!reports.length) return
+    const rows = db.prepare(`SELECT * FROM decisions WHERE workspace=? AND card=?
+      AND id IN (SELECT value FROM json_each(?))`).all(workspace, attempt.cardId, JSON.stringify(reports.map(r => r.decision)))
+    const history = {}
+    for (const row of rows) {
+      const { title, status, choiceLabel, note } = readDecision(row, now)
+      const decision = { title, status }
+      if (status === 'answered' || status === 'seen') {
+        if (choiceLabel !== undefined) decision.choiceLabel = choiceLabel
+        if (note) decision.note = note
+      }
+      history[row.id] = decision
+    }
+    context.decisionReports = reports.filter(r => Object.hasOwn(history, r.decision))
+    context.decisionHistory = history
   }
 
   function startReservation(workspace, workerId, receipt, onStarted, direct = false) {
@@ -5105,20 +5130,9 @@ export function createApi({ dbPath, origin, basePath, trustProxy = false, client
         const started = attemptFor.get(workspace, workerId)
         const updated = poolBoard(workspace).cards.get(card.id)
         const context = { attempt: started, card: updated }
-        const reports = priorDecisionReports(workspace, started)
-        if (reports.length) {
-          const row = db.prepare('SELECT * FROM decisions WHERE workspace=? AND card=? AND id=?')
-            .get(workspace, started.cardId, reports[0].decision)
-          if (row) {
-            const { title, status, choiceLabel, note } = readDecision(row, now)
-            context.decisionReports = reports
-            context.decision = { title, status }
-            if (status === 'answered' || status === 'seen') {
-              if (choiceLabel !== undefined) context.decision.choiceLabel = choiceLabel
-              if (note) context.decision.note = note
-            }
-          }
-        }
+        attachDecisionHistory(context, workspace, started, now)
+        const latest = context.decisionReports?.at(-1)
+        if (latest) context.decision = context.decisionHistory[latest.decision]
         const result = onStarted(context)
         check(result !== false && !result?.then, 409, 'Could not claim the assignment')
       }
@@ -6604,10 +6618,7 @@ export function createApi({ dbPath, origin, basePath, trustProxy = false, client
       if (local) {
         try { result.next = localNext(id, actor, generation, attempt, now) }
         catch { result.next = { action: 'watch', reason: 'PROVIDER_UNAVAILABLE' } }
-        if (result.next.action === 'resume') {
-          const reports = priorDecisionReports(id, attempt)
-          if (reports.length) result.decisionReports = reports
-        }
+        if (result.next.action === 'resume') attachDecisionHistory(result, id, attempt, now)
       }
       return result
     }
