@@ -12227,7 +12227,8 @@ async function reservationFixture(t) {
       host = ctx
       return { state() {}, close() {}, selectProject() {}, poolEligibility() { return roster.offer },
         poolSnapshot(...args) { return roster.hosted?.(...args) },
-        onPoolReserved(event) { return roster.reserved?.(event) } }
+        onPoolReserved(event) { return roster.reserved?.(event) },
+        onPoolExpired(event) { return roster.expired?.(event) } }
     },
     executorPool: { available: () => roster.available !== false, reservations: true, snapshot(workspace, generation, now, tasks) {
       roster.onSnapshot?.(host.db)
@@ -12725,6 +12726,57 @@ test('pool recovery consumes the missed offer and refills a different worker in 
   assert.equal(freshOffer.workerId, first.workerId)
   assert.equal(f.current().attempt, next.attempt)
 })
+
+for (const hostedFirst of [false, true]) {
+  test('pool recovery isolates a ' + (hostedFirst ? 'throwing' : 'refused') + ' handback from other missed starts', async t => {
+    t.mock.timers.enable({ apis: ['Date'], now: Date.now() })
+    const f = await reservationFixture(t)
+    await f.create('First')
+    await f.create('Second')
+    const other = await f.enroll(f.cookie, 'Available')
+    const cloud = f.cloud()
+    await f.mode('Executor Pool', 0)
+    const local = f.ready(f.signal)
+    f.roster.workers.push(hostedFirst ? cloud : local)
+    f.grant()
+    f.roster.workers.push(hostedFirst ? local : cloud)
+    f.grant()
+    const { db, poolReservations: pool } = f.host
+    const pending = id => pool.current(f.workspaceId, id)
+    const a = f.current()
+    const b = pending(cloud.workerId)
+    assert.equal(b.attempt < a.attempt, hostedFirst)
+    f.roster.workers.push(f.ready({ ...local, workerId: other.id, incarnation: fresh() }))
+    const tries = []
+    f.roster.expired = ({ attempt }) => {
+      tries.push(attempt.attempt)
+      db.prepare('UPDATE pool_attempts SET writing=1 WHERE attempt=?').run(b.attempt)
+      if (hostedFirst) throw new Error('Private provider detail')
+      return false
+    }
+    t.mock.timers.tick(60000)
+    f.grant()
+    assert.deepEqual(tries, [b.attempt])
+    assert.equal(f.current(), null)
+    const replacement = pending(other.id)
+    assert.equal(replacement.cardId, a.cardId)
+    assert.deepEqual(pending(cloud.workerId), b)
+    const held = db.prepare('SELECT assignee FROM cards WHERE id=?').get(b.cardId)
+    assert.equal(held.assignee, cloud.workerId)
+    assert.equal(db.prepare('SELECT writing FROM pool_attempts WHERE attempt=?').get(b.attempt).writing, 0)
+    const failure = db.prepare("SELECT detail FROM idle_monitor_events WHERE kind='pool_reconcile_failed' AND card=?").get(b.cardId)
+    assert.equal(failure.detail, 'Retry on next pass')
+    assert.throws(() => pool.acknowledge(f.workspaceId, cloud.workerId, b), /current attempt/i)
+    assert.throws(() => pool.acknowledge(f.workspaceId, f.member.id, a), /current attempt/i)
+    f.roster.expired = ({ attempt }) => { tries.push(attempt.attempt); return true }
+    f.grant()
+    f.grant()
+    assert.deepEqual(tries, [b.attempt, b.attempt])
+    assert.equal(pending(cloud.workerId), null)
+    assert.deepEqual(pending(other.id), replacement)
+    assert.equal(db.prepare('SELECT assignee FROM cards WHERE id=?').get(b.cardId).assignee, '')
+  })
+}
 
 test('pool reservations return group and named work when the last cloud worker leaves', async t => {
   const f = await reservationFixture(t)

@@ -4573,6 +4573,19 @@ export function createApi({ dbPath, origin, basePath, trustProxy = false, client
     if (fenced.changes) markWake(workspace)
   }
 
+  const expirePoolStart = reservationChange((workspace, row, card, now) => {
+    let updated = card
+    if (card?.status === 'ready' && card.assignee === row.workerId && card.assignee !== row.priorAssignee) {
+      updated = writeReservedCard(workspace, row.attempt, card, { assignee: row.priorAssignee }, now)
+    }
+    if (row.role === 'cloud' && cloud?.onPoolExpired) {
+      const result = cloud.onPoolExpired({ workspace, attempt: row, card, updated })
+      check(result !== false && !result?.then, 409, 'Could not return the assignment')
+    }
+    if (row.role) setReadiness(workspace, row.generation, row.workerId, row.incarnation, row.attempt, 'missedAcknowledgement')
+    db.prepare("UPDATE pool_attempts SET releasedAt=?,outcome='expired' WHERE attempt=?").run(now, row.attempt)
+  })
+
   function expirePoolStarts(workspace, generation, now) {
     const expired = db.prepare(`SELECT a.*,m.role FROM pool_attempts a LEFT JOIN members m
       ON m.workspace=a.workspace AND m.id=a.workerId
@@ -4580,20 +4593,16 @@ export function createApi({ dbPath, origin, basePath, trustProxy = false, client
         AND a.reservedAt<=? ORDER BY a.attempt`).all(workspace, generation, now - minute)
     if (!expired.length) return false
     const { cards } = poolBoard(workspace)
+    let released = false
     for (const row of expired) {
-      const card = cards.get(row.cardId)
-      let updated = card
-      if (card?.status === 'ready' && card.assignee === row.workerId && card.assignee !== row.priorAssignee) {
-        updated = writeReservedCard(workspace, row.attempt, card, { assignee: row.priorAssignee }, now)
+      try {
+        expirePoolStart(workspace, row, cards.get(row.cardId), now)
+        released = true
+      } catch {
+        idleLog.run(now, workspace, row.workerId, 'pool_reconcile_failed', row.cardId, 'Retry on next pass')
       }
-      if (row.role === 'cloud' && cloud?.onPoolExpired) {
-        const result = cloud.onPoolExpired({ workspace, attempt: row, card, updated })
-        check(result !== false && !result?.then, 409, 'Could not return the assignment')
-      }
-      if (row.role) setReadiness(workspace, generation, row.workerId, row.incarnation, row.attempt, 'missedAcknowledgement')
-      db.prepare("UPDATE pool_attempts SET releasedAt=?,outcome='expired' WHERE attempt=?").run(now, row.attempt)
     }
-    markWake(workspace)
+    if (released) markWake(workspace)
     return true
   }
 
