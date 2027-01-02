@@ -4790,7 +4790,7 @@ test('only a cloud worker can start its assignment and editing it queues a fresh
   assert.equal(reassigned.status, 'working')
   const { data: returned } = await edit(reassigned.revision, { assignee: worker.id }, { cookie })
   assert.equal(returned.status, 'ready')
-  assert.equal(Object.hasOwn(returned, 'warning'), false)
+  assert.equal(returned.warning, 'Check the files.')
   assert.equal(workerUpdate(returned.revision, 'working').status, 'working')
 })
 
