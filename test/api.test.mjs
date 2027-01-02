@@ -12229,7 +12229,7 @@ async function reservationFixture(t) {
         poolSnapshot(...args) { return roster.hosted?.(...args) },
         onPoolReserved(event) { return roster.reserved?.(event) } }
     },
-    executorPool: { available: () => true, reservations: true, snapshot(workspace, generation, now, tasks) {
+    executorPool: { available: () => roster.available !== false, reservations: true, snapshot(workspace, generation, now, tasks) {
       roster.onSnapshot?.(host.db)
       return { ...roster, generation, inputs: tasks.map(task => ({ inputKey: task.inputKey, ...roster.requirements })) }
     } }
@@ -12466,6 +12466,85 @@ test('pool delivery holds a vacant watch once and replays a pending start after 
   assert.equal(quiet.data.held, true)
   assert.equal(quiet.data.dispatchRequired, undefined)
   assert.ok(quiet.data.dispatch.attempt.acknowledgedAt)
+})
+
+for (const failure of ['unavailable', 'throwing']) {
+  test('pool recovery fences an expired local start at reboot when the provider is ' + failure, async t => {
+    const { f, call, ready } = await localDelivery(t, true)
+    assert.equal((await call('ready', ready)).status, 200)
+    const lost = f.current()
+    t.mock.timers.tick(59999)
+    f.roster.available = false
+    f.reopen()
+    assert.deepEqual(f.current(), lost)
+    t.mock.timers.tick(1)
+    if (failure === 'throwing') {
+      f.roster.available = true
+      f.roster.onSnapshot = () => { throw new Error('provider unavailable') }
+    }
+    f.reopen()
+    assert.equal(f.current(), null)
+    const row = f.host.db.prepare('SELECT releasedAt,outcome FROM pool_attempts WHERE attempt=?').get(lost.attempt)
+    assert.equal(row.releasedAt, Date.now())
+    assert.equal(row.outcome, 'expired')
+    assert.equal(f.host.db.prepare('SELECT assignee FROM cards WHERE id=?').get(lost.cardId).assignee, '')
+    f.roster.available = true
+    f.roster.onSnapshot = undefined
+    assert.deepEqual(f.grant().reservations, [])
+    assert.equal((await call('start', lost)).status, 409)
+    assert.equal((await call('ready', ready)).status, 409)
+    assert.equal((await call('ready', { ...ready, afterAttempt: lost.attempt })).status, 200)
+    assert.ok(f.current().attempt > lost.attempt)
+  })
+}
+
+test('pool recovery releases an expired offer on startup without a provider', async t => {
+  const { f, call, ready } = await localDelivery(t)
+  assert.equal((await call('ready', ready)).status, 200)
+  const pending = f.current()
+  t.mock.timers.tick(60000)
+  const server = createApi({ dbPath: f.dbPath, origin: 'https://test.invalid', basePath: '/elves', clientHash })
+  server.close()
+  assert.equal(f.current(), null)
+  assert.equal((await call('start', pending)).status, 409)
+  assert.deepEqual(f.grant().reservations, [])
+  assert.equal((await f.state()).dispatch.next.afterAttempt, pending.attempt)
+})
+
+test('pool recovery consumes the missed offer and refills a different worker in the same pass', async t => {
+  t.mock.timers.enable({ apis: ['Date'], now: Date.now() })
+  const f = await reservationFixture(t)
+  const card = await f.create('Available')
+  const first = f.cloud()
+  f.roster.workers.push(first)
+  await f.mode('Executor Pool', 0)
+  const { db, poolReservations: pool } = f.host
+  const pending = pool.current(f.workspaceId, first.workerId)
+  assert.equal(pending.cardId, card.id)
+  f.roster.workers.push(f.ready(f.signal))
+  t.mock.timers.tick(59999)
+  assert.equal(pool.due(f.workspaceId, first.workerId), false)
+  assert.deepEqual(f.grant().reservations, [])
+  t.mock.timers.tick(1)
+  assert.equal(pool.due(f.workspaceId, first.workerId), true)
+  const [next] = f.grant().reservations
+  assert.equal(next.workerId, f.member.id)
+  assert.equal(next.cardId, pending.cardId)
+  assert.ok(next.attempt > pending.attempt)
+  assert.throws(() => pool.acknowledge(f.workspaceId, first.workerId, pending), /current attempt/i)
+  const other = await f.create('Unrelated')
+  assert.equal(pool.current(f.workspaceId, first.workerId), null)
+  db.exec('BEGIN IMMEDIATE')
+  pool.ready(f.workspaceId, first.workerId, fresh())
+  db.exec('COMMIT')
+  assert.deepEqual(f.grant().reservations, [])
+  db.exec('BEGIN IMMEDIATE')
+  pool.ready(f.workspaceId, first.workerId, first.incarnation)
+  db.exec('COMMIT')
+  const [freshOffer] = f.grant().reservations
+  assert.equal(freshOffer.cardId, other.id)
+  assert.equal(freshOffer.workerId, first.workerId)
+  assert.equal(f.current().attempt, next.attempt)
 })
 
 test('pool reservations return group and named work when the last cloud worker leaves', async t => {
