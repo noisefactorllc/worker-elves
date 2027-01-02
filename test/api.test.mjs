@@ -12421,7 +12421,7 @@ test('pool review rechecks eligibility and preserves the receipt on invalid inpu
   f.roster.offer = { state: 'incompatible', reason: 'MODEL', wakeAt: null }
   assert.equal((await poolVote(f, card, receipt)).status, 409)
   f.roster.offer = offer
-  for (const change of [{ incarnation: fresh() }, { paused: true }, { canReview: false }, { quota: 0 }]) {
+  for (const change of [{ incarnation: fresh() }, { canReview: false }, { quota: 0 }]) {
     f.roster.workers[0] = { ...worker, ...change }
     assert.equal((await poolVote(f, card, receipt)).status, 409)
   }
@@ -12536,6 +12536,15 @@ test('pool review deadline keeps the target pending and alerts once without an a
   assert.notEqual(next.taskKey, receipt.taskKey)
 })
 
+test('pool review lets a paused member finish the accepted review without taking another', async t => {
+  const { f, card, claim } = await pendingPoolReview(t, { second: true, local: true })
+  const receipt = f.host.poolReservations.acknowledge(f.workspaceId, f.member.id, claim)
+  f.roster.workers[0].paused = true
+  assert.equal((await poolVote(f, card, receipt)).status, 201)
+  assert.equal(f.current(), null)
+  assert.deepEqual(f.grant().reservations, [])
+})
+
 test('pool delivery preserves an accepted review while excluding the draining reviewer from handoff', async t => {
   t.mock.timers.enable({ apis: ['Date'], now: Date.now() })
   const { f, cloud, card, claim } = await pendingPoolReview(t)
@@ -12553,6 +12562,8 @@ test('pool delivery preserves an accepted review while excluding the draining re
   assert.equal(target.assignee, cloud.workerId)
   assert.equal(target.revision, card.revision)
   assert.equal((await send('POST', '/coordinator', { ...owner, body: { memberId: member.id, term: leadership.term } })).status, 409)
+  assert.equal((await poolVote(f, card, accepted)).status, 201)
+  assert.equal(f.current(), null)
 })
 
 test('pool delivery requires readiness, acknowledges exactly once and separates progress from presence', async t => {
@@ -13289,11 +13300,28 @@ for (const phase of ['review', 'delivery']) {
     const [claim] = f.grant().reservations
     assert.equal(claim.phase, phase)
     const started = f.host.poolReservations.acknowledge(f.workspaceId, f.member.id, claim)
-    t.mock.timers.tick(900000)
-    assert.deepEqual(f.current(), started)
-    f.reopen()
-    assert.deepEqual(f.current(), started)
-    assert.equal((await f.state()).dispatch.next.action, 'resume')
+    if (phase === 'review') {
+      t.mock.timers.tick(299999)
+      const activity = await f.send('POST', '/dispatch/progress', { ...f.member,
+        headers: { 'x-dispatch-version': '1', 'x-dispatch-delivery': '1' },
+        body: { receipt: started, activity: 'Reading' } })
+      assert.equal(activity.status, 409)
+      assert.deepEqual(f.current(), started)
+      assert.equal((await f.state()).dispatch.next.action, 'resume')
+      t.mock.timers.tick(600001)
+      f.reopen()
+      assert.equal(f.current(), null)
+      const row = f.host.db.prepare('SELECT outcome,releasedAt,progressAt FROM pool_attempts WHERE attempt=?').get(claim.attempt)
+      assert.equal(row.outcome, 'expired')
+      assert.ok(row.releasedAt)
+      assert.equal(row.progressAt, null)
+    } else {
+      t.mock.timers.tick(900000)
+      assert.deepEqual(f.current(), started)
+      f.reopen()
+      assert.deepEqual(f.current(), started)
+      assert.equal((await f.state()).dispatch.next.action, 'resume')
+    }
   })
 }
 

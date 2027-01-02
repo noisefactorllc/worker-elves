@@ -4750,7 +4750,7 @@ export function createApi({ dbPath, origin, basePath, trustProxy = false, client
   }
   const announcedReview = db.prepare(`SELECT 1 FROM messages
     WHERE workspace=? AND sender='system' AND recipient='all' AND body=? LIMIT 1`)
-  function poolPass(workspace, generation, board, now, hostedResult = false) {
+  function poolPass(workspace, generation, board, now, hostedResult = false, finishingReview = null) {
     let snapshot
     try {
       if (!hostedResult || executorPool?.available(workspace) === true)
@@ -4794,7 +4794,10 @@ export function createApi({ dbPath, origin, basePath, trustProxy = false, client
       if (!member || signal.workspace !== workspace || signal.generation !== generation) continue
       const { id, role } = member
       const remote = role === 'cloud'
-      const host = remote ? signal.host : active.get(id)
+      // A pause or drain withdraws new offers. The accepted reviewer can
+      // finish the same assignment, still bound to the current host and scope.
+      const finishing = role === 'member' && id === finishingReview
+      const host = remote ? signal.host : finishing ? memberHost(member.identity) : active.get(id)
       const prior = reservations && signalFor.get(workspace, id)
       const readiness = prior?.generation === generation && prior.incarnation === signal.incarnation ? prior : null
       const ready = !reservations || remote ? signal.ready && readiness?.ready !== 0 : Boolean(readiness?.ready)
@@ -4802,7 +4805,8 @@ export function createApi({ dbPath, origin, basePath, trustProxy = false, client
         ready, afterAttempt: readiness?.afterAttempt ?? 0,
         directStartRequired: Boolean(prior?.directStartRequired || signal.directStartRequired),
         busy: working.has(id) || duties.blockedWork.has(id), target: remote ? null : duties.readyScopeByMember.get(id),
-        draining: draining || Boolean(rotation(id)), contactUntil: remote || active.has(id) ? signal.contactUntil : 0 })
+        paused: !finishing && signal.paused, draining: !finishing && (draining || Boolean(rotation(id))),
+        contactUntil: remote || finishing || active.has(id) ? signal.contactUntil : 0 })
     }
     function prepare(current) {
       const { cardId } = current
@@ -5122,7 +5126,8 @@ export function createApi({ dbPath, origin, basePath, trustProxy = false, client
     const current = board.tasks.find(t => t.taskKey === attempt.taskKey && t.inputKey === attempt.inputKey)
     check(card?.assignee === owner && !card.held && node?.inputKey === attempt.inputKey &&
       (started ? card.status === 'working' : current), 409, 'Reload the current attempt')
-    const pass = poolPass(workspace, attempt.generation, board, now, hostedResult)
+    const finishingReview = finishing && attempt.phase === 'review' && attempt.acknowledgedAt !== null
+    const pass = poolPass(workspace, attempt.generation, board, now, hostedResult, finishingReview ? workerId : null)
     const worker = pass?.workers.find(w => w.workerId === workerId && w.incarnation === attempt.incarnation)
     check(worker?.version === 1 && ['member','cloud'].includes(worker.role) &&
       pass.workers.filter(w => w.workerId === workerId).length === 1 &&
@@ -7312,7 +7317,7 @@ export function createApi({ dbPath, origin, basePath, trustProxy = false, client
       if (reserved) {
         check(bearer && actor.role === 'member' && deliveryClient && supportsDispatch(workspace),
           409, 'Current review reservation required')
-        reservation = checkedReservation(workspace, actor.id, input.receipt, now)
+        reservation = checkedReservation(workspace, actor.id, input.receipt, now, true)
         const { attempt } = reservation
         check(attempt.phase === 'review' && attempt.acknowledgedAt !== null && attempt.cardId === card.id &&
           attempt.revision === card.revision, 409, 'Current review reservation required')
