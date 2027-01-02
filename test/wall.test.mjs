@@ -64,6 +64,7 @@ const MUTATION_ONLY_ROUTES = Object.freeze([
   '/stages',
   '/stages/:id',
   '/cards',
+  '/cards/plan',
   '/decisions/:id/action',
   '/guard/defer',
   '/guard/dismiss',
@@ -255,7 +256,7 @@ function extractApiRoutes(sourceText) {
   return { routes, unparsed }
 }
 
-async function setupWall(t) {
+async function setupWall(t, executorPool) {
   const dir = mkdtempSync(join(tmpdir(), 'elves-wall-'))
   const dbPath = join(dir, 'store.db')
   const basePath = '/elves'
@@ -274,6 +275,7 @@ async function setupWall(t) {
     origin: local,
     basePath,
     clientHash,
+    executorPool,
     cloudFactory: ({ db, announce }) => {
       announceNotice = (workspace, body) => {
         db.exec('BEGIN IMMEDIATE')
@@ -395,6 +397,45 @@ function route({ req, path }) {
   )
   const stale = [...known].filter(route => !discovered.has(route)).sort()
   assert.deepEqual(stale, [], `Stale route(s) in wall manifest no longer in api.mjs: ${stale.join(', ')}`)
+})
+
+test('plan submissions isolate workshop identity, skill revisions, dependencies and retry receipts', async t => {
+  const { req, createWorkshop } = await setupWall(t, { available: () => true, allowsPlan: () => true })
+  const headers = { 'x-dispatch-version': '1' }
+  async function setup(name) {
+    const ws = await createWorkshop(name, { coordName: 'Lead', memberName: 'Writer', feedName: 'Feed' })
+    const owner = { cookie: ws.cookie, cohort: ws.id }
+    const skill = await req('POST', '/skills', { ...owner, body: {
+      name: 'planning', description: 'Planning', body: 'Check dependencies'
+    } })
+    assert.equal(skill.status, 201)
+    const body = { workspaceId: ws.id, generation: 0, mode: 'Executor Pool', requestId: 'select-pool' }
+    assert.equal((await req('PATCH', '/workspace', { ...owner, headers, body })).status, 200)
+    const submit = (patch = {}) => req('POST', '/cards/plan', { token: ws.member.token, headers, body: {
+      workspaceId: ws.id, generation: 1, requestId: 'shared-request',
+      skills: [{ id: skill.json.id, revision: 1 }], cards: [{ key: 'work', title: name }], ...patch
+    } })
+    return { id: ws.id, skill: skill.json.id, submit }
+  }
+  const a = await setup('First')
+  const b = await setup('Second')
+  const other = await b.submit()
+  assert.equal(other.status, 200)
+  const parent = other.json.cards[0].id
+  for (const [patch, status] of [
+    [{ workspaceId: b.id }, 403],
+    [{ skills: [{ id: b.skill, revision: 1 }] }, 404],
+    [{ cards: [{ key: 'work', title: 'Task', dependsOn: [parent] }] }, 400],
+  ]) {
+    const denied = await a.submit(patch)
+    assert.equal(denied.status, status)
+    assertNoMarkers(denied.buf, [b.id, b.skill, parent], 'plan refused')
+  }
+  const own = await a.submit()
+  assert.equal(own.status, 200)
+  assert.notEqual(own.json.cards[0].id, parent)
+  assert.deepEqual((await a.submit()).json, own.json)
+  assert.deepEqual((await b.submit()).json, other.json)
 })
 
 test('Epic 1 Card 1: cross-workshop isolation wall blocks every GET route, search, archive, watch, counts, and cross-write across separate workshops', async t => {

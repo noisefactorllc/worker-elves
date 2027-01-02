@@ -94,7 +94,11 @@ test('landing and guide bind the client and assets to this mount',async t=>{
         'tell them right away and give them their next card']) {
       assert.ok(guide.includes(practice), practice)
     }
-    const [example, update] = guide.split('\n').filter(line => line.startsWith('  {')).map(line => JSON.parse(line))
+    const [plan, example, update] = guide.split('\n').filter(line => line.startsWith('  {')).map(line => JSON.parse(line))
+    assert.ok(plan.workspaceId && plan.generation && plan.requestId)
+    assert.ok(plan.skills[0].id && plan.skills[0].revision)
+    assert.ok(plan.cards.every(card => card.key && card.title))
+    assert.deepEqual(plan.cards[1].dependsOn, ['@' + plan.cards[0].key])
     assert.ok(example.title && example.description)
     assert.deepEqual(update,{revision:1,status:'working'})
     for (const path of ['/app.js','/crowd.js','/style.css','/hat.svg','/nunito.ttf','/OFL.txt']) {
