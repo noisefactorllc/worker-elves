@@ -12256,10 +12256,10 @@ async function reservationFixture(t) {
   }
   const grant = () => host.reconcilePool(workspaceId)
   const current = () => host.poolReservations.current(workspaceId, member.id)
-  function cloud() {
+  function cloud(name = 'Cloud') {
     const workerId = fresh()
-    host.db.prepare("INSERT INTO members(id,workspace,name,role,lastSeen,digest) VALUES(?,?,'Cloud','cloud',?,?)")
-      .run(workerId, workspaceId, Date.now(), fresh())
+    host.db.prepare("INSERT INTO members(id,workspace,name,role,lastSeen,digest) VALUES(?,?,?,'cloud',?,?)")
+      .run(workerId, workspaceId, name, Date.now(), fresh())
     return { ...signal, workerId, incarnation: fresh(), host: 'host' }
   }
   return { ...app, workspaceId, cookie, lead, member, signal, roster, mode, create, state, grant, current, cloud,
@@ -12412,6 +12412,40 @@ test('pool reservations preserve source requirements and isolate a refused pair'
   const [next] = f.grant().reservations
   assert.equal(next.cardId, remote.id)
   assert.equal(db.prepare('SELECT repository FROM pool_attempts WHERE attempt=?').get(next.attempt).repository, source.repository)
+})
+
+test('pool reservations enforce required approval when the result writer updates the card directly', async t => {
+  const f = await reservationFixture(t)
+  const writer = f.cloud()
+  const card = await f.create('Check', { assignee: 'cloud', reviewRequired: true })
+  await f.mode('Executor Pool', 0)
+  f.roster.workers.push(writer, { ...f.signal, capabilities: ['review'] })
+  const [claim] = f.grant().reservations
+  const { db, poolReservations: pool } = f.host
+  pool.acknowledge(f.workspaceId, writer.workerId, claim)
+  db.exec('BEGIN IMMEDIATE')
+  assert.throws(() => pool.finish(f.workspaceId, writer.workerId, claim, () => {
+    db.prepare("UPDATE cards SET status='done', evidence='Upload' WHERE id=?").run(card.id)
+    return { outcome: 'submitted' }
+  }), /approval required/i)
+  db.exec('COMMIT')
+  assert.equal(db.prepare('SELECT status FROM cards WHERE id=?').get(card.id).status, 'working')
+  assert.equal(pool.current(f.workspaceId, writer.workerId).attempt, claim.attempt)
+})
+
+test('pool reservations move a refusing slot behind its eligible peer and normalize a missing source', async t => {
+  const f = await reservationFixture(t)
+  const workers = [f.cloud(), f.cloud('Peer')].sort((a, b) => a.workerId < b.workerId ? -1 : 1)
+  const card = await f.create('Available', { assignee: 'cloud' })
+  await f.mode('Executor Pool', 0)
+  f.roster.workers.push(...workers)
+  f.roster.requirements = { repository: null, branch: null }
+  f.roster.reserved = ({ attempt }) => attempt.workerId !== workers[0].workerId
+  assert.deepEqual(f.grant().reservations, [])
+  const [claim] = f.grant().reservations
+  assert.equal(claim.workerId, workers[1].workerId)
+  assert.equal(claim.cardId, card.id)
+  assert.equal(f.host.db.prepare('SELECT repository FROM pool_attempts WHERE attempt=?').get(claim.attempt).repository, '')
 })
 
 test('pool reservations atomically persist the assignment, receipt, history and pending wake', async t => {

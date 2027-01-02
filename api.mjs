@@ -4575,7 +4575,9 @@ export function createApi({ dbPath, origin, basePath, trustProxy = false, client
       const { cardId } = current
       const card = board.cards.get(cardId)
       const input = inputs.get(current.inputKey)
-      const { repository = '', branch = '', operation = '' } = input ?? {}
+      const repository = input?.repository ?? ''
+      const branch = input?.branch ?? ''
+      const operation = input?.operation ?? ''
       const authors = board.authors.get(cardId) ?? new Set()
       return { ...current, input, workspace, held: Boolean(card.held), ownerAssigned: Boolean(card.ownerAssigned),
         generation, runnable: true, repository, branch, operation, authors, kind: card.kind || input?.kind,
@@ -4713,6 +4715,9 @@ export function createApi({ dbPath, origin, basePath, trustProxy = false, client
        priorAssignee,hostLimit,repoLimit,scope,reservedAt) VALUES(?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?)`)
     for (const start of starts) {
       const { cardId, phase, taskKey, inputKey, workerId, incarnation, host, repository, task } = start
+      // A refusal consumes this turn even when the assignment rolls back.
+      db.prepare("DELETE FROM pool_order WHERE workspace=? AND generation=? AND queue='worker' AND identity=?")
+        .run(workspace, generation, JSON.stringify([workerId, incarnation]))
       if (cloud?.onPoolReserved) db.exec('SAVEPOINT pool_pair')
       const { lastInsertRowid: attempt } = insert.run(workspace, generation, cardId, phase, taskKey, inputKey,
         workerId, incarnation, host, repository, task.card.revision, task.card.assignee,
@@ -4738,8 +4743,6 @@ export function createApi({ dbPath, origin, basePath, trustProxy = false, client
           .run(workspace, cardId, now, reservationActor.name, updated.revision, workspace, workerId)
       }
       recordWatchEvent(workspace, workerId, cardId, updated.revision, 'assigned', now)
-      db.prepare("DELETE FROM pool_order WHERE workspace=? AND generation=? AND queue='worker' AND identity=?")
-        .run(workspace, generation, JSON.stringify([workerId, incarnation]))
       const receipt = currentAttempt(workspace, workerId)
       check(receipt, 409, 'Reload the current attempt')
       reservations.push(receipt)
@@ -4825,7 +4828,7 @@ export function createApi({ dbPath, origin, basePath, trustProxy = false, client
         return changeCard(db, workspace, reservationActor, 'PATCH', card.id, { revision: card.revision, ...patch }, null, now)
       }
       const result = writeResult({ attempt, card, transition })
-      const final = db.prepare('SELECT * FROM cards WHERE workspace=? AND id=?').get(workspace, card.id)
+      const final = db.prepare(`${cardSelect} WHERE c.workspace=? AND c.id=?`).get(workspace, card.id)
       check(['submitted','blocked','failed'].includes(result?.outcome) && !result.then &&
         final && ['review','ready','done','blocked'].includes(final.status) &&
         (final.assignee === card.assignee || final.assignee === attempt.priorAssignee ||
