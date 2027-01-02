@@ -2714,6 +2714,63 @@ test('dashboard views, focus restoration and small-screen dialog error visibilit
   })
 })
 
+test('dashboard dark mode follows the system until the bottom toggle overrides it', async t => {
+  const browser = await launchBrowser(t)
+  const { root } = await startApp(t)
+  await t.test('keyboard, responsive placement, persistence and blocked storage', async st => {
+    const page = await browser.newPage(st)
+    const system = value => page.cdp('Emulation.setEmulatedMedia', { features: [{ name: 'prefers-color-scheme', value }] })
+    const pressed = 'document.querySelector("#dark-mode").getAttribute("aria-pressed")'
+    const theme = 'getComputedStyle(document.documentElement).colorScheme'
+    await system('dark')
+    await createLiveWorkspace(page, root)
+    assert.equal(await page.eval(pressed), 'true')
+    assert.equal(await page.eval(theme), 'dark')
+    const dark = await page.eval('getComputedStyle(document.body).backgroundColor')
+    for (const width of [1280, 320]) {
+      await page.cdp('Emulation.setDeviceMetricsOverride', { width, height: 800, deviceScaleFactor: 1, mobile: width < 640 })
+      assert.ok(await page.eval(`(() => {
+        const button = document.querySelector('#dark-mode')
+        const box = button.getBoundingClientRect()
+        const desk = document.querySelector('#desk')
+        return button.getAttribute('aria-label') === 'Dark mode' && box.width >= 44 && box.height >= 44 &&
+          box.left >= 0 && box.right <= innerWidth && box.top >= desk.lastElementChild.getBoundingClientRect().bottom &&
+          box.bottom <= document.querySelector('#page').getBoundingClientRect().bottom
+      })()`))
+    }
+    await system('light')
+    await page.waitFor(pressed + ' === "false"')
+    assert.notEqual(await page.eval('getComputedStyle(document.body).backgroundColor'), dark)
+    await page.focus('#dark-mode')
+    await page.press('Enter')
+    assert.equal(await page.eval(pressed), 'true')
+    assert.equal(await page.eval('getComputedStyle(document.body).backgroundColor'), dark)
+    await page.goto('about:blank')
+    await page.goto(root + '#dashboard')
+    await page.waitFor('document.querySelector("#desk [data-action=settings]")')
+    assert.equal(await page.eval(pressed), 'true')
+    await page.eval('document.querySelector("#dark-mode").click()')
+    assert.equal(await page.eval(pressed), 'false')
+    await system('dark')
+    await page.waitFor(pressed + ' === "true"')
+    await page.goto(root + '#home')
+    await page.waitFor('!document.querySelector("#home").hidden')
+    assert.equal(await page.eval('document.querySelector("#dark-mode").getClientRects().length'), 0)
+    assert.notEqual(await page.eval(theme), 'dark')
+
+    // A blocked preference store still permits an override for this page.
+    await page.cdp('Page.addScriptToEvaluateOnNewDocument', {
+      source: "Object.defineProperty(window, 'localStorage', { get() { throw new DOMException('Blocked', 'SecurityError') } })"
+    })
+    await page.goto('about:blank')
+    await page.goto(root + '#demo')
+    await page.waitFor(pressed + ' === "true"')
+    await page.eval('document.querySelector("#dark-mode").click()')
+    assert.equal(await page.eval(pressed), 'false')
+    assert.notEqual(await page.eval(theme), 'dark')
+  })
+})
+
 test('Manager prompt, approval, inbox and removal use the Workshop dashboard', async t => {
   const browser = await launchBrowser(t)
   await t.test('Manager uses a separate verification code and browser grant', async st => {

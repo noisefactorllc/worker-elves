@@ -21,6 +21,32 @@ const startHere = 'Start each trusted coding agent in its own copy of your share
 let workspace, sampleWorkspace, demo, tab, sortBy = 'status', generation = 0, timer, polling, previous, previousWorkspace = null, focusBack, opener, busy = false
 // Selection is per tab. Only the independent HttpOnly grants convey access.
 const selectionKey = 'elves.cohort.' + base
+const themeKey = 'elves.theme.' + base
+const systemDark = matchMedia('(prefers-color-scheme: dark)')
+const darkMode = $('#dark-mode')
+const themeColor = $('meta[name="theme-color"]')
+const homeColor = themeColor.content
+let theme
+try { theme = localStorage.getItem(themeKey) } catch {}
+function syncTheme() {
+  const dark = !desk.hidden && (theme === 'dark' || (theme !== 'light' && systemDark.matches))
+  document.documentElement.toggleAttribute('data-dark', dark)
+  themeColor.content = dark ? getComputedStyle(document.body).backgroundColor : homeColor
+  darkMode.hidden = desk.hidden
+  darkMode.setAttribute('aria-pressed', String(dark))
+  darkMode.title = dark ? 'Switch to light mode' : 'Switch to dark mode'
+}
+darkMode.onclick = () => {
+  const dark = darkMode.getAttribute('aria-pressed') !== 'true'
+  // Switching back to the system color restores automatic changes.
+  theme = dark === systemDark.matches ? null : dark ? 'dark' : 'light'
+  try {
+    if (theme) localStorage.setItem(themeKey, theme)
+    else localStorage.removeItem(themeKey)
+  } catch {}
+  syncTheme()
+}
+systemDark.addEventListener('change', syncTheme)
 const sectionNames = new Set(['overview','recent'])
 const sectionKey = name => 'elves.section.' + base + '.' + name
 const sectionArrow = '<svg class="section-arrow" width="22" height="22" viewBox="0 0 24 24" aria-hidden="true"><path d="m5 9 7 7 7-7"/></svg>'
@@ -3239,6 +3265,7 @@ async function route() {
   demo=location.hash==='#demo'
   desk.hidden=!demo && location.hash!=='#dashboard'
   $('#home').hidden=!desk.hidden
+  syncTheme()
   if (desk.hidden) {
     document.title='Worker Elves · Your helpers are here'
     nav.innerHTML=homeNav
