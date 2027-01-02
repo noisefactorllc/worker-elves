@@ -12674,14 +12674,14 @@ test('pool blocker decision respects expiry across restart and cannot be reused'
   assert.equal(f.current().attempt, next.attempt)
 })
 
-async function startLocalRework(f) {
+async function startLocalRework(f, commit = '123abcd') {
   const { cookie, workspaceId, member, send } = f
   const headers = { 'x-cohort-id': workspaceId, 'x-dispatch-version': '1' }
   const reviewer = await f.enroll(cookie, 'Reviewer')
   const original = await f.create('Revise')
   const path = '/cards/' + original.id
   const submitted = await send('PATCH', path, { cookie, headers, body: { revision: original.revision, status: 'review',
-    assignee: member.id, commit: '123abcd', evidence: 'Prior work', reviewRequired: true } })
+    assignee: member.id, commit, evidence: 'Prior work', reviewRequired: true } })
   assert.equal(submitted.status, 200)
   const requested = await send('POST', path + '/reviews', { ...reviewer, body: {
     revision: submitted.data.revision, verdict: 'changes_requested', checks: 'Check again'
@@ -12695,6 +12695,40 @@ async function startLocalRework(f) {
   f.host.poolReservations.acknowledge(workspaceId, member.id, claim)
   return { original, claim }
 }
+
+test('pool rework requires a commit when correcting a source revision', async t => {
+  const f = await reservationFixture(t)
+  const { original, claim } = await startLocalRework(f)
+  const submit = patch => f.send('POST', '/dispatch/result', { ...f.member,
+    headers: { 'x-dispatch-version': '1', 'x-dispatch-delivery': '1' },
+    body: { receipt: claim, status: 'review', evidence: 'Revised work', ...patch } })
+  assert.equal((await submit({})).status, 409)
+  assert.equal((await submit({ commit: '' })).status, 409)
+  f.reopen()
+  const card = async () => (await f.state()).cards.find(c => c.id === original.id)
+  const unchanged = await card()
+  assert.equal(unchanged.commit, '123abcd')
+  assert.equal(unchanged.evidence, 'Prior work')
+  assert.equal(unchanged.review.state, 'changes_requested')
+  assert.equal(f.current().attempt, claim.attempt)
+  assert.equal((await submit({ commit: 'abc1234' })).status, 200)
+  const revised = await card()
+  assert.equal(revised.commit, 'abc1234')
+  assert.equal(revised.review.state, 'stale')
+})
+
+test('pool rework accepts a revised report without a source revision', async t => {
+  const f = await reservationFixture(t)
+  const { original, claim } = await startLocalRework(f, '')
+  const result = await f.send('POST', '/dispatch/result', { ...f.member,
+    headers: { 'x-dispatch-version': '1', 'x-dispatch-delivery': '1' },
+    body: { receipt: claim, status: 'review', evidence: 'Revised report' } })
+  assert.equal(result.status, 200)
+  const revised = (await f.state()).cards.find(c => c.id === original.id)
+  assert.equal(revised.commit, '')
+  assert.equal(revised.evidence, 'Revised report')
+  assert.equal(revised.review.state, 'stale')
+})
 
 test('pool blocker decision frees a writer while retaining requested changes and owner assignment', async t => {
   const f = await reservationFixture(t)

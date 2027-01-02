@@ -7951,10 +7951,12 @@ export function createApi({ dbPath, origin, basePath, trustProxy = false, client
           reply.status = 409
           return { error: 'A blocker needs a verified cause. Continue the current assignment or request help.' }
         }
-        return finishReservation(workspace, actor.id, input.receipt, ({ attempt, transition }) => {
+        return finishReservation(workspace, actor.id, input.receipt, ({ attempt, card: current, transition }) => {
           check(['execute','rework'].includes(attempt.phase) && status === 'review',
             409, 'Use the current assignment phase')
           check(typeof evidence === 'string' && evidence.trim(), 400, 'Supply result evidence')
+          check(attempt.phase !== 'rework' || !current.commit || commit !== '',
+            409, 'Supply the commit for the revised work')
           const card = transition({ status, evidence, commit })
           return { outcome: 'submitted', card }
         })
