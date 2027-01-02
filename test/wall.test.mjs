@@ -67,6 +67,7 @@ const MUTATION_ONLY_ROUTES = Object.freeze([
   '/cards/plan',
   '/decisions/:id/action',
   '/dispatch/*',
+  '/dispatch/recover',
   '/dispatch/ready',
   '/dispatch/start',
   '/dispatch/direct',
@@ -820,6 +821,17 @@ test('Epic 1 Card 1: cross-workshop isolation wall blocks every GET route, searc
     const spoofed = await req('GET', spoofPath, { cookie: wsA.cookie, cohort: wsB.id })
     assert.ok([401, 403, 404].includes(spoofed.status), `Spoofed GET ${spoofPath} returned ${spoofed.status}`)
     assertNoMarkers(spoofed.buf, markersB, `ownerA spoofed cohort B GET ${spoofPath}`)
+  }
+
+  for (const auth of [{ cookie: wsA.cookie }, { token: managerToken }]) {
+    for (const cohort of [wsA.id, wsB.id]) {
+      const denied = await req('POST', '/dispatch/recover', {
+        ...auth, cohort, headers: { 'x-dispatch-version': '1' },
+        body: { workspaceId: wsB.id, cardId: cardB.json.id, isolation: 'stopped', safeToRetry: true }
+      })
+      assert.equal(denied.status, cohort === wsA.id ? 403 : 401)
+      assertNoMarkers(denied.buf, markersB, 'A cannot recover a stalled assignment from B')
+    }
   }
 
   // Bearer-authenticated agents always receive their own server-authenticated workspaceId,
