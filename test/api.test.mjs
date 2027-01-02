@@ -10102,6 +10102,51 @@ test('owner can set, edit, and clear an optional model label on a member while a
   assert.ok(wsA)
 })
 
+test('owners and paired Managers can select a project again on a Ready assignment', async t => {
+  const selections = []
+  const { send, workspace, enroll } = await setup(t, {
+    cloudFactory() {
+      return {
+        state() {}, close() {},
+        selectProject(id, card, project) { selections.push([id, card.id, project]) },
+        assignmentWarning() { return 'Select a project.' }
+      }
+    }
+  })
+  const cookie = await workspace()
+  const member = await enroll(cookie, 'Writer')
+  const { workspaceId } = (await send('GET', '/state', { cookie })).data
+  const headers = { 'x-cohort-id': workspaceId }
+  const owner = { cookie, headers }
+  const { code } = (await send('POST', '/managers/code', { ...owner, body: {} })).data
+  const token = fresh()
+  const { id, verification } = (await send('POST', '/managers/requests', { token, body: { code, name: 'Oak', ...connection } })).data
+  assert.equal((await send('POST', '/managers/requests/' + id, { ...owner, body: { verification } })).status, 200)
+  const project = 'source#release/current'
+  for (const actor of [owner, { token, headers }]) {
+    const created = await send('POST', '/cards', { ...actor, body: { title: 'Check source', assignee: member.id, project } })
+    assert.equal(created.status, 201)
+    const card = created.data
+    const path = '/cards/' + card.id
+    const edit = (auth, revision, patch) => send('PATCH', path, { ...auth, body: { revision, ...patch } })
+    assert.deepEqual(selections.splice(0), [[workspaceId, card.id, project]])
+    assert.equal((await edit(member, card.revision, { project })).status, 400)
+    const blocked = await edit(actor, card.revision, { status: 'blocked', evidence: 'Missing source' })
+    assert.equal(blocked.status, 200)
+    const retry = { status: 'ready', project }
+    assert.equal((await edit(actor, card.revision, retry)).status, 409)
+    assert.deepEqual(selections, [])
+    const assigned = await edit(actor, blocked.data.revision, retry)
+    assert.equal(assigned.status, 200)
+    assert.equal(assigned.data.warning, undefined)
+    assert.deepEqual(selections.splice(0), [[workspaceId, card.id, project]])
+    const bare = await edit(actor, assigned.data.revision, { status: 'ready' })
+    assert.equal(bare.status, 200)
+    assert.equal(bare.data.warning, 'Select a project.')
+    assert.deepEqual(selections, [])
+  }
+})
+
 test('cloud checkCoordinatorCard hook refuses coordinator with 409 without rolling back side effects and skips owner/members', async t => {
   let block = true
   const noted = []

@@ -8069,7 +8069,8 @@ export function createApi({ dbPath, origin, basePath, trustProxy = false, client
           return { error: refusal.error }
         }
       }
-      const attach = leader && method !== 'DELETE' && cloud?.selectProject && Object.hasOwn(cardInput, 'project')
+      const canSelectProject = leader || isOwner
+      const attach = canSelectProject && method !== 'DELETE' && cloud?.selectProject && Object.hasOwn(cardInput, 'project')
       if (attach && needsDependencies(prior?.status) && currentDispatch(db, workspace).mode === 'Executor Pool') {
         throw new Problem(409, 'Reconcile the assignment or reopen the card before changing its source')
       }
@@ -8082,7 +8083,7 @@ export function createApi({ dbPath, origin, basePath, trustProxy = false, client
       const warnings = []
       if (hookResult?.warning) warnings.push(hookResult.warning)
       if (attach) cloud.selectProject(workspace, card, project)
-      else if (leader && method === 'PATCH' && card.status === 'ready') {
+      else if (canSelectProject && method === 'PATCH' && card.status === 'ready') {
         const warning = cloud?.assignmentWarning?.(workspace, card)
         if (warning) warnings.push(warning)
       }
