@@ -5209,12 +5209,13 @@ export function createApi({ dbPath, origin, basePath, trustProxy = false, client
     return [...ids].map(([key, id]) => ({ key, id }))
   }
 
-  function submitPlan(workspace, actor, input, now) {
+  function submitPlan(workspace, actor, input, now, source) {
     check(db.isTransaction, 500, 'A transaction is required')
     const { workspaceId, generation, requestId } = input
     check(workspaceId === workspace, 403, 'Check the workshop')
     checkPlanner(workspace, actor, generation)
     const plan = planIntent(input)
+    if (source) plan.source = source
     const intent = JSON.stringify(plan)
     const previous = db.prepare('SELECT * FROM pool_plans WHERE workspace=? AND requestId=?').get(workspace, requestId)
     if (previous) {
@@ -5232,7 +5233,7 @@ export function createApi({ dbPath, origin, basePath, trustProxy = false, client
         [key + ' · ' + title, kind, description, dependsOn.length ? 'After ' + dependsOn.join(', ') : '']
           .filter(Boolean).join('\n')).join('\n\n')
       check(rationale.length <= 2000, 400, 'Split this plan so the owner can read the entire proposal')
-      const decision = fileDecision(workspace, actor, { title: 'Add these cards to the workshop?', rationale,
+      const decision = fileDecision(workspace, actor, { title: 'Add these cards to the workshop?', rationale, card: source,
         options: ['Add cards', 'Decline'] }, now)
       decisionId = decision.id
       markWake(workspace)
@@ -5251,6 +5252,12 @@ export function createApi({ dbPath, origin, basePath, trustProxy = false, client
     check(receipt.proposal && receipt.intent === hash(receipt.proposal) && !receipt.cards, 409, 'The plan has changed')
     const plan = JSON.parse(receipt.proposal)
     checkPlanner(row.workspace, author, receipt.generation)
+    if (plan.source) {
+      check(row.card === plan.source && db.prepare(`SELECT 1 FROM cards c
+        JOIN card_traits t ON t.card=c.id AND t.kind='plan'
+        WHERE c.workspace=? AND c.id=? AND NOT EXISTS (SELECT 1 FROM card_holds h WHERE h.card=c.id)`)
+        .get(row.workspace, plan.source), 409, 'The planning card is no longer available')
+    }
     checkPlan(row.workspace, author, plan)
     const cards = createPlannedCards(row.workspace, author, plan, now)
     db.prepare('UPDATE pool_plans SET cards=?,proposal=NULL WHERE decision=?').run(JSON.stringify(cards), row.id)
@@ -5268,8 +5275,8 @@ export function createApi({ dbPath, origin, basePath, trustProxy = false, client
           AND NOT EXISTS (SELECT 1 FROM card_holds h WHERE h.card=c.id)`)
         .get(workspace, card.id, workerId, card.revision)
       if (!source) return null
-      const { catalog, missing } = cardSkills(db, workspace, source)
-      return missing.length ? null : { generation, skills: catalog.map(({ id, revision }) => ({ id, revision })) }
+      const { skills, missing } = cardSkills(db, workspace, source)
+      return missing.length ? null : { generation, skills: skills.map(({ id, revision }) => ({ id, revision })) }
     },
     submit(workspace, workerId, card, input) {
       fields(input, ['generation', 'skills', 'cards'])
@@ -5280,7 +5287,7 @@ export function createApi({ dbPath, origin, basePath, trustProxy = false, client
       actorWrites(workerId)
       workspaceWrites(workspace)
       const requestId = poolKey([workspace, workerId, card.id, card.revision])
-      return submitPlan(workspace, actor, { ...input, workspaceId: workspace, requestId }, Date.now())
+      return submitPlan(workspace, actor, { ...input, workspaceId: workspace, requestId }, Date.now(), card.id)
     },
   }
   const poolGraphs = new Map()

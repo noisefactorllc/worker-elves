@@ -256,9 +256,9 @@ test('pool planning rechecks skills and authority at the owner decision and keep
 })
 
 test('pool planning fences cloud proposals to the live assignment and rolls back partial batches', async t => {
-  let host, failSecond = true
+  let host, failSecond = true, authorized = true
   const { workspace, send } = await setup(t, {
-    executorPool: { available: () => true, allowsPlan: () => true },
+    executorPool: { available: () => true, allowsPlan: () => authorized },
     cloudFactory(ctx) {
       host = ctx
       return {
@@ -275,7 +275,13 @@ test('pool planning fences cloud proposals to the live assignment and rolls back
   const cookie = await workspace()
   const { workspaceId } = (await send('GET', '/state', { cookie })).data
   const headers = { 'x-cohort-id': workspaceId, 'x-dispatch-version': '1' }
-  const source = (await send('POST', '/cards', { cookie, headers, body: { title: 'Plan work', kind: 'plan' } })).data
+  const skill = async name => (await send('POST', '/skills', { cookie, headers,
+    body: { name, description: 'Check a report', body: 'Check the inputs.' } })).data
+  const selected = await skill('plan-work')
+  const other = await skill('chart-review')
+  const source = (await send('POST', '/cards', { cookie, headers, body: {
+    title: 'Plan work', kind: 'plan', description: 'Skills: plan-work'
+  } })).data
   const { db, poolPlans } = host
   const worker = 'ceda1'
   db.prepare("INSERT INTO members(id,workspace,name,role,lastSeen,digest) VALUES(?,?,'Fern','cloud',?,?)")
@@ -288,6 +294,10 @@ test('pool planning fences cloud proposals to the live assignment and rolls back
   } })).status, 200)
   const input = { ...context(), cards: [{ key: 'a', title: 'First' }, { key: 'b', title: 'Second', dependsOn: ['@a'] }] }
   assert.equal(input.generation, 1)
+  assert.deepEqual(input.skills, [{ id: selected.id, revision: 1 }])
+  assert.equal((await send('PATCH', '/skills/' + other.id, { cookie, headers, body: {
+    revision: 1, body: 'Compare the labels and legend.'
+  } })).status, 200)
   assert.equal(poolPlans.context(fresh(), worker, source), null)
   assert.equal(poolPlans.context(workspaceId, worker, { ...source, revision: source.revision + 1 }), null)
   function finish(patch = {}) {
@@ -314,6 +324,25 @@ test('pool planning fences cloud proposals to the live assignment and rolls back
   assert.equal(db.prepare('SELECT count(*) n FROM cards').get().n, 3)
   db.prepare("UPDATE cards SET status='review' WHERE id=?").run(source.id)
   assert.throws(() => finish(), /current planning assignment/)
+  authorized = false
+  const pending = () => {
+    source.revision++
+    db.prepare("UPDATE cards SET status='working',revision=? WHERE id=?").run(source.revision, source.id)
+    const { decisionId } = finish()
+    assert.equal(db.prepare('SELECT card FROM decisions WHERE id=?').get(decisionId).card, source.id)
+    db.prepare("UPDATE cards SET status='review' WHERE id=?").run(source.id)
+    return () => send('POST', '/decisions/' + decisionId + '/answer', {
+      cookie, headers, body: { requestId: fresh(), revision: 1, choice: 0 }
+    })
+  }
+  const acceptReviewed = pending()
+  assert.equal((await acceptReviewed()).status, 200)
+  const approve = pending()
+  db.prepare('INSERT INTO card_holds VALUES(?,?)').run(source.id, Date.now())
+  assert.equal((await approve()).status, 409)
+  db.prepare('DELETE FROM cards WHERE id=?').run(source.id)
+  assert.equal((await approve()).status, 409)
+  assert.equal(db.prepare('SELECT count(*) n FROM cards').get().n, 4)
 })
 
 test('dispatch contract defaults to Ad Hoc and cannot be enabled by a client', async t => {
