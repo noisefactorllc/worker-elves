@@ -12622,6 +12622,40 @@ test('pool stall keeps the original host limit across a replacement and leaves h
   assert.deepEqual(f.grant().reservations, [])
 })
 
+for (const phase of ['review', 'delivery']) {
+  test('pool stall does not apply the working activity deadline to ' + phase, async t => {
+    t.mock.timers.enable({ apis: ['Date'], now: Date.now() })
+    const f = await reservationFixture(t)
+    const card = await f.create('Submitted', { assignee: f.lead.id, reviewRequired: true })
+    const path = '/cards/' + card.id
+    const submit = await f.send('PATCH', path, { ...f.lead, body: {
+      revision: card.revision, status: 'review', commit: 'a123456', evidence: 'Checked'
+    } })
+    assert.equal(submit.status, 200)
+    const worker = { ...f.signal, contactUntil: Date.now() + 1800000, capabilities: [phase] }
+    if (phase === 'delivery') {
+      const verdict = await f.send('POST', path + '/reviews', { ...f.member, body: {
+        revision: submit.data.revision, verdict: 'approved', checks: 'Checked'
+      } })
+      assert.equal(verdict.status, 201)
+      const source = { repository: 'example/source', branch: 'main' }
+      f.roster.requirements = { ...source, operation: 'push' }
+      worker.sources = [source]
+      worker.authority = [f.roster.requirements]
+    }
+    await f.mode('Executor Pool', 0)
+    f.roster.workers.push(f.ready(worker))
+    const [claim] = f.grant().reservations
+    assert.equal(claim.phase, phase)
+    const started = f.host.poolReservations.acknowledge(f.workspaceId, f.member.id, claim)
+    t.mock.timers.tick(900000)
+    assert.deepEqual(f.current(), started)
+    f.reopen()
+    assert.deepEqual(f.current(), started)
+    assert.equal((await f.state()).dispatch.next.action, 'resume')
+  })
+}
+
 test('pool stall leaves a timely wrap-up intact after restart', async t => {
   const { f, signal, call, ready, card } = await localDelivery(t)
   signal.contactUntil = Date.now() + 1800000

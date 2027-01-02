@@ -4559,6 +4559,7 @@ export function createApi({ dbPath, origin, basePath, trustProxy = false, client
 
   function localStallDue(attempt, now) {
     return attempt?.role === 'member' && attempt.acknowledgedAt !== null &&
+      ['execute', 'rework'].includes(attempt.phase) &&
       (attempt.progressAt ?? attempt.acknowledgedAt) + workingProgressTimeout <= now
   }
 
@@ -4566,7 +4567,7 @@ export function createApi({ dbPath, origin, basePath, trustProxy = false, client
     // A stale receipt loses write access. Keep the resource claims until the writer is isolated.
     const fenced = db.prepare(`UPDATE pool_attempts SET outcome='stalled'
       WHERE workspace=? AND generation=? AND releasedAt IS NULL AND outcome IS NULL
-        AND acknowledgedAt IS NOT NULL AND coalesce(progressAt,acknowledgedAt)<=?
+        AND phase IN ('execute','rework') AND acknowledgedAt IS NOT NULL AND coalesce(progressAt,acknowledgedAt)<=?
         AND workerId IN (SELECT id FROM members WHERE workspace=? AND role='member')`)
       .run(workspace, generation, now - workingProgressTimeout, workspace)
     if (fenced.changes) markWake(workspace)
