@@ -216,7 +216,8 @@ const schema = `
   CREATE UNIQUE INDEX IF NOT EXISTS pool_live_card ON pool_attempts(workspace,cardId) WHERE releasedAt IS NULL;
   CREATE UNIQUE INDEX IF NOT EXISTS pool_live_slot ON pool_attempts(workspace,workerId) WHERE releasedAt IS NULL;
   CREATE INDEX IF NOT EXISTS pool_worker_history ON pool_attempts(workspace,workerId,attempt);
-  CREATE INDEX IF NOT EXISTS pool_task_results ON pool_attempts(workspace,taskKey,attempt)
+  DROP INDEX IF EXISTS pool_task_results;
+  CREATE INDEX IF NOT EXISTS pool_card_results ON pool_attempts(workspace,cardId,attempt)
     WHERE outcome IN ('blocked','submitted');
   CREATE TABLE IF NOT EXISTS pool_progress (
     attempt INTEGER NOT NULL REFERENCES pool_attempts(attempt) ON DELETE CASCADE,
@@ -6084,14 +6085,15 @@ export function createApi({ dbPath, origin, basePath, trustProxy = false, client
     const facts = { cards: new Map(), authors: new Map() }
     const graph = readPoolGraph(db, workspace, poolGraphs.get(workspace), null, facts)
     poolGraphs.set(workspace, graph)
-    // A decision gates only the work that was returned for it. Recheck it on every pass.
-    const keys = new Map(db.prepare(`SELECT a.taskKey,a.attempt FROM decisions d
+    // Edits change the task key. Only the latest returned work on the card can still gate it.
+    const waiting = new Map(db.prepare(`SELECT a.cardId,a.attempt FROM decisions d
       JOIN pool_blocker_reports r ON r.decision=d.id JOIN pool_attempts a ON a.attempt=r.attempt
       WHERE d.workspace=? AND d.card=a.cardId AND a.workspace=d.workspace AND d.status='open'
-        AND d.expiresAt>? AND a.outcome='blocked' AND a.releasedAt IS NOT NULL ORDER BY a.attempt`)
-      .all(workspace, Date.now()).map(row => [row.taskKey, row.attempt]))
-    const waiting = new Map(graph.tasks.filter(task => keys.has(task.taskKey))
-      .map(task => [task.cardId, keys.get(task.taskKey)]))
+        AND d.expiresAt>? AND a.outcome='blocked' AND a.releasedAt IS NOT NULL
+        AND NOT EXISTS (SELECT 1 FROM pool_attempts newer
+          WHERE newer.workspace=a.workspace AND newer.cardId=a.cardId AND newer.attempt>a.attempt
+            AND newer.outcome IN ('blocked','submitted'))`)
+      .all(workspace, Date.now()).map(row => [row.cardId, row.attempt]))
     const tasks = orderedPoolTasks(graph).filter(task => !waiting.has(task.cardId))
     return { ...facts, nodes: graph.nodes, tasks, waiting }
   }
@@ -6580,8 +6582,8 @@ export function createApi({ dbPath, origin, basePath, trustProxy = false, client
         if (result.next.action === 'resume' && ['execute','rework'].includes(attempt.phase)) {
           // Keep prior work separate from the receipt and stop carrying it after a submission.
           const prior = query(`SELECT attempt,outcome FROM pool_attempts
-            WHERE workspace=? AND taskKey=? AND attempt<? AND outcome IN ('blocked','submitted')
-            ORDER BY attempt DESC LIMIT 1`, id, attempt.taskKey, attempt.attempt)
+            WHERE workspace=? AND cardId=? AND attempt<? AND outcome IN ('blocked','submitted')
+            ORDER BY attempt DESC LIMIT 1`, id, attempt.cardId, attempt.attempt)
           if (prior?.outcome === 'blocked') {
             const reports = decisionReports(id, [prior.attempt])
             if (reports.length) result.decisionReports = reports
