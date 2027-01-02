@@ -12448,6 +12448,45 @@ test('pool reservations move a refusing slot behind its eligible peer and normal
   assert.equal(f.host.db.prepare('SELECT repository FROM pool_attempts WHERE attempt=?').get(claim.attempt).repository, '')
 })
 
+test('pool reservations rotate a refused task behind another task for the same slot', async t => {
+  const f = await reservationFixture(t)
+  const worker = f.cloud()
+  const first = await f.create('First', { assignee: 'cloud' })
+  const second = await f.create('Second', { assignee: 'cloud' })
+  await f.mode('Executor Pool', 0)
+  f.roster.workers.push(worker)
+  let refused
+  f.roster.reserved = ({ attempt }) => {
+    refused ??= attempt.cardId
+    return attempt.cardId !== refused
+  }
+  assert.deepEqual(f.grant().reservations, [])
+  const [claim] = f.grant().reservations
+  assert.equal(claim?.cardId, refused === first.id ? second.id : first.id)
+})
+
+test('pool reservations allow a leased cloud result when the board fills after the start', async t => {
+  const f = await reservationFixture(t)
+  const worker = f.cloud()
+  const card = await f.create('Report', { assignee: 'cloud' })
+  await f.mode('Executor Pool', 0)
+  f.roster.workers.push(worker)
+  const [claim] = f.grant().reservations
+  const { db, poolReservations: pool } = f.host
+  pool.acknowledge(f.workspaceId, worker.workerId, claim)
+  db.prepare(`INSERT INTO cards(id,workspace,title,description,status,assignee,dependsOn,revision,evidence,"commit")
+    VALUES(?,?,'Full',zeroblob(32*1024*1024),'blocked','','[]',1,'','')`).run(fresh(), f.workspaceId)
+  const evidence = 'a'.repeat(800)
+  db.exec('BEGIN IMMEDIATE')
+  pool.finish(f.workspaceId, worker.workerId, claim, ({ transition }) => {
+    transition({ status: 'review', evidence, commit: '' })
+    return { outcome: 'submitted' }
+  })
+  db.exec('COMMIT')
+  assert.equal(pool.current(f.workspaceId, worker.workerId), null)
+  assert.equal(db.prepare('SELECT evidence FROM cards WHERE id=?').get(card.id).evidence, evidence)
+})
+
 test('pool reservations atomically persist the assignment, receipt, history and pending wake', async t => {
   const f = await reservationFixture(t)
   const { roster, signal, member, workspaceId } = f

@@ -2584,7 +2584,9 @@ function changeCard(db, workspace, actor, method, id, input, url, now = Date.now
   const delta = cardBytes(card) - (sameBudget ? cardBytes(existing) : 0)
   // A leased assignment must be able to return its bounded evidence, even if
   // the board filled after it started. Count it against all subsequent growth.
-  const finishing = actor.role === 'cloud' && existing?.status === 'working' &&
+  const leasedCloud = actor.role === 'cloud' || (actor === reservationActor &&
+    assignee?.role === 'cloud' && existing?.assignee === card.assignee)
+  const finishing = leasedCloud && existing?.status === 'working' &&
     ['review','blocked'].includes(card.status) && !card.commit && delta <= Buffer.byteLength(card.evidence)
   if (delta > 0 && !finishing) {
     const { count, used } = cardUsage(db, workspace, completed)
@@ -4645,6 +4647,8 @@ export function createApi({ dbPath, origin, basePath, trustProxy = false, client
     return positions
   }
 
+  // A criteria edit replaces the input but keeps the waiting phase's turn.
+  const taskTurn = t => JSON.stringify([t.cardId, t.phase])
   const liveAttempts = db.prepare('SELECT * FROM pool_attempts WHERE workspace=? AND releasedAt IS NULL ORDER BY attempt')
   const changeCounter = db.prepare('SELECT total_changes() AS value')
   const attemptFor = db.prepare('SELECT * FROM pool_attempts WHERE workspace=? AND workerId=? AND releasedAt IS NULL')
@@ -4731,6 +4735,8 @@ export function createApi({ dbPath, origin, basePath, trustProxy = false, client
         check(!accepted?.then, 409, 'Reload the current assignment')
         if (accepted === false) {
           db.exec('ROLLBACK TO pool_pair; RELEASE pool_pair')
+          db.prepare("DELETE FROM pool_order WHERE workspace=? AND generation=? AND queue='task' AND identity=?")
+            .run(workspace, generation, taskTurn(task))
           result.pairs = result.pairs.filter(pair => pair.taskKey !== taskKey)
           result.skipped.push({ cardId, phase, taskKey, reason: 'UNAVAILABLE' })
           continue
@@ -4922,9 +4928,7 @@ export function createApi({ dbPath, origin, basePath, trustProxy = false, client
     if (mode !== 'Executor Pool' || executorPool.available(workspace) !== true) return null
     const board = poolBoard(workspace)
     const current = board.tasks
-    // A criteria edit replaces the input but keeps the waiting phase's turn.
-    const turn = t => JSON.stringify([t.cardId, t.phase])
-    const ready = poolOrder(workspace, generation, 'task', new Set(current.map(turn)))
+    const ready = poolOrder(workspace, generation, 'task', new Set(current.map(taskTurn)))
     const pass = poolPass(workspace, generation, board, now)
     if (!pass) return null
     const { workers, claims, prepare, evaluate } = pass
@@ -4932,7 +4936,7 @@ export function createApi({ dbPath, origin, basePath, trustProxy = false, client
     const free = workers.filter(w => poolWorkerFree({ workspace, generation }, w, workers, claims, now))
     const order = poolOrder(workspace, generation, 'worker', new Set(free.map(key).sort()))
     for (const worker of free) worker.freeSequence = order.get(key(worker))
-    const tasks = current.map(task => ({ ...prepare(task), readySequence: ready.get(turn(task)) }))
+    const tasks = current.map(task => ({ ...prepare(task), readySequence: ready.get(taskTurn(task)) }))
     const result = matchPoolTasks({ tasks, workers: free, claims, now, evaluate })
     if (!reservations) return result
     const scopes = new Map(result.pairs.map(pair => [pair.taskKey, reservationScope(
