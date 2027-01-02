@@ -213,6 +213,14 @@ const schema = `
   CREATE UNIQUE INDEX IF NOT EXISTS pool_live_card ON pool_attempts(workspace,cardId) WHERE releasedAt IS NULL;
   CREATE UNIQUE INDEX IF NOT EXISTS pool_live_slot ON pool_attempts(workspace,workerId) WHERE releasedAt IS NULL;
   CREATE INDEX IF NOT EXISTS pool_worker_history ON pool_attempts(workspace,workerId,attempt);
+  CREATE TABLE IF NOT EXISTS pool_progress (
+    attempt INTEGER NOT NULL REFERENCES pool_attempts(attempt) ON DELETE CASCADE,
+    digest TEXT NOT NULL, PRIMARY KEY(attempt,digest)
+  ) WITHOUT ROWID;
+  CREATE TRIGGER IF NOT EXISTS clear_pool_progress AFTER UPDATE OF releasedAt ON pool_attempts
+    WHEN NEW.releasedAt IS NOT NULL BEGIN
+    DELETE FROM pool_progress WHERE attempt=NEW.attempt;
+  END;
   CREATE TABLE IF NOT EXISTS pool_readiness (
     workspace TEXT NOT NULL REFERENCES workspaces(id) ON DELETE CASCADE,
     generation INTEGER NOT NULL, workerId TEXT NOT NULL REFERENCES members(id) ON DELETE CASCADE,
@@ -7614,7 +7622,9 @@ export function createApi({ dbPath, origin, basePath, trustProxy = false, client
         check(attempt.acknowledgedAt !== null && card.status === 'working', 409, 'Start the current assignment first')
         const activity = text(input.activity, 'activity', 120).trim()
         check(activity, 400, 'Describe the progress')
-        if (activity !== card.activity) {
+        const digest = poolKey(activity.normalize('NFC').replace(/\p{Zs}+/gu, ' '))
+        if (activity !== card.activity && run('INSERT OR IGNORE INTO pool_progress(attempt,digest) VALUES(?,?)',
+          attempt.attempt, digest).changes) {
           changeCard(db, workspace, reservationActor, 'PATCH', card.id, { revision: card.revision, activity }, null, now)
           run('UPDATE pool_attempts SET progressAt=? WHERE attempt=?', now, attempt.attempt)
         }

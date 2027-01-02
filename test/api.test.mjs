@@ -12325,6 +12325,45 @@ test('pool delivery requires readiness, acknowledges exactly once and separates 
   assert.equal((await f.state()).cards.find(c => c.id === card.id).status, 'review')
 })
 
+test('pool progress ignores replay across restart and expires the history with its attempt', async t => {
+  const { f, signal, card, call, ready } = await localDelivery(t)
+  signal.contactUntil = Date.now() + 1800000
+  assert.equal((await call('ready', ready)).status, 200)
+  const receipt = f.current()
+  assert.equal((await call('start', receipt)).status, 200)
+  const progress = async activity => {
+    const result = await call('progress', { receipt, activity })
+    assert.equal(result.status, 200)
+    return result.data.progressAt
+  }
+  assert.equal(await progress('Tested café'), Date.now())
+  t.mock.timers.tick(1)
+  const verified = Date.now()
+  assert.equal(await progress('Tested basket'), verified)
+  t.mock.timers.tick(899999)
+  f.reopen()
+  assert.equal(await progress('Tested basket'), verified)
+  assert.equal(await progress('Tested café'), verified)
+  assert.equal(await progress(' Tested  cafe\u0301 '), verified)
+  const current = (await f.state()).cards.find(c => c.id === card.id)
+  assert.equal(current.activity, 'Tested basket')
+  assert.equal(current.activityAt, verified)
+  assert.equal((await call('progress', { receipt, activity: 'Tested\tbasket' })).status, 400)
+  assert.equal(await progress('Tested cart'), Date.now())
+  const count = () => f.host.db.prepare('SELECT count(*) AS n FROM pool_progress WHERE attempt=?').get(receipt.attempt).n
+  assert.equal(count(), 3)
+  assert.equal((await call('result', { receipt, status: 'review', evidence: 'Passed' })).status, 200)
+  assert.equal(count(), 0)
+
+  const next = await f.create('Independent work')
+  const later = f.current()
+  assert.equal(later.cardId, next.id)
+  assert.equal((await call('start', later)).status, 200)
+  const first = await call('progress', { receipt: later, activity: 'Tested café' })
+  assert.equal(first.status, 200)
+  assert.equal(first.data.progressAt, Date.now())
+})
+
 test('pool delivery consumes a missed signal at the deadline despite polling and rejects its replay', async t => {
   const { f, signal, call, ready } = await localDelivery(t, true)
   assert.equal(f.current(), null)
