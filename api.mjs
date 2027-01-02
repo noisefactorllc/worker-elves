@@ -6716,17 +6716,30 @@ export function createApi({ dbPath, origin, basePath, trustProxy = false, client
       catch { return false }
     }
     const deliveryClient = req.headers['x-dispatch-version'] === '1' && req.headers['x-dispatch-delivery'] === '1'
-    function dispatchState(id, actor, waiting) {
+    function dispatchState(id, actor, pool) {
       const { mode, generation } = currentDispatch(db, id)
       const local = actor.role !== 'owner' && reservationActive(id) && path === '/state'
       const recovery = {}
       if (actor.role === 'owner' && mode === 'Executor Pool' && req.headers['x-dispatch-version'] === '1') {
         recovery.stalled = stalledAssignments(id, generation)
         // Advisory text is never part of the receipt used to authorize recovery.
-        recovery.blockerReports = recovery.stalled.length ? db.prepare(`SELECT attempt,evidence,"commit",createdAt
+        const reports = recovery.stalled.length ? db.prepare(`SELECT attempt,evidence,"commit",createdAt
           FROM pool_blocker_reports WHERE attempt IN (SELECT value FROM json_each(?)) ORDER BY attempt`)
           .all(JSON.stringify(recovery.stalled.map(row => row.attempt))) : []
-        if (waiting?.size) recovery.decisionReports = decisionReports(id, [...waiting.values()])
+        // The partial index on card results covers blocked and submitted attempts.
+        const tasks = pool?.tasks ?? []
+        const losses = tasks.length ? db.prepare(`SELECT a.attempt,a.cardId,r.evidence,r."commit",r.createdAt,r.resource
+          FROM json_each(?) t CROSS JOIN pool_attempts a ON a.workspace=? AND a.cardId=json_extract(t.value,'$.cardId')
+            AND a.outcome IN ('blocked','submitted') AND a.outcome='blocked'
+            AND a.taskKey=json_extract(t.value,'$.taskKey') AND a.inputKey=json_extract(t.value,'$.inputKey')
+          JOIN pool_blocker_reports r ON r.attempt=a.attempt AND r.resource IS NOT NULL
+          WHERE a.releasedAt IS NOT NULL
+            AND NOT EXISTS (SELECT 1 FROM pool_attempts newer WHERE newer.workspace=a.workspace
+              AND newer.taskKey=a.taskKey AND newer.attempt>a.attempt
+              AND (newer.releasedAt IS NULL OR newer.acknowledgedAt IS NOT NULL)) ORDER BY a.attempt`)
+          .all(JSON.stringify(tasks.map(({ cardId, taskKey, inputKey }) => ({ cardId, taskKey, inputKey }))), id) : []
+        recovery.blockerReports = reports.concat(losses).sort((a, b) => a.attempt - b.attempt)
+        if (pool?.waiting.size) recovery.decisionReports = decisionReports(id, [...pool.waiting.values()])
       }
       if (!supportsDispatch(id) || (local && !deliveryClient)) return { mode, generation, version: null, ...recovery, ...(local ? {
         next: deliveryClient ? { action: 'watch', reason: 'PROVIDER_UNAVAILABLE' }
@@ -6792,7 +6805,7 @@ export function createApi({ dbPath, origin, basePath, trustProxy = false, client
         WHERE issuer=? AND expiresAt>? AND verification IS NOT NULL`).all(available.find(g=>g.id===id)?.browser ?? null,now)
         .map(({scope,...row})=>({ ...withIdentity(row), workshops:JSON.parse(scope).map(g=>
           available.find(w=>w.id===g.id && w.browser===g.browser)?.name ?? null) }))
-      return { ...result, dispatch: dispatchState(id, ownerActor, waiting), cohorts, browsers, browserRequests, feeds, managerRequests,
+      return { ...result, dispatch: dispatchState(id, ownerActor, pool), cohorts, browsers, browserRequests, feeds, managerRequests,
         channel:{ peers, invitation, visiting, shared }, cloud:cloud?.state(id) }
     }
 

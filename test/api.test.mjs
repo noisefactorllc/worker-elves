@@ -12743,6 +12743,38 @@ for (const [type, loss, reason] of [
   assert.equal((await call('start', next, other)).status, 200)
 })
 
+test('owner recovery lists a confirmed resource loss by card and keeps it after a missed offer', async t => {
+  const { f, card, call, signal, ready } = await localDelivery(t)
+  await call('ready', ready)
+  const receipt = f.current()
+  assert.equal((await call('start', receipt)).status, 200)
+  signal.quota = 0
+  const result = await call('result', { receipt, status: 'blocked', cause: { type: 'quota' },
+    evidence: 'Unavailable', commit: '123abcd' })
+  assert.equal(result.status, 200)
+  const { state } = recoveryOwner(f)
+  const listed = await state()
+  const entry = { attempt: receipt.attempt, cardId: card.id, evidence: 'Unavailable',
+    commit: '123abcd', createdAt: Date.now(), resource: 'QUOTA_EXHAUSTED' }
+  assert.deepEqual(listed.blockerReports, [entry])
+  assert.equal(listed.stalled.length, 0)
+  assert.equal((await f.state()).dispatch.blockerReports, undefined)
+  const other = await f.enroll(f.cookie, 'Replacement')
+  f.roster.workers.push(f.ready({ ...signal, workerId: other.id, incarnation: fresh(), quota: 1 }))
+  const [offer] = f.grant().reservations
+  assert.equal(offer.workerId, other.id)
+  assert.equal((await state()).blockerReports.length, 0)
+  t.mock.timers.tick(61000)
+  f.reopen()
+  assert.deepEqual(f.host.db.prepare('SELECT 1 FROM pool_attempts WHERE workspace=? AND releasedAt IS NULL')
+    .all(f.workspaceId), [])
+  assert.deepEqual((await state()).blockerReports, [entry])
+  t.mock.timers.tick(600000)
+  f.reopen()
+  assert.deepEqual((await state()).blockerReports, [entry])
+  assert.equal((await f.state()).dispatch.blockerReports, undefined)
+})
+
 test('pool resource reports preserve evidence across upgrade and require a real quota refill', async t => {
   const { f, call, ready, signal, card } = await localDelivery(t)
   await call('ready', ready)
@@ -12785,6 +12817,30 @@ test('pool resource reports preserve evidence across upgrade and require a real 
   assert.equal(next.cardId, card.id)
   assert.equal((await call('start', receipt)).status, 409)
   assert.equal((await call('start', next)).status, 200)
+})
+
+test('a later confirmed hardware loss supersedes an earlier quota blocker report', async t => {
+  const { f, call, ready, signal } = await localDelivery(t)
+  signal.hardware = ['gpu']
+  signal.quota = 1
+  f.roster.requirements = { hardware: 'gpu' }
+  await call('ready', ready)
+  for (const type of ['quota', 'hardware']) {
+    const receipt = f.current()
+    assert.equal((await call('start', receipt)).status, 200)
+    if (type === 'quota') signal.quota = 0
+    else signal.hardware = []
+    const result = await call('result', { receipt, status: 'blocked', cause: { type }, evidence: type })
+    assert.equal(result.status, 200)
+    signal.quota = 1
+    f.grant()
+  }
+  f.reopen()
+  assert.equal(f.current(), null)
+  const resources = f.host.db.prepare('SELECT resource FROM pool_blocker_reports ORDER BY attempt').all()
+  assert.deepEqual(resources.map(row => row.resource), ['QUOTA_EXHAUSTED', 'HARDWARE'])
+  const view = await recoveryOwner(f).state()
+  assert.deepEqual(view.blockerReports.map(report => report.resource), ['HARDWARE'])
 })
 
 test('pool resource verification checks both providers without returning a working card to the queue', async t => {
@@ -13675,18 +13731,52 @@ test('pool reclaim requires a successful direct start across replacement and res
   assert.equal(f.current().cardId, last.id)
 })
 
-test('pool reclaim by a selected Manager preserves requested changes and an owner assignment', async t => {
-  t.mock.timers.enable({ apis: ['Date'], now: Date.now() })
-  const f = await reservationFixture(t)
-  const { cookie, workspaceId, member, send } = f
+async function selectedPoolManager({ cookie, workspaceId, send, workspace }) {
   const headers = { 'x-cohort-id': workspaceId, 'x-dispatch-version': '1' }
-  const other = await f.workspace()
+  const other = await workspace()
   const otherId = (await send('GET', '/state', { cookie: other })).data.workspaceId
   const browser = cookie + '; ' + other
   const { code } = (await send('POST', '/managers/code', { cookie: browser, headers, body: {} })).data
   const token = fresh()
   const { id, verification } = (await send('POST', '/managers/requests', { token, body: { code, name: 'Oak', ...connection } })).data
   assert.equal((await send('POST', '/managers/requests/' + id, { cookie: browser, headers, body: { verification } })).status, 200)
+  return { token, headers, otherId }
+}
+
+test('a selected Manager sees a resource loss only for the current input in that workshop', async t => {
+  const { f, card, call, signal, ready } = await localDelivery(t)
+  const { token, headers, otherId } = await selectedPoolManager(f)
+  await call('ready', ready)
+  const receipt = f.current()
+  assert.equal((await call('start', receipt)).status, 200)
+  signal.quota = 0
+  const evidence = 'Incomplete output before quota loss'
+  const result = await call('result', { receipt, status: 'blocked', cause: { type: 'quota' }, evidence })
+  assert.equal(result.status, 200)
+  const state = async headers => {
+    const response = await f.send('GET', '/state', { token, headers })
+    assert.equal(response.status, 200)
+    return response.data
+  }
+  const { dispatch } = await state(headers)
+  assert.deepEqual(dispatch.blockerReports, [{ attempt: receipt.attempt, cardId: card.id,
+    evidence, commit: '', createdAt: Date.now(), resource: 'QUOTA_EXHAUSTED' }])
+  assert.deepEqual(dispatch.stalled, [])
+  const overview = await f.send('GET', '/manager', { token })
+  assert.equal(overview.status, 200)
+  assert.ok(!JSON.stringify(overview.data).includes(evidence))
+  assert.ok(!JSON.stringify(await state({ ...headers, 'x-cohort-id': otherId })).includes(evidence))
+  const edit = await f.send('PATCH', '/cards/' + card.id, { cookie: f.cookie, headers,
+    body: { revision: result.data.card.revision, description: 'Revised input' } })
+  assert.equal(edit.status, 200)
+  assert.deepEqual((await state(headers)).dispatch.blockerReports, [])
+})
+
+test('pool reclaim by a selected Manager preserves requested changes and an owner assignment', async t => {
+  t.mock.timers.enable({ apis: ['Date'], now: Date.now() })
+  const f = await reservationFixture(t)
+  const { workspaceId, member, send } = f
+  const { token, headers, otherId } = await selectedPoolManager(f)
   async function pendingRecoveries() {
     const { workshops } = (await send('GET', '/manager', { token })).data
     assert.ok(!JSON.stringify(workshops).includes('Missing input file'))
