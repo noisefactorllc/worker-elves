@@ -12914,10 +12914,19 @@ test('pool reclaim by a selected Manager preserves requested changes and an owne
   const f = await reservationFixture(t)
   const { cookie, workspaceId, member, send } = f
   const headers = { 'x-cohort-id': workspaceId, 'x-dispatch-version': '1' }
-  const { code } = (await send('POST', '/managers/code', { cookie, headers, body: {} })).data
+  const other = await f.workspace()
+  const otherId = (await send('GET', '/state', { cookie: other })).data.workspaceId
+  const browser = cookie + '; ' + other
+  const { code } = (await send('POST', '/managers/code', { cookie: browser, headers, body: {} })).data
   const token = fresh()
   const { id, verification } = (await send('POST', '/managers/requests', { token, body: { code, name: 'Oak', ...connection } })).data
-  assert.equal((await send('POST', '/managers/requests/' + id, { cookie, headers, body: { verification } })).status, 200)
+  assert.equal((await send('POST', '/managers/requests/' + id, { cookie: browser, headers, body: { verification } })).status, 200)
+  async function pendingRecoveries() {
+    const { workshops } = (await send('GET', '/manager', { token })).data
+    assert.equal(workshops.length, 2)
+    assert.equal(workshops.find(w => w.id === otherId).pendingRecoveries, undefined)
+    return workshops.find(w => w.id === workspaceId).pendingRecoveries
+  }
   const reviewer = await f.enroll(cookie, 'Reviewer')
   const original = await f.create('Revise')
   const path = '/cards/' + original.id
@@ -12934,12 +12943,19 @@ test('pool reclaim by a selected Manager preserves requested changes and an owne
   const [claim] = f.grant().reservations
   assert.equal(claim.phase, 'rework')
   f.host.poolReservations.acknowledge(workspaceId, member.id, claim)
+  assert.deepEqual(await pendingRecoveries(), [])
   t.mock.timers.tick(900000)
   f.reopen()
   const [held] = (await send('GET', '/state', { token, headers })).data.dispatch.stalled
+  assert.deepEqual(await pendingRecoveries(), [{
+    workerId: member.id, cardId: original.id, revision: held.revision, attempt: claim.attempt
+  }])
   const body = { ...held, isolation: 'stopped', safeToRetry: true }
-  assert.equal((await send('POST', '/dispatch/recover', { token, body })).status, 403)
+  assert.equal((await send('POST', '/dispatch/recover', { token, body })).status, 409)
+  const wrong = { ...headers, 'x-cohort-id': otherId }
+  assert.equal((await send('POST', '/dispatch/recover', { token, headers: wrong, body })).status, 403)
   assert.equal((await send('POST', '/dispatch/recover', { token, headers, body })).status, 200)
+  assert.deepEqual(await pendingRecoveries(), [])
   const saved = (await f.state()).cards.find(c => c.id === original.id)
   assert.equal(saved.status, 'review')
   assert.equal(saved.review.state, 'changes_requested')

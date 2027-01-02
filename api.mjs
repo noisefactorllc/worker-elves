@@ -6753,7 +6753,11 @@ export function createApi({ dbPath, origin, basePath, trustProxy = false, client
           WHERE workspace=? ORDER BY id`).all(id).map(withIdentity)
         for (const agent of agents) memberStatus(id, agent, true, now)
         const stalled = stalledWork(db,id,now)
-        return { id,name,agents,decisions,blocked,stalled,joins:pending('requests'),browsers:pending('browser_requests'),
+        const dispatch = currentDispatch(db, id)
+        // Keep the full recovery receipt in the selected workshop.
+        const pendingRecoveries = dispatch.reservations ? stalledAssignments(id, dispatch.generation)
+          .map(({ workerId, cardId, revision, attempt }) => ({ workerId, cardId, revision, attempt })) : undefined
+        return { id,name,agents,decisions,blocked,stalled,pendingRecoveries,joins:pending('requests'),browsers:pending('browser_requests'),
           skills:query("SELECT count(*) AS n FROM skill_changes WHERE workspace=? AND status='pending'",id).n,
           peers:channel ? query('SELECT count(*) AS n FROM channel_peers WHERE room=? AND expiresAt>?',channel,now).n : 0,
           lastMessage:query(`SELECT max(id) AS id FROM messages WHERE workspace=? AND (recipient='all' OR recipient=? OR sender=?)
