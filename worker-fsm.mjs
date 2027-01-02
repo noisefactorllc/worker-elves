@@ -447,10 +447,15 @@ export function matchPoolTasks({ tasks, workers, claims, now, evaluate }) {
     const visited = new Map()
     let reason = 'OCCUPIED'
     for (const { item, proposal, moved } of paths) {
+      const fixed = claims.filter(c => c.workspace === task.workspace)
+      for (const placed of moved) fixed.push(proposal.get(placed))
       const owners = new Map([...proposal].map(([other, slot]) => [slot, other]))
       for (const worker of choices.get(item)) {
         function displace(other) {
           if (moved.has(other)) return
+          // A placement fixed on this path cannot move again. Discard an
+          // impossible move before it hides a valid path to the same slot.
+          if (atCapacity(fixed, 'host', worker.host, 'hostLimit', worker.hostLimit)) return
           if (!visited.has(other)) visited.set(other, new Set())
           if (visited.get(other).has(worker)) return
           visited.get(other).add(worker)

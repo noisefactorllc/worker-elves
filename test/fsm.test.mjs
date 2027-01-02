@@ -241,6 +241,30 @@ test('pool matching can replace a stricter host occupant without consuming the o
   assert.deepEqual(match(tasks.toReversed(), workers.toReversed()), result)
 })
 
+test('pool matching revisits a displacement after a stricter host placement fails', () => {
+  const { work, member, match } = matchingFixture()
+  const workers = [
+    member('W0', 0, { host: 'A', hostLimit: 1, hardware: ['h2'] }),
+    member('W1', 1, { host: 'A', hostLimit: 2, hardware: ['h0', 'h2'] }),
+    member('W2', 2, { host: 'A', hostLimit: 2, hardware: ['h0', 'h1'] }),
+    member('W3', 3, { host: 'B', hostLimit: 1, hardware: ['h1'] }),
+  ]
+  const tasks = [
+    work('T0', 1, { hardware: 'h0' }),
+    work('T1', 2, { hardware: 'h1' }),
+    work('T2', 3, { hardware: 'h2' }),
+  ]
+  const result = match(tasks, workers)
+  assert.deepEqual(result.pairs.map(p => p.workerId), ['W2', 'W3', 'W1'])
+  assert.deepEqual(match(tasks.toReversed(), workers.toReversed()), result)
+  const fixed = [{ ...tasks[0], workerId: 'W1', host: 'A', hostLimit: 2, attempt: 1 }]
+  const remaining = match(tasks, workers, fixed)
+  assert.equal(remaining.pairs.length, 1)
+  assert.equal(remaining.pairs[0].cardId, 'T1')
+  assert.ok(remaining.pairs.every(pair => pair.workerId !== 'W1'))
+  assert.deepEqual(match(tasks.toReversed(), workers.toReversed(), fixed), remaining)
+})
+
 test('pool matching keeps an independent reviewer eligible for unrelated work and checks delivery authority', () => {
   const { work, member, match } = matchingFixture()
   const source = { repository: 'example/sample', branch: 'main' }
