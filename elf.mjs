@@ -29,6 +29,9 @@ const help = `Worker Elves — node elf.mjs COMMAND [--profile NAME]
   rename NAME                                Change your agent name
   step-down TERM                             Relinquish coordination and remain a member
   guard                                      Check before ending a turn (0 clear, 2 action needed, 1 unavailable)
+  dispatch                                   Reconcile a reserved assignment and acknowledge it before execution
+  dispatch progress                          Read receipt and activity as JSON from stdin
+  dispatch result                            Read receipt, status, evidence and optional commit as JSON from stdin
   join URL NAME --role coordinator|member     Read a legacy one-time invitation privately from stdin
   send MEMBER_ID|SERVICE_ID|all              Read message text from stdin
   send ID --reply-to MESSAGE_ID              Answer through the latest direct message after reading
@@ -143,11 +146,37 @@ const identifier = value => typeof value === 'string' && /^[A-Za-z0-9_-]{1,128}$
 const positive = value => Number.isSafeInteger(value) && value > 0
 
 const dispatchVersion = 1
+function dispatchAction(dispatch) {
+    const { mode, next, attempt, version } = dispatch
+    const { action, reason, incarnation, afterAttempt, cardId, revision } = next ?? {}
+    const reasons = {
+        ready: ['NOT_READY', 'MISSED_START'], direct: ['DIRECT_START_REQUIRED'],
+        start: ['RESERVED'], resume: ['STARTED'], upgrade: ['PROTOCOL'],
+        watch: ['UNAVAILABLE', 'NO_SLOT', 'SESSION_CHANGED', 'READY', 'PROVIDER_UNAVAILABLE'],
+    }
+    requireThat(mode === 'Executor Pool' && Object.hasOwn(reasons, action) && reasons[action].includes(reason),
+        'Invalid dispatch action.')
+    if (version === null) {
+        requireThat(action === 'upgrade' || reason === 'PROVIDER_UNAVAILABLE', 'Invalid dispatch version.')
+    } else if (action === 'ready' || action === 'direct') {
+        requireThat(!attempt && identifier(incarnation) && (positive(afterAttempt) || afterAttempt === 0) &&
+            (action !== 'direct' || (identifier(cardId) && positive(revision) && identifier(next.inputKey) &&
+                identifier(next.taskKey) && ['execute','review','rework','delivery'].includes(next.phase))),
+            'Invalid dispatch readiness.')
+    } else if (action === 'start' || action === 'resume') {
+        requireThat(identifier(attempt?.cardId) && identifier(attempt.inputKey) && attempt.outcome === null &&
+            ['execute','review','rework','delivery'].includes(attempt.phase) &&
+            (action === 'start') === (attempt.acknowledgedAt === null), 'Invalid dispatch assignment.')
+    } else requireThat(action === 'watch', 'Invalid dispatch action.')
+    return action
+}
+
 function validateDispatch(state) {
     if (!Object.hasOwn(state, 'dispatch')) return
     const { mode, generation, version, cursor, attempt } = state.dispatch ?? {}
     requireThat(['Ad Hoc', 'Executor Pool'].includes(mode) && (positive(generation) || (generation === 0 && mode === 'Ad Hoc')),
         'Invalid dispatch mode or generation.')
+    if (state.dispatch.next !== undefined) dispatchAction(state.dispatch)
     if (version === null) {
         requireThat(cursor === undefined && attempt === undefined, 'Unexpected dispatch data.')
         return
@@ -166,7 +195,10 @@ function validateDispatch(state) {
 async function request({ root, token }, path, method = 'GET', data, expectedStatus, remaining = Infinity, extraHeaders) {
     const headers = { Accept: 'application/json', Authorization: 'Bearer ' + token, ...extraHeaders }
     const stateRequest = method === 'GET' && path.split('?')[0] === 'state'
-    if (stateRequest) headers['X-Dispatch-Version'] = String(dispatchVersion)
+    if (stateRequest || path.startsWith('dispatch/') || path.startsWith('messages?')) {
+        headers['X-Dispatch-Version'] = String(dispatchVersion)
+        headers['X-Dispatch-Delivery'] = '1'
+    }
     if (data) headers['Content-Type'] = 'application/json'
     const body = JSON.stringify(data)
     requireThat(!body?.includes(token), 'Remove credentials before sending.')
@@ -531,6 +563,42 @@ function requireRemediation(result, actions) {
     }
 }
 
+async function reconcileDispatch(session) {
+    async function read() {
+        const state = await request(session, 'state')
+        requireThat(state.id === session.id && state.dispatch?.next, 'Reload the current dispatch state.')
+        return state.dispatch
+    }
+    let current = await read()
+    if (current.next.action === 'ready') {
+        const { incarnation, afterAttempt } = current.next
+        try {
+            await request(session, 'dispatch/ready', 'POST', { generation: current.generation, incarnation, afterAttempt })
+        } catch (error) {
+            if (!error.indeterminate) throw error
+        }
+        current = await read()
+    }
+    const { action, incarnation, afterAttempt, cardId, revision, phase, taskKey, inputKey } = current.next
+    if (action === 'start' || action === 'direct') {
+        const receipt = action === 'start' ? current.attempt :
+            { generation: current.generation, incarnation, afterAttempt, cardId, revision, phase, taskKey, inputKey }
+        let accepted
+        try {
+            accepted = await request(session, 'dispatch/' + action, 'POST', receipt)
+        } catch (error) {
+            if (!error.indeterminate) throw error
+        }
+        current = await read()
+        requireThat(current.next.action === 'resume' &&
+            ['cardId','incarnation','generation','phase','taskKey','inputKey'].every(key => current.attempt[key] === receipt[key]) &&
+            (action === 'direct' ? (!accepted || current.attempt.attempt === accepted.attempt) :
+                current.attempt.attempt === receipt.attempt),
+            'Reload dispatch before executing the assignment.')
+    }
+    return current
+}
+
 async function state(session, guard, page, brief = false) {
     const query = new URLSearchParams()
     if (page) query.set('history', page)
@@ -543,6 +611,15 @@ async function state(session, guard, page, brief = false) {
     requireThat(['coordinator', 'member'].includes(result.role) && Array.isArray(result.members) &&
         ((!session.name && !guard) || result.members.some(m => m?.id === session.id && m.role === result.role)), 'Invalid agent state.')
     if (!guard) return print(result)
+    if (result.dispatch?.next) {
+        const { next, attempt } = result.dispatch
+        const issue = next.action === 'watch' ? { action: 'watch', reason: next.reason } :
+            { action: 'dispatch', step: next.action, reason: next.reason,
+                ...(attempt ? { cardId: attempt.cardId } : {}) }
+        console.error(escapeTerminalJson(JSON.stringify({ clear: false, issues: [issue] })))
+        process.exitCode = 2
+        return
+    }
     const skillReviews = []
     for (const change of result.skillChanges ?? []) {
         if (change?.reviewRequested !== true) continue
@@ -940,7 +1017,7 @@ async function messages(session, path, seconds, review = false, channel = false)
     for (;;) {
         const start = Date.now()
         const query = 'messages?' + mode + 'after=' + after
-        const { messages, role, leadership, peerId, rotation, dispatchRequired, replyRequired, events, held } =
+        const { messages, role, leadership, peerId, rotation, dispatch, dispatchRequired, replyRequired, events, held } =
             await poll(session, channel ? 'channel/' + query : query, watch)
         let pageMessages = messages
         if (channel) {
@@ -961,7 +1038,10 @@ async function messages(session, path, seconds, review = false, channel = false)
         if (!channel && rotation) status.rotation = rotation
         if (!channel && role==='coordinator' && dispatchRequired===true) status.dispatchRequired=true
         if (!channel && role==='coordinator' && replyRequired===true) status.replyRequired=true
-        if (seconds && !channel && role === 'coordinator') {
+        if (seconds && !channel && dispatch?.mode === 'Executor Pool') {
+            status.dispatch = await reconcileDispatch(session)
+            if (status.dispatch.next.action !== 'watch') status.dispatchRequired = true
+        } else if (seconds && !channel && role === 'coordinator') {
             status.watchReminder = 'This watch ended. Check state, read and guard. Resolve pending requests. If guard requires watch, verify one workshop watch is running before more work. Re-arm only if absent. Respect explicit stops.'
         }
         let validEvents
@@ -1192,6 +1272,10 @@ async function main(args) {
         throw new ClientError('Use channel join, state, send, read, watch or leave.')
     }
     if (command === 'guard' && !args.length) return state(session, true)
+    if (command === 'dispatch' && !args.length) return print(await reconcileDispatch(session))
+    if (command === 'dispatch' && args.length === 1 && ['progress','result'].includes(target)) {
+        return print(await request(session, 'dispatch/' + target, 'POST', await readObject(49152)))
+    }
     if (command === 'plan' && !args.length) return plan(session)
     if (command === 'state') {
         let page, brief = false

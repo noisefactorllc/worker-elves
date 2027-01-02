@@ -191,6 +191,20 @@ export function hasRunningWatch(payload, profile, clientPath = null) {
   return false
 }
 
+const dispatchReasons = {
+  NOT_READY: ['ready', 'capacity has not been signalled'],
+  MISSED_START: ['ready', 'the previous start was missed'],
+  RESERVED: ['start', 'an assignment needs acknowledgement'],
+  DIRECT_START_REQUIRED: ['direct', 'the worker must start directly'],
+  STARTED: ['resume', 'the current assignment has already started'],
+  PROTOCOL: ['upgrade', 'the client must be upgraded before starting work'],
+  UNAVAILABLE: ['watch', 'the worker is unavailable'],
+  NO_SLOT: ['watch', 'no compatible worker slot is available'],
+  SESSION_CHANGED: ['watch', 'the worker session changed'],
+  READY: ['watch', 'the worker is ready for an assignment'],
+  PROVIDER_UNAVAILABLE: ['watch', 'the dispatcher is unavailable'],
+}
+
 export function validateGuardOutput(parsed) {
   if (!isPlainObject(parsed) || parsed.clear !== false) return null
   if (parsed.watchRequired !== undefined && typeof parsed.watchRequired !== 'boolean') return null
@@ -222,8 +236,21 @@ export function validateGuardOutput(parsed) {
         if (item.next !== undefined && typeof item.next !== 'boolean') return null
         validated.push({ action: 'assign', memberId: item.memberId, ...(item.next === true ? { next: true } : {}) })
         break
-      case 'read':
+      case 'dispatch': {
+        if (!Object.hasOwn(dispatchReasons, item.reason) || dispatchReasons[item.reason][0] !== item.step ||
+            item.step === 'watch') return null
+        const assigned = item.step === 'start' || item.step === 'resume'
+        if (assigned ? !validId(item.cardId) : item.cardId !== undefined) return null
+        validated.push({ action: 'dispatch', step: item.step, reason: item.reason, ...(assigned ? { cardId: item.cardId } : {}) })
+        break
+      }
       case 'watch':
+        if (item.reason !== undefined) {
+          if (!Object.hasOwn(dispatchReasons, item.reason) || dispatchReasons[item.reason][0] !== 'watch') return null
+          validated.push({ action: 'watch', reason: item.reason })
+          break
+        }
+      case 'read':
         validated.push({ action: item.action })
         break
       case 'resend':
@@ -277,7 +304,15 @@ export function formatReminder(profile, issues, compact = false, { watchReminder
         break
       }
       case 'requestCard': parts.push(item.cardId ? `request card ${item.cardId} from coordinator ${item.coordinatorId}` : `request an open card from coordinator ${item.coordinatorId}`); break
-      case 'watch': parts.push('keep watch 300 running (verify before ending, and before more work after a wake or compaction, re-arm only if absent)'); hasWatchInParts = true; break
+      case 'dispatch':
+        if (item.step === 'upgrade') parts.push('upgrade the client before accepting work')
+        else parts.push(`run elf.mjs dispatch --profile ${profile} to ${item.step === 'resume' ? 'resume' : 'reconcile'}${item.cardId ? ' card ' + item.cardId : ''} because ${dispatchReasons[item.reason][1]}`)
+        break
+      case 'watch':
+        parts.push((item.reason ? dispatchReasons[item.reason][1] + ', ' : '') +
+          'keep watch 300 running (verify before ending, and before more work after a wake or compaction, re-arm only if absent)')
+        hasWatchInParts = true
+        break
     }
   }
   const prefix = compact

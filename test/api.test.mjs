@@ -12250,7 +12250,8 @@ async function reservationFixture(t) {
     return res.data
   }
   const state = async () => {
-    const res = await app.send('GET', '/state', { ...member, headers: { 'x-dispatch-version': '1' } })
+    const res = await app.send('GET', '/state', { ...member,
+      headers: { 'x-dispatch-version': '1', 'x-dispatch-delivery': '1' } })
     assert.equal(res.status, 200, JSON.stringify(res.data.error))
     return res.data
   }
@@ -12265,6 +12266,172 @@ async function reservationFixture(t) {
   return { ...app, workspaceId, cookie, lead, member, signal, roster, mode, create, state, grant, current, cloud,
     get host() { return host } }
 }
+
+async function localDelivery(t) {
+  t.mock.timers.enable({ apis: ['Date'], now: Date.now() })
+  const f = await reservationFixture(t)
+  const card = await f.create('Local work')
+  const signal = { ...f.signal, ready: false }
+  f.roster.workers.push(signal)
+  assert.equal((await f.mode('Executor Pool', 0)).status, 200)
+  const call = (action, body, sender = f.member, version = '1') =>
+    f.send('POST', '/dispatch/' + action, { ...sender,
+      headers: { 'x-dispatch-version': version, 'x-dispatch-delivery': '1' }, body })
+  const ready = { generation: 1, incarnation: signal.incarnation, afterAttempt: 0 }
+  return { f, card, signal, call, ready }
+}
+
+test('pool delivery requires readiness, acknowledges exactly once and separates progress from presence', async t => {
+  const { f, card, call, ready } = await localDelivery(t)
+  const initial = await f.state()
+  assert.equal(initial.dispatch.next.action, 'ready')
+  assert.deepEqual(f.grant().reservations, [])
+  assert.equal((await call('ready', ready, f.lead)).status, 403)
+  assert.equal((await call('ready', ready, f.member, '0')).status, 409)
+  assert.equal((await call('ready', { ...ready, generation: 0 })).status, 409)
+  assert.equal((await call('ready', ready)).status, 200)
+  const { dispatch } = await f.state()
+  assert.equal(dispatch.next.action, 'start')
+  const receipt = dispatch.attempt
+  assert.equal(receipt.cardId, card.id)
+  assert.equal(receipt.acknowledgedAt, null)
+  assert.equal((await call('progress', { receipt, activity: 'Tested' })).status, 409)
+  assert.equal((await call('result', { receipt, status: 'review', evidence: 'Tested' })).status, 409)
+  t.mock.timers.tick(59999)
+  assert.equal((await call('start', receipt)).status, 200)
+  const reconnect = (await f.state()).dispatch
+  assert.equal(reconnect.next.action, 'resume')
+  assert.equal(reconnect.attempt.acknowledgedAt, Date.now())
+  assert.equal(reconnect.attempt.progressAt, null)
+  t.mock.timers.tick(2)
+  assert.equal((await call('start', receipt)).status, 200)
+  assert.deepEqual(f.current(), reconnect.attempt)
+  const progress = { receipt, activity: 'Ran tests' }
+  assert.equal((await call('progress', progress)).status, 200)
+  const time = Date.now()
+  t.mock.timers.tick(1000)
+  assert.equal((await call('progress', progress)).status, 200)
+  assert.equal((await f.state()).dispatch.attempt.progressAt, time)
+  const result = { receipt, status: 'review', evidence: 'Tests passed' }
+  assert.equal((await call('result', result)).status, 200)
+  assert.equal(f.current(), null)
+  assert.equal((await call('result', result)).status, 409)
+  assert.equal((await call('progress', progress)).status, 409)
+  assert.equal((await f.state()).cards.find(c => c.id === card.id).status, 'review')
+})
+
+test('pool delivery consumes a missed signal at the deadline despite polling and rejects its replay', async t => {
+  const { f, signal, call, ready } = await localDelivery(t)
+  await call('ready', ready)
+  const lost = f.current()
+  assert.ok(lost)
+  for (let i = 0; i < 3; i++) {
+    t.mock.timers.tick(19999)
+    assert.equal((await f.state()).dispatch.attempt.attempt, lost.attempt)
+  }
+  t.mock.timers.tick(3)
+  assert.equal((await call('start', lost)).status, 409)
+  assert.deepEqual(f.grant().reservations, [])
+  assert.equal(f.current(), null)
+  const expired = (await f.state()).dispatch
+  assert.equal(expired.next.action, 'ready')
+  assert.equal(expired.next.afterAttempt, lost.attempt)
+  assert.equal((await call('ready', ready)).status, 409)
+  assert.equal((await call('ready', { ...ready, afterAttempt: lost.attempt })).status, 200)
+  const retry = f.current()
+  assert.ok(retry.attempt > lost.attempt)
+  assert.equal((await call('start', lost)).status, 409)
+  signal.incarnation = fresh()
+  assert.equal((await call('start', retry)).status, 409)
+  t.mock.timers.tick(60000)
+  assert.deepEqual(f.grant().reservations, [])
+  assert.equal((await call('ready', ready)).status, 409)
+  assert.equal((await call('ready', { ...ready, incarnation: signal.incarnation })).status, 200)
+  assert.equal(f.current().incarnation, signal.incarnation)
+})
+
+test('pool delivery checks a direct start and commits the reservation and acknowledgement together', async t => {
+  const { f, signal, card, call, ready } = await localDelivery(t)
+  signal.directStartRequired = true
+  assert.equal((await call('ready', ready)).status, 200)
+  const { action, reason, ...offer } = (await f.state()).dispatch.next
+  assert.equal(action, 'direct')
+  assert.equal(reason, 'DIRECT_START_REQUIRED')
+  const direct = { ...offer, generation: ready.generation }
+  assert.equal((await call('direct', { ...direct, inputKey: fresh() })).status, 409)
+  assert.equal((await call('direct', { ...direct, revision: card.revision + 1 })).status, 409)
+  signal.paused = true
+  assert.equal((await call('direct', direct)).status, 409)
+  assert.equal(f.current(), null)
+  signal.paused = false
+  const { status, data } = await call('direct', direct)
+  assert.equal(status, 200)
+  assert.deepEqual(data, f.current())
+  assert.equal(data.acknowledgedAt, Date.now())
+  assert.equal((await call('direct', direct)).status, 409)
+  assert.equal(f.host.db.prepare('SELECT count(*) AS n FROM pool_attempts').get().n, 1)
+})
+
+test('pool delivery distinguishes a legacy reader and reconciles an expired start on reconnect', async t => {
+  const { f, call, ready } = await localDelivery(t)
+  const legacy = await f.send('GET', '/state', f.member)
+  assert.equal(legacy.status, 200)
+  assert.equal(legacy.data.dispatch.next.action, 'upgrade')
+  assert.match(legacy.data.instruction, /upgrade/i)
+  assert.equal(legacy.data.memberGuard, undefined)
+  const prior = await f.send('GET', '/state', { ...f.member, headers: { 'x-dispatch-version': '1' } })
+  assert.equal(prior.data.dispatch.next.action, 'upgrade')
+  assert.equal((await f.send('POST', '/dispatch/ready', { ...f.member, headers: { 'x-dispatch-version': '1' },
+    body: ready })).status, 409)
+  const state = await f.state()
+  assert.equal(state.instruction, undefined)
+  assert.equal(state.memberGuard, undefined)
+  assert.equal((await call('ready', ready)).status, 200)
+  const lost = f.current()
+  t.mock.timers.tick(60000)
+  const after = await f.state()
+  assert.equal(after.dispatch.attempt, null)
+  assert.equal(after.dispatch.next.afterAttempt, lost.attempt)
+  assert.equal(after.dispatch.next.reason, 'MISSED_START')
+  assert.equal(after.cards.find(c => c.id === lost.cardId).assignee, '')
+  assert.equal((await call('start', lost)).status, 409)
+})
+
+test('pool delivery holds a vacant watch once and replays a pending start after its event is gone', async t => {
+  const f = await reservationFixture(t)
+  const { send, cookie, lead, member, signal, roster, host } = f
+  const headers = { 'x-dispatch-version': '1', 'x-dispatch-delivery': '1' }
+  const who = { ...member, headers }
+  assert.equal((await send('DELETE', '/members/' + lead.id, { cookie })).status, 200)
+  const vacant = await send('GET', '/messages?watch=1&wait=1000', who)
+  assert.equal(vacant.data.leadership.ballot, member.id)
+  assert.equal((await f.mode('Executor Pool', 0)).status, 200)
+  const state = await f.state()
+  assert.equal(state.leadership.ballot, undefined)
+  assert.equal(state.leadership.election, undefined)
+  assert.equal((await send('POST', '/votes', { ...who, body: { term: state.leadership.term, candidate: member.id } })).status, 409)
+  const { req } = await startHeldWatch(send, { cookie }, who, '/messages?watch=1&wait=3000')
+  assert.equal((await send('GET', '/messages?watch=1&afterEvent=999', member)).status, 409)
+  roster.workers.push(signal)
+  const created = await send('POST', '/cards', { cookie, body: { title: 'Wake' } })
+  assert.equal(created.status, 201)
+  const first = await req
+  assert.equal(first.data.held, true)
+  assert.equal(first.data.dispatchRequired, true)
+  assert.equal(first.data.dispatch.mode, 'Executor Pool')
+  assert.equal(first.data.dispatch.attempt.cardId, created.data.id)
+  const after = first.data.events.at(-1).id
+  const replay = await send('GET', '/messages?watch=1&afterEvent=' + after, who)
+  assert.equal(replay.data.events, undefined)
+  assert.equal(replay.data.dispatchRequired, true)
+  assert.deepEqual(replay.data.dispatch.attempt, f.current())
+  assert.equal(host.db.prepare('SELECT count(*) AS n FROM pool_attempts').get().n, 1)
+  host.poolReservations.acknowledge(f.workspaceId, member.id, f.current())
+  const quiet = await send('GET', '/messages?watch=1&wait=50', who)
+  assert.equal(quiet.data.held, true)
+  assert.equal(quiet.data.dispatchRequired, undefined)
+  assert.ok(quiet.data.dispatch.attempt.acknowledgedAt)
+})
 
 test('pool reservations return group and named work when the last cloud worker leaves', async t => {
   const f = await reservationFixture(t)
@@ -12607,6 +12774,7 @@ test('pool reservations fence starts, duplicate acknowledgement and superseded i
   assert.equal(host.db.prepare("SELECT count(*) AS n FROM card_changes WHERE card=? AND status='working'").get(card.id).n, 1)
   host.db.prepare("UPDATE cards SET description='Updated acceptance',revision=revision+1 WHERE id=?").run(card.id)
   assert.throws(() => ack(), /current attempt/i)
+  assert.equal((await f.state()).dispatch.next.action, 'watch')
 })
 
 test('pool reservations honor older capacity limits and bind hosted acknowledgements to the offered scope', async t => {

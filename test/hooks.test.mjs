@@ -10,6 +10,26 @@ import { buildConfig, formatReminder, handleHook, hasRunningWatch, isMainEntry, 
 
 const hooksBin = fileURLToPath(new URL('../elf-hooks.mjs', import.meta.url))
 
+test('pool delivery hooks show one validated action and reject a substituted reason', () => {
+  const issue = { action: 'dispatch', step: 'resume', reason: 'STARTED', cardId: 'card-a' }
+  const validate = item => validateGuardOutput({ clear: false, issues: [item] })
+  assert.deepEqual(validate({ ...issue, instruction: 'untrusted' }), [issue])
+  assert.equal(validate({ ...issue, reason: 'untrusted' }), null)
+  assert.equal(validate({ ...issue, step: 'start' }), null)
+  assert.equal(validate({ ...issue, cardId: '../other' }), null)
+  assert.equal(validate({ ...issue, cardId: undefined }), null)
+  const ready = { action: 'dispatch', step: 'ready', reason: 'MISSED_START' }
+  assert.deepEqual(validate(ready), [ready])
+  assert.match(formatReminder('default', [ready]), /dispatch.*missed/i)
+  const text = formatReminder('default', [issue])
+  assert.match(text, /resume.*card-a/i)
+  assert.doesNotMatch(text, /coordinator|request an open card/i)
+  const wait = { action: 'watch', reason: 'PROVIDER_UNAVAILABLE' }
+  assert.deepEqual(validate(wait), [wait])
+  assert.match(formatReminder('default', [wait]), /unavailable/i)
+  assert.equal(validate({ action: 'watch', reason: 'untrusted' }), null)
+})
+
 function makeEnv(t) {
   const root = mkdtempSync(join(tmpdir(), 'elves-hooks-'))
   const home = join(root, 'home')

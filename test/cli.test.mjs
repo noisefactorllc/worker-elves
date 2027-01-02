@@ -103,6 +103,87 @@ async function fixture(t, delayed = false) {
     return { home, requests, root, origin, run, enroll, replies }
 }
 
+test('pool delivery reconciles a lost start and repeated wakes without a duplicate start or vote', async t => {
+    const { run, enroll, replies, requests } = await fixture(t)
+    await enroll()
+    const member = { id: 'agent-a', role: 'member' }
+    const receipt = { workerId: member.id, incarnation: 'session-1', taskKey: 'task-1', attempt: 2, cardId: 'target',
+        inputKey: 'input', phase: 'execute', generation: 1, acknowledgedAt: null, progressAt: null, outcome: null }
+    const dispatch = { mode: 'Executor Pool', generation: 1, version: 1, cursor: 20,
+        attempt: null, next: { action: 'ready', reason: 'MISSED_START', incarnation: 'session-1', afterAttempt: 1 } }
+    const data = { ...member, members: [member], dispatch, cards: [] }
+    replies.set('/elves/api/state', () => ({ status: 200, data }))
+    replies.set('/elves/api/dispatch/ready', (_, headers) => {
+        if (headers['x-dispatch-version'] !== '1' || headers['x-dispatch-delivery'] !== '1') return { status: 409 }
+        dispatch.next = { action: 'start', reason: 'RESERVED' }
+        dispatch.attempt = receipt
+        return { drop: true }
+    })
+    replies.set('/elves/api/dispatch/start', () => {
+        dispatch.next = { action: 'resume', reason: 'STARTED' }
+        dispatch.attempt = { ...receipt, acknowledgedAt: 10 }
+        return { drop: true }
+    })
+    replies.set('/elves/api/messages?watch=1&after=0', (_, headers) => ({
+        status: headers['x-dispatch-version'] === '1' ? 200 : 409,
+        data: { role: 'member', leadership: { term: 1, coordinatorId: null, ballot: member.id },
+            dispatch: { mode: dispatch.mode }, messages: [], dispatchRequired: true,
+            events: [11,10,11].map(id => ({ id, cardId: 'stale', revision: 1, kind: 'assigned' })) }
+    }))
+    for (let i = 0; i < 2; i++) {
+        const wake = await run(['watch', '1'])
+        assert.equal(wake.pending, true)
+        assert.equal(wake.dispatch.next.action, 'resume')
+        assert.equal(wake.dispatch.attempt.cardId, 'target')
+        assert.equal(wake.dispatch.attempt.acknowledgedAt, 10)
+    }
+    assert.equal(requests.filter(r => r.url.endsWith('/votes')).length, 0)
+    assert.deepEqual(requests.filter(r => r.url.includes('/dispatch/')).map(r => r.body),
+        [{ generation: 1, incarnation: 'session-1', afterAttempt: 1 }, receipt])
+    assert.deepEqual((await run(['dispatch'])).attempt, dispatch.attempt)
+    const guard = await run(['guard'], '', 2)
+    assert.deepEqual(guard.issues, [{ action: 'dispatch', step: 'resume', reason: 'STARTED', cardId: 'target' }])
+    delete dispatch.attempt.phase
+    assert.match((await run(['dispatch'], '', false)).error, /dispatch/)
+})
+
+test('pool delivery reconciles a quiet timeout and binds direct starts and results to the receipt', async t => {
+    const { run, enroll, replies, requests } = await fixture(t)
+    await enroll()
+    const worker = { id: 'agent-a', role: 'member' }
+    const target = { cardId: 'work', phase: 'execute', inputKey: 'input', taskKey: 'key', incarnation: 'session-2' }
+    const receipt = { ...target, generation: 2, workerId: worker.id, acknowledgedAt: 5, progressAt: null, outcome: null, attempt: 8 }
+    const direct = { ...target, afterAttempt: 4, revision: 3, action: 'direct', reason: 'DIRECT_START_REQUIRED' }
+    const dispatch = { mode: 'Executor Pool', generation: 2, version: 1, cursor: 42, attempt: null, next: direct }
+    const state = { ...worker, members: [worker], dispatch }
+    replies.set('/elves/api/state', () => ({ status: 200, data: state }))
+    replies.set('/elves/api/messages?watch=1&after=0', () => ({ status: 200,
+        data: { role: 'member', dispatch: { mode: dispatch.mode }, messages: [], held: true } }))
+    replies.set('/elves/api/dispatch/direct', () => {
+        dispatch.next = { action: 'resume', reason: 'STARTED' }
+        dispatch.attempt = receipt
+        return { status: 200, data: receipt }
+    })
+    const wake = await run(['watch', '1'])
+    assert.deepEqual(wake.dispatch.attempt, receipt)
+    assert.deepEqual(requests.find(r => r.url.endsWith('/direct')).body,
+        { ...target, afterAttempt: 4, revision: 3, generation: 2 })
+    for (const [verb, data] of [['progress', { activity: 'Build' }], ['result', { status: 'review', evidence: 'Passed' }]]) {
+        const input = { receipt, ...data }
+        await run(['dispatch', verb], JSON.stringify(input))
+        assert.deepEqual(requests.at(-1).body, input)
+        assert.equal(requests.at(-1).url, '/elves/api/dispatch/' + verb)
+    }
+    dispatch.next = direct
+    dispatch.attempt = null
+    replies.set('/elves/api/dispatch/direct', () => {
+        dispatch.next = { action: 'resume', reason: 'STARTED' }
+        dispatch.attempt = { ...receipt, inputKey: 'replaced' }
+        return { drop: true }
+    })
+    assert.match((await run(['dispatch'], '', false)).error, /Reload dispatch/)
+})
+
 test('dispatch contract negotiates state and checks typed attempts before acting', async t => {
     const { run, enroll, replies, requests } = await fixture(t)
     await enroll()
