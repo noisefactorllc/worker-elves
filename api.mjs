@@ -4704,7 +4704,9 @@ export function createApi({ dbPath, origin, basePath, trustProxy = false, client
   const missedReviews = db.prepare(`SELECT workerId,max(attempt) AS lastMiss FROM pool_attempts
     WHERE workspace=? AND taskKey=? AND phase='review' AND outcome='expired' GROUP BY workerId`)
   const reviewClaim = db.prepare('SELECT 1 FROM pool_attempts WHERE workspace=? AND taskKey=? AND releasedAt IS NULL')
-  const reviewNotice = id => `Review start missed for card ${id}. If still pending, reconnect the reviewer or connect another independent reviewer.`
+  const reviewNotice = (id, revision) => `Review start missed for card ${id} revision ${revision}. If still pending, reconnect the reviewer or connect another independent reviewer.`
+  const announcedReview = db.prepare(`SELECT 1 FROM messages
+    WHERE workspace=? AND sender='system' AND recipient='all' AND body=? LIMIT 1`)
   function poolPass(workspace, generation, board, now, hostedResult = false) {
     let snapshot
     try {
@@ -5312,7 +5314,10 @@ export function createApi({ dbPath, origin, basePath, trustProxy = false, client
       }
       db.exec('RELEASE pool_pass')
       for (const row of missed) {
-        if (!reviewClaim.get(workspace, row.taskKey)) notifySystem(workspace, 'all', reviewNotice(row.cardId), now)
+        const body = reviewNotice(row.cardId, row.revision)
+        if (!reviewClaim.get(workspace, row.taskKey) && !announcedReview.get(workspace, body)) {
+          notifySystem(workspace, 'all', body, now)
+        }
       }
       if (standalone) db.exec('COMMIT')
       if (result?.reservations?.length && (standalone || pendingWakes)) markWake(workspace)
@@ -6664,7 +6669,7 @@ export function createApi({ dbPath, origin, basePath, trustProxy = false, client
       const result = inspect(id, ownerActor, now, historyPage, null, waiting)
       for (const task of pool?.tasks ?? []) {
         if (task.phase === 'review' && missedReviews.get(id, task.taskKey) && !reviewClaim.get(id, task.taskKey)) {
-          (result.notices ??= []).push(reviewNotice(task.cardId))
+          (result.notices ??= []).push(reviewNotice(task.cardId, pool.cards.get(task.cardId).revision))
         }
       }
       const pendingDecision = db.prepare(`SELECT 1 FROM decisions WHERE workspace=? AND status='open' AND expiresAt>?

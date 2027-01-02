@@ -14044,6 +14044,13 @@ test('pool reservations notify the owner and Manager once when the only reviewer
   assert.equal(owner.length, 1)
   assert.ok(owner[0].includes(card.id))
   assert.match(owner[0], /connect another independent reviewer/i)
+  f.ready(f.roster.workers[0])
+  const [retry] = f.grant().reservations
+  assert.equal(retry.taskKey, claim.taskKey)
+  t.mock.timers.tick(60000)
+  f.grant()
+  f.reopen()
+  assert.deepEqual(await alerts(), owner)
   const { messages } = (await send('GET', '/messages', { token, headers })).data
   const notices = messages.filter(m => m.from === 'system' && m.body.includes(card.id))
   assert.equal(notices.length, 1)
