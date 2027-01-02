@@ -12843,6 +12843,126 @@ test('a later confirmed hardware loss supersedes an earlier quota blocker report
   assert.deepEqual(view.blockerReports.map(report => report.resource), ['HARDWARE'])
 })
 
+async function reportedQuotaLoss(t) {
+  const { f, card, signal, call, ready } = await localDelivery(t)
+  await call('ready', ready)
+  const first = f.current()
+  assert.equal((await call('start', first)).status, 200)
+  signal.quota = 0
+  const work = { evidence: 'First partial', commit: 'abc1234' }
+  const res = await call('result', { receipt: first, status: 'blocked', cause: { type: 'quota' }, ...work })
+  assert.equal(res.status, 200)
+  const report = { attempt: first.attempt, cardId: card.id, ...work, resource: 'QUOTA_EXHAUSTED', verified: false }
+  return { f, card: res.data.card, signal, call, first, report }
+}
+
+test('pool resource handoff drops partial evidence when the card input changes', async t => {
+  const { f, card, signal, call, first, report } = await reportedQuotaLoss(t)
+  const edit = await f.send('PATCH', '/cards/' + card.id, { cookie: f.cookie,
+    headers: { 'x-cohort-id': f.workspaceId, 'x-dispatch-version': '1' },
+    body: { revision: card.revision, description: 'New target' } })
+  assert.equal(edit.status, 200)
+  signal.quota = 1
+  f.reopen()
+  f.grant()
+  const next = f.current()
+  assert.notEqual(next.inputKey, first.inputKey)
+  assert.equal((await call('start', next)).status, 200)
+  const view = (await f.state()).dispatch
+  assert.equal(view.next.action, 'resume')
+  assert.equal(view.resourceReports, undefined)
+  assert.ok(!JSON.stringify(view).includes(report.evidence))
+})
+
+test('pool resource handoff stops at submission and includes only new losses during rework', async t => {
+  const { f, card, signal, call, first, report } = await reportedQuotaLoss(t)
+  signal.quota = 1
+  signal.capabilities = ['execute', 'rework']
+  f.grant()
+  const second = f.current()
+  assert.equal((await f.state()).dispatch.resourceReports, undefined)
+  const started = await call('start', second)
+  assert.equal(started.status, 200)
+  assert.ok(!JSON.stringify(started.data).includes(report.evidence))
+  f.reopen()
+  const resumed = (await f.state()).dispatch
+  assert.equal(resumed.next.action, 'resume')
+  assert.deepEqual(resumed.resourceReports, [report])
+  assert.equal(resumed.attempt.resourceReports, undefined)
+  const other = await f.enroll(f.cookie, 'Independent')
+  f.roster.workers.push(f.ready({ ...f.signal, workerId: other.id, incarnation: fresh(), capabilities: ['review'] }))
+  const submitted = await call('result', { receipt: second, status: 'review', evidence: 'Revised work' })
+  assert.equal(submitted.status, 200)
+  f.grant()
+  const pool = f.host.poolReservations
+  const check = pool.current(f.workspaceId, other.id)
+  assert.equal(check.phase, 'review')
+  const ack = pool.acknowledge(f.workspaceId, other.id, check)
+  const vote = await poolVote(f, submitted.data.card, ack, { verdict: 'changes_requested' }, other)
+  assert.equal(vote.status, 201)
+  f.ready(signal)
+  f.grant()
+  const correction = f.current()
+  assert.equal(correction.phase, 'rework')
+  assert.equal(correction.inputKey, first.inputKey)
+  assert.equal((await call('start', correction)).status, 200)
+  assert.equal((await f.state()).dispatch.resourceReports, undefined)
+  signal.quota = 0
+  const latest = { evidence: 'Rework partial', commit: 'def7890' }
+  const blocked = await call('result', { receipt: correction, status: 'blocked', cause: { type: 'quota' }, ...latest })
+  assert.equal(blocked.status, 200)
+  signal.quota = 1
+  f.reopen()
+  f.ready(signal)
+  f.grant()
+  const third = f.current()
+  assert.equal(third.phase, 'rework')
+  assert.notEqual(third.attempt, correction.attempt)
+  assert.equal((await call('start', third)).status, 200)
+  const view = (await f.state()).dispatch
+  assert.deepEqual(view.resourceReports, [{ attempt: correction.attempt,
+    cardId: card.id, ...latest, resource: 'QUOTA_EXHAUSTED', verified: false }])
+  assert.ok(!JSON.stringify(view).includes(report.evidence))
+})
+
+test('pool resource handoff rolls back a declined hosted start and delivers once on retry', async t => {
+  const { f, first, report } = await reportedQuotaLoss(t)
+  const cloud = f.cloud()
+  f.roster.workers.push(cloud)
+  f.reopen()
+  f.grant()
+  const { db, poolReservations: pool } = f.host
+  const next = pool.current(f.workspaceId, cloud.workerId)
+  assert.equal(next.inputKey, first.inputKey)
+  assert.equal(next.resourceReports, undefined)
+  let context
+  let calls = 0
+  db.exec('BEGIN IMMEDIATE')
+  try {
+    assert.throws(() => pool.start(f.workspaceId, cloud.workerId, next, () => { calls++; return false }))
+    assert.equal(pool.current(f.workspaceId, cloud.workerId).acknowledgedAt, null)
+    assert.equal(db.prepare('SELECT status FROM cards WHERE id=?').get(report.cardId).status, 'ready')
+  } finally {
+    db.exec('ROLLBACK')
+  }
+  assert.equal(calls, 1)
+  assert.equal(pool.current(f.workspaceId, cloud.workerId).acknowledgedAt, null)
+  db.exec('BEGIN IMMEDIATE')
+  try {
+    pool.start(f.workspaceId, cloud.workerId, next, data => { calls++; context = data })
+    pool.start(f.workspaceId, cloud.workerId, next, () => { calls++ })
+    db.exec('COMMIT')
+    assert.equal(calls, 2)
+  } finally {
+    if (db.isTransaction) db.exec('ROLLBACK')
+  }
+  assert.ok(context.attempt.acknowledgedAt)
+  assert.deepEqual(context.resourceReports, [report])
+  assert.equal(context.attempt.resourceReports, undefined)
+  assert.equal(context.card.evidence, '')
+  assert.equal(pool.current(f.workspaceId, cloud.workerId).resourceReports, undefined)
+})
+
 test('pool resource verification checks both providers without returning a working card to the queue', async t => {
   const { f, card, call, signal, ready } = await localDelivery(t)
   signal.hardware = ['gpu']

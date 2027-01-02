@@ -5194,6 +5194,14 @@ export function createApi({ dbPath, origin, basePath, trustProxy = false, client
       attempts.push(row.attempt)
     }
     if (!attempts.length) return
+    const resourceReports = db.prepare(`SELECT a.attempt,a.cardId,r.resource,r.evidence,r."commit"
+      FROM pool_blocker_reports r JOIN pool_attempts a ON a.attempt=r.attempt
+      WHERE a.workspace=? AND a.inputKey=? AND a.attempt IN (SELECT value FROM json_each(?))
+        AND a.outcome='blocked' AND a.releasedAt IS NOT NULL AND r.resource IS NOT NULL
+      ORDER BY a.attempt`).all(workspace, attempt.inputKey, JSON.stringify(attempts))
+    if (attempt.acknowledgedAt !== null && resourceReports.length) {
+      context.resourceReports = resourceReports.map(row => ({ ...row, verified: false }))
+    }
     const reports = decisionReports(workspace, attempts)
     if (!reports.length) return
     const rows = db.prepare(`SELECT * FROM decisions WHERE workspace=? AND card=?
