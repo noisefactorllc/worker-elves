@@ -4681,8 +4681,17 @@ export function createApi({ dbPath, origin, basePath, trustProxy = false, client
     setReadiness(workspace, mode.generation, workerId, incarnation, previous.afterAttempt, { type: 'ready' })
   }
 
-  function poolPass(workspace, generation, board, now) {
-    const snapshot = executorPool.snapshot?.(workspace, generation, now, board.tasks)
+  function poolPass(workspace, generation, board, now, hostedResult = false) {
+    let snapshot
+    try {
+      if (!hostedResult || executorPool?.available(workspace) === true)
+        snapshot = executorPool.snapshot?.(workspace, generation, now, board.tasks)
+    } catch (error) {
+      if (!hostedResult) throw error
+    }
+    // Only a hosted result may rely on the host roster alone during an outage.
+    // A returned snapshot still has to pass all generation and identity checks.
+    if (hostedResult && snapshot == null) snapshot = { generation, workers: [], claims: [], inputs: [] }
     if (!snapshot || snapshot.generation !== generation) return null
     const reservations = reservationActive(workspace)
     const hosted = reservations && cloud?.poolSnapshot?.(workspace, generation, now, board.tasks)
@@ -4999,7 +5008,7 @@ export function createApi({ dbPath, origin, basePath, trustProxy = false, client
     return reservations
   }
 
-  function checkedReservation(workspace, workerId, receipt, now) {
+  function checkedReservation(workspace, workerId, receipt, now, finishing = false) {
     check(db.isTransaction, 409, 'A reservation transaction is required')
     const before = changeCounter.get().value
     const attempt = attemptFor.get(workspace, workerId)
@@ -5008,7 +5017,8 @@ export function createApi({ dbPath, origin, basePath, trustProxy = false, client
       attempt.outcome === null && !localStallDue(attempt, now) &&
       ['workerId','generation','attempt','incarnation','taskKey','cardId','phase','inputKey']
         .every(key => receipt?.[key] === attempt[key])
-    check(valid && executorPool?.reservations === true && executorPool.available(workspace) === true,
+    const hostedResult = finishing && attempt?.role === 'cloud' && attempt.acknowledgedAt !== null
+    check(valid && executorPool?.reservations === true && (hostedResult || executorPool.available(workspace) === true),
       409, 'Reload the current attempt')
     const board = poolBoard(workspace)
     const card = board.cards.get(attempt.cardId)
@@ -5018,7 +5028,7 @@ export function createApi({ dbPath, origin, basePath, trustProxy = false, client
     const current = board.tasks.find(t => t.taskKey === attempt.taskKey && t.inputKey === attempt.inputKey)
     check(card?.assignee === owner && !card.held && node?.inputKey === attempt.inputKey &&
       (started ? card.status === 'working' : current), 409, 'Reload the current attempt')
-    const pass = poolPass(workspace, mode.generation, board, now)
+    const pass = poolPass(workspace, mode.generation, board, now, hostedResult)
     const worker = pass?.workers.find(w => w.workerId === workerId && w.incarnation === attempt.incarnation)
     check(worker?.version === 1 && ['member','cloud'].includes(worker.role) &&
       pass.workers.filter(w => w.workerId === workerId).length === 1 &&
@@ -5068,7 +5078,7 @@ export function createApi({ dbPath, origin, basePath, trustProxy = false, client
 
   function finishReservation(workspace, workerId, receipt, writeResult) {
     const now = Date.now()
-    const { attempt, card } = checkedReservation(workspace, workerId, receipt, now)
+    const { attempt, card } = checkedReservation(workspace, workerId, receipt, now, true)
     check(attempt.acknowledgedAt !== null && attempt.outcome === null, 409, 'Reload the current attempt')
     const writable = db.prepare('UPDATE pool_attempts SET writing=1 WHERE attempt=? AND writing=0 AND releasedAt IS NULL')
     check(writable.run(attempt.attempt).changes === 1, 409, 'Reload the current attempt')

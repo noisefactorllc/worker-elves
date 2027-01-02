@@ -13274,6 +13274,48 @@ test('pool reservations join the slot lease and result to their caller transacti
   assert.ok(db.prepare('SELECT 1 FROM card_authors WHERE card=? AND actor=?').get(card.id, worker.workerId))
 })
 
+for (const failure of ['unavailable', 'throwing']) {
+  test('pool reservations accept a live hosted result when dispatch is ' + failure, async t => {
+    const f = await reservationFixture(t)
+    const { workspaceId, roster, host } = f
+    const worker = f.cloud()
+    const { workerId } = worker
+    const { db, poolReservations: pool } = host
+    const card = await f.create('Work', { assignee: 'cloud' })
+    await f.mode('Executor Pool', 0)
+    const snapshot = { generation: 1, workers: [worker], claims: [], inputs: [] }
+    roster.hosted = () => snapshot
+    const [receipt] = f.grant().reservations
+    roster.available = false
+    assert.throws(() => pool.acknowledge(workspaceId, workerId, receipt), /current attempt/)
+    roster.available = true
+    pool.acknowledge(workspaceId, workerId, receipt)
+    const finish = callback => pool.finish(workspaceId, workerId, receipt, callback)
+    db.exec('BEGIN IMMEDIATE')
+    roster.workers.push(worker)
+    assert.throws(() => finish(assert.fail), /current attempt/)
+    roster.workers.length = 0
+    if (failure === 'unavailable') roster.available = false
+    else roster.onSnapshot = () => { throw Error('offline') }
+    for (const invalid of [undefined, { generation: 2 }, { workers: [] }, { workers: [worker, worker] },
+      { workers: [{ ...worker, incarnation: fresh() }] }, { workers: [{ ...worker, workspace: fresh() }] }]) {
+      roster.hosted = () => invalid && { ...snapshot, ...invalid }
+      assert.throws(() => finish(assert.fail), /current attempt/)
+    }
+    roster.hosted = () => snapshot
+    assert.equal(pool.current(workspaceId, workerId).attempt, receipt.attempt)
+    const result = finish(({ transition }) => {
+      transition({ status: 'review', evidence: 'Verified' })
+      return { outcome: 'submitted' }
+    })
+    assert.equal(result.outcome, 'submitted')
+    assert.throws(() => finish(assert.fail), /current attempt/)
+    db.exec('COMMIT')
+    assert.equal(db.prepare('SELECT evidence FROM cards WHERE id=?').get(card.id).evidence, 'Verified')
+    assert.equal(pool.current(workspaceId, workerId), null)
+  })
+}
+
 test('pool reservations refuse stale host snapshots and undo rejected assignments', async t => {
   const f = await reservationFixture(t)
   const worker = f.cloud()
