@@ -279,6 +279,18 @@ test('pool matching can free a specialist by placing the new task on a different
   assert.deepEqual(match(tasks.toReversed(), workers.toReversed()), result)
 })
 
+test('pool matching reaches a distant free worker through a dense specialist chain', () => {
+  const { work, member, match } = matchingFixture()
+  const tasks = Array.from({ length: 10 }, (_, i) => work('T' + i, i, { hardware: 'h' + i }))
+  const workers = tasks.map((_, w) => member('W' + w, w, {
+    hardware: tasks.filter((_, t) => t < 6 ? w <= 6 : t === 6 ? w <= 7 :
+      t === 9 ? w === 0 : w === t || w === t + 1).map(t => t.hardware),
+  }))
+  const result = match(tasks, workers)
+  assert.deepEqual(result.pairs.map(p => p.workerId), ['W6','W1','W2','W3','W4','W5','W7','W8','W9','W0'])
+  assert.deepEqual(match(tasks.toReversed(), workers.toReversed()), result)
+})
+
 test('pool matching bounds a saturated host search and continues on an independent host', () => {
   const { work, member } = matchingFixture()
   const tasks = Array.from({ length: 9 }, (_, i) => work('T' + i, i, { hardware: 'a' }))

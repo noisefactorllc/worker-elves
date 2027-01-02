@@ -429,6 +429,7 @@ export function matchPoolTasks({ tasks, workers, claims, now, evaluate }) {
   }
 
   const index = new Map(roster.map((worker, i) => [worker, i]))
+  let alternativesLeft = roster.length ** 2
   // Even ignoring skills, adding k workers to a host requires k slots
   // whose limits all allow the resulting occupancy.
   function hostCapacity(workspace) {
@@ -463,19 +464,28 @@ export function matchPoolTasks({ tasks, workers, claims, now, evaluate }) {
     }
     if (!eligible.length) return exclusion?.reason ?? 'NO_WORKERS'
     choices.set(task, eligible)
-    // A slot can become usable after a different earlier placement.
-    // Keep the number of distinct proposals bounded by the roster squared.
+    // Search each displacement before alternate placements can crowd out
+    // a longer chain. All tasks share the budget for alternate paths.
     const order = [...selected.keys(), task]
     const paths = [{ item: task, proposal: selected, moved: new Set() }]
-    const visited = new Set()
+    const alternatives = []
+    const visited = new Map()
+    const proposals = new Set()
     let reason = 'OCCUPIED'
-    for (const { item, proposal, moved } of paths) {
+    let nextPath = 0, nextAlternative = 0
+    while (nextPath < paths.length || (alternativesLeft && nextAlternative < alternatives.length)) {
+      const primary = nextPath < paths.length
+      if (!primary) alternativesLeft--
+      const { item, proposal, moved } = primary ? paths[nextPath++] : alternatives[nextAlternative++]
       const fixed = claims.filter(c => c.workspace === task.workspace)
       for (const placed of moved) fixed.push(proposal.get(placed))
       const owners = new Map([...proposal].map(([other, slot]) => [slot, other]))
       for (const worker of choices.get(item)) {
         function displace(other) {
-          if (moved.has(other) || visited.size >= roster.length ** 2) return
+          if (moved.has(other)) return
+          if (!visited.has(other)) visited.set(other, new Set())
+          const repeat = visited.get(other).has(worker)
+          if (repeat && alternatives.length - nextAlternative >= alternativesLeft) return
           // A placement fixed on this path cannot move again. Discard an
           // impossible move before it hides a valid path to the same slot.
           if (atCapacity(fixed, 'host', worker.host, 'hostLimit', worker.hostLimit)) return
@@ -483,9 +493,11 @@ export function matchPoolTasks({ tasks, workers, claims, now, evaluate }) {
           next.delete(other)
           next.set(item, worker)
           const key = order.map(t => index.get(next.get(t))).join(',')
-          if (visited.has(key)) return
-          visited.add(key)
-          paths.push({ item: other, proposal: next, moved: new Set(moved).add(item) })
+          if (proposals.has(key)) return
+          proposals.add(key)
+          visited.get(other).add(worker)
+          const queue = repeat ? alternatives : paths
+          queue.push({ item: other, proposal: next, moved: new Set(moved).add(item) })
         }
         const owner = owners.get(worker)
         if (owner) {
