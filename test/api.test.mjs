@@ -14038,6 +14038,68 @@ test('pool reservations refuse stale host snapshots and undo rejected assignment
   assert.throws(() => db.prepare("UPDATE cards SET assignee='' WHERE id=?").run(card.id), /reservation/i)
 })
 
+test('pool reservations honor the later retry on each input across restart and acknowledgement', async t => {
+  t.mock.timers.enable({ apis: ['Date'], now: Date.now() })
+  const f = await reservationFixture(t)
+  const card = await f.create('Deferred work')
+  await f.mode('Executor Pool', 0)
+  f.roster.workers.push(f.ready(f.signal))
+  const { inputKey } = f.host.poolTasks(f.workspaceId).find(task => task.cardId === card.id)
+  const now = Date.now()
+  const hosted = { inputKey, retryAt: now + 90000 }
+  f.roster.hosted = () => ({ generation: 1, workers: [], claims: [], inputs: [hosted] })
+  f.roster.requirements = { retryAt: 0 }
+  f.reopen()
+  assert.equal(f.current(), null)
+  const other = await f.create('Other work')
+  const receipt = f.current() ?? f.grant().reservations[0]
+  assert.equal(receipt.cardId, other.id)
+  const pool = f.host.poolReservations
+  const start = claim => pool.acknowledge(f.workspaceId, f.member.id, claim)
+  assert.ok(start(receipt).acknowledgedAt)
+  f.host.db.exec('BEGIN IMMEDIATE')
+  pool.finish(f.workspaceId, f.member.id, receipt, ({ transition }) => {
+    transition({ status: 'done', evidence: 'Completed' })
+    return { outcome: 'submitted' }
+  })
+  f.host.db.exec('COMMIT')
+  const gate = () => f.host.poolEligibility(f.workspaceId, card.id, f.member.id)
+  f.roster.requirements.retryAt = now + 30000
+  assert.deepEqual(gate(), { state: 'unavailable', reason: 'RETRY_PENDING', wakeAt: now + 90000 })
+  t.mock.timers.tick(89999)
+  assert.deepEqual(f.grant().reservations, [])
+  t.mock.timers.tick(1)
+  const [next] = f.grant().reservations
+  assert.equal(next.cardId, card.id)
+  hosted.retryAt = Date.now() + 1000
+  assert.throws(() => start(next), /current attempt/)
+  f.roster.requirements.retryAt = Date.now() + 2000
+  t.mock.timers.tick(1000)
+  assert.throws(() => start(next), /current attempt/)
+  assert.equal(f.current().acknowledgedAt, null)
+  t.mock.timers.tick(1000)
+  assert.ok(start(next).acknowledgedAt)
+})
+
+test('pool reservations recheck a later hosted retry before a direct start', async t => {
+  const { f, signal, call, ready } = await localDelivery(t)
+  signal.directStartRequired = true
+  assert.equal((await call('ready', ready)).status, 200)
+  const { action, reason, ...offer } = (await f.state()).dispatch.next
+  assert.equal(action, 'direct')
+  const direct = { ...offer, generation: ready.generation }
+  const input = { inputKey: offer.inputKey, retryAt: Date.now() + 2000 }
+  f.roster.hosted = () => ({ generation: 1, workers: [], claims: [], inputs: [input] })
+  f.roster.requirements = { retryAt: Date.now() + 1000 }
+  t.mock.timers.tick(1000)
+  assert.equal((await call('direct', direct)).status, 409)
+  assert.equal(f.current(), null)
+  assert.equal((await f.state()).dispatch.next.action, 'watch')
+  t.mock.timers.tick(1000)
+  assert.equal((await call('direct', direct)).status, 200)
+  assert.ok(f.current().acknowledgedAt)
+})
+
 test('pool reservations preserve source requirements and isolate a refused pair', async t => {
   const f = await reservationFixture(t)
   const hosted = f.cloud()

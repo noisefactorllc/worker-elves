@@ -4772,7 +4772,9 @@ export function createApi({ dbPath, origin, basePath, trustProxy = false, client
         original[field] && input[field] && original[field] !== input[field])) return null
       const merged = { ...input }
       for (const [key, value] of Object.entries(original ?? {})) {
-        if (value != null && value !== '') merged[key] = value
+        if (value == null || value === '') continue
+        // Both providers must clear the retry gate for this input.
+        merged[key] = key === 'retryAt' ? Math.max(value, input.retryAt ?? 0) : value
       }
       inputs.set(input.inputKey, merged)
     }
