@@ -12259,12 +12259,20 @@ test('pool reconciliation preserves ready order, rotates free sessions and repla
   const initial = reconcile()
   assert.equal(calls.length, 4)
   assert.deepEqual(order(initial), [[a, 'execute', first.workerId], [b, 'execute', later.workerId]])
+  const message = await send('POST', '/messages', { ...lead, body: { to: first.workerId, body: 'Checking dates' } })
+  assert.equal(message.status, 201)
+  assert.equal(calls.length, 4)
+  assert.equal((await send('PATCH', '/cards/' + a, { ...lead,
+    body: { revision: 1, description: 'Clarified criteria' } })).status, 200)
+  const edited = reconcile()
+  assert.notEqual(edited.pairs[0].inputKey, initial.pairs[0].inputKey)
+  assert.deepEqual(order(edited), order(initial))
   snapshot.workers.reverse()
   reopen()
-  assert.equal(calls.length, 5)
-  assert.deepEqual(reconcile(), initial)
+  assert.equal(calls.length, 7)
+  assert.deepEqual(reconcile(), edited)
   assert.ok(calls.every(c => c.id === workspaceId && c.generation === 1 && Number.isSafeInteger(c.now)))
-  snapshot.claims = [{ ...initial.pairs[0], workspace: workspaceId }]
+  snapshot.claims = [{ ...edited.pairs[0], workspace: workspaceId }]
   const occupied = reconcile()
   assert.deepEqual(order(occupied), [[b, 'execute', later.workerId]])
   assert.equal(occupied.skipped[0].reason, 'TASK_CLAIMED')
@@ -12278,7 +12286,7 @@ test('pool reconciliation preserves ready order, rotates free sessions and repla
   later.paused = true
   assert.deepEqual(order(reconcile()), [[a, 'execute', first.workerId]])
   later.paused = false
-  assert.deepEqual(reconcile(), initial)
+  assert.deepEqual(reconcile(), edited)
   first.incarnation = fresh()
   assert.deepEqual(order(reconcile()), order(rotated))
   const card = (await send('GET', '/cards/' + a, lead)).data
@@ -12293,6 +12301,63 @@ test('pool reconciliation preserves ready order, rotates free sessions and repla
   assert.equal((await mode('Ad Hoc', 1)).status, 200)
   assert.equal(reconcile(), null)
   assert.equal(host.db.prepare('SELECT count(*) AS n FROM pool_order WHERE workspace=?').get(workspaceId).n, 0)
+})
+
+test('pool reconciliation isolates provider faults across writes, startup and monitor retries', async t => {
+  t.mock.timers.enable({ apis: ['Date', 'setTimeout'], now: Date.now() })
+  let host, failing
+  const calls = []
+  const { workspace, send, enroll, reopen } = await setup(t, {
+    cloudFactory(ctx) { host = ctx },
+    executorPool: { available: () => true, snapshot(id, generation) {
+      calls.push(id)
+      if (id === failing) throw new Error('private provider detail')
+      return { generation, inputs: [], workers: [], claims: [] }
+    } },
+  })
+  async function team() {
+    const cookie = await workspace()
+    const lead = await enroll(cookie, 'Lead', 'coordinator')
+    const { workspaceId } = (await send('GET', '/state', { cookie })).data
+    const headers = { 'x-dispatch-version': '1', 'x-cohort-id': workspaceId }
+    const body = { workspaceId, mode: 'Executor Pool', generation: 0, requestId: fresh() }
+    assert.equal((await send('PATCH', '/workspace', { cookie, headers, body })).status, 200)
+    return { id: workspaceId, lead }
+  }
+  const a = await team(), b = await team()
+  failing = a.id
+  const count = id => host.db.prepare('SELECT count(*) AS n FROM pool_order WHERE workspace=?').get(id).n
+  const ticks = () => host.db.prepare('SELECT count(*) AS n FROM idle_monitor_ticks').get().n
+  for (const { lead } of [a, b]) {
+    const write = await send('POST', '/cards', { ...lead, body: { title: 'New work' } })
+    assert.equal(write.status, 201)
+  }
+  assert.equal(count(a.id), 0)
+  assert.equal(count(b.id), 1)
+  calls.length = 0
+  reopen()
+  const both = [a.id, b.id].sort()
+  assert.deepEqual(calls.sort(), both)
+  const start = ticks()
+  calls.length = 0
+  t.mock.timers.tick(60000)
+  assert.deepEqual(calls.sort(), both)
+  assert.equal(ticks(), start + 1)
+  assert.equal(count(a.id), 0)
+  assert.equal(count(b.id), 1)
+  const events = () => host.db.prepare("SELECT workspace,detail FROM idle_monitor_events WHERE kind='pool_reconcile_failed'").all()
+  assert.equal(events().length, 3)
+  assert.ok(events().every(e => e.workspace === a.id && e.detail === 'Retry on next pass'))
+  failing = null
+  t.mock.timers.tick(60000)
+  assert.equal(ticks(), start + 2)
+  assert.equal(count(a.id), 1)
+  assert.equal(events().length, 3)
+  failing = b.id
+  assert.equal(host.reconcilePool(b.id), null)
+  assert.equal(host.db.isTransaction, false)
+  assert.equal(events().at(-1).workspace, b.id)
+  assert.equal(count(b.id), 1)
 })
 
 test('pool reconciliation recovers a missed cloud availability event on the existing monitor', async t => {

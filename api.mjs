@@ -953,13 +953,13 @@ function loadCardReviews(db, workspace, card, extraAuthors) {
   return { authors, ...evaluateReviews(card, authors, rows, members) }
 }
 
-function attachReviews(db, workspace, cards) {
+function attachReviews(db, workspace, cards, authorsByCard) {
   if (!cards.length) return cards
   const hasGated = cards.some(c => c.reviewRequired)
   const hasReviews = !!db.prepare('SELECT 1 FROM card_reviews WHERE workspace=? LIMIT 1').get(workspace)
-  if (!hasGated && !hasReviews) return cards
+  if (!hasGated && !hasReviews && !authorsByCard) return cards
   const ids = JSON.stringify(cards.map(c => c.id))
-  const authorsByCard = new Map()
+  authorsByCard ??= new Map()
   for (const row of db.prepare('SELECT card, actor FROM card_authors WHERE card IN (SELECT value FROM json_each(?))').all(ids)) {
     let set = authorsByCard.get(row.card)
     if (!set) authorsByCard.set(row.card, set = new Set())
@@ -2098,15 +2098,16 @@ export function orderedPoolTasks(graph) {
   return graph.tasks.toSorted((a,b) => a.cardId < b.cardId ? -1 : a.cardId > b.cardId ? 1 : 0)
 }
 
-function readPoolGraph(db, workspace, previous, roots = null) {
+function readPoolGraph(db, workspace, previous, roots = null, facts) {
   // Follow the active board into completed history, including prerequisites beyond its first page.
   const rows = db.prepare(`WITH RECURSIVE needed(id) AS (
     SELECT id FROM cards WHERE workspace=? AND status<>'done' AND ? IS NULL
     UNION SELECT value FROM json_each(?)
     UNION SELECT d.value FROM needed n JOIN cards p ON p.id=n.id, json_each(p.dependsOn) d WHERE p.workspace=?
-  ) SELECT c.*, h.card IS NOT NULL AS held FROM (
+  ) SELECT c.*, h.card IS NOT NULL AS held, oa.card IS NOT NULL AS ownerAssigned FROM (
     ${cardSelect} WHERE c.workspace=? AND c.id IN (SELECT id FROM needed)
-  ) c LEFT JOIN card_holds h ON h.card=c.id`).all(workspace, roots === null ? null : 1, JSON.stringify(roots ?? []), workspace, workspace)
+  ) c LEFT JOIN card_holds h ON h.card=c.id
+    LEFT JOIN card_owner_assigned oa ON oa.card=c.id`).all(workspace, roots === null ? null : 1, JSON.stringify(roots ?? []), workspace, workspace)
   const source = cardSourceLookup(db)
   const branch = db.prepare("SELECT 1 FROM sqlite_master WHERE type='table' AND name='card_branches'").get()
     ? db.prepare('SELECT branch FROM card_branches WHERE card=?') : null
@@ -2116,9 +2117,10 @@ function readPoolGraph(db, workspace, previous, roots = null) {
     if (source) card.repository = source(card.id)
     if (branch) card.branch = branch.get(card.id)?.branch
     if (card.status === 'done' && !card.finishedAt) card.finishedAt = done.get(card.id)?.at
+    facts?.cards.set(card.id, card)
     return card
   })
-  return projectPoolGraph(workspace, attachReviews(db, workspace, cards), previous)
+  return projectPoolGraph(workspace, attachReviews(db, workspace, cards, facts?.authors), previous)
 }
 
 function sameReviewScope(rowProg, rowRepo, targetProg, targetRepo) {
@@ -4456,17 +4458,17 @@ export function createApi({ dbPath, origin, basePath, trustProxy = false, client
     const mode = currentDispatch(db, workspace)
     if (mode.mode !== 'Executor Pool') return null
     const now = Date.now()
-    const tasks = poolTasks(workspace)
-    const current = tasks.find(t => t.cardId === cardId)
+    const board = poolBoard(workspace)
+    const current = board.tasks.find(t => t.cardId === cardId)
     if (!current) return { state: 'unavailable', reason: 'NOT_RUNNABLE', wakeAt: null }
-    const pass = poolPass(workspace, mode.generation, tasks, now)
+    const pass = poolPass(workspace, mode.generation, board, now)
     if (!pass) return { state: 'unavailable', reason: 'STALE', wakeAt: null }
     const worker = pass.workers.find(w => w.workerId === workerId)
     return pass.evaluate(pass.prepare(current), worker, pass.claims, now, direct)
   }
 
-  function poolPass(workspace, generation, tasks, now) {
-    const snapshot = executorPool.snapshot?.(workspace, generation, now, tasks)
+  function poolPass(workspace, generation, board, now) {
+    const snapshot = executorPool.snapshot?.(workspace, generation, now, board.tasks)
     if (!snapshot || snapshot.generation !== generation) return null
     const inputs = new Map(snapshot.inputs.map(input => [input.inputKey, input]))
     const claims = snapshot.claims.filter(c => c.workspace === workspace)
@@ -4477,7 +4479,6 @@ export function createApi({ dbPath, origin, basePath, trustProxy = false, client
       .all(workspace).map(m => [m.id, m]))
     const working = new Set(db.prepare("SELECT assignee FROM cards WHERE workspace=? AND status='working'")
       .all(workspace).map(c => c.assignee))
-    const sourceOf = cardSourceLookup(db)
     const scope = db.prepare(`SELECT c.id,cp.name AS program FROM cards c
       LEFT JOIN card_programs cp ON cp.card=c.id
       WHERE c.workspace=? AND c.status='ready' AND c.assignee=? AND ${readyEligible}
@@ -4493,16 +4494,13 @@ export function createApi({ dbPath, origin, basePath, trustProxy = false, client
         busy: working.has(id) || duties.blockedWork.has(id), target: remote ? null : scope.get(workspace, id),
         draining: draining || Boolean(rotation(id)), contactUntil: remote || active.has(id) ? signal.contactUntil : 0 })
     }
-    const read = db.prepare(`${cardSelect} WHERE c.workspace=? AND c.id=?`)
-    const hold = db.prepare('SELECT 1 FROM card_holds WHERE card=?')
-    const assigned = db.prepare('SELECT 1 FROM card_owner_assigned WHERE card=?')
     function prepare(current) {
       const { cardId } = current
-      const card = readCard(read.get(workspace, cardId))
+      const card = board.cards.get(cardId)
       const input = inputs.get(current.inputKey)
       const { repository = '', branch = '', operation = '' } = input ?? {}
-      const { authors } = loadCardReviews(db, workspace, card)
-      return { ...current, input, workspace, held: Boolean(hold.get(cardId)), ownerAssigned: Boolean(assigned.get(cardId)),
+      const authors = board.authors.get(cardId) ?? new Set()
+      return { ...current, input, workspace, held: Boolean(card.held), ownerAssigned: Boolean(card.ownerAssigned),
         generation, runnable: true, repository, branch, operation, authors, kind: card.kind || input?.kind,
         assignee: card.assignee, reviewRequired: card.reviewRequired, hardware: input?.hardware,
         sourceVersion: input?.sourceVersion, repoLimit: input?.repoLimit, retryAt: input?.retryAt, takenBack: input?.takenBack,
@@ -4527,8 +4525,8 @@ export function createApi({ dbPath, origin, basePath, trustProxy = false, client
               operation: action === 'delivery' ? operation : '', repository, branch })
           }
         }
-        const matching = !target || sameReviewScope(card.program || '', sourceOf?.(cardId) || '',
-          target.program || '', sourceOf?.(target.id) || '')
+        const matching = !target || sameReviewScope(card.program || '', card.repository || '',
+          target.program || '', board.cards.get(target.id)?.repository || '')
         const canReview = worker.canReview !== false && (remote || memberReview || (namedReviewer ? id === card.assignee :
           matching && (phase !== 'review' || sameHostScope(ownerHost, host))))
         return { ...worker, busy, canReview, hosted, memberReview }
@@ -4569,11 +4567,22 @@ export function createApi({ dbPath, origin, basePath, trustProxy = false, client
   }
 
   function reconcilePool(workspace, now = Date.now()) {
-    if (executorPool?.available(workspace) !== true) return null
+    if (!executorPool) return null
     const standalone = !db.isTransaction
     if (standalone) db.exec('BEGIN IMMEDIATE')
     try {
-      const result = matchWorkspace(workspace, now)
+      // Undo only the failed pass. Keep the board edit, other workshops and
+      // the monitor tick. Provider exceptions can contain private content.
+      db.exec('SAVEPOINT pool_pass')
+      let result = null
+      try {
+        result = matchWorkspace(workspace, now)
+      } catch {
+        db.exec('ROLLBACK TO pool_pass')
+        poolGraphs.delete(workspace)
+        idleLog.run(now, workspace, '', 'pool_reconcile_failed', null, 'Retry on next pass')
+      }
+      db.exec('RELEASE pool_pass')
       if (standalone) db.exec('COMMIT')
       return result
     } catch (error) {
@@ -4583,17 +4592,20 @@ export function createApi({ dbPath, origin, basePath, trustProxy = false, client
   }
   function matchWorkspace(workspace, now) {
     const { mode, generation } = currentDispatch(db, workspace)
-    if (mode !== 'Executor Pool') return null
-    const current = poolTasks(workspace)
-    const ready = poolOrder(workspace, generation, 'task', new Set(current.map(t => t.taskKey)))
-    const pass = poolPass(workspace, generation, current, now)
+    if (mode !== 'Executor Pool' || executorPool.available(workspace) !== true) return null
+    const board = poolBoard(workspace)
+    const current = board.tasks
+    // A criteria edit replaces the input but keeps the waiting phase's turn.
+    const turn = t => JSON.stringify([t.cardId, t.phase])
+    const ready = poolOrder(workspace, generation, 'task', new Set(current.map(turn)))
+    const pass = poolPass(workspace, generation, board, now)
     if (!pass) return null
     const { workers, claims, prepare, evaluate } = pass
     const key = w => JSON.stringify([w.workerId, w.incarnation])
     const free = workers.filter(w => poolWorkerFree({ workspace, generation }, w, workers, claims, now))
     const order = poolOrder(workspace, generation, 'worker', new Set(free.map(key).sort()))
     for (const worker of free) worker.freeSequence = order.get(key(worker))
-    const tasks = current.map(task => ({ ...prepare(task), readySequence: ready.get(task.taskKey) }))
+    const tasks = current.map(task => ({ ...prepare(task), readySequence: ready.get(turn(task)) }))
     return matchPoolTasks({ tasks, workers: free, claims, now, evaluate })
   }
   function alertPendingWork(workspace, now, counts, runtime, coordinator, log) {
@@ -5390,6 +5402,13 @@ export function createApi({ dbPath, origin, basePath, trustProxy = false, client
     },
   }
   const poolGraphs = new Map()
+  function poolBoard(workspace) {
+    // Reuse the graph's card and author reads only within this transaction.
+    const facts = { cards: new Map(), authors: new Map() }
+    const graph = readPoolGraph(db, workspace, poolGraphs.get(workspace), null, facts)
+    poolGraphs.set(workspace, graph)
+    return { ...facts, tasks: orderedPoolTasks(graph) }
+  }
   function poolTasks(workspace) {
     // Host calls from outside a write transaction still need one snapshot for cards and reviews.
     const standalone = !db.isTransaction
@@ -5399,9 +5418,7 @@ export function createApi({ dbPath, origin, basePath, trustProxy = false, client
         poolGraphs.delete(workspace)
         return []
       }
-      const graph = readPoolGraph(db, workspace, poolGraphs.get(workspace))
-      poolGraphs.set(workspace, graph)
-      return orderedPoolTasks(graph)
+      return poolBoard(workspace).tasks
     } finally {
       if (standalone) db.exec('ROLLBACK')
     }
@@ -7647,7 +7664,7 @@ export function createApi({ dbPath, origin, basePath, trustProxy = false, client
         db.exec(method === 'GET' ? 'BEGIN' : 'BEGIN IMMEDIATE')
         pendingWakes = wakes
         result = route({ req, path, url, ip, input, bearer, owners, reply })
-        if (executorPool && method !== 'GET') {
+        if (executorPool && method !== 'GET' && path !== '/messages' && path !== '/channel/messages') {
           for (const ws of wakes) if (ws !== reply.deletedWorkspace) reconcilePool(ws)
         }
         if (bearer) delete reply.cookie
