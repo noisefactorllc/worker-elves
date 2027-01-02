@@ -285,20 +285,15 @@ const occupied = (reason, at) => poolResult('occupied', reason, at)
 
 // Count pending reservations until the server releases them. Passing a deadline
 // alone cannot prove that a previous writer has stopped.
-function slotAvailability(task, slot, slots, claims, now, direct) {
+function sessionExclusion(task, slot, slots) {
   if (task.workspace !== slot.workspace) return incompatible('WORKSPACE')
   if (!['member', 'cloud'].includes(slot.role)) return incompatible('ROLE')
   if (slot.version !== 1 || slot.generation !== task.generation) return incompatible('PROTOCOL')
   if (!slot.incarnation || !slot.workerId || slots.filter(other => other.workspace === task.workspace &&
       other.workerId === slot.workerId).length !== 1) return unavailable('SESSION')
-  if (!slot.capabilities?.includes(task.phase)) return incompatible('CAPABILITY')
-  if (task.hardware && !slot.hardware?.includes(task.hardware)) return incompatible('HARDWARE')
-  if (task.sourceVersion && !slot.sourceVersions?.includes(task.sourceVersion)) return incompatible('SOURCE_VERSION')
-  if (task.repository && !slot.sources?.some(s => s.repository === task.repository &&
-      s.branch === task.branch)) return incompatible('UNSUPPORTED_SOURCE')
-  if (task.phase === 'delivery' && (!task.repository || !task.branch || !task.operation ||
-      !slot.authority?.some(a => a.repository === task.repository && a.branch === task.branch &&
-        a.operation === task.operation))) return incompatible('MISSING_AUTHORITY')
+}
+
+function workerExclusion(slot, claims, now, direct) {
   if (slot.draining || slot.paused) return unavailable(slot.draining ? 'DRAINED' : 'PAUSED')
   if (!Number.isSafeInteger(slot.contactUntil) || slot.contactUntil <= now) return unavailable('STALE')
   if (slot.busy || claims.some(c => c.workerId === slot.workerId)) return occupied('OCCUPIED')
@@ -307,10 +302,35 @@ function slotAvailability(task, slot, slots, claims, now, direct) {
   if (slot.hostLimit != null && (!slot.host || claims.filter(c => c.host === slot.host).length >= slot.hostLimit)) {
     return occupied('HOST_LIMIT')
   }
+}
+
+function quotaExclusion(slot, now) {
+  if (slot.budget <= 0 || slot.quota <= 0) return unavailable('QUOTA_EXHAUSTED', slot.refillAt > now ? slot.refillAt : null)
+}
+
+// A free worker keeps its place even when no current task fits its capabilities.
+export function poolWorkerFree(scope, slot, slots, claims, now) {
+  return !sessionExclusion(scope, slot, slots) && !workerExclusion(slot, claims, now, false) && !quotaExclusion(slot, now)
+}
+
+function slotAvailability(task, slot, slots, claims, now, direct) {
+  const session = sessionExclusion(task, slot, slots)
+  if (session) return session
+  if (!slot.capabilities?.includes(task.phase)) return incompatible('CAPABILITY')
+  if (task.hardware && !slot.hardware?.includes(task.hardware)) return incompatible('HARDWARE')
+  if (task.sourceVersion && !slot.sourceVersions?.includes(task.sourceVersion)) return incompatible('SOURCE_VERSION')
+  if (task.repository && !slot.sources?.some(s => s.repository === task.repository &&
+      s.branch === task.branch)) return incompatible('UNSUPPORTED_SOURCE')
+  if (task.phase === 'delivery' && (!task.repository || !task.branch || !task.operation ||
+      !slot.authority?.some(a => a.repository === task.repository && a.branch === task.branch &&
+        a.operation === task.operation))) return incompatible('MISSING_AUTHORITY')
+  const worker = workerExclusion(slot, claims, now, direct)
+  if (worker) return worker
   if (task.repoLimit != null && claims.filter(c => c.repository === task.repository).length >= task.repoLimit) {
     return occupied('REPOSITORY_LIMIT')
   }
-  if (slot.budget <= 0 || slot.quota <= 0) return unavailable('QUOTA_EXHAUSTED', slot.refillAt > now ? slot.refillAt : null)
+  const quota = quotaExclusion(slot, now)
+  if (quota) return quota
   if (slot.role === 'cloud' || (slot.memberReview && task.phase === 'review')) {
     const result = slot.hosted?.[task.phase]
     if (!result || !['free', 'occupied', 'incompatible', 'unavailable'].includes(result.state)) return unavailable('UNAVAILABLE')
@@ -385,7 +405,7 @@ export function matchPoolTasks({ tasks, workers, claims, now, evaluate }) {
   const choices = new Map()
   const selectedKeys = new Set()
   const skipped = []
-  let selected = new Map()
+  const selected = new Map()
 
   // Check every participant against the other proposed starts. A later
   // candidate can share a host or repository with a stricter earlier one.
@@ -413,37 +433,42 @@ export function matchPoolTasks({ tasks, workers, claims, now, evaluate }) {
     }
     if (!eligible.length) return exclusion?.reason ?? 'NO_WORKERS'
     choices.set(task, eligible)
-    const owners = new Map([...selected].map(([item, worker]) => [worker.workerId, item]))
-    // Breadth first, so a free slot wins over moving an earlier pair. Each
-    // selected task enters the search at most once, even on a dense board.
-    const paths = new Map([[task, null]])
-    const full = new Set()
+    // Try a free slot first. A host conflict can disappear after moving a
+    // stricter occupant, so visit each displacement by the slot that caused it.
+    const paths = [{ item: task, proposal: selected, moved: new Set() }]
+    const visited = new Map()
     let reason = 'OCCUPIED'
-    for (const item of paths.keys()) {
+    for (const { item, proposal, moved } of paths) {
+      const owners = new Map([...proposal].map(([other, slot]) => [slot, other]))
       for (const worker of choices.get(item)) {
-        const owner = owners.get(worker.workerId)
+        function displace(other) {
+          if (moved.has(other)) return
+          if (!visited.has(other)) visited.set(other, new Set())
+          if (visited.get(other).has(worker)) return
+          visited.get(other).add(worker)
+          const next = new Map(proposal)
+          next.delete(other)
+          next.set(item, worker)
+          paths.push({ item: other, proposal: next, moved: new Set(moved).add(item) })
+        }
+        const owner = owners.get(worker)
         if (owner) {
-          if (!paths.has(owner)) paths.set(owner, { item, worker })
+          displace(owner)
           continue
         }
-        if (full.has(worker)) continue
-        const proposal = new Map(selected)
-        for (let edge = { item, worker }; edge; edge = paths.get(edge.item)) {
-          proposal.set(edge.item, edge.worker)
-        }
-        const blocked = conflict(proposal)
+        const candidate = new Map(proposal).set(item, worker)
+        const blocked = conflict(candidate)
         if (!blocked) {
-          selected = proposal
+          // Keep the original task order even when the chosen slot changes.
+          selected.set(task, worker)
+          for (const [other, slot] of candidate) selected.set(other, slot)
           selectedKeys.add(task.taskKey)
           return
         }
         // Moving a task between workers cannot change its repository.
         if (blocked === 'REPOSITORY_LIMIT') return blocked
         if (blocked === 'HOST_LIMIT') {
-          full.add(worker)
-          for (const [other, slot] of selected) {
-            if (slot.host === worker.host && !paths.has(other)) paths.set(other, { item, worker })
-          }
+          for (const [other, slot] of proposal) if (slot.host === worker.host) displace(other)
         }
         reason = blocked
       }

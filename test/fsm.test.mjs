@@ -228,6 +228,19 @@ test('pool matching moves a host neighbor when needed and honors repository and 
   assert.deepEqual(match(tasks.toReversed(), workers.toReversed(), claims.toReversed()), result)
 })
 
+test('pool matching can replace a stricter host occupant without consuming the only specialist', () => {
+  const { work, member, match } = matchingFixture()
+  const workers = [
+    member('a', 1, { hostLimit: 1, hardware: ['general'] }),
+    member('b', 2, { hostLimit: 2, hardware: ['general', 'special'] }),
+    member('c', 3, { hostLimit: 2, hardware: ['special'] }),
+  ]
+  const tasks = [work('one', 1, { hardware: 'general' }), work('two', 2, { hardware: 'special' })]
+  const result = match(tasks, workers)
+  assert.deepEqual(result.pairs.map(p => p.workerId), ['b', 'c'])
+  assert.deepEqual(match(tasks.toReversed(), workers.toReversed()), result)
+})
+
 test('pool matching keeps an independent reviewer eligible for unrelated work and checks delivery authority', () => {
   const { work, member, match } = matchingFixture()
   const source = { repository: 'example/sample', branch: 'main' }

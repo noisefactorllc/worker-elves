@@ -5,7 +5,7 @@ import { DatabaseSync } from 'node:sqlite'
 import { pipeline } from 'node:stream'
 import { crc32 } from 'node:zlib'
 import { contributeSkill, coordinatorRoutine, memberRoutine, skillReviewFormat, wrapUp } from './guide.mjs'
-import { WORKER_STATES, evaluatePoolSlot, sameHostScope, resolveWorkerState, transitionWorkerState, recoveryTimedOut } from './worker-fsm.mjs'
+import { WORKER_STATES, evaluatePoolSlot, poolWorkerFree, matchPoolTasks, sameHostScope, resolveWorkerState, transitionWorkerState, recoveryTimedOut } from './worker-fsm.mjs'
 
 const minute = 60_000
 const hour = 60 * minute
@@ -198,6 +198,12 @@ const schema = `
     generation INTEGER NOT NULL CHECK (generation > 0),
     mode TEXT NOT NULL CHECK (mode IN ('Ad Hoc','Executor Pool')), requestId TEXT NOT NULL,
     PRIMARY KEY(workspace,generation), UNIQUE(workspace,requestId)
+  );
+  CREATE TABLE IF NOT EXISTS pool_order (
+    sequence INTEGER PRIMARY KEY AUTOINCREMENT,
+    workspace TEXT NOT NULL REFERENCES workspaces(id) ON DELETE CASCADE,
+    generation INTEGER NOT NULL, queue TEXT NOT NULL, identity TEXT NOT NULL,
+    UNIQUE(workspace,generation,queue,identity)
   );
   CREATE TABLE IF NOT EXISTS pool_plans (
     workspace TEXT NOT NULL REFERENCES workspaces(id) ON DELETE CASCADE,
@@ -4150,6 +4156,7 @@ export function createApi({ dbPath, origin, basePath, trustProxy = false, client
       syncCardWatchEvents(workspace, actor, method, prior, card, stamp)
       syncReadyIdle(db, workspace, stamp, pendingWork(workspace, stamp))
       syncFreeMembers(db, workspace, stamp)
+      if (!pendingWakes) reconcilePool(workspace, stamp)
       markWake(workspace)
     }
     return card
@@ -4221,6 +4228,7 @@ export function createApi({ dbPath, origin, basePath, trustProxy = false, client
     if (changed.length) {
       syncReadyIdle(db, workspace, now, pendingWork(workspace, now))
       syncFreeMembers(db, workspace, now)
+      if (!pendingWakes) reconcilePool(workspace, now)
     }
     return { ok: true }
   }
@@ -4446,73 +4454,147 @@ export function createApi({ dbPath, origin, basePath, trustProxy = false, client
   }
   function readPoolEligibility(workspace, cardId, workerId, direct) {
     const mode = currentDispatch(db, workspace)
-    if (mode?.mode !== 'Executor Pool') return null
+    if (mode.mode !== 'Executor Pool') return null
     const now = Date.now()
-    const current = poolTasks(workspace).find(t => t.cardId === cardId)
-    const snapshot = executorPool.snapshot?.(workspace, mode.generation, now)
-    if (!current || !snapshot || snapshot.generation !== mode.generation) {
-      return { state: 'unavailable', reason: current ? 'STALE' : 'NOT_RUNNABLE', wakeAt: null }
-    }
-    const card = readCard(db.prepare(`${cardSelect} WHERE c.workspace=? AND c.id=?`).get(workspace, cardId))
-    const input = snapshot.inputs.find(i => i.inputKey === current.inputKey)
-    if (!input) return { state: 'incompatible', reason: card.kind === 'code' ? 'DECLARED_PATHS' : 'INPUT', wakeAt: null }
-    const { repository = '', branch = '', operation = '' } = input
-    const { authors } = loadCardReviews(db, workspace, card)
+    const tasks = poolTasks(workspace)
+    const current = tasks.find(t => t.cardId === cardId)
+    if (!current) return { state: 'unavailable', reason: 'NOT_RUNNABLE', wakeAt: null }
+    const pass = poolPass(workspace, mode.generation, tasks, now)
+    if (!pass) return { state: 'unavailable', reason: 'STALE', wakeAt: null }
+    const worker = pass.workers.find(w => w.workerId === workerId)
+    return pass.evaluate(pass.prepare(current), worker, pass.claims, now, direct)
+  }
+
+  function poolPass(workspace, generation, tasks, now) {
+    const snapshot = executorPool.snapshot?.(workspace, generation, now, tasks)
+    if (!snapshot || snapshot.generation !== generation) return null
+    const inputs = new Map(snapshot.inputs.map(input => [input.inputKey, input]))
+    const claims = snapshot.claims.filter(c => c.workspace === workspace)
     const active = activeLocalMembers(db, workspace, now)
     const duties = pendingWork(workspace, now)
-    const held = Boolean(db.prepare('SELECT 1 FROM card_holds WHERE card=?').get(cardId))
-    const ownerAssigned = Boolean(db.prepare('SELECT 1 FROM card_owner_assigned WHERE card=?').get(cardId))
     const draining = Boolean(db.prepare('SELECT 1 FROM drain_all WHERE workspace=?').get(workspace))
     const members = new Map(db.prepare('SELECT id,role,identity FROM current_members WHERE workspace=?')
       .all(workspace).map(m => [m.id, m]))
-    const ownerHost = memberHost(members.get(card.assignee)?.identity)
-    const prospective = card.reviewRequired && ['execute', 'rework'].includes(current.phase)
-    // Cloud patches travel through the service. Only local authors need a shared host.
-    const cloudAuthor = prospective ? members.get(workerId)?.role === 'cloud' :
-      current.phase === 'review' && (card.assignee === 'cloud' || members.get(card.assignee)?.role === 'cloud')
-    const namedReviewer = card.status === 'review' && members.has(card.assignee) && !authors.has(card.assignee)
     const working = new Set(db.prepare("SELECT assignee FROM cards WHERE workspace=? AND status='working'")
       .all(workspace).map(c => c.assignee))
-    const claims = snapshot.claims
-    const slots = []
     const sourceOf = cardSourceLookup(db)
     const scope = db.prepare(`SELECT c.id,cp.name AS program FROM cards c
       LEFT JOIN card_programs cp ON cp.card=c.id
       WHERE c.workspace=? AND c.status='ready' AND c.assignee=? AND ${readyEligible}
       ORDER BY c.rowid LIMIT 1`)
+    const workers = []
     for (const signal of snapshot.workers) {
       const member = members.get(signal.workerId)
-      if (!member || signal.workspace !== workspace || signal.generation !== mode.generation) continue
+      if (!member || signal.workspace !== workspace || signal.generation !== generation) continue
       const { id, role } = member
       const remote = role === 'cloud'
       const host = remote ? signal.host : active.get(id)
-      const busy = working.has(id) || duties.blockedWork.has(id) ||
-        [duties.reviewWork, duties.reworkWork].some(map => map.has(id) && map.get(id) !== cardId)
-      const hosted = {}
-      const memberReview = role === 'member' && cloudAuthor
-      if (remote || memberReview) {
-        const phases = memberReview ? ['review'] : prospective ? [current.phase, 'review'] : [current.phase]
-        for (const phase of phases) {
-          hosted[phase] = cloud?.poolEligibility?.({ workspace, card, phase, workerId: id, now,
-            memberReview, prospective: phase === 'review' && prospective,
-            operation: phase === 'delivery' ? operation : '', repository, branch })
-        }
-      }
-      const target = remote ? null : scope.get(workspace, id)
-      const matching = !target || sameReviewScope(card.program || '', sourceOf?.(cardId) || '',
-        target.program || '', sourceOf?.(target.id) || '')
-      const canReview = signal.canReview !== false && (remote || memberReview || (namedReviewer ? id === card.assignee :
-        matching && (current.phase !== 'review' || sameHostScope(ownerHost, host))))
-      slots.push({ ...signal, workspace, role, host, busy, canReview, hosted, memberReview, reviewHost: memberHost(member.identity),
+      workers.push({ ...signal, workspace, role, host, reviewHost: memberHost(member.identity),
+        busy: working.has(id) || duties.blockedWork.has(id), target: remote ? null : scope.get(workspace, id),
         draining: draining || Boolean(rotation(id)), contactUntil: remote || active.has(id) ? signal.contactUntil : 0 })
     }
-    const slot = slots.find(s => s.workerId === workerId)
-    if (!slot) return { state: 'incompatible', reason: 'SESSION', wakeAt: null }
-    const task = { ...current, input, workspace, held, ownerAssigned, generation: mode.generation, runnable: true,
-      repository, branch, operation, authors, kind: card.kind || input?.kind, assignee: card.assignee,
-      reviewRequired: card.reviewRequired, hardware: input?.hardware, sourceVersion: input?.sourceVersion,
-      repoLimit: input?.repoLimit, retryAt: input?.retryAt, takenBack: input?.takenBack }
-    return evaluatePoolSlot({ task, slot, slots, claims, now, direct })
+    const read = db.prepare(`${cardSelect} WHERE c.workspace=? AND c.id=?`)
+    const hold = db.prepare('SELECT 1 FROM card_holds WHERE card=?')
+    const assigned = db.prepare('SELECT 1 FROM card_owner_assigned WHERE card=?')
+    function prepare(current) {
+      const { cardId } = current
+      const card = readCard(read.get(workspace, cardId))
+      const input = inputs.get(current.inputKey)
+      const { repository = '', branch = '', operation = '' } = input ?? {}
+      const { authors } = loadCardReviews(db, workspace, card)
+      return { ...current, input, workspace, held: Boolean(hold.get(cardId)), ownerAssigned: Boolean(assigned.get(cardId)),
+        generation, runnable: true, repository, branch, operation, authors, kind: card.kind || input?.kind,
+        assignee: card.assignee, reviewRequired: card.reviewRequired, hardware: input?.hardware,
+        sourceVersion: input?.sourceVersion, repoLimit: input?.repoLimit, retryAt: input?.retryAt, takenBack: input?.takenBack,
+        card, views: new Map() }
+    }
+    function view(task, prospective, cloudAuthor) {
+      const { card, cardId, authors, phase, repository, branch, operation } = task
+      const ownerHost = memberHost(members.get(card.assignee)?.identity)
+      const namedReviewer = card.status === 'review' && members.has(card.assignee) && !authors.has(card.assignee)
+      const slots = workers.map(worker => {
+        const { workerId: id, role, host, target } = worker
+        const remote = role === 'cloud'
+        const busy = worker.busy ||
+          [duties.reviewWork, duties.reworkWork].some(map => map.has(id) && map.get(id) !== cardId)
+        const hosted = {}
+        const memberReview = role === 'member' && cloudAuthor
+        if (remote || memberReview) {
+          const phases = memberReview ? ['review'] : prospective ? [phase, 'review'] : [phase]
+          for (const action of phases) {
+            hosted[action] = cloud?.poolEligibility?.({ workspace, card, phase: action, workerId: id, now,
+              memberReview, prospective: action === 'review' && prospective,
+              operation: action === 'delivery' ? operation : '', repository, branch })
+          }
+        }
+        const matching = !target || sameReviewScope(card.program || '', sourceOf?.(cardId) || '',
+          target.program || '', sourceOf?.(target.id) || '')
+        const canReview = worker.canReview !== false && (remote || memberReview || (namedReviewer ? id === card.assignee :
+          matching && (phase !== 'review' || sameHostScope(ownerHost, host))))
+        return { ...worker, busy, canReview, hosted, memberReview }
+      })
+      task.views.set(cloudAuthor, slots)
+      return slots
+    }
+    function evaluate(task, worker, attempts, time, direct = false) {
+      if (!task.input) return { state: 'incompatible', reason: task.kind === 'code' ? 'DECLARED_PATHS' : 'INPUT', wakeAt: null }
+      if (!worker) return { state: 'incompatible', reason: 'SESSION', wakeAt: null }
+      // Cloud patches travel through the service. Only local authors need a shared host.
+      const prospective = task.reviewRequired && ['execute', 'rework'].includes(task.phase)
+      const cloudAuthor = prospective ? worker.role === 'cloud' :
+        task.phase === 'review' && (task.assignee === 'cloud' || members.get(task.assignee)?.role === 'cloud')
+      const slots = task.views.get(cloudAuthor) ?? view(task, prospective, cloudAuthor)
+      const slot = slots[workers.indexOf(worker)]
+      return evaluatePoolSlot({ task, slot, slots, claims: attempts, now: time, direct })
+    }
+    return { workers, claims, prepare, evaluate }
+  }
+
+  // Keep the original sequence while an item remains in its queue. Disappearance
+  // and return is a new turn, including release of a previously claimed slot.
+  function poolOrder(workspace, generation, queue, identities) {
+    const rows = db.prepare('SELECT sequence,identity FROM pool_order WHERE workspace=? AND generation=? AND queue=?')
+      .all(workspace, generation, queue)
+    const positions = new Map()
+    const remove = db.prepare('DELETE FROM pool_order WHERE sequence=?')
+    const append = db.prepare('INSERT INTO pool_order(workspace,generation,queue,identity) VALUES(?,?,?,?)')
+    for (const row of rows) {
+      if (identities.has(row.identity)) positions.set(row.identity, row.sequence)
+      else remove.run(row.sequence)
+    }
+    for (const key of identities) {
+      if (!positions.has(key)) positions.set(key, append.run(workspace, generation, queue, key).lastInsertRowid)
+    }
+    return positions
+  }
+
+  function reconcilePool(workspace, now = Date.now()) {
+    if (executorPool?.available(workspace) !== true) return null
+    const standalone = !db.isTransaction
+    if (standalone) db.exec('BEGIN IMMEDIATE')
+    try {
+      const result = matchWorkspace(workspace, now)
+      if (standalone) db.exec('COMMIT')
+      return result
+    } catch (error) {
+      if (standalone && db.isTransaction) db.exec('ROLLBACK')
+      throw error
+    }
+  }
+  function matchWorkspace(workspace, now) {
+    const { mode, generation } = currentDispatch(db, workspace)
+    if (mode !== 'Executor Pool') return null
+    const current = poolTasks(workspace)
+    const ready = poolOrder(workspace, generation, 'task', new Set(current.map(t => t.taskKey)))
+    const pass = poolPass(workspace, generation, current, now)
+    if (!pass) return null
+    const { workers, claims, prepare, evaluate } = pass
+    const key = w => JSON.stringify([w.workerId, w.incarnation])
+    const free = workers.filter(w => poolWorkerFree({ workspace, generation }, w, workers, claims, now))
+    const order = poolOrder(workspace, generation, 'worker', new Set(free.map(key).sort()))
+    for (const worker of free) worker.freeSequence = order.get(key(worker))
+    const tasks = current.map(task => ({ ...prepare(task), readySequence: ready.get(task.taskKey) }))
+    return matchPoolTasks({ tasks, workers: free, claims, now, evaluate })
   }
   function alertPendingWork(workspace, now, counts, runtime, coordinator, log) {
     const {criticalReviews,criticalBlocked,reviewWork,reworkWork,blockedWork,byId} = runtime
@@ -4988,6 +5070,16 @@ export function createApi({ dbPath, origin, basePath, trustProxy = false, client
     if (last == null || last > now) return now + interval
     return Math.max(now, last + interval)
   }
+  // Include workshops with only hosted slots and ready work, even if they
+  // have no local member or open review to trigger the idle monitor.
+  function recoverPools(now) {
+    if (!executorPool) return
+    for (const { workspace } of db.prepare(`SELECT d.workspace FROM workspace_dispatch d
+      JOIN workspaces w ON w.id=d.workspace WHERE w.expires>? AND d.mode='Executor Pool'
+      AND d.generation=(SELECT max(generation) FROM workspace_dispatch WHERE workspace=d.workspace)`).all(now)) {
+      reconcilePool(workspace, now)
+    }
+  }
   function monitorIdle() {
     if (closingApi) return
     const now = Date.now()
@@ -4998,6 +5090,7 @@ export function createApi({ dbPath, origin, basePath, trustProxy = false, client
         (EXISTS (SELECT 1 FROM members m WHERE m.workspace=w.id AND m.role='member')
           OR EXISTS (SELECT 1 FROM cards c WHERE c.workspace=w.id AND c.status IN ('working','review','blocked')))`).all(now)
       for (const { workspace } of workshops) monitorWorkspace(workspace, now, counts)
+      recoverPools(now)
       db.prepare(`INSERT INTO idle_monitor_ticks(checkedAt,workspaces,criticalIdle,autoAssigned,nudged,escalated,
         criticalReviews,criticalBlocked) VALUES(?,?,?,?,?,?,?,?)`)
         .run(now, workshops.length, counts.criticalIdle, counts.autoAssigned, counts.nudged, counts.escalated,
@@ -5314,7 +5407,7 @@ export function createApi({ dbPath, origin, basePath, trustProxy = false, client
     }
   }
   const cloud = cloudFactory?.({
-    pendingWork, poolTasks, poolEligibility, poolPlans: executorPool ? poolPlans : undefined, alertPendingWork, idleMonitorDeadline,
+    pendingWork, poolTasks, poolEligibility, reconcilePool, poolPlans: executorPool ? poolPlans : undefined, alertPendingWork, idleMonitorDeadline,
     workshopSkills, handoff, coordinatorAction, openWork:(workspace,id)=>openPullCards(db,workspace,id,64),
     db, root: origin + basePath, maintain, changeCard: cloudChangeCard, setRotation, notify, postServiceMessage,
     workspaceLimits: { active: maxWorkspaces, pending: maxPending },
@@ -6233,7 +6326,7 @@ export function createApi({ dbPath, origin, basePath, trustProxy = false, client
     if (method === 'GET' && path === '/state') {
       const page = url.searchParams.get('history') ?? '1'
       check(/^[1-9]\d{0,5}$/.test(page), 400, 'Invalid history page')
-      if (!isOwner) recoverOrphanWorkingCards(workspace, now, idleLog)
+      if (!isOwner && recoverOrphanWorkingCards(workspace, now, idleLog)) reconcilePool(workspace, now)
       const state = isOwner ? dashboard(workspace, Number(page)) : inspect(workspace, actor, now, Number(page), reply)
       if (!isOwner) state.dispatch = dispatchState(workspace, actor)
       if (url.searchParams.get('brief') === '1') {
@@ -6593,6 +6686,7 @@ export function createApi({ dbPath, origin, basePath, trustProxy = false, client
         const inserted = run(`INSERT INTO workspace_dispatch(workspace,generation,mode,requestId) VALUES(?,?,?,?)
           ON CONFLICT(workspace,requestId) DO NOTHING`, workspace, generation + 1, mode, requestId)
         check(inserted.changes, 409, 'Request ID already used')
+        run('DELETE FROM pool_order WHERE workspace=?', workspace)
         return { mode, generation: generation + 1 }
       }
       fields(input, ['name', 'previousName'])
@@ -7553,6 +7647,9 @@ export function createApi({ dbPath, origin, basePath, trustProxy = false, client
         db.exec(method === 'GET' ? 'BEGIN' : 'BEGIN IMMEDIATE')
         pendingWakes = wakes
         result = route({ req, path, url, ip, input, bearer, owners, reply })
+        if (executorPool && method !== 'GET') {
+          for (const ws of wakes) if (ws !== reply.deletedWorkspace) reconcilePool(ws)
+        }
         if (bearer) delete reply.cookie
         if (legacy) {
           const cookies = [reply.cookie || []].flat()
@@ -7636,8 +7733,7 @@ export function createApi({ dbPath, origin, basePath, trustProxy = false, client
         LEFT JOIN watch_change_cursors c ON c.workspace=ch.workspace
         WHERE w.expires>? AND ch.status IS NOT NULL AND ch.id>coalesce(c.lastChangeId,0)`).all(bootNow)
       for (const { workspace } of pendingWorkspaces) reconcileDependencyWatchEvents(workspace, bootNow)
-      for (const { workspace } of db.prepare(`SELECT DISTINCT workspace FROM workspace_dispatch
-          WHERE mode='Executor Pool'`).all()) poolTasks(workspace)
+      recoverPools(bootNow)
       db.exec('COMMIT')
     } catch (error) {
       if (db.isTransaction) db.exec('ROLLBACK')

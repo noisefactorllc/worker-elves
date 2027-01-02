@@ -12218,6 +12218,118 @@ test('Worker FSM makes idle unreachable while workable cards remain and auto-gra
   assert.deepEqual(await fsmOf(worker.id), { id: worker.id, state: 'idle' })
 })
 
+test('pool reconciliation preserves ready order, rotates free sessions and replays one snapshot on restart', async t => {
+  let host, snapshot
+  const calls = []
+  const { workspace, send, enroll, reopen } = await setup(t, {
+    cloudFactory(ctx) { host = ctx },
+    executorPool: { available: () => true, snapshot(id, generation, now, tasks) {
+      calls.push({ id, generation, now, tasks })
+      if (!snapshot) return
+      return { ...snapshot, inputs: tasks.map(({ inputKey }) => ({ inputKey })) }
+    } },
+  })
+  const cookie = await workspace()
+  const lead = await enroll(cookie, 'Lead', 'coordinator')
+  const ids = [(await enroll(cookie, 'Alpha')).id, (await enroll(cookie, 'Beta')).id].sort()
+  const { workspaceId } = (await send('GET', '/state', { cookie })).data
+  const reconcile = () => host.reconcilePool(workspaceId)
+  const headers = { 'x-dispatch-version': '1', 'x-cohort-id': workspaceId }
+  const mode = (mode, generation) => send('PATCH', '/workspace', {
+    cookie, headers, body: { workspaceId, mode, generation, requestId: fresh() }
+  })
+  assert.equal(reconcile(), null)
+  assert.equal(calls.length, 0)
+  const [later, first] = ids.map(workerId => ({ workspace: workspaceId, workerId, incarnation: fresh(),
+    version: 1, generation: 1, ready: true, contactUntil: Date.now() + 60000, capabilities: ['execute'] }))
+  snapshot = { generation: 1, workers: [first], claims: [] }
+  assert.equal((await mode('Executor Pool', 0)).status, 200)
+  assert.equal(calls.length, 1)
+  snapshot.workers.unshift(later)
+  const create = async title => {
+    const r = await send('POST', '/cards', { ...lead, body: { title } })
+    assert.equal(r.status, 201)
+    return r.data.id
+  }
+  const a = await create('First')
+  const b = await create('Second')
+  assert.equal(calls.length, 3)
+  assert.deepEqual(calls.map(c => c.tasks.length), [0, 1, 2])
+  const order = result => result.pairs.map(p => [p.cardId, p.phase, p.workerId])
+  const initial = reconcile()
+  assert.equal(calls.length, 4)
+  assert.deepEqual(order(initial), [[a, 'execute', first.workerId], [b, 'execute', later.workerId]])
+  snapshot.workers.reverse()
+  reopen()
+  assert.equal(calls.length, 5)
+  assert.deepEqual(reconcile(), initial)
+  assert.ok(calls.every(c => c.id === workspaceId && c.generation === 1 && Number.isSafeInteger(c.now)))
+  snapshot.claims = [{ ...initial.pairs[0], workspace: workspaceId }]
+  const occupied = reconcile()
+  assert.deepEqual(order(occupied), [[b, 'execute', later.workerId]])
+  assert.equal(occupied.skipped[0].reason, 'TASK_CLAIMED')
+  snapshot.claims = []
+  const rotated = reconcile()
+  assert.deepEqual(order(rotated), [[a, 'execute', later.workerId], [b, 'execute', first.workerId]])
+  snapshot.generation = 0
+  assert.equal(reconcile(), null)
+  snapshot.generation = 1
+  assert.deepEqual(reconcile(), rotated)
+  later.paused = true
+  assert.deepEqual(order(reconcile()), [[a, 'execute', first.workerId]])
+  later.paused = false
+  assert.deepEqual(reconcile(), initial)
+  first.incarnation = fresh()
+  assert.deepEqual(order(reconcile()), order(rotated))
+  const card = (await send('GET', '/cards/' + a, lead)).data
+  assert.equal(card.status, 'ready')
+  assert.ok(!card.assignee)
+  host.db.prepare("UPDATE cards SET status='working',assignee='' WHERE id=?").run(a)
+  assert.deepEqual(order(reconcile()), [[b, 'execute', later.workerId]])
+  const before = calls.length
+  assert.equal((await send('GET', '/state', lead)).status, 200)
+  assert.equal(calls.length, before + 1)
+  assert.deepEqual(order(reconcile()), [[b, 'execute', later.workerId], [a, 'execute', first.workerId]])
+  assert.equal((await mode('Ad Hoc', 1)).status, 200)
+  assert.equal(reconcile(), null)
+  assert.equal(host.db.prepare('SELECT count(*) AS n FROM pool_order WHERE workspace=?').get(workspaceId).n, 0)
+})
+
+test('pool reconciliation recovers a missed cloud availability event on the existing monitor', async t => {
+  t.mock.timers.enable({ apis: ['Date', 'setTimeout'], now: Date.now() })
+  let host, snapshot
+  const seen = []
+  const { workspace, send, enroll } = await setup(t, {
+    cloudFactory(ctx) {
+      host = ctx
+      return { state() {}, close() {}, selectProject() {}, poolEligibility({ now, workerId, card }) {
+        seen.push([now, workerId, card.id])
+        return { state: 'free', reason: '', wakeAt: null }
+      } }
+    },
+    executorPool: { available: () => true, snapshot: () => snapshot },
+  })
+  const cookie = await workspace()
+  const lead = await enroll(cookie, 'Lead', 'coordinator')
+  const card = (await send('POST', '/cards', { ...lead, body: { title: 'Task' } })).data
+  const { workspaceId } = (await send('GET', '/state', { cookie })).data
+  const headers = { 'x-dispatch-version': '1', 'x-cohort-id': workspaceId }
+  const body = { workspaceId, mode: 'Executor Pool', generation: 0, requestId: fresh() }
+  assert.equal((await send('PATCH', '/workspace', { cookie, headers, body })).status, 200)
+  const writer = fresh()
+  host.db.prepare("INSERT INTO members(id,workspace,name,role,lastSeen,digest) VALUES(?,?,'Writer','cloud',?,?)")
+    .run(writer, workspaceId, Date.now(), fresh())
+  const [{ inputKey }] = host.poolTasks(workspaceId)
+  snapshot = { generation: 1, claims: [], inputs: [{ inputKey }], workers: [
+    { workspace: workspaceId, version: 1, generation: 1, ready: true, contactUntil: Date.now() + 120000,
+      workerId: writer, incarnation: fresh(), capabilities: ['execute'] },
+  ] }
+  t.mock.timers.tick(60000)
+  assert.deepEqual(seen, [[Date.now(), writer, card.id]])
+  assert.equal(host.reconcilePool(workspaceId).pairs[0].workerId, writer)
+  assert.equal(host.db.prepare('SELECT status FROM cards WHERE id=?').get(card.id).status, 'ready')
+})
+
 test('pool snapshot shares the live assignment checks without enabling dispatch', async t => {
   let host, snapshot
   const { workspace, send, enroll } = await setup(t, {
