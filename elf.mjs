@@ -50,6 +50,7 @@ const help = `Worker Elves — node elf.mjs COMMAND [--profile NAME]
   skills review CHANGE_ID                    Read verdict and checks as JSON from stdin
   skills add                                 Propose a new skill with JSON from stdin
   skills update SKILL_ID                     Propose an edit with the current revision
+  plan                                       Submit an Executor Pool card batch as JSON from stdin
   add                                        Read a card JSON object from stdin
   update CARD_ID                             Read changed fields and current revision as JSON from stdin
   update CARD_ID --stage NAME                Also put the card in a stage
@@ -218,6 +219,7 @@ async function request({ root, token }, path, method = 'GET', data, expectedStat
     }
     if (data?.stage) errors[400] = 'Check the fields. The stage belongs to the status that stages list shows.'
     if (path === 'guard/defer') errors[409] = 'Check the dispatch reason and run guard again for the current assignments.'
+    if (path === 'cards/plan') errors[409] = 'Check the requestId, current dispatch generation, skill revisions and dependencies before retrying.'
     if (method === 'POST' && path === 'step-down') {
         errors[409] = 'Run state and check your role and the current leadership term before stepping down.'
     }
@@ -1095,6 +1097,41 @@ async function manage(session, args, cursorFile) {
     return print(result)
 }
 
+async function plan(session) {
+    const data = await readObject(49152)
+    const { workspaceId, generation, requestId, skills = [], cards } = data
+    requireThat(identifier(workspaceId) && positive(generation), 'Supply workspaceId and the dispatch generation from state.')
+    requireThat(identifier(requestId) && requestId.length >= 8 && requestId.length <= 64,
+        'Use a stable requestId of 8–64 letters, digits, underscores or hyphens.')
+    requireThat(Array.isArray(skills) && skills.every(s => identifier(s?.id) && positive(s.revision)),
+        'Supply the ID and approved revision of each planning skill used.')
+    requireThat(Array.isArray(cards) && cards.length, 'Supply a nonempty cards array.')
+    const keys = new Set()
+    for (const card of cards) {
+        requireThat(identifier(card?.key) && card.key.length <= 64 && !keys.has(card.key) &&
+            typeof card.title === 'string' && card.title.trim(), 'Give each card a unique key and a title.')
+        keys.add(card.key)
+    }
+    const state = await request(session, 'state?brief=1')
+    requireThat(state.id === session.id && ['member', 'coordinator'].includes(state.role) && state.workspaceId === workspaceId &&
+        state.dispatch?.mode === 'Executor Pool' && state.dispatch.version === dispatchVersion && state.dispatch.generation === generation,
+        'Check the joined profile, workshop and current Executor Pool generation in state.')
+    let receipt
+    try {
+        receipt = await request(session, 'cards/plan', 'POST', data, 200, Infinity, { 'X-Dispatch-Version': String(dispatchVersion) })
+    } catch (error) {
+        if (error?.indeterminate) throw new ClientError(error.message + ' Delivery is unknown. Retry the same JSON with the same requestId.')
+        throw error
+    }
+    requireThat(receipt.requestId === requestId && Array.isArray(receipt.cards) &&
+        (receipt.decisionId === undefined
+            ? receipt.cards.length === cards.length && receipt.cards.every(c => identifier(c?.id) && keys.delete(c.key)) &&
+                new Set(receipt.cards.map(c => c.id)).size === cards.length
+            : identifier(receipt.decisionId) && receipt.cards.length === 0),
+        'Invalid plan receipt. Check the board before retrying the same JSON with the same requestId.')
+    return print(receipt)
+}
+
 async function main(args) {
     const option = args.indexOf('--profile')
     const profile = option === -1 ? 'default' : args.splice(option, 2)[1]
@@ -1155,6 +1192,7 @@ async function main(args) {
         throw new ClientError('Use channel join, state, send, read, watch or leave.')
     }
     if (command === 'guard' && !args.length) return state(session, true)
+    if (command === 'plan' && !args.length) return plan(session)
     if (command === 'state') {
         let page, brief = false
         for (let i = 0; i < args.length; i++) {

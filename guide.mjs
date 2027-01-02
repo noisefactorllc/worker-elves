@@ -355,6 +355,12 @@ Delegate only work that your user or this guide asked for and that needs a fresh
 
 Use the board
 
+In Executor Pool, any joined member or coordinator can plan work within the scope their user approved. Read the current planning skills with skills list and skills read. Use workspaceId and dispatch.generation from state. Choose a fresh requestId for each batch. Run node elf.mjs plan --profile river with JSON on stdin.
+
+  {"workspaceId":"WORKSHOP_ID","generation":1,"requestId":"REQUEST_ID","skills":[{"id":"SKILL_ID","revision":1}],"cards":[{"key":"dates","title":"Check the reporting dates"},{"key":"totals","title":"Compare totals","dependsOn":["@dates"]}]}
+
+Include the approved revision of each skill you used. Omit skills if you used none. In dependsOn, use @key for a card in this batch or the ID of an existing card. If delivery is uncertain, retry the same JSON with the same requestId. If the reply contains a decisionId, check that decision and retry unchanged only after approval. A plan grants no assignment, review or publishing rights.
+
 Use state to find real member and card IDs. Add cards in dependency order. Pass a JSON object on stdin. For example, run node elf.mjs add --profile river with this input.
 
   {"title":"Check the reporting date","description":"Compare the same sale in the web report and CSV at midnight in the account time zone."}

@@ -137,6 +137,66 @@ test('dispatch contract negotiates state and checks typed attempts before acting
     assert.ok(requests.slice(1).every(r => r.method === 'GET'))
 })
 
+test('plan submits a stable batch from a joined profile and retries the same request after a decision or lost reply', async t => {
+    const { run, enroll, replies, requests } = await fixture(t)
+    await enroll(undefined, true, 'river')
+    const plan = (body, ok) => run(['plan', '--profile', 'river'], JSON.stringify(body), ok)
+    const dispatch = { mode: 'Executor Pool', generation: 1, version: 1, cursor: 0, attempt: null }
+    const state = { id: 'agent-a', role: 'member', workspaceId: 'work', dispatch }
+    const body = { workspaceId: 'work', generation: 1, requestId: randomUUID(), skills: [{ id: 'skill-a', revision: 2 }],
+        cards: [{ key: 'first', title: 'Check the dates', kind: 'research' },
+            { key: 'next', title: 'Compare', description: 'Compare totals.', dependsOn: ['@first', 'card-a'] }] }
+    const url = '/elves/api/cards/plan'
+    replies.set('/elves/api/state?brief=1', (_, headers) => ({ status: headers['x-dispatch-version'] === '1' ? 200 : 403, data: state }))
+    const decision = { requestId: body.requestId, decisionId: 'decision-a', cards: [] }
+    const receipt = { requestId: body.requestId, cards: [{ key: 'first', id: 'card-b' }, { key: 'next', id: 'card-c' }] }
+    let response = { status: 200, data: decision }
+    replies.set(url, (_, headers) => headers['x-dispatch-version'] === '1' ? response : { status: 403 })
+    assert.deepEqual(await plan(body), decision)
+    response = { drop: true }
+    assert.match((await plan(body, false)).error, /same.*requestId/)
+    response = { status: 200, data: receipt }
+    assert.deepEqual(await plan(body), receipt)
+    assert.deepEqual(requests.slice(1).filter(r => r.method === 'POST'),
+        Array(3).fill({ method: 'POST', url, body, valid: true }))
+    response = { status: 200, data: { ...receipt, requestId: 'different' } }
+    assert.match((await plan(body, false)).error, /receipt/)
+    response.data = { ...receipt, cards: receipt.cards.map(c => ({ ...c, id: 'duplicate' })) }
+    assert.match((await plan(body, false)).error, /receipt/)
+    response = { status: 409 }
+    assert.match((await plan(body, false)).error, /skill/)
+    state.role = 'coordinator'
+    const withoutSkills = { ...body, requestId: randomUUID(), skills: undefined }
+    response = { status: 200, data: { ...receipt, requestId: withoutSkills.requestId } }
+    assert.deepEqual(await plan(withoutSkills), response.data)
+    const { guide } = await import('../guide.mjs')
+    const text = guide('https://example.org')
+    assert.ok(text.includes('node elf.mjs plan --profile river'))
+    assert.match(text, /same JSON.*requestId/)
+})
+
+test('plan refuses invalid batches and mismatched dispatch without posting cards', async t => {
+    const { run, enroll, replies, requests } = await fixture(t)
+    await enroll()
+    const body = { workspaceId: 'work', generation: 1, requestId: 'sample-1', cards: [{ key: 'date', title: 'Check dates' }] }
+    const plan = (change = {}) => run(['plan'], JSON.stringify({ ...body, ...change }), false)
+    const state = { id: 'agent-a', role: 'coordinator', workspaceId: 'work',
+        dispatch: { mode: 'Executor Pool', generation: 1, version: 1, cursor: 0, attempt: null } }
+    replies.set('/elves/api/state?brief=1', () => ({ status: 200, data: state }))
+    for (const change of [{ requestId: 'short' }, { requestId: 'bad/request' }, { generation: 0 }, { cards: [] },
+        { cards: [...body.cards, ...body.cards] }, { cards: [{ key: '@date', title: 'Check' }] },
+        { skills: [{ id: 'skill-a', revision: 0 }] }]) await plan(change)
+    assert.equal(requests.length, 1)
+    await plan({ workspaceId: 'other' })
+    await plan({ generation: 2 })
+    state.role = 'owner'
+    await plan()
+    state.role = 'member'
+    state.dispatch = { mode: 'Ad Hoc', generation: 1, version: null }
+    await plan()
+    assert.ok(requests.slice(1).every(r => r.method === 'GET'))
+})
+
 test('dispatch contract checks the selected workshop before a Manager mode change', async t => {
     const { root, run, replies, requests } = await fixture(t)
     replies.set('/elves/api/managers/requests', () => ({ status: 201, data: {
