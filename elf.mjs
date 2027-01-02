@@ -254,6 +254,9 @@ async function request({ root, token }, path, method = 'GET', data, expectedStat
         errors[409] = 'Check whether a watch is already running for this worker. If none is active, run read before restarting watch.'
     }
     if (path === 'guard/defer') errors[409] = 'Check the dispatch reason and run guard again for the current assignments.'
+    if (path === 'dispatch/result' && data?.status === 'blocked') {
+        errors[409] = 'Run state to check the current assignment. A blocker needs a verified cause. Continue active work or request help.'
+    }
     if (path === 'cards/plan') errors[409] = 'Check the requestId, current dispatch generation, skill revisions and dependencies before retrying.'
     if (method === 'POST' && path === 'step-down') {
         errors[409] = 'Run state and check your role and the current leadership term before stepping down.'

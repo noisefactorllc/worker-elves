@@ -83,6 +83,9 @@ function check(value, status, message) {
 function fields(input, allowed) {
   check(Object.keys(input).every(key => allowed.includes(key)), 400, 'Unexpected field')
 }
+function checkCommit(value) {
+  check(typeof value === 'string' && /^(?:[a-f0-9]{7,64})?$/i.test(value), 400, 'Invalid commit')
+}
 function text(value, field, limit, required = false) {
   check(typeof value === 'string' && value.length <= limit && !/\0/.test(value) &&
     value.isWellFormed() && (!required || value.trim()), 400, 'Invalid ' + field)
@@ -217,6 +220,10 @@ const schema = `
     attempt INTEGER NOT NULL REFERENCES pool_attempts(attempt) ON DELETE CASCADE,
     digest TEXT NOT NULL, PRIMARY KEY(attempt,digest)
   ) WITHOUT ROWID;
+  CREATE TABLE IF NOT EXISTS pool_blocker_reports (
+    attempt INTEGER PRIMARY KEY REFERENCES pool_attempts(attempt) ON DELETE CASCADE,
+    evidence TEXT NOT NULL, "commit" TEXT NOT NULL, createdAt INTEGER NOT NULL
+  );
   CREATE TRIGGER IF NOT EXISTS clear_pool_progress AFTER UPDATE OF releasedAt ON pool_attempts
     WHEN NEW.releasedAt IS NOT NULL BEGIN
     DELETE FROM pool_progress WHERE attempt=NEW.attempt;
@@ -2476,7 +2483,7 @@ function changeCard(db, workspace, actor, method, id, input, url, now = Date.now
     throw new Problem(409, holdError)
   }
   check(!/[\p{Cc}\p{Zl}\p{Zp}]/u.test(card.activity), 400, 'Invalid activity')
-  check(typeof card.commit === 'string' && /^(?:[a-f0-9]{7,64})?$/i.test(card.commit), 400, 'Invalid commit')
+  checkCommit(card.commit)
   if (existing && existing.commit !== card.commit) {
     if (!Object.hasOwn(input, 'evidence')) card.evidence = ''
     else check(!card.evidence || card.evidence !== existing.evidence, 409, 'Clear or update the evidence for this commit.')
@@ -7811,13 +7818,26 @@ export function createApi({ dbPath, origin, basePath, trustProxy = false, client
       }
       if (path === '/dispatch/result') {
         fields(input, ['receipt','status','evidence','commit'])
+        const { status, evidence, commit = '' } = input
+        if (status === 'blocked') {
+          const { attempt } = checkedReservation(workspace, actor.id, input.receipt, now)
+          check(attempt.acknowledgedAt !== null && ['execute','rework'].includes(attempt.phase),
+            409, 'Use the current assignment phase')
+          const report = text(evidence, 'evidence', 4000, true)
+          checkCommit(commit)
+          // Keep the latest report without treating a claim as progress or relinquishing the work.
+          run(`INSERT INTO pool_blocker_reports(attempt,evidence,"commit",createdAt) VALUES(?,?,?,?)
+            ON CONFLICT(attempt) DO UPDATE SET evidence=excluded.evidence,"commit"=excluded."commit",createdAt=excluded.createdAt
+            WHERE evidence<>excluded.evidence OR "commit"<>excluded."commit"`, attempt.attempt, report, commit, now)
+          reply.status = 409
+          return { error: 'A blocker needs a verified cause. Continue the current assignment or request help.' }
+        }
         return finishReservation(workspace, actor.id, input.receipt, ({ attempt, transition }) => {
-          const { status, evidence, commit = '' } = input
-          check(['execute','rework'].includes(attempt.phase) && ['review','blocked'].includes(status),
+          check(['execute','rework'].includes(attempt.phase) && status === 'review',
             409, 'Use the current assignment phase')
           check(typeof evidence === 'string' && evidence.trim(), 400, 'Supply result evidence')
           const card = transition({ status, evidence, commit })
-          return { outcome: status === 'review' ? 'submitted' : 'blocked', card }
+          return { outcome: 'submitted', card }
         })
       }
     }

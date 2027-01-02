@@ -103,6 +103,19 @@ async function fixture(t, delayed = false) {
     return { home, requests, root, origin, run, enroll, replies }
 }
 
+test('pool blocker refusal gives guidance without disclosing the response or retrying', async t => {
+    const { run, enroll, replies, requests } = await fixture(t)
+    await enroll()
+    const route = '/elves/api/dispatch/result'
+    replies.set(route, () => ({ status: 409, data: { error: 'private text' } }))
+    const input = { receipt: { attempt: 1 }, status: 'blocked', evidence: 'Missing dependency' }
+    const { error } = await run(['dispatch', 'result'], JSON.stringify(input), false)
+    assert.match(error, /verified cause/)
+    assert.match(error, /Run state/)
+    assert.doesNotMatch(error, /private text|invitation role/)
+    assert.equal(requests.filter(r => r.url === route).length, 1)
+})
+
 test('pool delivery explains a duplicate watch without exposing the response', async t => {
     const { run, enroll, replies } = await fixture(t)
     await enroll()

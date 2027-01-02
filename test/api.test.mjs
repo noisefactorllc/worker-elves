@@ -12415,6 +12415,60 @@ test('pool delivery requires readiness, acknowledges exactly once and separates 
   assert.equal((await f.state()).cards.find(c => c.id === card.id).status, 'review')
 })
 
+test('pool blocker text stays with the attempt without releasing it or extending progress', async t => {
+  const { f, call, ready, card, signal } = await localDelivery(t)
+  signal.contactUntil = Date.now() + 1800000
+  await call('ready', ready)
+  const receipt = f.current()
+  const report = { receipt, status: 'blocked', evidence: 'Missing dependency', commit: '123abcd' }
+  assert.equal((await call('result', report)).status, 409)
+  assert.equal((await call('start', receipt)).status, 200)
+  const started = f.current()
+  const read = () => f.host.db.prepare('SELECT evidence,"commit",createdAt FROM pool_blocker_reports WHERE attempt=?')
+    .get(receipt.attempt)
+  const original = (await f.state()).cards.find(c => c.id === card.id)
+  const first = await call('result', report)
+  assert.equal(first.status, 409)
+  assert.match(first.data.error, /verified cause/)
+  assert.deepEqual({ ...read() }, { evidence: report.evidence, commit: report.commit, createdAt: Date.now() })
+  const saved = read()
+  t.mock.timers.tick(899999)
+  f.reopen()
+  assert.equal((await call('result', report)).status, 409)
+  assert.deepEqual(read(), saved)
+  assert.deepEqual(f.current(), started)
+  const state = await f.state()
+  assert.equal(state.dispatch.next.action, 'resume')
+  const current = state.cards.find(c => c.id === card.id)
+  for (const field of ['status', 'revision', 'assignee', 'evidence', 'commit']) assert.equal(current[field], original[field])
+  t.mock.timers.tick(1)
+  f.reopen()
+  assert.equal(f.current(), null)
+  assert.equal((await call('result', { ...report, evidence: 'Late' })).status, 409)
+  assert.deepEqual(read(), saved)
+})
+
+test('pool blocker reports reject invalid inputs and leave the worker free to submit a result', async t => {
+  const { f, call, ready } = await localDelivery(t)
+  await call('ready', ready)
+  const receipt = f.current()
+  await call('start', receipt)
+  const report = { receipt, status: 'blocked', evidence: 'No capacity' }
+  for (const invalid of [{ evidence: ' ' }, { evidence: 'x'.repeat(4001) }, { commit: 'invalid' }]) {
+    assert.equal((await call('result', { ...report, ...invalid })).status, 400)
+  }
+  const stale = { ...receipt, incarnation: 'replaced' }
+  assert.equal((await call('result', { ...report, receipt: stale })).status, 409)
+  const reports = () => f.host.db.prepare('SELECT evidence FROM pool_blocker_reports').all().map(r => r.evidence)
+  assert.deepEqual(reports(), [])
+  assert.equal((await call('result', report)).status, 409)
+  assert.equal((await call('result', { ...report, evidence: 'Other cause' })).status, 409)
+  assert.deepEqual(reports(), ['Other cause'])
+  assert.equal((await call('result', { receipt, status: 'review', evidence: 'Checked' })).status, 200)
+  assert.equal(f.current(), null)
+  assert.deepEqual(reports(), ['Other cause'])
+})
+
 test('pool progress ignores replay across restart and expires the history with its attempt', async t => {
   const { f, signal, card, call, ready } = await localDelivery(t)
   signal.contactUntil = Date.now() + 1800000
