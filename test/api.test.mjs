@@ -12266,6 +12266,46 @@ async function reservationFixture(t) {
     get host() { return host } }
 }
 
+test('pool reservations return group and named work when the last cloud worker leaves', async t => {
+  const f = await reservationFixture(t)
+  const worker = f.cloud()
+  const queued = await f.create('Queued', { assignee: 'cloud' })
+  const named = await f.create('Named', { assignee: worker.workerId })
+  const reviewed = await f.create('Submitted', { assignee: worker.workerId, status: 'review', evidence: 'Checked' })
+  await f.mode('Executor Pool', 0)
+  const { db, poolReservations: pool } = f.host
+  db.exec('BEGIN IMMEDIATE')
+  assert.equal(pool.retire(f.workspaceId, worker.workerId), true)
+  db.prepare('DELETE FROM members WHERE workspace=? AND id=?').run(f.workspaceId, worker.workerId)
+  db.exec('COMMIT')
+  for (const card of [queued, named, reviewed]) {
+    const row = db.prepare('SELECT assignee,revision,evidence,status FROM cards WHERE id=?').get(card.id)
+    assert.equal(row.assignee, '')
+    assert.equal(row.revision, card.revision)
+    assert.equal(row.evidence, card.evidence)
+    assert.equal(row.status, card.status)
+  }
+  assert.equal(db.prepare('SELECT count(*) AS n FROM pool_returns').get().n, 0)
+  assert.throws(() => db.prepare("UPDATE cards SET assignee='cloud' WHERE id=?").run(queued.id), /reservation/i)
+})
+
+test('pool reservations leave the last cloud worker in place during an independent group review', async t => {
+  const f = await reservationFixture(t)
+  const worker = f.cloud()
+  const card = await f.create('Checked', { assignee: worker.workerId, status: 'review', evidence: 'Tests' })
+  const { db, poolReservations: pool } = f.host
+  db.prepare("UPDATE cards SET assignee='cloud' WHERE id=?").run(card.id)
+  await f.mode('Executor Pool', 0)
+  f.roster.workers.push({ ...f.signal, capabilities: ['review'] })
+  const [claim] = f.grant().reservations
+  assert.equal(claim.phase, 'review')
+  db.exec('BEGIN IMMEDIATE')
+  assert.equal(pool.retire(f.workspaceId, worker.workerId), false)
+  db.exec('COMMIT')
+  assert.deepEqual(f.current(), claim)
+  assert.equal(db.prepare('SELECT assignee FROM cards WHERE id=?').get(card.id).assignee, 'cloud')
+})
+
 test('pool reservations join the slot lease and result to their caller transaction', async t => {
   const f = await reservationFixture(t)
   const { host, workspaceId, roster } = f
@@ -12332,6 +12372,7 @@ test('pool reservations join the slot lease and result to their caller transacti
   assert.equal(result.outcome, 'submitted')
   assert.equal(pool.current(workspaceId, worker.workerId), null)
   assert.throws(() => finish(assert.fail), /current attempt/i)
+  f.cloud('Peer')
   assert.equal(transaction(() => pool.retire(workspaceId, worker.workerId)), true)
   const final = db.prepare('SELECT * FROM cards WHERE id=?').get(card.id)
   assert.equal(final.status, 'review')

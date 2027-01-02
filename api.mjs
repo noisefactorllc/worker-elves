@@ -4856,20 +4856,29 @@ export function createApi({ dbPath, origin, basePath, trustProxy = false, client
     check(db.isTransaction && reservationActive(workspace), 409, 'A reservation transaction is required')
     check(db.prepare("SELECT 1 FROM members WHERE workspace=? AND id=? AND role='cloud'").get(workspace, workerId),
       409, 'Unknown worker')
-    if (attemptFor.get(workspace, workerId) || db.prepare(`SELECT 1 FROM cards c WHERE c.workspace=? AND c.assignee=?
+    if (attemptFor.get(workspace, workerId)) return false
+    const last = !db.prepare("SELECT 1 FROM members WHERE workspace=? AND role='cloud' AND id<>?")
+      .get(workspace, workerId)
+    // Return group work before deletion, while the dispatcher still owns the handoff.
+    const owners = last ? [workerId, cloudGroup] : [workerId]
+    const active = db.prepare(`SELECT 1 FROM cards c WHERE c.workspace=? AND c.assignee=?
       AND (c.status='working' OR EXISTS (SELECT 1 FROM pool_attempts a WHERE a.workspace=c.workspace
-        AND a.cardId=c.id AND a.releasedAt IS NULL))`).get(workspace, workerId)) return false
-    db.prepare('INSERT INTO pool_returns(workspace,workerId) VALUES(?,?)').run(workspace, workerId)
-    try {
-      // Keep the reviewed revision and authors, including cards outside the active board.
-      const rows = db.prepare(`UPDATE cards SET assignee=CASE WHEN status='done' THEN '' ELSE 'cloud' END
-        WHERE workspace=? AND assignee=? RETURNING id,revision,assignee`).all(workspace, workerId)
-      const log = db.prepare('INSERT INTO card_changes(workspace,card,at,actor,revision,assignee) VALUES(?,?,?,?,?,?)')
-      for (const row of rows) log.run(workspace, row.id, Date.now(), reservationActor.name, row.revision, row.assignee)
-      return true
-    } finally {
-      db.prepare('DELETE FROM pool_returns WHERE workspace=? AND workerId=?').run(workspace, workerId)
+        AND a.cardId=c.id AND a.releasedAt IS NULL))`)
+    if (owners.some(owner => active.get(workspace, owner))) return false
+    const log = db.prepare('INSERT INTO card_changes(workspace,card,at,actor,revision,assignee) VALUES(?,?,?,?,?,?)')
+    const handoff = db.prepare(`UPDATE cards SET assignee=CASE WHEN status='done' THEN '' ELSE ? END
+      WHERE workspace=? AND assignee=? RETURNING id,revision,assignee`)
+    for (const owner of owners) {
+      db.prepare('INSERT INTO pool_returns(workspace,workerId) VALUES(?,?)').run(workspace, owner)
+      try {
+        // Keep the reviewed revision and authors, including cards outside the active board.
+        const rows = handoff.all(last ? '' : cloudGroup, workspace, owner)
+        for (const row of rows) log.run(workspace, row.id, Date.now(), reservationActor.name, row.revision, row.assignee)
+      } finally {
+        db.prepare('DELETE FROM pool_returns WHERE workspace=? AND workerId=?').run(workspace, owner)
+      }
     }
+    return true
   }
 
   // A caller can reject a lease and keep processing other slots in its transaction.
