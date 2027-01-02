@@ -5,7 +5,7 @@ import { DatabaseSync } from 'node:sqlite'
 import { pipeline } from 'node:stream'
 import { crc32 } from 'node:zlib'
 import { contributeSkill, coordinatorRoutine, memberRoutine, skillReviewFormat, wrapUp } from './guide.mjs'
-import { WORKER_STATES, evaluatePoolSlot, poolWorkerFree, poolRecovery, matchPoolTasks, sameHostScope, resolveWorkerState, transitionWorkerState, recoveryTimedOut } from './worker-fsm.mjs'
+import { WORKER_STATES, currentWriterExclusion, evaluatePoolSlot, poolWorkerFree, poolRecovery, matchPoolTasks, sameHostScope, resolveWorkerState, transitionWorkerState, recoveryTimedOut } from './worker-fsm.mjs'
 
 const minute = 60_000
 const hour = 60 * minute
@@ -63,6 +63,12 @@ function shortCode() {
 }
 const statuses = new Set(['ready', 'working', 'blocked', 'review', 'done'])
 const reviewVerdicts = new Set(['approved', 'changes_requested'])
+const resourceReasons = new Map([
+  ['quota', ['QUOTA_EXHAUSTED']],
+  ['capability', ['CAPABILITY']],
+  ['hardware', ['HARDWARE']],
+  ['source', ['SOURCE_VERSION', 'UNSUPPORTED_SOURCE']]
+])
 const maxStages = 16
 const maxReviewsPerCard = 64
 const maxFeeds = 4
@@ -230,7 +236,7 @@ const schema = `
   CREATE TABLE IF NOT EXISTS pool_blocker_reports (
     attempt INTEGER PRIMARY KEY REFERENCES pool_attempts(attempt) ON DELETE CASCADE,
     evidence TEXT NOT NULL, "commit" TEXT NOT NULL, createdAt INTEGER NOT NULL,
-    decision TEXT REFERENCES decisions(id) ON DELETE SET NULL
+    decision TEXT REFERENCES decisions(id) ON DELETE SET NULL, resource TEXT
   );
   CREATE TRIGGER IF NOT EXISTS clear_pool_progress AFTER UPDATE OF releasedAt ON pool_attempts
     WHEN NEW.releasedAt IS NOT NULL BEGIN
@@ -3732,6 +3738,7 @@ export function createApi({ dbPath, origin, basePath, trustProxy = false, client
       AND (verdictDueAt IS NULL OR verdictCap IS NULL)
       AND EXISTS (SELECT 1 FROM members WHERE id=pool_attempts.workerId AND role IN ('member','cloud'))`)
     .run(reviewVerdictTimeout, reviewVerdictLimit)
+  if (lacks('pool_blocker_reports', 'resource')) db.exec('ALTER TABLE pool_blocker_reports ADD COLUMN resource TEXT')
   if (lacks('pool_blocker_reports', 'decision')) {
     db.exec('ALTER TABLE pool_blocker_reports ADD COLUMN decision TEXT REFERENCES decisions(id) ON DELETE SET NULL')
   }
@@ -5132,7 +5139,7 @@ export function createApi({ dbPath, origin, basePath, trustProxy = false, client
     }
   }
 
-  function checkedReservation(workspace, workerId, receipt, now, finishing = false) {
+  function checkedReservation(workspace, workerId, receipt, now, { finishing = false, resource = false } = {}) {
     check(db.isTransaction, 409, 'A reservation transaction is required')
     const before = changeCounter.get().value
     const attempt = matchingAttempt(workspace, workerId, receipt, now)
@@ -5148,7 +5155,14 @@ export function createApi({ dbPath, origin, basePath, trustProxy = false, client
     check(card?.assignee === owner && !card.held && node?.inputKey === attempt.inputKey &&
       (started ? card.status === 'working' : current), 409, 'Reload the current attempt')
     const finishingReview = finishing && attempt.phase === 'review' && attempt.acknowledgedAt !== null
-    const pass = poolPass(workspace, attempt.generation, board, now, hostedResult, finishingReview ? workerId : null)
+    // Working cards leave the queue. Ask both providers for the checked input
+    // without adding a runnable task to the board.
+    let snapshotBoard = board
+    if (resource && started && !current) {
+      const { cardId, taskKey, inputKey, phase } = attempt
+      snapshotBoard = { ...board, tasks: board.tasks.concat({ cardId, taskKey, inputKey, phase }) }
+    }
+    const pass = poolPass(workspace, attempt.generation, snapshotBoard, now, hostedResult, finishingReview ? workerId : null)
     const worker = pass?.workers.find(w => w.workerId === workerId && w.incarnation === attempt.incarnation)
     check(worker?.version === 1 && ['member','cloud'].includes(worker.role) &&
       pass.workers.filter(w => w.workerId === workerId).length === 1 &&
@@ -5276,7 +5290,7 @@ export function createApi({ dbPath, origin, basePath, trustProxy = false, client
 
   function finishReservation(workspace, workerId, receipt, writeResult) {
     const now = Date.now()
-    const { attempt, card } = checkedReservation(workspace, workerId, receipt, now, true)
+    const { attempt, card } = checkedReservation(workspace, workerId, receipt, now, { finishing: true })
     return finishCheckedReservation(workspace, attempt, card, now, writeResult)
   }
 
@@ -7338,7 +7352,7 @@ export function createApi({ dbPath, origin, basePath, trustProxy = false, client
       if (reserved) {
         check(bearer && actor.role === 'member' && deliveryClient && supportsDispatch(workspace),
           409, 'Current review reservation required')
-        reservation = checkedReservation(workspace, actor.id, input.receipt, now, true)
+        reservation = checkedReservation(workspace, actor.id, input.receipt, now, { finishing: true })
         const { attempt } = reservation
         check(attempt.phase === 'review' && attempt.acknowledgedAt !== null && attempt.cardId === card.id &&
           attempt.revision === card.revision, 409, 'Current review reservation required')
@@ -8020,27 +8034,36 @@ export function createApi({ dbPath, origin, basePath, trustProxy = false, client
         const { status, evidence, commit = '', cause } = input
         fields(input, ['receipt','status','evidence','commit', ...(status === 'blocked' ? ['cause'] : [])])
         if (status === 'blocked') {
-          const { attempt, card } = checkedReservation(workspace, actor.id, input.receipt, now)
+          const reasons = resourceReasons.get(cause?.type)
+          const { attempt, card, worker, pass } = checkedReservation(workspace, actor.id, input.receipt, now,
+            { resource: Boolean(reasons) })
           check(attempt.acknowledgedAt !== null && ['execute','rework'].includes(attempt.phase),
             409, 'Use the current assignment phase')
           const report = text(evidence, 'evidence', 4000, true)
           checkCommit(commit)
           let decision = null
-          if (cause !== undefined) {
+          let resource = null
+          if (reasons) {
+            fields(cause, ['type'])
+            const excluded = currentWriterExclusion(pass.prepare(attempt), worker, now)
+            if (reasons.includes(excluded?.reason)) resource = excluded.reason
+          } else if (cause !== undefined) {
             check(cause?.type === 'decision', 400, 'Supply a decision cause')
             fields(cause, ['type','id'])
             const id = text(cause.id, 'decision', 64, true)
             decision = query(`SELECT id FROM decisions WHERE workspace=? AND card=? AND id=?
               AND status='open' AND expiresAt>?`, workspace, card.id, id, now)?.id ?? null
           }
-          run(`INSERT INTO pool_blocker_reports(attempt,evidence,"commit",createdAt,decision) VALUES(?,?,?,?,?)
+          run(`INSERT INTO pool_blocker_reports(attempt,evidence,"commit",createdAt,decision,resource) VALUES(?,?,?,?,?,?)
             ON CONFLICT(attempt) DO UPDATE SET evidence=excluded.evidence,"commit"=excluded."commit",
-              createdAt=excluded.createdAt,decision=excluded.decision
-            WHERE evidence<>excluded.evidence OR "commit"<>excluded."commit" OR decision IS NOT excluded.decision`,
-            attempt.attempt, report, commit, now, decision)
-          if (decision) return finishCheckedReservation(workspace, attempt, card, now, ({ transition }) => {
+              createdAt=excluded.createdAt,decision=excluded.decision,resource=excluded.resource
+            WHERE evidence<>excluded.evidence OR "commit"<>excluded."commit"
+              OR decision IS NOT excluded.decision OR resource IS NOT excluded.resource`,
+            attempt.attempt, report, commit, now, decision, resource)
+          if (decision || resource) return finishCheckedReservation(workspace, attempt, card, now, ({ transition }) => {
             const status = attempt.phase === 'rework' ? 'review' : 'ready'
-            return { outcome: 'blocked', decision, card: transition({ status, assignee: attempt.priorAssignee }) }
+            const card = transition({ status, assignee: attempt.priorAssignee })
+            return { outcome: 'blocked', ...(resource ? { resource } : { decision }), card }
           })
           reply.status = 409
           return { error: 'A blocker needs a verified cause. Continue the current assignment or request help.' }

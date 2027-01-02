@@ -310,8 +310,11 @@ function workerExclusion(slot, claims, now, direct) {
   }
 }
 
-function quotaExclusion(slot, now) {
-  if (slot.budget <= 0 || slot.quota <= 0) return unavailable('QUOTA_EXHAUSTED', slot.refillAt > now ? slot.refillAt : null)
+function quotaExclusion(slot, now, observedOnly = false) {
+  const exhausted = value => (!observedOnly || Number.isFinite(value)) && value <= 0
+  if (exhausted(slot.budget) || exhausted(slot.quota)) {
+    return unavailable('QUOTA_EXHAUSTED', slot.refillAt > now ? slot.refillAt : null)
+  }
 }
 
 // A free worker keeps its place even when no current task fits its capabilities.
@@ -319,14 +322,29 @@ export function poolWorkerFree(scope, slot, slots, claims, now) {
   return !sessionExclusion(scope, slot, slots) && !workerExclusion(slot, claims, now, false) && !quotaExclusion(slot, now)
 }
 
-function slotAvailability(task, slot, slots, claims, now, direct) {
-  const session = sessionExclusion(task, slot, slots)
-  if (session) return session
+function requirementExclusion(task, slot) {
   if (!slot.capabilities?.includes(task.phase)) return incompatible('CAPABILITY')
   if (task.hardware && !slot.hardware?.includes(task.hardware)) return incompatible('HARDWARE')
   if (task.sourceVersion && !slot.sourceVersions?.includes(task.sourceVersion)) return incompatible('SOURCE_VERSION')
   if (task.repository && !slot.sources?.some(s => s.repository === task.repository &&
       s.branch === task.branch)) return incompatible('UNSUPPORTED_SOURCE')
+}
+
+// The writer already occupies the slot. Missing observations can prevent
+// a new grant, but only a current, explicit loss can release this one.
+export function currentWriterExclusion(task, slot, now) {
+  if (!task.input || !Number.isSafeInteger(slot.contactUntil) || slot.contactUntil <= now) return null
+  if (!Array.isArray(slot.capabilities) || (task.hardware && !Array.isArray(slot.hardware)) ||
+      (task.sourceVersion && !Array.isArray(slot.sourceVersions)) ||
+      (task.repository && !Array.isArray(slot.sources))) return null
+  return requirementExclusion(task, slot) ?? quotaExclusion(slot, now, true) ?? null
+}
+
+function slotAvailability(task, slot, slots, claims, now, direct) {
+  const session = sessionExclusion(task, slot, slots)
+  if (session) return session
+  const requirement = requirementExclusion(task, slot)
+  if (requirement) return requirement
   if (task.phase === 'delivery' && (!task.repository || !task.branch || !task.operation ||
       !slot.authority?.some(a => a.repository === task.repository && a.branch === task.branch &&
         a.operation === task.operation))) return incompatible('MISSING_AUTHORITY')

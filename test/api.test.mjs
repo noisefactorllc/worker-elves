@@ -12704,6 +12704,113 @@ test('pool blocker reports reject invalid inputs and leave the worker free to su
   assert.deepEqual(reports(), ['Other cause'])
 })
 
+for (const [type, loss, reason] of [
+  ['quota', { quota: 0 }, 'QUOTA_EXHAUSTED'],
+  ['hardware', { hardware: [] }, 'HARDWARE'],
+  ['capability', { capabilities: ['review'] }, 'CAPABILITY'],
+  ['source', { sources: [] }, 'UNSUPPORTED_SOURCE'],
+  ['source', { sourceVersions: [] }, 'SOURCE_VERSION']
+]) test('pool resource handoff requires a current observation of ' + reason, async t => {
+  const { f, card, call, signal, ready } = await localDelivery(t)
+  const source = { repository: 'example/source', branch: 'main' }
+  f.roster.requirements = { ...source, hardware: 'gpu', sourceVersion: 'v1' }
+  Object.assign(signal, { hardware: ['gpu'], sources: [source], sourceVersions: ['v1'], quota: 1 })
+  await call('ready', ready)
+  const receipt = f.current()
+  assert.equal((await call('start', receipt)).status, 200)
+  const reviewer = await f.enroll(f.cookie, 'Reviewer')
+  const other = await f.enroll(f.cookie, 'Replacement')
+  f.roster.workers.push(f.ready({ ...signal, workerId: reviewer.id, incarnation: fresh(), capabilities: ['review'] }),
+    f.ready({ ...signal, workerId: other.id, incarnation: fresh() }))
+  const submit = type => call('result', { receipt, status: 'blocked', evidence: 'Unavailable', cause: { type } })
+  assert.equal((await submit(type)).status, 409)
+  const [field] = Object.keys(loss)
+  signal[field] = null
+  assert.equal((await submit(type)).status, 409)
+  Object.assign(signal, loss)
+  if (type === 'source') assert.equal((await submit('quota')).status, 409)
+  assert.equal(f.current().attempt, receipt.attempt)
+  const result = await submit(type)
+  assert.equal(result.status, 200)
+  assert.equal(result.data.resource, reason)
+  f.reopen()
+  const rows = f.host.db.prepare('SELECT workerId FROM pool_attempts WHERE cardId=? AND releasedAt IS NULL').all(card.id)
+  assert.deepEqual(rows.map(r => r.workerId), [other.id])
+  const saved = f.host.db.prepare('SELECT evidence,decision,resource FROM pool_blocker_reports WHERE attempt=?').get(receipt.attempt)
+  assert.deepEqual({ ...saved }, { evidence: 'Unavailable', decision: null, resource: reason })
+  assert.equal((await submit(type)).status, 409)
+  const next = f.host.poolReservations.current(f.workspaceId, other.id)
+  assert.equal((await call('start', next, other)).status, 200)
+})
+
+test('pool resource reports preserve evidence across upgrade and require a real quota refill', async t => {
+  const { f, call, ready, signal, card } = await localDelivery(t)
+  await call('ready', ready)
+  const receipt = f.current()
+  assert.equal((await call('start', receipt)).status, 200)
+  const started = f.current()
+  const submit = cause => call('result', { receipt, status: 'blocked', cause, evidence: 'Unavailable', commit: '123abcd' })
+  const reports = () => f.host.db.prepare('SELECT evidence,"commit",createdAt,resource FROM pool_blocker_reports').all()
+  assert.equal((await submit({ type: 'hardware', hardware: 'gpu' })).status, 400)
+  assert.deepEqual(reports(), [])
+  assert.equal((await submit({ type: 'hardware' })).status, 409)
+  const saved = reports()
+  assert.deepEqual({ ...saved[0] }, { evidence: 'Unavailable', commit: '123abcd', createdAt: Date.now(), resource: null })
+  f.host.db.exec('ALTER TABLE pool_blocker_reports DROP COLUMN resource')
+  f.reopen()
+  t.mock.timers.tick(1000)
+  assert.equal((await submit({ type: 'hardware' })).status, 409)
+  assert.deepEqual(reports(), saved)
+  signal.quota = 0
+  signal.refillAt = Date.now() + 5000
+  for (const extra of [{ quota: 0 }, { refillAt: signal.refillAt }]) {
+    assert.equal((await submit({ type: 'quota', ...extra })).status, 400)
+  }
+  const until = signal.contactUntil
+  signal.contactUntil = Date.now()
+  assert.equal((await submit({ type: 'quota' })).status, 409)
+  assert.deepEqual(f.current(), started)
+  assert.deepEqual(reports(), saved)
+  signal.contactUntil = until
+  assert.equal((await submit({ type: 'quota' })).status, 200)
+  const confirmedAt = Date.now()
+  t.mock.timers.tick(5001)
+  f.reopen()
+  assert.equal(reports().length, 1)
+  assert.deepEqual({ ...reports()[0] }, { ...saved[0], createdAt: confirmedAt, resource: 'QUOTA_EXHAUSTED' })
+  assert.deepEqual(f.grant().reservations, [])
+  assert.equal(f.current(), null)
+  signal.quota = 1
+  const [next] = f.grant().reservations
+  assert.equal(next.cardId, card.id)
+  assert.equal((await call('start', receipt)).status, 409)
+  assert.equal((await call('start', next)).status, 200)
+})
+
+test('pool resource verification checks both providers without returning a working card to the queue', async t => {
+  const { f, card, call, signal, ready } = await localDelivery(t)
+  signal.hardware = ['gpu']
+  f.roster.requirements = { hardware: 'gpu' }
+  await call('ready', ready)
+  const receipt = f.current()
+  assert.equal((await call('start', receipt)).status, 200)
+  const seen = []
+  f.roster.hosted = (workspace, generation, now, tasks) => {
+    const inputs = tasks.filter(task => task.cardId === card.id).map(({ inputKey }) => ({ inputKey, hardware: 'audio' }))
+    seen.push(...inputs)
+    return { generation, workers: [], claims: [], inputs }
+  }
+  assert.equal((await call('progress', { receipt, activity: 'Reading' })).status, 200)
+  assert.deepEqual(seen, [])
+  signal.hardware = []
+  const result = await call('result', { receipt, status: 'blocked', cause: { type: 'hardware' }, evidence: 'Device lost' })
+  assert.equal(result.status, 409)
+  assert.deepEqual(seen, [{ inputKey: receipt.inputKey, hardware: 'audio' }])
+  assert.equal(f.current().attempt, receipt.attempt)
+  assert.deepEqual(f.host.db.prepare('SELECT attempt FROM pool_blocker_reports').all(), [])
+  assert.deepEqual(f.grant().reservations, [])
+})
+
 test('pool blocker decision releases the writer for independent work until the matching answer', async t => {
   const { f, call, ready, card } = await localDelivery(t)
   await call('ready', ready)
@@ -12931,6 +13038,33 @@ async function startLocalRework(f, commit = '123abcd', priorApproval = false) {
   f.host.poolReservations.acknowledge(workspaceId, member.id, claim)
   return { original, claim }
 }
+
+test('pool resource loss during correction retains the owner, prior work and requested changes', async t => {
+  const f = await reservationFixture(t)
+  const { original, claim } = await startLocalRework(f)
+  const observed = []
+  f.roster.hosted = (workspace, generation, now, tasks) => {
+    observed.push(...tasks.filter(task => task.cardId === original.id))
+    return { generation, workers: [], claims: [], inputs: [] }
+  }
+  f.roster.workers[0].budget = 0
+  const submit = type => f.send('POST', '/dispatch/result', { ...f.member,
+    headers: { 'x-dispatch-version': '1', 'x-dispatch-delivery': '1' },
+    body: { receipt: claim, status: 'blocked', evidence: 'Unavailable', cause: { type } } })
+  assert.equal((await submit('source')).status, 409)
+  assert.deepEqual(observed.map(t => [t.inputKey, t.phase]), [[claim.inputKey, 'rework']])
+  assert.equal(f.current().attempt, claim.attempt)
+  assert.equal((await submit('quota')).status, 200)
+  f.reopen()
+  const card = (await f.state()).cards.find(c => c.id === original.id)
+  assert.equal(card.status, 'review')
+  assert.equal(card.assignee, f.member.id)
+  assert.equal(card.review.state, 'changes_requested')
+  assert.equal(f.host.db.prepare('SELECT checks FROM card_reviews WHERE id=?').get(card.review.latest.id).checks, 'Check again')
+  assert.equal(card.commit, '123abcd')
+  assert.equal(card.evidence, 'Prior work')
+  assert.equal(f.current(), null)
+})
 
 test('pool rework requires a commit when correcting a source revision', async t => {
   const f = await reservationFixture(t)
