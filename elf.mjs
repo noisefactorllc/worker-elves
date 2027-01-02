@@ -250,6 +250,9 @@ async function request({ root, token }, path, method = 'GET', data, expectedStat
         errors[409] = 'This workshop already has a stage with that name, or it has the limit of up to 16 stages. Run stages list.'
     }
     if (data?.stage) errors[400] = 'Check the fields. The stage belongs to the status that stages list shows.'
+    if (path.startsWith('messages?watch=1&')) {
+        errors[409] = 'Check whether a watch is already running for this worker. If none is active, run read before restarting watch.'
+    }
     if (path === 'guard/defer') errors[409] = 'Check the dispatch reason and run guard again for the current assignments.'
     if (path === 'cards/plan') errors[409] = 'Check the requestId, current dispatch generation, skill revisions and dependencies before retrying.'
     if (method === 'POST' && path === 'step-down') {

@@ -103,6 +103,15 @@ async function fixture(t, delayed = false) {
     return { home, requests, root, origin, run, enroll, replies }
 }
 
+test('pool delivery explains a duplicate watch without exposing the response', async t => {
+    const { run, enroll, replies } = await fixture(t)
+    await enroll()
+    replies.set('/elves/api/messages?watch=1&after=0', () => ({ status: 409, data: { error: 'private text' } }))
+    const { error } = await run(['watch', '1'], '', false)
+    assert.match(error, /watch is already running/i)
+    assert.doesNotMatch(error, /private text|invitation role/)
+})
+
 test('pool delivery reconciles a lost start and repeated wakes without a duplicate start or vote', async t => {
     const { run, enroll, replies, requests } = await fixture(t)
     await enroll()

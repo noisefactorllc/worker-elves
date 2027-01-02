@@ -4564,7 +4564,8 @@ export function createApi({ dbPath, origin, basePath, trustProxy = false, client
   function poolPass(workspace, generation, board, now) {
     const snapshot = executorPool.snapshot?.(workspace, generation, now, board.tasks)
     if (!snapshot || snapshot.generation !== generation) return null
-    const hosted = reservationActive(workspace) && cloud?.poolSnapshot?.(workspace, generation, now, board.tasks)
+    const reservations = reservationActive(workspace)
+    const hosted = reservations && cloud?.poolSnapshot?.(workspace, generation, now, board.tasks)
     if (hosted && hosted.generation !== generation) return null
     const inputs = new Map(snapshot.inputs.map(input => [input.inputKey, input]))
     for (const input of hosted?.inputs ?? []) {
@@ -4600,9 +4601,10 @@ export function createApi({ dbPath, origin, basePath, trustProxy = false, client
       const { id, role } = member
       const remote = role === 'cloud'
       const host = remote ? signal.host : active.get(id)
-      const local = !remote && signalFor.get(workspace, generation, id, signal.incarnation ?? null)
+      const local = !remote && reservations
+      const readiness = local && signalFor.get(workspace, generation, id, signal.incarnation ?? null)
       workers.push({ ...signal, workspace, role, host, reviewHost: memberHost(member.identity),
-        ready: local ? Boolean(local.ready) : signal.ready, afterAttempt: local?.afterAttempt ?? 0,
+        ready: local ? Boolean(readiness?.ready) : signal.ready, afterAttempt: readiness?.afterAttempt ?? 0,
         busy: working.has(id) || duties.blockedWork.has(id), target: remote ? null : scope.get(workspace, id),
         draining: draining || Boolean(rotation(id)), contactUntil: remote || active.has(id) ? signal.contactUntil : 0 })
     }
