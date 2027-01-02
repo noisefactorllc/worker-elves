@@ -12229,6 +12229,7 @@ async function reservationFixture(t) {
         poolSnapshot(...args) { return roster.hosted?.(...args) },
         onPoolReserved(event) { return roster.reserved?.(event) },
         poolIsolated(event) { return roster.isolated?.(event) },
+        get poolRework() { return roster.rework },
         onPoolRecover(event) { return roster.recover?.(event) },
         onPoolExpired(event) { return roster.expired?.(event) } }
     },
@@ -12946,6 +12947,69 @@ test('pool reclaim by a selected Manager preserves requested changes and an owne
   assert.equal(saved.evidence, 'Prior work')
   assert.ok(f.host.db.prepare('SELECT 1 FROM card_owner_assigned WHERE card=?').get(saved.id))
   assert.equal(f.current(), null)
+})
+
+test('pool reclaim preserves a hosted correction for a replacement with the original review', async t => {
+  const f = await reservationFixture(t)
+  const { workspaceId, send, roster } = f
+  const writer = { ...f.cloud(), capabilities: ['rework'] }
+  const original = await f.create('Revise')
+  const path = '/cards/' + original.id
+  const submitted = await send('PATCH', path, { ...f.lead, body: { revision: original.revision,
+    status: 'review', assignee: writer.workerId, evidence: 'Prior work' } })
+  assert.equal(submitted.status, 200)
+  const request = await send('POST', path + '/reviews', { ...f.member, body: {
+    revision: submitted.data.revision, verdict: 'changes_requested', checks: 'Correct the result'
+  } })
+  assert.equal(request.status, 201)
+  roster.workers.push(writer)
+  await f.mode('Executor Pool', 0)
+  const { db, poolReservations: pool } = f.host
+  const claim = pool.current(workspaceId, writer.workerId)
+  assert.equal(claim.phase, 'rework')
+  pool.acknowledge(workspaceId, writer.workerId, claim)
+  const { state, recover } = recoveryOwner(f)
+  roster.isolated = () => true
+  roster.workers.length = 0
+  let returned
+  roster.rework = (id, revision) => returned?.id === id && returned.revision === revision
+  roster.recover = ({ card, transition }) => {
+    assert.equal(pool.correction(workspaceId, card, request.data.id)?.checks, 'Correct the result')
+    assert.equal(pool.correction(workspaceId, { ...card, evidence: 'Changed' }, request.data.id), undefined)
+    db.exec('SAVEPOINT later_vote')
+    db.prepare(`INSERT INTO card_reviews(id,workspace,card,reviewerId,reviewer,verdict,"commit",criteriaHash,evidenceHash,cardRevision,createdAt)
+      SELECT ?,workspace,card,reviewerId,reviewer,'approved',"commit",criteriaHash,evidenceHash,cardRevision,createdAt
+      FROM card_reviews WHERE id=?`).run(fresh(), request.data.id)
+    assert.equal(pool.correction(workspaceId, card, request.data.id), undefined)
+    db.exec('ROLLBACK TO later_vote')
+    db.prepare('INSERT INTO card_authors(card,actor) VALUES(?,?)').run(card.id, f.member.id)
+    assert.equal(pool.correction(workspaceId, card, request.data.id), undefined)
+    db.exec('ROLLBACK TO later_vote; RELEASE later_vote')
+    returned = transition()
+    return true
+  }
+  const [held] = (await state()).stalled
+  const proof = { ...held, safeToRetry: true, isolation: 'isolated' }
+  const rework = roster.rework
+  delete roster.rework
+  assert.deepEqual((await state()).stalled, [])
+  assert.equal((await recover(proof)).status, 409)
+  assert.equal(returned, undefined)
+  roster.rework = rework
+  assert.equal((await recover(proof)).status, 200)
+  assert.equal(returned.status, 'review')
+  assert.equal(returned.review.state, 'changes_requested')
+  db.exec('BEGIN')
+  assert.equal(pool.retire(workspaceId, writer.workerId), true)
+  db.prepare('DELETE FROM members WHERE id=?').run(writer.workerId)
+  db.exec('COMMIT')
+  roster.workers.push(f.ready({ ...f.signal, capabilities: ['rework'] }))
+  assert.deepEqual(f.grant().reservations, [])
+  const next = { ...f.cloud('Replacement'), capabilities: ['rework'] }
+  roster.workers.push(next)
+  const [replacement] = f.grant().reservations
+  assert.equal(replacement.workerId, next.workerId)
+  assert.equal(replacement.phase, 'rework')
 })
 
 test('pool reclaim survives a readiness schema upgrade and changing modes', async t => {

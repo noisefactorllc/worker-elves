@@ -973,7 +973,7 @@ function evaluateReviews(card, authors, rows, members) {
   const summary = (card.reviewRequired || items.length)
     ? { state, count: items.length, ...(latest ? { latest } : {}) }
     : undefined
-  return { state, items, summary }
+  return { state, items, summary, active }
 }
 
 function loadCardReviews(db, workspace, card, extraAuthors) {
@@ -4603,11 +4603,11 @@ export function createApi({ dbPath, origin, basePath, trustProxy = false, client
       a.outcome
       FROM pool_attempts a JOIN cards c ON c.id=a.cardId AND c.workspace=a.workspace
       WHERE a.workspace=? AND a.generation=? AND a.releasedAt IS NULL AND (a.outcome='stalled' OR
-        (a.outcome IS NULL AND a.phase='execute' AND a.acknowledgedAt IS NOT NULL AND
+        (a.outcome IS NULL AND (a.phase='execute' OR (a.phase='rework' AND ?)) AND a.acknowledgedAt IS NOT NULL AND
          c.status='working' AND c.assignee=a.workerId AND
          EXISTS (SELECT 1 FROM members m WHERE m.workspace=a.workspace AND m.id=a.workerId AND m.role='cloud') AND
          NOT EXISTS (SELECT 1 FROM card_holds h WHERE h.card=c.id)))
-      ORDER BY a.attempt`).all(workspace, generation)
+      ORDER BY a.attempt`).all(workspace, generation, Number(Boolean(cloud?.poolRework)))
     // Keep the hosted receipt available for upload recovery until the owner confirms the handoff.
     return rows.flatMap(({ outcome, ...attempt }) => outcome === 'stalled' ||
       cloud?.poolIsolated?.({ workspace, attempt, now }) === true ? [attempt] : [])
@@ -4626,17 +4626,18 @@ export function createApi({ dbPath, origin, basePath, trustProxy = false, client
     const card = poolBoard(workspace).cards.get(row.cardId)
     check(row.acknowledgedAt !== null && ['execute','rework'].includes(row.phase) &&
       !card?.held && card?.status === 'working' && card.assignee === workerId, 409, 'Reload the stalled assignment')
+    const status = row.phase === 'execute' ? 'ready' : 'review'
+    // Retirement transfers the review to the remaining workers without editing its revision.
+    const assignee = row.role === 'cloud' && row.phase === 'rework' ? workerId : row.priorAssignee
     let updated
     function transition() {
-      updated = writeReservedCard(workspace, attempt, card, {
-        status: row.phase === 'execute' ? 'ready' : 'review', assignee: row.priorAssignee
-      }, now)
+      updated = writeReservedCard(workspace, attempt, card, { status, assignee }, now)
       return updated
     }
     if (row.role === 'cloud') {
-      check(row.outcome === null && row.phase === 'execute', 409, 'Reload the stalled assignment')
+      check(row.outcome === null, 409, 'Reload the stalled assignment')
       const restored = cloud?.onPoolRecover?.({ workspace, attempt: row, card, transition })
-      check(restored === true && updated?.status === 'ready' && updated.assignee === row.priorAssignee,
+      check(restored === true && updated?.status === status && updated.assignee === assignee,
         409, 'Could not recover the assignment')
     } else {
       check(row.role === 'member' && row.outcome === 'stalled', 409, 'Reload the stalled assignment')
@@ -4738,6 +4739,8 @@ export function createApi({ dbPath, origin, basePath, trustProxy = false, client
       const operation = input?.operation ?? ''
       const authors = board.authors.get(cardId) ?? new Set()
       return { ...current, input, workspace, held: Boolean(card.held), ownerAssigned: Boolean(card.ownerAssigned),
+        hostedRework: reservations && current.phase === 'rework' && !card.assignee &&
+          Boolean(cloud?.poolRework?.(card.id, card.revision)),
         generation, runnable: true, repository, branch, operation, authors, kind: card.kind || input?.kind,
         assignee: card.assignee, reviewRequired: card.reviewRequired, hardware: input?.hardware,
         sourceVersion: input?.sourceVersion, repoLimit: input?.repoLimit, retryAt: input?.retryAt, takenBack: input?.takenBack,
@@ -4774,6 +4777,7 @@ export function createApi({ dbPath, origin, basePath, trustProxy = false, client
     function evaluate(task, worker, attempts, time, direct = false) {
       if (!task.input) return { state: 'incompatible', reason: task.kind === 'code' ? 'DECLARED_PATHS' : 'INPUT', wakeAt: null }
       if (!worker) return { state: 'incompatible', reason: 'SESSION', wakeAt: null }
+      if (task.hostedRework && worker.role !== 'cloud') return { state: 'incompatible', reason: 'ASSIGNEE', wakeAt: null }
       // Cloud patches travel through the service. Only local authors need a shared host.
       const prospective = task.reviewRequired && ['execute', 'rework'].includes(task.phase)
       // After the last cloud worker leaves, the service must still confirm
@@ -5140,6 +5144,8 @@ export function createApi({ dbPath, origin, basePath, trustProxy = false, client
 
   const poolReservations = {
     active: reservationActive,
+    correction: (workspace, card, id) => loadCardReviews(db, workspace, card).active
+      .find(v => v.id === id && v.independent && v.verdict === 'changes_requested'),
     current: currentAttempt,
     due: (workspace, workerId) => poolStartDue(attemptFor.get(workspace, workerId), Date.now()),
     ready: reservationChange(readyReservation),
