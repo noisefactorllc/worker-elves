@@ -12336,7 +12336,10 @@ test('pool reservations join the slot lease and result to their caller transacti
   const final = db.prepare('SELECT * FROM cards WHERE id=?').get(card.id)
   assert.equal(final.status, 'review')
   assert.equal(final.evidence, 'Result')
-  assert.equal(final.assignee, '')
+  assert.equal(final.assignee, 'cloud')
+  roster.reserved = undefined
+  roster.workers.push({ ...f.signal, capabilities: ['review'] })
+  assert.equal(f.grant().reservations[0].phase, 'review')
   assert.ok(db.prepare('SELECT 1 FROM card_authors WHERE card=? AND actor=?').get(card.id, worker.workerId))
 })
 
@@ -12356,7 +12359,7 @@ test('pool reservations refuse stale host snapshots and undo rejected assignment
   scope.inputs = []
   worker.sources = [f.roster.requirements]
   f.roster.reserved = () => false
-  assert.equal(f.grant(), null)
+  assert.deepEqual(f.grant().reservations, [])
   assert.equal(f.host.db.prepare('SELECT assignee FROM cards WHERE id=?').get(card.id).assignee, 'cloud')
   assert.equal(f.host.poolReservations.current(f.workspaceId, worker.workerId), null)
   f.roster.reserved = undefined
@@ -12373,6 +12376,42 @@ test('pool reservations refuse stale host snapshots and undo rejected assignment
   assert.equal(pool.current(f.workspaceId, worker.workerId), null)
   assert.equal(db.prepare('SELECT assignee FROM cards WHERE id=?').get(card.id).assignee, 'cloud')
   assert.throws(() => db.prepare("UPDATE cards SET assignee='' WHERE id=?").run(card.id), /reservation/i)
+})
+
+test('pool reservations preserve source requirements and isolate a refused pair', async t => {
+  const f = await reservationFixture(t)
+  const hosted = f.cloud()
+  const remote = await f.create('Remote', { assignee: 'cloud' })
+  const local = await f.create('Local', { assignee: f.member.id })
+  await f.mode('Executor Pool', 0)
+  const { db } = f.host
+  const source = { repository: 'example/source', branch: 'main' }
+  hosted.sources = [source]
+  f.roster.workers.push(f.signal)
+  f.roster.requirements = { repository: '', branch: null }
+  f.roster.hosted = (workspace, generation, now, tasks) => ({
+    generation, workers: [hosted], claims: [], inputs: tasks.filter(t => t.cardId === remote.id)
+      .map(t => ({ inputKey: t.inputKey, ...source, repoLimit: 1 }))
+  })
+  let offered
+  f.roster.reserved = ({ attempt }) => {
+    if (attempt.cardId !== remote.id) return
+    offered = attempt.repository
+    db.prepare("UPDATE cards SET title='Declined' WHERE id=?").run(remote.id)
+    return false
+  }
+  const result = f.grant()
+  assert.equal(offered, source.repository)
+  assert.deepEqual(result.pairs.map(pair => pair.cardId), [local.id])
+  assert.deepEqual(result.reservations.map(pair => pair.cardId), [local.id])
+  assert.equal(result.skipped.find(item => item.cardId === remote.id).reason, 'UNAVAILABLE')
+  assert.equal(db.prepare('SELECT title FROM cards WHERE id=?').get(remote.id).title, 'Remote')
+  assert.equal(db.prepare('SELECT count(*) AS n FROM pool_attempts').get().n, 1)
+  f.roster.reserved = undefined
+  f.roster.requirements = { repository: null, branch: '' }
+  const [next] = f.grant().reservations
+  assert.equal(next.cardId, remote.id)
+  assert.equal(db.prepare('SELECT repository FROM pool_attempts WHERE attempt=?').get(next.attempt).repository, source.repository)
 })
 
 test('pool reservations atomically persist the assignment, receipt, history and pending wake', async t => {

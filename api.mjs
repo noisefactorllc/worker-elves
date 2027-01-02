@@ -4538,7 +4538,11 @@ export function createApi({ dbPath, origin, basePath, trustProxy = false, client
       const original = inputs.get(input.inputKey)
       if (original && ['repository', 'branch', 'sourceVersion', 'hardware'].some(field =>
         original[field] && input[field] && original[field] !== input[field])) return null
-      inputs.set(input.inputKey, { ...input, ...original })
+      const merged = { ...input }
+      for (const [key, value] of Object.entries(original ?? {})) {
+        if (value != null && value !== '') merged[key] = value
+      }
+      inputs.set(input.inputKey, merged)
     }
     const claims = liveAttempts.all(workspace)
     for (const claim of snapshot.claims.concat(hosted?.claims ?? [])) {
@@ -4709,6 +4713,7 @@ export function createApi({ dbPath, origin, basePath, trustProxy = false, client
        priorAssignee,hostLimit,repoLimit,scope,reservedAt) VALUES(?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?)`)
     for (const start of starts) {
       const { cardId, phase, taskKey, inputKey, workerId, incarnation, host, repository, task } = start
+      if (cloud?.onPoolReserved) db.exec('SAVEPOINT pool_pair')
       const { lastInsertRowid: attempt } = insert.run(workspace, generation, cardId, phase, taskKey, inputKey,
         workerId, incarnation, host, repository, task.card.revision, task.card.assignee,
         start.worker.hostLimit ?? null, task.repoLimit ?? null, reservationScope(task, start.worker), Date.now())
@@ -4716,9 +4721,16 @@ export function createApi({ dbPath, origin, basePath, trustProxy = false, client
       const assign = task.card.status === 'ready' && task.card.assignee !== workerId
       const updated = assign ? writeReservedCard(workspace, attempt, task.card, { assignee: workerId }, now) : task.card
       if (cloud?.onPoolReserved) {
-        const result = cloud.onPoolReserved({ workspace, task, attempt: attemptFor.get(workspace, workerId),
+        const accepted = cloud.onPoolReserved({ workspace, task, attempt: attemptFor.get(workspace, workerId),
           card: task.card, updated })
-        check(result !== false && !result?.then, 409, 'Reload the current assignment')
+        check(!accepted?.then, 409, 'Reload the current assignment')
+        if (accepted === false) {
+          db.exec('ROLLBACK TO pool_pair; RELEASE pool_pair')
+          result.pairs = result.pairs.filter(pair => pair.taskKey !== taskKey)
+          result.skipped.push({ cardId, phase, taskKey, reason: 'UNAVAILABLE' })
+          continue
+        }
+        db.exec('RELEASE pool_pair')
       }
       if (!assign) {
         db.prepare(`INSERT INTO card_changes(workspace,card,at,actor,revision,assignee)
@@ -4841,7 +4853,7 @@ export function createApi({ dbPath, origin, basePath, trustProxy = false, client
     db.prepare('INSERT INTO pool_returns(workspace,workerId) VALUES(?,?)').run(workspace, workerId)
     try {
       // Keep the reviewed revision and authors, including cards outside the active board.
-      const rows = db.prepare(`UPDATE cards SET assignee=CASE WHEN status='ready' THEN 'cloud' ELSE '' END
+      const rows = db.prepare(`UPDATE cards SET assignee=CASE WHEN status='done' THEN '' ELSE 'cloud' END
         WHERE workspace=? AND assignee=? RETURNING id,revision,assignee`).all(workspace, workerId)
       const log = db.prepare('INSERT INTO card_changes(workspace,card,at,actor,revision,assignee) VALUES(?,?,?,?,?,?)')
       for (const row of rows) log.run(workspace, row.id, Date.now(), reservationActor.name, row.revision, row.assignee)
