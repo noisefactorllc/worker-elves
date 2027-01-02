@@ -6100,6 +6100,7 @@ test('optional per-card independent review gate enforces non-author verdicts bou
   assert.equal((await review(owner, gated, { verdict: 'approved' })).status, 403)
   assert.equal((await review(reviewer, gated, { revision: gated.revision - 1, verdict: 'approved' })).status, 409)
   assert.equal((await review(reviewer, gated, { verdict: 'maybe' })).status, 400)
+  assert.equal((await review(reviewer, gated, { verdict: 'approved', receipt: {} })).status, 400)
   assert.equal((await review(reviewer, gated, { verdict: 'approved', checks: 'Leak ' + reviewer.token })).status, 400)
 
   // Author identity survives reassignment, unassignment, and agent rename.
@@ -12349,19 +12350,191 @@ test('pool delivery stops offering a pending start during drain or pause and req
   assert.equal(f.current().cardId, card.id)
 })
 
-async function pendingPoolReview(t) {
+async function pendingPoolReview(t, { second = false, local = false } = {}) {
   const f = await reservationFixture(t)
   const { host, roster } = f
   const cloud = f.cloud()
-  const card = await f.create('Review this', { reviewRequired: true })
-  host.db.prepare("UPDATE cards SET status='review',assignee=?,evidence='Ready' WHERE id=?").run(cloud.workerId, card.id)
-  host.db.prepare('INSERT INTO card_authors(card,actor) VALUES(?,?)').run(card.id, cloud.workerId)
+  const author = local ? f.lead.id : cloud.workerId
+  const cards = [await f.create('Review this', { reviewRequired: true })]
+  if (second) cards.push(await f.create('Another result', { reviewRequired: true }))
+  for (const card of cards) {
+    host.db.prepare("UPDATE cards SET status='review',assignee=?,evidence='Ready' WHERE id=?").run(author, card.id)
+    host.db.prepare('INSERT INTO card_authors(card,actor) VALUES(?,?)').run(card.id, author)
+  }
   assert.equal((await f.mode('Executor Pool', 0)).status, 200)
   roster.workers.push(f.ready({ ...f.signal, capabilities: ['review'] }))
   const [claim] = f.grant().reservations
   assert.equal(claim.phase, 'review')
-  return { f, cloud, card, claim }
+  return { f, cloud, claim, card: cards.find(c => c.id === claim.cardId), target: cards.find(c => c.id !== claim.cardId) }
 }
+
+function poolVote(f, card, receipt, patch = {}, member = f.member) {
+  return f.send('POST', '/cards/' + card.id + '/reviews', { ...member,
+    headers: { 'x-dispatch-version': '1', 'x-dispatch-delivery': '1' },
+    body: { receipt, revision: card.revision, verdict: 'approved', checks: 'Reviewed', ...patch } })
+}
+
+test('pool review fences a receipt with the wrong task key without rejecting the correct verdict', async t => {
+  const { f, card, claim, target } = await pendingPoolReview(t, { second: true })
+  const { member, workspaceId } = f
+  const other = await f.enroll(f.cookie, 'Another reviewer')
+  const path = '/cards/' + card.id + '/reviews'
+  assert.equal((await poolVote(f, card, claim)).status, 409)
+  const receipt = f.host.poolReservations.acknowledge(workspaceId, member.id, claim)
+  assert.ok(receipt.acknowledgedAt)
+  assert.equal((await poolVote(f, card, { ...receipt, taskKey: fresh() })).status, 409)
+  assert.equal((await poolVote(f, card, receipt, {}, other)).status, 409)
+  assert.equal((await poolVote(f, target, receipt)).status, 409)
+  assert.deepEqual((await f.send('GET', '/cards/' + target.id + '/reviews', member)).data.reviews, [])
+  assert.equal((await poolVote(f, card, receipt, { revision: card.revision + 1 })).status, 409)
+  assert.equal((await poolVote(f, card, undefined)).status, 409)
+  assert.equal((await f.send('POST', path, { ...member, body: {
+    revision: card.revision, receipt, verdict: 'approved' } })).status, 409)
+  assert.deepEqual(f.current(), receipt)
+  assert.deepEqual((await f.send('GET', path, member)).data.reviews, [])
+  const accepted = await poolVote(f, card, receipt)
+  assert.equal(accepted.status, 201, JSON.stringify(accepted.data))
+  assert.equal(accepted.data.reviewerId, member.id)
+  assert.equal(accepted.data.cardRevision, card.revision)
+  assert.notEqual(f.current()?.attempt, receipt.attempt)
+  assert.equal(f.host.db.prepare('SELECT outcome FROM pool_attempts WHERE attempt=?').get(receipt.attempt).outcome, 'submitted')
+  f.reopen()
+  assert.equal((await poolVote(f, card, receipt, { verdict: 'changes_requested' })).status, 409)
+  const listed = await f.send('GET', path, member)
+  assert.equal(listed.status, 200)
+  assert.equal(listed.data.reviews.length, 1)
+  const [current] = listed.data.reviews
+  assert.ok(current.current && current.independent)
+  assert.equal(current.verdict, 'approved')
+  assert.equal(current.checks, 'Reviewed')
+  assert.equal(f.host.poolTasks(workspaceId).find(task => task.cardId === card.id)?.phase, 'delivery')
+})
+
+test('pool review rechecks eligibility and preserves the receipt on invalid input', async t => {
+  const { f, card, claim } = await pendingPoolReview(t)
+  const receipt = f.host.poolReservations.acknowledge(f.workspaceId, f.member.id, claim)
+  for (const patch of [{ verdict: 'unknown' }, { checks: 'x'.repeat(2001) }, { extra: true }]) {
+    assert.equal((await poolVote(f, card, receipt, patch)).status, 400)
+  }
+  const worker = f.roster.workers[0]
+  const { offer } = f.roster
+  f.roster.offer = { state: 'incompatible', reason: 'MODEL', wakeAt: null }
+  assert.equal((await poolVote(f, card, receipt)).status, 409)
+  f.roster.offer = offer
+  for (const change of [{ incarnation: fresh() }, { paused: true }, { canReview: false }, { quota: 0 }]) {
+    f.roster.workers[0] = { ...worker, ...change }
+    assert.equal((await poolVote(f, card, receipt)).status, 409)
+  }
+  f.roster.workers[0] = worker
+  f.roster.requirements = { hardware: 'gpu' }
+  worker.hardware = ['gpu']
+  assert.equal((await poolVote(f, card, receipt)).status, 409)
+  f.roster.requirements = {}
+  assert.deepEqual(f.current(), receipt)
+  const vote = () => poolVote(f, card, receipt, { verdict: 'changes_requested' })
+  const results = await Promise.all([vote(), vote()])
+  assert.deepEqual(results.map(r => r.status).sort(), [201, 409])
+  assert.equal(f.host.poolTasks(f.workspaceId).find(task => task.cardId === card.id)?.phase, 'rework')
+  assert.equal(f.host.db.prepare('SELECT count(*) n FROM card_reviews WHERE card=?').get(card.id).n, 1)
+  assert.equal(f.current(), null)
+})
+
+test('pool review rejects a newer card revision even with the original input and a current revision field', async t => {
+  const { f, card, claim } = await pendingPoolReview(t)
+  const receipt = f.host.poolReservations.acknowledge(f.workspaceId, f.member.id, claim)
+  f.host.db.prepare('UPDATE cards SET revision=revision+1 WHERE id=?').run(card.id)
+  assert.equal((await poolVote(f, card, receipt, { revision: card.revision + 1 })).status, 409)
+  assert.deepEqual((await f.send('GET', '/cards/' + card.id + '/reviews', f.member)).data.reviews, [])
+})
+
+test('pool review refuses a newly recorded author even if no other reviewer is available', async t => {
+  const { f, card, claim } = await pendingPoolReview(t)
+  const receipt = f.host.poolReservations.acknowledge(f.workspaceId, f.member.id, claim)
+  f.host.db.prepare('INSERT INTO card_authors(card,actor) VALUES(?,?)').run(card.id, f.member.id)
+  assert.equal((await poolVote(f, card, receipt)).status, 409)
+  assert.deepEqual(f.current(), receipt)
+  assert.deepEqual((await f.send('GET', '/cards/' + card.id + '/reviews', f.member)).data.reviews, [])
+})
+
+test('pool review accepts an acknowledged retry just before expiry despite a new alternate', async t => {
+  t.mock.timers.enable({ apis: ['Date'], now: Date.now() })
+  const { f, card } = await pendingPoolReview(t)
+  t.mock.timers.tick(60000)
+  f.grant()
+  f.ready(f.roster.workers[0])
+  const [retry] = f.grant().reservations
+  const receipt = f.host.poolReservations.acknowledge(f.workspaceId, f.member.id, retry)
+  t.mock.timers.tick(299999)
+  f.roster.workers.push({ ...f.cloud('Alternate'), capabilities: ['review'] })
+  assert.equal((await poolVote(f, card, receipt)).status, 201)
+})
+
+test('pool review deadline survives restart and excludes the exhausted reviewer only for this target', async t => {
+  t.mock.timers.enable({ apis: ['Date'], now: Date.now() })
+  const { f, card, claim } = await pendingPoolReview(t)
+  const start = () => f.host.poolReservations.acknowledge(f.workspaceId, f.member.id, claim)
+  t.mock.timers.tick(10000)
+  const receipt = start()
+  const deadlines = () => f.host.db.prepare('SELECT verdictDueAt,verdictCap FROM pool_attempts WHERE attempt=?')
+    .get(claim.attempt)
+  assert.equal(deadlines().verdictDueAt, receipt.acknowledgedAt + 300000)
+  assert.equal(deadlines().verdictCap, receipt.acknowledgedAt + 900000)
+  f.host.db.exec('ALTER TABLE pool_attempts DROP COLUMN verdictDueAt; ALTER TABLE pool_attempts DROP COLUMN verdictCap')
+  t.mock.timers.tick(299999)
+  f.reopen()
+  assert.deepEqual(start(), receipt)
+  assert.equal(deadlines().verdictDueAt, receipt.acknowledgedAt + 300000)
+  assert.equal(deadlines().verdictCap, receipt.acknowledgedAt + 900000)
+  const other = { ...f.cloud('Replacement'), capabilities: ['review'] }
+  f.roster.workers.push(other)
+  assert.deepEqual(f.grant().reservations, [])
+  t.mock.timers.tick(1)
+  assert.equal(f.current(), null)
+  assert.throws(start, /current attempt/)
+  assert.equal((await poolVote(f, card, receipt)).status, 409)
+  const [next] = f.grant().reservations
+  assert.equal(next.workerId, other.workerId)
+  assert.equal(next.taskKey, claim.taskKey)
+  assert.ok(f.host.poolReservations.acknowledge(f.workspaceId, other.workerId, next).acknowledgedAt)
+  assert.equal((await poolVote(f, card, receipt)).status, 409)
+  assert.deepEqual((await f.send('GET', '/cards/' + card.id + '/reviews', f.member)).data.reviews, [])
+  assert.deepEqual((await f.send('GET', '/state', { cookie: f.cookie })).data.notices ?? [], [])
+})
+
+test('pool review deadline frees a local peer for unrelated work while the review stays pending', async t => {
+  t.mock.timers.enable({ apis: ['Date'], now: Date.now() })
+  const { f, card, claim } = await pendingPoolReview(t, { local: true })
+  f.host.poolReservations.acknowledge(f.workspaceId, f.member.id, claim)
+  f.roster.workers[0].capabilities.push('execute')
+  const next = await f.create('Unrelated work')
+  t.mock.timers.tick(300000)
+  const [replacement] = f.grant().reservations
+  assert.equal(replacement?.cardId, next.id)
+  assert.equal(replacement.workerId, f.member.id)
+  assert.ok(f.host.poolReservations.acknowledge(f.workspaceId, f.member.id, replacement).acknowledgedAt)
+  assert.equal(f.host.poolTasks(f.workspaceId).find(task => task.cardId === card.id)?.phase, 'review')
+})
+
+test('pool review deadline keeps the target pending and alerts once without an alternative', async t => {
+  t.mock.timers.enable({ apis: ['Date'], now: Date.now() })
+  const { f, card, claim } = await pendingPoolReview(t)
+  const receipt = f.host.poolReservations.acknowledge(f.workspaceId, f.member.id, claim)
+  t.mock.timers.tick(300000)
+  assert.equal((await f.state()).dispatch.attempt, null)
+  f.reopen()
+  f.ready(f.roster.workers[0])
+  assert.deepEqual(f.grant().reservations, [])
+  const owner = (await f.send('GET', '/state', { cookie: f.cookie })).data
+  assert.equal(owner.notices.length, 1)
+  assert.ok(owner.notices[0].includes(card.id))
+  assert.match(owner.notices[0], /deadline/)
+  assert.equal(f.host.db.prepare('SELECT count(*) n FROM messages WHERE body=?').get(owner.notices[0]).n, 1)
+  assert.equal((await poolVote(f, card, receipt)).status, 409)
+  f.host.db.prepare("UPDATE cards SET revision=revision+1,description='Updated criteria' WHERE id=?").run(card.id)
+  const [next] = f.grant().reservations
+  assert.equal(next.workerId, f.member.id)
+  assert.notEqual(next.taskKey, receipt.taskKey)
+})
 
 test('pool delivery preserves an accepted review while excluding the draining reviewer from handoff', async t => {
   t.mock.timers.enable({ apis: ['Date'], now: Date.now() })

@@ -197,7 +197,8 @@ function validateDispatch(state) {
 async function request({ root, token }, path, method = 'GET', data, expectedStatus, remaining = Infinity, extraHeaders) {
     const headers = { Accept: 'application/json', Authorization: 'Bearer ' + token, ...extraHeaders }
     const stateRequest = method === 'GET' && path.split('?')[0] === 'state'
-    if (stateRequest || path.startsWith('dispatch/') || path.startsWith('messages?')) {
+    const review = method === 'POST' && data?.receipt && /^cards\/[^/]+\/reviews$/.test(path)
+    if (stateRequest || review || path.startsWith('dispatch/') || path.startsWith('messages?')) {
         headers['X-Dispatch-Version'] = String(dispatchVersion)
         headers['X-Dispatch-Delivery'] = '1'
     }

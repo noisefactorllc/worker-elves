@@ -1895,12 +1895,20 @@ test('review and reviews subcommands submit and read card verdicts and appear in
     }
     replies.set('/elves/api/cards/card-a/reviews', () => ({ status: 200, data: listed }))
     assert.deepEqual(await run(['reviews', 'card-a']), listed)
-    replies.set('/elves/api/cards/card-a/reviews', () => ({ status: 201, data: created }))
+    const protocols = []
+    replies.set('/elves/api/cards/card-a/reviews', (_, headers) => {
+        protocols.push([headers['x-dispatch-version'], headers['x-dispatch-delivery']])
+        return { status: 201, data: created }
+    })
     assert.deepEqual(await run(['review', 'card-a'], JSON.stringify({ revision: 3, verdict: 'approved', model: 'claude', checks: 'Tests pass' })), created)
     assert.deepEqual(requests.at(-1), {
         method: 'POST', url: '/elves/api/cards/card-a/reviews',
         body: { revision: 3, verdict: 'approved', model: 'claude', checks: 'Tests pass' }, valid: true
     })
+    const vote = { revision: 3, verdict: 'approved', receipt: { attempt: 7 } }
+    assert.deepEqual(await run(['review', 'card-a'], JSON.stringify(vote)), created)
+    assert.deepEqual(requests.at(-1).body, vote)
+    assert.deepEqual(protocols, [[undefined, undefined], ['1', '1']])
     assert.match((await run(['review', 'card-a'], '{"verdict":"approved"}', false)).error, /revision/)
     assert.match((await run(['review', 'card-a'], '{"revision":3,"verdict":"maybe"}', false)).error, /approved or changes_requested/)
     replies.set('/elves/api/cards/card-a/reviews', () => ({ status: 403, data: { error: 'Authors cannot review their own card' } }))
