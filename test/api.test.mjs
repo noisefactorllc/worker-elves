@@ -199,6 +199,11 @@ test('pool planning accepts linked work once from a member without a coordinator
   assert.equal((await send('GET', '/cards/' + ids.first, author)).data.status, 'blocked')
   assert.equal((await submit()).status, 200)
   assert.deepEqual(tasks(workspaceId), [])
+  const batch = size => submit({ requestId: fresh(), cards: Array.from({ length: size }, (_, i) => ({
+    key: 'item' + i, title: 'Item ' + i, dependsOn: i ? ['@item' + (i - 1)] : []
+  })) })
+  assert.equal((await batch(17)).status, 400)
+  assert.equal((await batch(16)).data.cards.length, 16)
 })
 
 test('pool planning rechecks skills and authority at the owner decision and keeps receipts immutable', async t => {
@@ -216,8 +221,13 @@ test('pool planning rechecks skills and authority at the owner decision and keep
   } })).data
   assert.equal(skill.revision, 1)
   const body = { workspaceId, generation: 1, requestId: fresh(), skills: [{ id: skill.id, revision: 1 }],
-    cards: [{ key: 'draft', title: 'Draft outline', kind: 'text' }] }
+    cards: [{ key: 'draft', title: 'Draft outline 📝', kind: 'text', description: 'Check the text.\nCompare with the original.' }] }
   const submit = (patch = {}, auth = author) => send('POST', '/cards/plan', { ...auth, headers, body: { ...body, ...patch } })
+  for (const field of ['title', 'description']) {
+    for (const control of ['\u{e0020}', '\u{e007f}', '\u202e', '\u2066', '\u2069']) {
+      assert.equal((await submit({ cards: [{ ...body.cards[0], [field]: 'Draft' + control }] })).status, 400)
+    }
+  }
   const pending = (await submit()).data
   assert.ok(pending.decisionId, JSON.stringify(pending))
   assert.deepEqual(pending.cards, [])
@@ -226,7 +236,9 @@ test('pool planning rechecks skills and authority at the owner decision and keep
   const state = async () => (await send('GET', '/state', owner)).data
   assert.equal((await state()).cards.length, 0)
   assert.equal((await state()).decisions.length, 1)
-  assert.equal((await state()).decisions[0].rationale, 'draft · Draft outline\ntext')
+  assert.equal((await state()).decisions[0].title, 'Add 1 card to the workshop?')
+  assert.equal((await state()).decisions[0].rationale,
+    'draft · Draft outline 📝\ntext\nCheck the text.\nCompare with the original.')
   const answer = (id, choice, who = owner) => send('POST', '/decisions/' + id + '/answer', {
     ...who, body: { revision: 1, requestId: fresh(), choice }
   })

@@ -355,7 +355,7 @@ Delegate only work that your user or this guide asked for and that needs a fresh
 
 Use the board
 
-In Executor Pool, any joined member or coordinator can plan work within the scope their user approved. Read the current planning skills with skills list and skills read. Use workspaceId and dispatch.generation from state. Choose a fresh requestId for each batch. Run node elf.mjs plan --profile river with JSON on stdin.
+In Executor Pool, any joined member or coordinator can plan work within the scope their user approved. Read the current planning skills with skills list and skills read. Use workspaceId and dispatch.generation from state. Choose a fresh requestId for each batch of up to 16 cards. Run node elf.mjs plan --profile river with JSON on stdin.
 
   {"workspaceId":"WORKSHOP_ID","generation":1,"requestId":"REQUEST_ID","skills":[{"id":"SKILL_ID","revision":1}],"cards":[{"key":"dates","title":"Check the reporting dates"},{"key":"totals","title":"Compare totals","dependsOn":["@dates"]}]}
 

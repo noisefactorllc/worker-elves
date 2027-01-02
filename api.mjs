@@ -2183,7 +2183,8 @@ function planIntent(input) {
       skill.revision > 0, 400, 'Invalid planning skill')
     versions.set(skill.id, skill.revision)
   }
-  check(Array.isArray(cards) && cards.length && cards.every(record), 400, 'Supply cards for this plan')
+  check(Array.isArray(cards) && cards.length && cards.length <= 16 && cards.every(record),
+    400, 'Supply 1 to 16 cards per plan')
   const byKey = new Map()
   for (const item of cards) {
     fields(item, ['key', 'title', 'description', 'kind', 'dependsOn'])
@@ -2192,8 +2193,11 @@ function planIntent(input) {
     check(kind === '' || cardKinds.has(kind), 400, 'Invalid kind')
     check(Array.isArray(dependsOn) && dependsOn.length <= 32 && new Set(dependsOn).size === dependsOn.length &&
       dependsOn.every(ref => typeof ref === 'string'), 400, 'Invalid dependencies')
-    byKey.set(key, { key, title: text(item.title, 'title', 180, true),
-      description: text(item.description ?? '', 'description', 4000), kind, dependsOn: [...dependsOn].sort() })
+    const title = text(item.title, 'title', 180, true)
+    const description = text(item.description ?? '', 'description', 4000)
+    const hidden = /[\p{Bidi_Control}\u{e0000}-\u{e007f}]/u
+    check(!hidden.test(title) && !hidden.test(description), 400, 'Remove hidden tags and direction controls')
+    byKey.set(key, { key, title, description, kind, dependsOn: [...dependsOn].sort() })
   }
   const ordered = new Map()
   const path = new Set()
@@ -5233,7 +5237,9 @@ export function createApi({ dbPath, origin, basePath, trustProxy = false, client
         [key + ' · ' + title, kind, description, dependsOn.length ? 'After ' + dependsOn.join(', ') : '']
           .filter(Boolean).join('\n')).join('\n\n')
       check(rationale.length <= 2000, 400, 'Split this plan so the owner can read the entire proposal')
-      const decision = fileDecision(workspace, actor, { title: 'Add these cards to the workshop?', rationale, card: source,
+      const count = plan.cards.length
+      const title = 'Add ' + count + (count === 1 ? ' card' : ' cards') + ' to the workshop?'
+      const decision = fileDecision(workspace, actor, { title, rationale, card: source,
         options: ['Add cards', 'Decline'] }, now)
       decisionId = decision.id
       markWake(workspace)
