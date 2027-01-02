@@ -4849,8 +4849,10 @@ export function createApi({ dbPath, origin, basePath, trustProxy = false, client
     const waiting = reason => ({ action: 'watch', reason })
     if (actor.role !== 'member') return waiting('NO_SLOT')
     if (attempt) {
-      try { checkedReservation(workspace, actor.id, attempt, now) }
-      catch (error) {
+      try {
+        const { worker } = checkedReservation(workspace, actor.id, attempt, now)
+        if (attempt.acknowledgedAt === null && (worker.paused || worker.draining)) return waiting('UNAVAILABLE')
+      } catch (error) {
         if (error.status === 409) return waiting('SESSION_CHANGED')
         throw error
       }
